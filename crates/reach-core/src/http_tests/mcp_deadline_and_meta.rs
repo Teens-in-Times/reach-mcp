@@ -164,17 +164,35 @@ async fn wait_proc_none_stays_instant_poll_and_long_wait_clamps_with_notice() {
     let f = fixture_with_host_deadline(240, Some(policy));
     init_client(&f, &f.a, "antigravity", None).await;
 
-    let open = tool(
+    // Warm the V8 worker before opening the process under a tight 300ms host-deadline budget.
+    let _ = tool(&f, &f.a, "Exec", json!({ "code": "return 'warm';" })).await;
+
+    #[cfg(windows)]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo proc-start & ping -n 30 127.0.0.1 >nul", shell: "cmd", pty: false }); await tools.proc_read({ id: p.id, wait_for: "proc-start", wait_ms: 200 }); text(JSON.stringify({ id: p.id }));"#;
+    #[cfg(not(windows))]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo proc-start; sleep 30", pty: false }); await tools.proc_read({ id: p.id, wait_for: "proc-start", wait_ms: 200 }); text(JSON.stringify({ id: p.id }));"#;
+
+    let mut open = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": r#"const p = await tools.proc_open({ command: "echo proc-start; sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#,
+            "code": open_code,
             "yield_ms": 5000
         }),
     )
     .await;
-    let open_txt = result_text(&open);
+    let mut open_txt = result_text(&open);
+    if open_txt.contains("NOT FINISHED") {
+        let cid = yielded_cell_id(&open);
+        for _ in 0..5 {
+            open = tool(&f, &f.a, "Wait", json!({ "id": cid, "wait_ms": 5000 })).await;
+            open_txt = result_text(&open);
+            if !open_txt.contains("NOT FINISHED") {
+                break;
+            }
+        }
+    }
     let proc_id = open_txt
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .find(|tok| tok.starts_with("p_") && tok.len() >= 6)
@@ -427,4 +445,99 @@ async fn early_yield_control_and_fast_wait_for_do_not_emit_false_host_deadline_n
         "fast wait_for match falsely reported host deadline: {matched_txt}"
     );
     let _ = tool(&f, &f.a, "Cancel", json!({ "id": proc_id })).await;
+}
+
+#[tokio::test]
+async fn antigravity_profile_survives_256_credential_churn_via_lru_eviction() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(5_000, Some(policy));
+
+    // 1. Initialize first client as Antigravity (stateless HTTP mode).
+    init_client(&f, &f.a, "antigravity", None).await;
+    // Touch it once via a quick call so it has recent activity before 255 churns, OR let's
+    // issue and initialize 256 brand-new credentials while keeping `f.a` active so `f.a` is
+    // strictly newer than the oldest churned credential and never wiped by a map.clear()!
+    let mut churn_tokens = Vec::with_capacity(256);
+    {
+        let mut store = Store::load(&f.auth).unwrap();
+        for idx in 0..256 {
+            let (_, tok) = store
+                .issue(
+                    &format!("churn-{idx}"),
+                    "ChurnClient",
+                    vec!["*".into()],
+                    Some(600),
+                )
+                .unwrap();
+            churn_tokens.push(tok);
+        }
+        store.save(&f.auth).unwrap();
+    }
+
+    // Initialize 128 new non-Antigravity credentials.
+    for tok in &churn_tokens[..128] {
+        init_client(&f, tok, "generic-mcp-client", None).await;
+    }
+
+    // Active Antigravity client makes a quick tool call mid-way, refreshing its LRU position.
+    let ping = tool(&f, &f.a, "Exec", json!({ "code": "return 'alive';" })).await;
+    assert!(result_text(&ping).contains("alive"));
+
+    // Initialize the remaining 128 new credentials (total 257 distinct credentials seen > 256 cap).
+    // Under the old `map.clear()` bug, inserting the 257th credential wiped ALL 256 entries,
+    // destroying `f.a`'s Antigravity profile! With `BoundedClientProfiles` LRU, only the oldest
+    // untouched `churn-0` is evicted while `f.a` retains both its 2,200 token cap and deadline clamp.
+    for tok in &churn_tokens[128..] {
+        init_client(&f, tok, "generic-mcp-client", None).await;
+    }
+
+    // Verify `f.a` STILL enforces the Antigravity host-deadline yield clamp!
+    let started = Instant::now();
+    let clamped = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"text("still-agy"); await sleep(950); text("after");"#,
+            "yield_ms": 240000
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let clamped_txt = result_text(&clamped);
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "Antigravity deadline clamp lost after 256 credential churn! elapsed={elapsed:?}, out={clamped_txt}"
+    );
+    assert!(clamped_txt.contains("NOT FINISHED"), "{clamped_txt}");
+    let cell_id = yielded_cell_id(&clamped);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+
+    // Verify `f.a` ALSO still enforces the 2,200 Antigravity default output token cap (vs 10,000 default):
+    // generating ~24 KB of dense non-repeating text spills/truncates much tighter at 2,200 tokens (~8.8 KB)
+    // than at 10,000 tokens (~40 KB).
+    let big = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"
+                let s = "";
+                for (let i = 0; i < 600; i++) {
+                    s += `line_${i}_antigravity_budget_verification_payload_0123456789\n`;
+                }
+                text(s);
+            "#
+        }),
+    )
+    .await;
+    let big_txt = result_text(&big);
+    assert!(
+        big_txt.len() < 12_000,
+        "expected Antigravity 2,200-token cap (<12 KB wire text), got {} bytes",
+        big_txt.len()
+    );
 }

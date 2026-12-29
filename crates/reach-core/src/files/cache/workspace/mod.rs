@@ -10,6 +10,8 @@ pub mod watcher_unix;
 #[cfg(windows)]
 pub mod watcher_win;
 #[cfg(windows)]
+mod watcher_win_parse;
+#[cfg(windows)]
 mod win_fs;
 
 #[cfg(not(windows))]
@@ -17,7 +19,8 @@ use watcher_unix as watcher;
 #[cfg(windows)]
 use watcher_win as watcher;
 
-pub use clock_lru::SearchReadResult;
+#[allow(unused_imports)]
+pub use clock_lru::{FileMetaStamp, FileUniqueId, SearchReadResult};
 #[cfg(windows)]
 pub(crate) use paths::is_ignore_control_name;
 pub(crate) use paths::with_lru_key;
@@ -32,7 +35,7 @@ use crate::util::{rwlock_read_or_recover, rwlock_write_or_recover};
 use clock_lru::{ContentShard, UpsertSpec, shard_index};
 use paths::{compute_outside_ignore_signature, read_into_vec, read_uncached_two_stage};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -54,6 +57,8 @@ pub const MAX_CACHED_TREE_ENTRIES: usize = 250_000;
 pub const MAX_WATCHED_ROOTS: usize = 8;
 /// Maximum `TreeRecord` instances retained per `WorkspaceCache`.
 pub const MAX_CACHED_TREES: usize = 24;
+/// Maximum outside-ancestor ignore signatures tracked before bounded FIFO eviction.
+pub const MAX_OUTSIDE_IGNORE_SIGS: usize = 1_024;
 /// Number of cache-line-aligned content shards (power of two).
 pub const CACHE_SHARD_COUNT: usize = 16;
 /// Saturating-CLOCK reference counter maximum (`0..=3`).
@@ -91,12 +96,52 @@ pub struct SearchTrust {
     pub verified_watcher: Option<Arc<DirWatcher>>,
 }
 
+struct OutsideIgnoreSigStore {
+    sigs: HashMap<String, (u64, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
+}
+
+impl Default for OutsideIgnoreSigStore {
+    fn default() -> Self {
+        Self {
+            sigs: HashMap::new(),
+            order: VecDeque::new(),
+            next_gen: 1,
+        }
+    }
+}
+
+impl OutsideIgnoreSigStore {
+    fn alloc_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if self.next_gen == 0 {
+            self.next_gen = 1;
+        }
+        g
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > self.sigs.len().saturating_mul(2).saturating_add(64) {
+            let sigs = &self.sigs;
+            self.order
+                .retain(|(k, g)| sigs.get(k).is_some_and(|&(_, cur_g)| cur_g == *g));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.sigs.clear();
+        self.order.clear();
+    }
+}
+
 pub(crate) struct WorkspaceInner {
     enabled: AtomicBool,
     pub(crate) shards: Box<[ContentShard; CACHE_SHARD_COUNT]>,
     pub(crate) trees: TreeStore,
     pub(crate) watchers: WatcherRegistry,
-    outside_ignore_sigs: RwLock<HashMap<String, u64>>,
+    outside_ignore_sigs: RwLock<OutsideIgnoreSigStore>,
 }
 
 impl WorkspaceInner {
@@ -110,7 +155,7 @@ impl WorkspaceInner {
             shards,
             trees: TreeStore::default(),
             watchers: WatcherRegistry::default(),
-            outside_ignore_sigs: RwLock::new(HashMap::new()),
+            outside_ignore_sigs: RwLock::new(OutsideIgnoreSigStore::default()),
         }
     }
 
@@ -125,8 +170,8 @@ impl WorkspaceInner {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn purge_file_id(&self, file_id: u128) {
-        if file_id == 0 {
+    pub(crate) fn purge_file_id(&self, file_id: FileUniqueId) {
+        if file_id.is_none() {
             return;
         }
         for shard in self.shards.iter() {
@@ -279,22 +324,56 @@ impl WorkspaceCache {
     }
 
     /// Compare outside ancestor `.gitignore` / `.ignore` / `.git/info/exclude` signatures against
-    /// the last recorded signature for `canon_root`, invalidating cached trees if changed.
+    /// the last recorded signature for `canon_root`, invalidating cached trees if changed or evicted.
     pub fn sync_outside_ignore_rules(&self, canon_root: &Path, case_sensitive: bool) -> bool {
         let root_key = normalize_path_key(canon_root, case_sensitive);
         let sig = compute_outside_ignore_signature(canon_root);
-        let prev = rwlock_read_or_recover(&self.inner.outside_ignore_sigs)
+        if rwlock_read_or_recover(&self.inner.outside_ignore_sigs)
+            .sigs
             .get(&root_key)
-            .copied();
+            .map(|&(s, _)| s)
+            == Some(sig)
+        {
+            return false;
+        }
+
+        let mut store = rwlock_write_or_recover(&self.inner.outside_ignore_sigs);
+        let prev = store.sigs.get(&root_key).map(|&(s, _)| s);
         if prev == Some(sig) {
             return false;
         }
-        {
-            let mut map = rwlock_write_or_recover(&self.inner.outside_ignore_sigs);
-            if map.len() >= 1024 {
-                map.clear();
+        let mut evicted_keys: Vec<String> = Vec::new();
+        let mut cleared_all = false;
+        if prev.is_none() {
+            while store.sigs.len() >= MAX_OUTSIDE_IGNORE_SIGS {
+                let Some((oldest_key, oldest_gen)) = store.order.pop_front() else {
+                    store.clear();
+                    cleared_all = true;
+                    break;
+                };
+                if store
+                    .sigs
+                    .get(&oldest_key)
+                    .is_some_and(|&(_, cur_g)| cur_g == oldest_gen)
+                {
+                    store.sigs.remove(&oldest_key);
+                    evicted_keys.push(oldest_key);
+                }
             }
-            map.insert(root_key.clone(), sig);
+        }
+        let gen_num = store.alloc_gen();
+        store.sigs.insert(root_key.clone(), (sig, gen_num));
+        store.order.push_back((root_key.clone(), gen_num));
+        store.compact_if_needed();
+
+        // Invalidate TreeStore while holding `outside_ignore_sigs` write lock (`outside_ignore_sigs`
+        // -> `trees.map` strict lock order) so concurrent readers never observe an updated
+        // signature paired with a pre-invalidation tree snapshot.
+        if cleared_all {
+            self.inner.trees.clear();
+        }
+        for evicted_root_key in &evicted_keys {
+            self.inner.trees.invalidate_overlapping(evicted_root_key);
         }
         if prev.is_some() {
             self.inner.trees.invalidate_overlapping(&root_key);
@@ -620,9 +699,6 @@ impl WorkspaceCache {
                 }
                 return SearchReadResult::SkipUnreadable;
             }
-            // Non-UTF-8 text candidate (UTF-16LE/BE, CP1252, GBK, Shift-JIS, etc.): read the
-            // remaining bytes uncached so `grep`'s fallback decoder can scan it without polluting
-            // the UTF-8-only `ContentShard` or negative-caching it as binary.
             if !hit_eof {
                 let full_target = (stamp.size as usize)
                     .saturating_add(1)
@@ -847,5 +923,90 @@ impl WorkspaceCache {
             stats.content_misses = stats.content_misses.saturating_add(misses);
         }
         stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug04_outside_ignore_eviction_invalidates_evicted_root_and_preserves_remaining_1023() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(tmp.path()).expect("canon base");
+        let parent_gitignore = base.join(".gitignore");
+        fs::write(&parent_gitignore, "*.tmp\n").expect("write initial .gitignore");
+
+        let mut roots = Vec::with_capacity(MAX_OUTSIDE_IGNORE_SIGS + 1);
+        for i in 0..=MAX_OUTSIDE_IGNORE_SIGS {
+            let sub = base.join(format!("sub_{i:04}"));
+            fs::create_dir(&sub).expect("mkdir sub");
+            fs::write(sub.join("a.rs"), "fn a() {}\n").expect("write a.rs");
+            fs::write(sub.join("secret.gen"), "secret\n").expect("write secret.gen");
+            roots.push(sub);
+        }
+
+        let cache = WorkspaceCache::with_enabled(true);
+
+        // Cache tree for root 0 and root 1 before flooding 1,023 additional sub-roots.
+        let walk0 = cache.singleflight_tree_entries(&roots[0], false, None, || {
+            vec![
+                WorkspaceCache::make_file_entry(&roots[0], "a.rs"),
+                WorkspaceCache::make_file_entry(&roots[0], "secret.gen"),
+            ]
+        });
+        assert_eq!(walk0.len(), 2);
+        let walk1 = cache.singleflight_tree_entries(&roots[1], false, None, || {
+            vec![
+                WorkspaceCache::make_file_entry(&roots[1], "a.rs"),
+                WorkspaceCache::make_file_entry(&roots[1], "secret.gen"),
+            ]
+        });
+        assert_eq!(walk1.len(), 2);
+        assert_eq!(cache.stats().cached_trees, 2);
+
+        // Insert sub_0002 .. sub_1024 (bringing total outside_ignore_sigs inserts to 1,025).
+        // Evicting sub_0000 on insert #1,025 must immediately invalidate sub_0000's cached tree,
+        // while sub_0001's signature remains intact without wiping the entire map!
+        let cs = cache.inner.watchers.is_case_sensitive(&base);
+        for root in roots.iter().skip(2) {
+            cache.sync_outside_ignore_rules(root, cs);
+        }
+        assert_eq!(
+            rwlock_read_or_recover(&cache.inner.outside_ignore_sigs)
+                .sigs
+                .len(),
+            MAX_OUTSIDE_IGNORE_SIGS
+        );
+        assert_eq!(
+            cache.stats().cached_trees,
+            1,
+            "evicting root 0 from outside_ignore_sigs must invalidate root 0's cached tree"
+        );
+
+        // Modify parent .gitignore, then re-access root 0 and root 1: BOTH must rebuild from disk!
+        fs::write(&parent_gitignore, "*.tmp\n*.gen\n").expect("update parent .gitignore");
+
+        let mut rebuilt0 = false;
+        let entries0 = cache.singleflight_tree_entries(&roots[0], false, None, || {
+            rebuilt0 = true;
+            vec![WorkspaceCache::make_file_entry(&roots[0], "a.rs")]
+        });
+        assert!(
+            rebuilt0,
+            "evicted root 0 must rebuild after .gitignore edit"
+        );
+        assert_eq!(entries0.len(), 1);
+
+        let mut rebuilt1 = false;
+        let entries1 = cache.singleflight_tree_entries(&roots[1], false, None, || {
+            rebuilt1 = true;
+            vec![WorkspaceCache::make_file_entry(&roots[1], "a.rs")]
+        });
+        assert!(
+            rebuilt1,
+            "retained root 1 must detect parent .gitignore signature change and rebuild"
+        );
+        assert_eq!(entries1.len(), 1);
     }
 }

@@ -213,7 +213,7 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
     } else {
         waiter()
     };
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stderr_bytes = join_stderr_bounded(stderr_handle, WORKER_EXIT_GRACE);
     let was_terminated = last_terminated
         .as_ref()
         .is_some_and(|f| f.load(Ordering::Acquire));
@@ -229,5 +229,56 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
         if let Some(tx) = last_event_tx {
             let _ = tx.send(RuntimeEvent::WorkerFailed(msg));
         }
+    }
+}
+
+fn join_stderr_bounded(handle: thread::JoinHandle<Vec<u8>>, timeout: Duration) -> Vec<u8> {
+    if handle.is_finished() {
+        return handle.join().unwrap_or_default();
+    }
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_micros(250);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            // Detach `handle` on drop without spawning an extra joiner thread when a grandchild
+            // process holds the inherited stderr pipe open past `WORKER_EXIT_GRACE`.
+            return Vec::new();
+        }
+        thread::sleep(step.min(deadline.saturating_duration_since(now)));
+        if handle.is_finished() {
+            return handle.join().unwrap_or_default();
+        }
+        step = (step * 2).min(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn bug13_join_stderr_bounded_returns_promptly_when_grandchild_holds_pipe_open() {
+        // Fast path: finished stderr handle returns full bytes without timeout.
+        let fast = thread::spawn(|| b"fatal oom".to_vec());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            join_stderr_bounded(fast, Duration::from_millis(50)),
+            b"fatal oom".to_vec()
+        );
+
+        // Stuck path: thread blocked on channel simulating leaked grandchild stderr pipe handle.
+        let (_hold_tx, hold_rx) = std_mpsc::channel::<()>();
+        let stuck = thread::spawn(move || {
+            let _ = hold_rx.recv();
+            b"never".to_vec()
+        });
+        let started = Instant::now();
+        let out = join_stderr_bounded(stuck, Duration::from_millis(30));
+        assert!(out.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "join_stderr_bounded must not block indefinitely"
+        );
     }
 }

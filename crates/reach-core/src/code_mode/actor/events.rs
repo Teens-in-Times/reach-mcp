@@ -34,6 +34,15 @@ impl CellActor {
                 );
                 self.out.push(item);
             }
+            Some(common::RuntimeEvent::OutputTextContinuation(text)) => {
+                let bytes = text.len().max(1);
+                let _ = self.inflight_output_bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(bytes)),
+                );
+                self.out.push_text_continuation(text);
+            }
             Some(common::RuntimeEvent::OutputTruncated) => self.out.mark_truncated(),
             Some(common::RuntimeEvent::YieldRequested) => {
                 self.yield_queued.store(false, Ordering::Release);

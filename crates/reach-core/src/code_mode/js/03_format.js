@@ -10,6 +10,25 @@
     arr[arr.length] = val;
   }
 
+  function splitLiteral(str, sep) {
+    const out = newArr();
+    const sepLen = sep.length;
+    if (sepLen === 0) {
+      for (let i = 0; i < str.length; i++) pushNull(out, str[i]);
+      return out;
+    }
+    let start = 0;
+    while (true) {
+      const idx = apply(strIndexOf, str, [sep, start]);
+      if (idx < 0) {
+        pushNull(out, apply(strSlice, str, [start]));
+        return out;
+      }
+      pushNull(out, apply(strSlice, str, [start, idx]));
+      start = idx + sepLen;
+    }
+  }
+
   function decodeBase64Utf8(b64) {
     if (!b64) return "";
     let bin;

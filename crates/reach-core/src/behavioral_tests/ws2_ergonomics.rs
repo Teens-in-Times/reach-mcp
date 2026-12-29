@@ -1,28 +1,16 @@
 use super::*;
 
 fn make_config(dir: &Path, root: &Path, auth_file: &Path) -> Config {
-    Config {
-        listen: "127.0.0.1:42373".parse().unwrap(),
-        default_cwd: root.to_path_buf(),
-        shell: ShellKind::Auto,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths: vec![],
-        admin_listen: None,
-        advanced: crate::config::AdvancedConfig {
-            requests_per_minute: 240,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..crate::config::AdvancedConfig::default()
-        },
-        home_dir: dir.join("state"),
-        config_file: Default::default(),
-        auth_file: auth_file.to_path_buf(),
-        state_dir: dir.join("state"),
-        tickets_file: dir.join("state").join("login-tickets.json"),
-    }
+    crate::tests::support::make_test_config(
+        0,
+        root.to_path_buf(),
+        dir.join("state"),
+        auth_file.to_path_buf(),
+        None,
+        vec![],
+        240,
+        ShellKind::Auto,
+    )
 }
 
 fn extract_draft_id(msg: &str) -> String {

@@ -13,6 +13,7 @@ use std::{
 use uuid::Uuid;
 
 pub const MAX_EDIT_DRAFTS: usize = 32;
+pub const MAX_EDIT_DRAFTS_PER_OWNER: usize = 8;
 pub const MAX_EDIT_DRAFT_BYTES: usize = 2 * 1024 * 1024;
 pub const EDIT_DRAFT_TTL: Duration = Duration::from_secs(300);
 
@@ -58,6 +59,13 @@ impl EditDraftStore {
         map.retain(|_, d| d.expires_at > now);
     }
 
+    fn oldest_owned_key(map: &HashMap<String, StagedEditDraft>, owner: &str) -> Option<String> {
+        map.iter()
+            .filter(|(_, d)| d.owner == owner)
+            .min_by_key(|(_, d)| d.last_used)
+            .map(|(k, _)| k.clone())
+    }
+
     pub fn stage(
         &self,
         owner: &str,
@@ -85,16 +93,24 @@ impl EditDraftStore {
         };
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired(&mut map, now);
-        while map.len() >= MAX_EDIT_DRAFTS {
-            let Some(victim) = map
-                .iter()
-                .min_by_key(|(_, d)| d.last_used)
-                .map(|(k, _)| k.clone())
-            else {
+
+        // Enforce per-tenant cap (`MAX_EDIT_DRAFTS_PER_OWNER = 8`) strictly within `owner`.
+        let mut owned_count = map.values().filter(|d| d.owner == owner).count();
+        while owned_count >= MAX_EDIT_DRAFTS_PER_OWNER {
+            let Some(victim) = Self::oldest_owned_key(&map, owner) else {
                 break;
             };
             map.remove(&victim);
+            owned_count = owned_count.saturating_sub(1);
         }
+
+        // Enforce global cap (`MAX_EDIT_DRAFTS = 32`) with ZERO cross-tenant eviction:
+        // only evict `owner`'s own drafts if present; otherwise degrade cleanly to `None`.
+        while map.len() >= MAX_EDIT_DRAFTS {
+            let victim = Self::oldest_owned_key(&map, owner)?;
+            map.remove(&victim);
+        }
+
         let mut draft_id = format!("ed_{}", &Uuid::new_v4().simple().to_string()[..6]);
         for _ in 0..64 {
             if !map.contains_key(&draft_id) {
@@ -301,5 +317,98 @@ mod tests {
             .expect("touching get should succeed")
             .last_used;
         assert!(touched > before);
+    }
+
+    #[test]
+    fn bug14_per_owner_quota_and_global_saturation_never_evict_cross_tenant() {
+        let store = EditDraftStore::default();
+        let bob_id = store
+            .stage(
+                "bob",
+                PathBuf::from("/tmp/bob.txt"),
+                "bob.txt".to_owned(),
+                "b".repeat(64),
+                vec![dummy_op("bob_edit")],
+                false,
+            )
+            .expect("bob stage");
+
+        let mut alice_ids = Vec::new();
+        for i in 0..32 {
+            let id = store
+                .stage(
+                    "alice",
+                    PathBuf::from(format!("/tmp/alice_{i}.txt")),
+                    format!("alice_{i}.txt"),
+                    "a".repeat(64),
+                    vec![dummy_op(&format!("edit_{i}"))],
+                    false,
+                )
+                .expect("alice stage should recycle alice's own oldest slot");
+            alice_ids.push(id);
+        }
+
+        // Bob's draft MUST survive 32 consecutive stagings by Alice.
+        let bob_draft = store
+            .get_owned("bob", &bob_id, false)
+            .expect("bob's draft must never be evicted by alice");
+        assert_eq!(bob_draft.edits[0].new_string, "bob_edit");
+
+        // Alice retains strictly her latest MAX_EDIT_DRAFTS_PER_OWNER (8) drafts.
+        for old_id in &alice_ids[..24] {
+            assert!(store.get_owned("alice", old_id, false).is_err());
+        }
+        for recent_id in &alice_ids[24..] {
+            assert!(store.get_owned("alice", recent_id, false).is_ok());
+        }
+
+        // Fill remaining global capacity (32 total = 4 principals * 8 drafts each):
+        // bob already has 1 -> give bob 7 more (total 8), plus carol (8) and dave (8) => 32 total.
+        for i in 1..MAX_EDIT_DRAFTS_PER_OWNER {
+            assert!(
+                store
+                    .stage(
+                        "bob",
+                        PathBuf::from(format!("/tmp/bob_{i}.txt")),
+                        format!("bob_{i}.txt"),
+                        "b".repeat(64),
+                        vec![dummy_op("b")],
+                        false,
+                    )
+                    .is_some()
+            );
+        }
+        for tenant in ["carol", "dave"] {
+            for i in 0..MAX_EDIT_DRAFTS_PER_OWNER {
+                assert!(
+                    store
+                        .stage(
+                            tenant,
+                            PathBuf::from(format!("/tmp/{tenant}_{i}.txt")),
+                            format!("{tenant}_{i}.txt"),
+                            "c".repeat(64),
+                            vec![dummy_op("c")],
+                            false,
+                        )
+                        .is_some()
+                );
+            }
+        }
+
+        // Global table is full (32 non-expired drafts owned by alice/bob/carol/dave).
+        // A 5th principal `eve` with 0 existing drafts MUST return `None` without evicting anyone!
+        assert!(
+            store
+                .stage(
+                    "eve",
+                    PathBuf::from("/tmp/eve.txt"),
+                    "eve.txt".to_owned(),
+                    "e".repeat(64),
+                    vec![dummy_op("e")],
+                    false,
+                )
+                .is_none()
+        );
+        assert!(store.get_owned("bob", &bob_id, false).is_ok());
     }
 }

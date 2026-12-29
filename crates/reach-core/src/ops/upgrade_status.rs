@@ -222,12 +222,55 @@ pub fn validate_sha256_hex(expected_hex: &str) -> Result<String> {
 }
 
 /// Collapse an error chain into a bounded single-line summary safe for status persistence.
+fn strip_ansi_sequences(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn sanitize_error_summary(err: &anyhow::Error) -> String {
-    let raw = format!("{err:#}");
+    let raw = strip_ansi_sequences(&format!("{err:#}"));
     let mut single_line = String::with_capacity(raw.len().min(MAX_ERROR_SUMMARY_CHARS));
     let mut prev_ws = false;
     for ch in raw.chars() {
-        let mapped = if ch.is_control() || ch.is_whitespace() {
+        let is_bidi_or_format = matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        );
+        let mapped = if ch.is_control() || ch.is_whitespace() || is_bidi_or_format {
             ' '
         } else {
             ch
@@ -248,19 +291,28 @@ pub fn sanitize_error_summary(err: &anyhow::Error) -> String {
     single_line.trim().to_owned()
 }
 
-fn is_meta_regular_non_symlink(meta: &fs::Metadata) -> bool {
-    let is_reparse = {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    };
-    !meta.file_type().is_symlink() && meta.is_file() && !is_reparse
+fn is_meta_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Return `true` iff `meta` describes a regular file that is neither a symlink nor a Windows reparse point.
+pub fn is_meta_regular_non_symlink(meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.is_file() && !is_meta_reparse_point(meta)
+}
+
+/// Return `true` iff `meta` describes a real directory that is neither a symlink nor a Windows
+/// reparse point (including NTFS directory junctions / mount points).
+pub fn is_meta_dir_non_symlink(meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.is_dir() && !is_meta_reparse_point(meta)
 }
 
 /// Return `true` iff `path` exists as a regular file and is neither a symlink nor a Windows reparse point.
@@ -333,24 +385,102 @@ pub fn write_upgrade_status(home: &ReachHome, record: &UpgradeStatusRecord) -> R
     Ok(())
 }
 
-/// Read `<REACH_HOME>/state/upgrade-status.json`, returning `None` on absence, invalid schema, or I/O error.
-pub fn read_upgrade_status(home: &ReachHome) -> Option<UpgradeStatusRecord> {
-    let bytes = read_regular_file_bounded(&home.upgrade_status_file(), MAX_UPGRADE_STATUS_BYTES)?;
-    let record: UpgradeStatusRecord = serde_json::from_slice(&bytes).ok()?;
-    if record.schema_version != UPGRADE_STATUS_SCHEMA_VERSION {
-        return None;
+fn parse_upgrade_status_bytes(bytes: &[u8], status_path: &Path) -> Result<UpgradeStatusRecord> {
+    let record: UpgradeStatusRecord = serde_json::from_slice(bytes)
+        .with_context(|| format!("Corrupt JSON in {}", status_path.display()))?;
+    ensure!(
+        record.schema_version == UPGRADE_STATUS_SCHEMA_VERSION,
+        "Unsupported schema_version {} in {}",
+        record.schema_version,
+        status_path.display()
+    );
+    Ok(record)
+}
+
+fn parse_rollback_metadata_bytes(bytes: &[u8], meta_path: &Path) -> Result<RollbackMetadata> {
+    serde_json::from_slice(bytes)
+        .with_context(|| format!("Corrupt JSON in {}", meta_path.display()))
+}
+
+fn corrupted_file_warning_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn emit_deduped_corrupt_warning(path: &Path, warning_line: String) {
+    {
+        let mut guard = crate::util::lock_reset_on_poison(corrupted_file_warning_cache());
+        if guard.get(path).is_some_and(|prev| prev == &warning_line) {
+            return;
+        }
+        if guard.len() >= 32 && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), warning_line.clone());
     }
-    Some(record)
+    eprintln!("{warning_line}");
+}
+
+fn clear_corrupt_warning(path: &Path) {
+    crate::util::lock_reset_on_poison(corrupted_file_warning_cache()).remove(path);
+}
+
+/// Read `<REACH_HOME>/state/upgrade-status.json`, returning `None` on absence, invalid schema, or I/O error,
+/// while logging a deduplicated warning if an existing status file contains corrupt JSON or an unsupported schema.
+pub fn read_upgrade_status(home: &ReachHome) -> Option<UpgradeStatusRecord> {
+    let status_path = home.upgrade_status_file();
+    let bytes = read_regular_file_bounded(&status_path, MAX_UPGRADE_STATUS_BYTES)?;
+    match parse_upgrade_status_bytes(&bytes, &status_path) {
+        Ok(record) => {
+            clear_corrupt_warning(&status_path);
+            Some(record)
+        }
+        Err(err) => {
+            emit_deduped_corrupt_warning(
+                &status_path,
+                format!(
+                    "Warning: ignoring invalid upgrade status ({}): {}",
+                    status_path.display(),
+                    sanitize_error_summary(&err)
+                ),
+            );
+            None
+        }
+    }
 }
 
 /// Read `<install_dir>/.rollback/rollback.json` safely, returning `None` if absent, invalid,
-/// or missing any listed backed-up file inside `.rollback/` (prevents ghost rollback slots).
+/// or missing any listed backed-up file inside `.rollback/` (prevents ghost rollback slots),
+/// while emitting a deduplicated sanitized warning when an existing `rollback.json` is corrupt.
 pub fn read_rollback_metadata(install_dir: &Path) -> Option<RollbackMetadata> {
     let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
     let meta_path = rollback_dir.join(ROLLBACK_META_FILE);
     let bytes = read_regular_file_bounded(&meta_path, MAX_UPGRADE_STATUS_BYTES)?;
-    let meta: RollbackMetadata = serde_json::from_slice(&bytes).ok()?;
+    let meta = match parse_rollback_metadata_bytes(&bytes, &meta_path) {
+        Ok(m) => m,
+        Err(err) => {
+            emit_deduped_corrupt_warning(
+                &meta_path,
+                format!(
+                    "Warning: ignoring corrupt rollback metadata ({}): {}",
+                    meta_path.display(),
+                    sanitize_error_summary(&err)
+                ),
+            );
+            return None;
+        }
+    };
     if meta.files.is_empty() {
+        emit_deduped_corrupt_warning(
+            &meta_path,
+            format!(
+                "Warning: ignoring rollback metadata with empty file list ({})",
+                meta_path.display()
+            ),
+        );
         return None;
     }
     for rel in &meta.files {
@@ -360,12 +490,22 @@ pub fn read_rollback_metadata(install_dir: &Path) -> Option<RollbackMetadata> {
                 .components()
                 .any(|c| !matches!(c, std::path::Component::Normal(_)))
         {
+            let safe_rel = sanitize_error_summary(&anyhow::anyhow!("{rel}"));
+            emit_deduped_corrupt_warning(
+                &meta_path,
+                format!(
+                    "Warning: ignoring rollback metadata with unsafe relative path '{}' ({})",
+                    safe_rel,
+                    meta_path.display()
+                ),
+            );
             return None;
         }
         if !is_regular_non_symlink(&rollback_dir.join(rel_path)) {
             return None;
         }
     }
+    clear_corrupt_warning(&meta_path);
     Some(meta)
 }
 
@@ -476,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn read_upgrade_status_rejects_oversized_or_wrong_schema() {
+    fn read_upgrade_status_and_rollback_meta_reject_corrupt_oversized_or_wrong_schema() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = ReachHome::new(tmp.path().to_path_buf());
         fs::create_dir_all(home.state_dir()).expect("mkdir state");
@@ -486,6 +626,11 @@ mod tests {
             vec![b' '; (MAX_UPGRADE_STATUS_BYTES as usize) + 128],
         )
         .expect("write oversized");
+        assert_eq!(read_upgrade_status(&home), None);
+
+        // Corrupt JSON produces structured error in parser and returns None from reader with warning.
+        fs::write(home.upgrade_status_file(), b"{broken-json").expect("write corrupt");
+        assert!(parse_upgrade_status_bytes(b"{broken-json", &home.upgrade_status_file()).is_err());
         assert_eq!(read_upgrade_status(&home), None);
 
         let mut bad_schema = UpgradeStatusRecord::new(
@@ -503,6 +648,13 @@ mod tests {
         )
         .expect("write bad schema");
         assert_eq!(read_upgrade_status(&home), None);
+
+        let rb_dir = tmp.path().join(ROLLBACK_DIR_NAME);
+        fs::create_dir_all(&rb_dir).expect("mkdir rb");
+        let rb_meta = rb_dir.join(ROLLBACK_META_FILE);
+        fs::write(&rb_meta, b"{corrupt-rollback").expect("write corrupt rb");
+        assert!(parse_rollback_metadata_bytes(b"{corrupt-rollback", &rb_meta).is_err());
+        assert_eq!(read_rollback_metadata(tmp.path()), None);
     }
 
     #[cfg(unix)]
@@ -592,5 +744,16 @@ mod tests {
 
         let err = anyhow::anyhow!("line1\n\tline2   line3");
         assert_eq!(sanitize_error_summary(&err), "line1 line2 line3");
+
+        let ansi_err = anyhow::anyhow!("\x1b[31mred-fail\x1b[0m \x1b]0;title\x07\u{202E}clean");
+        assert_eq!(sanitize_error_summary(&ansi_err), "red-fail clean");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_meta = fs::symlink_metadata(tmp.path()).expect("dir meta");
+        assert!(is_meta_dir_non_symlink(&dir_meta));
+        let file_path = tmp.path().join("f.txt");
+        fs::write(&file_path, b"x").expect("write");
+        let file_meta = fs::symlink_metadata(&file_path).expect("file meta");
+        assert!(!is_meta_dir_non_symlink(&file_meta));
     }
 }

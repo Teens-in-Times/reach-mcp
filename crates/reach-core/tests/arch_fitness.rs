@@ -11,6 +11,14 @@ const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
 
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
+/// Monotonic ratchet ceiling for legacy `.expect(` calls in non-test production Rust code.
+/// New production code must propagate errors via `Result` rather than introducing `.expect(`.
+/// If legacy `.expect(` sites are refactored away, lower this ceiling; never increase it.
+const PROD_EXPECT_RATCHET: &[(&str, usize)] = &[
+    ("crates/reach-core/src", 29),
+    ("crates/reach-connect/src", 0),
+];
+
 fn src_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
 }
@@ -35,7 +43,7 @@ fn workspace_crate_src_roots() -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -46,16 +54,20 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            collect_files_with_ext(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
     }
 }
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_files_with_ext(dir, "rs", out);
+}
+
 fn rel_posix(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
-        .expect("path must be under src/")
+        .expect("path must be under root")
         .components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
@@ -140,10 +152,13 @@ fn strip_comments_and_strings(src: &str) -> String {
             }
             continue;
         }
-        // Raw string literal: r"..." or r#"..."# (preceded by non-ident char)
-        if bytes[i] == b'r'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
+        // Raw / byte-raw / C-raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        let is_raw_start = (bytes[i] == b'r' && (i == 0 || !is_ident_char(bytes[i - 1])))
+            || (bytes[i] == b'r'
+                && i > 0
+                && matches!(bytes[i - 1], b'b' | b'c')
+                && (i == 1 || !is_ident_char(bytes[i - 2])));
+        if is_raw_start {
             let mut j = i + 1;
             let mut hashes = 0usize;
             while j < len && bytes[j] == b'#' {
@@ -179,6 +194,9 @@ fn strip_comments_and_strings(src: &str) -> String {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' {
+                    if i + 1 < len && bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
                     i += 2;
                     continue;
                 }
@@ -229,6 +247,7 @@ fn top_level_modules(root: &Path) -> BTreeSet<String> {
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && stem != "lib"
             && stem != "main"
+            && stem != "tests"
             && !stem.ends_with("_tests")
         {
             mods.insert(stem.to_owned());
@@ -554,49 +573,124 @@ fn arch_windows_pty_boundary_clean() {
     );
 }
 
+/// Consumes leading `#[ ... ]` outer attributes from `s`, returning the remaining slice on that line.
+fn strip_leading_outer_attrs(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if !trimmed.starts_with("#[") {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0usize;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'[' {
+                depth += 1;
+            } else if bytes[idx] == b']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx += 1;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        s = &trimmed[idx..];
+    }
+}
+
 /// Strips individual `#[cfg(test)]` / `#[cfg(all(test, ...))]` items (functions,
-/// impls, modules, statements) from comment/string-stripped production source while
-/// preserving line numbers.
+/// impls, modules, statements, including single-line `#[cfg(test)] stmt;`) from
+/// comment/string-stripped production source while preserving 1-to-1 line numbers.
 fn strip_cfg_test_items(stripped: &str) -> String {
     let lines: Vec<&str> = stripped.lines().collect();
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
-        let trimmed = lines[i].trim();
+        let trimmed = lines[i].trim_start();
         if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
+            // Walk remaining characters on the current line after outer attributes first
+            // so single-line `#[cfg(test)] let _ = 1;` never swallows line `i + 1`.
+            let mut rem = strip_leading_outer_attrs(trimmed);
             out.push("");
             i += 1;
-            // Skip any chained attributes on the same item.
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if t.is_empty() || t.starts_with("#[") {
+
+            // Skip any subsequent attribute-only / blank lines chained onto the same item.
+            while rem.is_empty() && i < lines.len() {
+                let next_trimmed = lines[i].trim_start();
+                if next_trimmed.is_empty() {
+                    out.push("");
+                    i += 1;
+                } else if next_trimmed.starts_with("#[") {
+                    rem = strip_leading_outer_attrs(next_trimmed);
                     out.push("");
                     i += 1;
                 } else {
                     break;
                 }
             }
-            // Skip the item body: either brace-delimited `{ ... }` or terminated by `;`.
+
+            // Skip the item body: brace-delimited `{ ... }`, `;`-terminated items, or
+            // `,` / enclosing-`}` terminated struct/enum/match fields (so a `#[cfg(test)]`
+            // struct field never swallows subsequent production functions).
             let mut brace_depth = 0usize;
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
             let mut saw_brace = false;
-            while i < lines.len() {
-                let line = lines[i];
-                out.push("");
-                for b in line.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        brace_depth = brace_depth.saturating_sub(1);
+            let mut scan_segment = |seg: &str| -> (bool, Option<usize>) {
+                for (idx, b) in seg.bytes().enumerate() {
+                    match b {
+                        b'{' => {
+                            brace_depth += 1;
+                            saw_brace = true;
+                        }
+                        b'}' => {
+                            if !saw_brace && brace_depth == 0 {
+                                // Unmatched closing `}` belongs to the enclosing struct/enum/block!
+                                return (true, Some(idx));
+                            }
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if saw_brace && brace_depth == 0 {
+                                return (true, None);
+                            }
+                        }
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth = paren_depth.saturating_sub(1),
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b';' | b','
+                            if !saw_brace
+                                && brace_depth == 0
+                                && paren_depth == 0
+                                && bracket_depth == 0 =>
+                        {
+                            return (true, None);
+                        }
+                        _ => {}
                     }
                 }
+                (false, None)
+            };
+            let mut body_done = false;
+            if !rem.is_empty() {
+                let (done, keep_from) = scan_segment(rem);
+                body_done = done;
+                if let Some(idx) = keep_from
+                    && let Some(last) = out.last_mut()
+                {
+                    *last = &rem[idx..];
+                }
+            }
+            while !body_done && i < lines.len() {
+                let line = lines[i];
+                let (done, keep_from) = scan_segment(line);
+                body_done = done;
+                if let Some(idx) = keep_from {
+                    out.push(&line[idx..]);
+                } else {
+                    out.push("");
+                }
                 i += 1;
-                if saw_brace && brace_depth == 0 {
-                    break;
-                }
-                if !saw_brace && line.contains(';') {
-                    break;
-                }
             }
             continue;
         }
@@ -606,11 +700,130 @@ fn strip_cfg_test_items(stripped: &str) -> String {
     out.join("\n")
 }
 
+#[derive(Debug, Default)]
+struct ProdPanicScan {
+    /// `(1_based_line, kind)` violations for `.unwrap()`, `.unwrap_unchecked(`,
+    /// `panic!`, `todo!`, and `unimplemented!`.
+    forbidden: Vec<(usize, &'static str)>,
+    /// `(1_based_line)` sites of `.expect(`.
+    expects: Vec<usize>,
+}
+
+/// Scans comment/string/cfg(test)-stripped production Rust code across line boundaries for:
+/// - Zero-tolerance bans: `.unwrap(`, `.unwrap_unchecked(`, `panic!`, `todo!`, `unimplemented!`
+/// - Ratchet-tracked `.expect(` calls.
+fn scan_prod_panics_and_expects(content: &str) -> ProdPanicScan {
+    let prod = prod_source(content);
+    let stripped = strip_comments_and_strings(&prod);
+    let non_test = strip_cfg_test_items(&stripped);
+    let bytes = non_test.as_bytes();
+    let len = bytes.len();
+
+    // Precompute 1-based line numbers per byte offset.
+    let mut line_of = Vec::with_capacity(len + 1);
+    let mut cur_line = 1usize;
+    for &b in bytes {
+        line_of.push(cur_line);
+        if b == b'\n' {
+            cur_line += 1;
+        }
+    }
+    line_of.push(cur_line);
+
+    // Optional `::< ... >` turbofish skipper after method identifiers.
+    let skip_optional_turbofish = |mut pos: usize| -> usize {
+        pos = skip_ws(bytes, pos);
+        if pos + 1 < len && bytes[pos] == b':' && bytes[pos + 1] == b':' {
+            let lt = skip_ws(bytes, pos + 2);
+            if lt < len && bytes[lt] == b'<' {
+                let mut depth = 1usize;
+                let mut p = lt + 1;
+                while p < len && depth > 0 {
+                    if bytes[p] == b'<' {
+                        depth += 1;
+                    } else if bytes[p] == b'>' {
+                        depth -= 1;
+                    }
+                    p += 1;
+                }
+                return skip_ws(bytes, p);
+            }
+        }
+        pos
+    };
+
+    let mut scan = ProdPanicScan::default();
+    let mut i = 0usize;
+    while i < len {
+        // Method calls: `.unwrap(...)` / `.unwrap::<T>()`, `.unwrap_unchecked(...)`, `.expect(...)`
+        if bytes[i] == b'.' {
+            let j = skip_ws(bytes, i + 1);
+            if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                let (ident, after_ident) = parse_ident(bytes, j);
+                let k = skip_optional_turbofish(after_ident);
+                if k < len && bytes[k] == b'(' {
+                    match ident.as_str() {
+                        "unwrap" => scan.forbidden.push((line_of[j], ".unwrap()")),
+                        "unwrap_unchecked" => {
+                            scan.forbidden.push((line_of[j], ".unwrap_unchecked("))
+                        }
+                        "expect" => scan.expects.push(line_of[j]),
+                        _ => {}
+                    }
+                    i = after_ident;
+                    continue;
+                }
+            }
+        }
+
+        // Macro invocations (`panic!`, `todo!`, `unimplemented!`) & `panic_any(...)` function calls.
+        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            let (ident, after_ident) = parse_ident(bytes, i);
+            let next_tok = skip_ws(bytes, after_ident);
+            if next_tok < len && bytes[next_tok] == b'!' {
+                let delim = skip_ws(bytes, next_tok + 1);
+                if delim < len && matches!(bytes[delim], b'(' | b'[' | b'{') {
+                    let kind = match ident.as_str() {
+                        "panic" => Some("panic!"),
+                        "todo" => Some("todo!"),
+                        "unimplemented" => Some("unimplemented!"),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        scan.forbidden.push((line_of[i], k));
+                    }
+                }
+            } else if ident == "panic_any" {
+                let call_paren = skip_optional_turbofish(after_ident);
+                if call_paren < len && bytes[call_paren] == b'(' {
+                    scan.forbidden.push((line_of[i], "panic_any("));
+                }
+            }
+            i = after_ident;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    scan
+}
+
 #[test]
 fn arch_no_prod_unwrap() {
+    let ratchet: BTreeMap<&str, usize> = PROD_EXPECT_RATCHET.iter().copied().collect();
     let mut violations = Vec::new();
+    let mut ratchet_violations = Vec::new();
+
     for (label, root) in workspace_crate_src_roots() {
         assert!(root.is_dir(), "expected crate src dir at {label}");
+        let max_expects = *ratchet
+            .get(label)
+            .unwrap_or_else(|| panic!("missing PROD_EXPECT_RATCHET entry for {label}"));
+        let mut crate_expects = Vec::new();
+
         let mut files = Vec::new();
         collect_rs_files(&root, &mut files);
 
@@ -620,52 +833,140 @@ fn arch_no_prod_unwrap() {
                 continue;
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
-            let prod = prod_source(&content);
-            let stripped = strip_comments_and_strings(&prod);
-            let non_test = strip_cfg_test_items(&stripped);
-            for (idx, line) in non_test.lines().enumerate() {
-                if line.contains(".unwrap()") || line.contains(".unwrap_unchecked(") {
-                    violations.push(format!("{label}/{rel}:{}: {}", idx + 1, line.trim()));
-                }
+            let raw_lines: Vec<&str> = content.lines().collect();
+            let scan = scan_prod_panics_and_expects(&content);
+            for (line_no, kind) in scan.forbidden {
+                let snippet = raw_lines
+                    .get(line_no.saturating_sub(1))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                violations.push(format!("{label}/{rel}:{line_no} [{kind}]: {snippet}"));
+            }
+            for line_no in scan.expects {
+                let snippet = raw_lines
+                    .get(line_no.saturating_sub(1))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                crate_expects.push(format!("{label}/{rel}:{line_no}: {snippet}"));
             }
         }
-    }
 
-    assert!(
-        violations.is_empty(),
-        "production `.unwrap()` / `.unwrap_unchecked(` calls are forbidden:\n{}",
-        violations.join("\n")
-    );
-}
-
-#[test]
-fn arch_js_file_line_budget() {
-    let js_dir = src_root().join("code_mode/js");
-    if !js_dir.is_dir() {
-        return;
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&js_dir)
-        .expect("failed to read src/code_mode/js")
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("js"))
-        .collect();
-    entries.sort();
-
-    let mut violations = Vec::new();
-    for path in entries {
-        let rel = rel_posix(&src_root(), &path);
-        let content = fs::read_to_string(&path).expect("failed to read JS runtime file");
-        let line_count = content.lines().count();
-        if line_count > PROD_LINE_BUDGET {
-            violations.push(format!(
-                "src/{rel}: {line_count} lines (limit {PROD_LINE_BUDGET})"
+        if crate_expects.len() > max_expects {
+            ratchet_violations.push(format!(
+                "{label}: {} production `.expect(` calls exceed ratchet ceiling {max_expects}:\n  {}",
+                crate_expects.len(),
+                crate_expects.join("\n  ")
             ));
         }
     }
 
     assert!(
         violations.is_empty(),
-        "JS runtime file line budget violations:\n{}",
+        "production `.unwrap()` / `.unwrap_unchecked(` / `panic!` / `todo!` / `unimplemented!` calls are forbidden:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        ratchet_violations.is_empty(),
+        "production `.expect(` ratchet exceeded (propagate via Result instead of adding `.expect(`):\n{}",
+        ratchet_violations.join("\n")
+    );
+
+    // Self-check scanner catches multi-line, turbofish, panic_any, cr#"..."#, and same-line #[cfg(test)]!
+    let synthetic = concat!(
+        "fn ok() {\n",
+        "    let _ = \"panic!(1) .unwrap() todo!() unimplemented!() .expect(1)\";\n",
+        "    let _ = r#\"panic!(\"raw\")\"#;\n",
+        "    let _ = cr#\"a \"panic!(1)\" b\"#;\n",
+        "    // panic!(\"comment\") .unwrap()\n",
+        "    let a = Some(1).unwrap_or(2);\n",
+        "    my_panic!(a);\n",
+        "}\n",
+        "fn bad(x: Option<i32>) {\n",
+        "    #[cfg(test)] let _ = Some(1).unwrap();\n",
+        "    let _ = x\n",
+        "        .unwrap\n",
+        "        ();\n",
+        "    #[cfg(test)] { panic!(\"same-line test block\"); }\n",
+        "    let _ = x.unwrap::<i32>();\n",
+        "    let _ = unsafe { x.unwrap_unchecked() };\n",
+        "    std::panic![\"boom\"];\n",
+        "    std::panic::panic_any(\"boom2\");\n",
+        "    todo! ();\n",
+        "    unimplemented! { \"later\" };\n",
+        "    let _ = x.expect(\"legacy\");\n",
+        "    let _ = x.expect::<&str>(\"legacy2\");\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "fn helper_only_for_tests() { panic!(\"allowed in test item\"); }\n",
+        "struct Holder {\n",
+        "    #[cfg(test)]\n",
+        "    field_a: Option<u64>,\n",
+        "    #[cfg(test)]\n",
+        "    field_b: Option<u64>\n",
+        "}\n",
+        "fn after_cfg_test_struct_fields(v: Option<i32>) { let _ = v.unwrap(); }\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test] fn t() { Some(1).unwrap(); todo!(); }\n",
+        "}\n",
+    );
+    let self_scan = scan_prod_panics_and_expects(synthetic);
+    let kinds: Vec<&str> = self_scan.forbidden.iter().map(|(_, k)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ".unwrap()",
+            ".unwrap()",
+            ".unwrap_unchecked(",
+            "panic!",
+            "panic_any(",
+            "todo!",
+            "unimplemented!",
+            ".unwrap()"
+        ],
+        "scanner self-check mismatch: {self_scan:?}"
+    );
+    assert_eq!(self_scan.expects, vec![21, 22]);
+}
+
+#[test]
+fn arch_js_file_line_budget() {
+    let ws = workspace_root();
+    let targets = [
+        ("crates/reach-core/src/code_mode/js", "js"),
+        ("web/js", "js"),
+        ("web/css", "css"),
+    ];
+
+    let mut violations = Vec::new();
+    for (rel_dir, ext) in targets {
+        let dir = ws.join(rel_dir);
+        assert!(
+            dir.is_dir(),
+            "expected budgeted asset directory to exist at {rel_dir}"
+        );
+        let mut entries = Vec::new();
+        collect_files_with_ext(&dir, ext, &mut entries);
+        assert!(
+            !entries.is_empty(),
+            "expected at least one .{ext} file under {rel_dir}"
+        );
+
+        for path in entries {
+            let rel = rel_posix(&ws, &path);
+            let content = fs::read_to_string(&path).expect("failed to read JS/CSS file");
+            let line_count = content.lines().count();
+            if line_count > PROD_LINE_BUDGET {
+                violations.push(format!(
+                    "{rel}: {line_count} lines (limit {PROD_LINE_BUDGET})"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "JS/CSS file line budget violations:\n{}",
         violations.join("\n")
     );
 }
@@ -711,12 +1012,33 @@ fn extract_inline_table_package(rhs: &str) -> Option<String> {
 
 /// Extracts dependency crate names declared in `[dependencies]`, `[dev-dependencies]`,
 /// `[build-dependencies]`, and `[target.*.dependencies]` sections of a Cargo.toml file.
+fn strip_toml_line_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return &raw_line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    raw_line
+}
+
 fn parse_cargo_toml_dep_names(content: &str) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     let mut in_dep_section = false;
     let mut in_dep_table = false;
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }

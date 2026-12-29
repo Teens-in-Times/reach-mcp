@@ -96,7 +96,6 @@ impl FenceTracker {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -112,66 +111,99 @@ impl FenceTracker {
     }
 }
 
-fn cost_of(s: &str, wire: bool) -> usize {
-    if wire { json_escaped_len(s) } else { s.len() }
+#[derive(Clone, Debug)]
+enum ToggleKind {
+    Open { close_line: String },
+    Close,
 }
 
-fn prefix_end_within_cost(s: &str, max_cost: usize, wire: bool) -> usize {
-    if !wire {
-        return floor_char_boundary(s, max_cost);
-    }
-    let mut acc = 0usize;
-    let mut end = 0usize;
-    for ch in s.chars() {
-        let mut buf = [0u8; 4];
-        let step = json_escaped_len(ch.encode_utf8(&mut buf));
-        if acc.saturating_add(step) > max_cost {
+#[derive(Clone, Debug)]
+struct FenceToggle {
+    line_start: usize,
+    after_nl: usize,
+    kind: ToggleKind,
+}
+
+/// Single-pass CommonMark scan recording the exact byte interval `[line_start .. after_nl]`
+/// of every fence-opening and fence-closing line in `s`.
+fn scan_fence_toggles(s: &str) -> Vec<FenceToggle> {
+    let bytes = s.as_bytes();
+    let mut toggles = Vec::new();
+    let mut tracker = FenceTracker::new();
+    let mut line_start = 0usize;
+    while line_start <= bytes.len() {
+        let (line_end, after_nl) = match memchr::memchr(b'\n', &bytes[line_start..]) {
+            Some(rel) => (line_start + rel, line_start + rel + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let was_open = tracker.is_open();
+        tracker.feed_line(&s[line_start..line_end]);
+        let now_open = tracker.is_open();
+        if !was_open && now_open {
+            if let Some(close_line) = tracker.closing_line() {
+                toggles.push(FenceToggle {
+                    line_start,
+                    after_nl,
+                    kind: ToggleKind::Open { close_line },
+                });
+            }
+        } else if was_open && !now_open {
+            toggles.push(FenceToggle {
+                line_start,
+                after_nl,
+                kind: ToggleKind::Close,
+            });
+        }
+        if line_end == bytes.len() {
             break;
         }
-        acc = acc.saturating_add(step);
+        line_start = after_nl;
+    }
+    toggles
+}
+
+/// Longest UTF-8 char-aligned prefix `<= cap_end` satisfying both `end <= max_bytes`
+/// and (when `max_wire_bytes < usize::MAX`) `json_escaped_len(&s[..end]) <= max_wire_bytes`.
+fn dual_prefix_end_up_to(
+    s: &str,
+    cap_end: usize,
+    max_bytes: usize,
+    max_wire_bytes: usize,
+) -> usize {
+    let byte_end = floor_char_boundary(s, cap_end.min(max_bytes));
+    if max_wire_bytes == usize::MAX {
+        return byte_end;
+    }
+    let slice = &s[..byte_end];
+    let mut acc_wire = 0usize;
+    let mut end = 0usize;
+    for ch in slice.chars() {
+        let mut buf = [0u8; 4];
+        let step = json_escaped_len(ch.encode_utf8(&mut buf));
+        if acc_wire.saturating_add(step) > max_wire_bytes {
+            break;
+        }
+        acc_wire = acc_wire.saturating_add(step);
         end += ch.len_utf8();
     }
     end
 }
 
+fn non_forging_prefix_of_non_fence_line(line_prefix: &str) -> usize {
+    let bytes = line_prefix.as_bytes();
+    let mut indent = 0usize;
+    while indent < bytes.len() && bytes[indent] == b' ' {
+        indent += 1;
+    }
+    (indent + 2).min(bytes.len())
+}
+
 fn trim_utf8_fence_safe(s: &str, max_limit: usize, wire: bool) -> String {
-    if max_limit == 0 {
-        return String::new();
+    if wire {
+        trim_utf8_fence_safe_to_dual_budget(s, usize::MAX, max_limit)
+    } else {
+        trim_utf8_fence_safe_to_dual_budget(s, max_limit, usize::MAX)
     }
-    if cost_of(s, wire) <= max_limit {
-        return s.to_owned();
-    }
-    let mut end = prefix_end_within_cost(s, max_limit, wire);
-    for _ in 0..16 {
-        let prefix = &s[..end];
-        let mut tracker = FenceTracker::new();
-        tracker.feed_str(prefix);
-        let Some(close) = tracker.closing_line() else {
-            return prefix.to_owned();
-        };
-        let suffix = if prefix.is_empty() || prefix.ends_with('\n') {
-            close
-        } else {
-            format!("\n{close}")
-        };
-        let suffix_cost = cost_of(&suffix, wire);
-        if suffix_cost > max_limit {
-            return prefix.to_owned();
-        }
-        let target_prefix_cost = max_limit - suffix_cost;
-        if cost_of(prefix, wire) <= target_prefix_cost {
-            let mut out = String::with_capacity(prefix.len() + suffix.len());
-            out.push_str(prefix);
-            out.push_str(&suffix);
-            return out;
-        }
-        let next_end = prefix_end_within_cost(s, target_prefix_cost, wire);
-        if next_end == end {
-            return String::new();
-        }
-        end = next_end;
-    }
-    s[..end].to_owned()
 }
 
 #[cfg(test)]
@@ -184,59 +216,170 @@ pub(crate) fn trim_utf8_fence_safe_to_bytes(s: &str, max_bytes: usize) -> String
 }
 
 /// Trim `s` so that both `out.len() <= max_bytes` and `json_escaped_len(&out) <= max_wire_bytes`
-/// hold on a valid UTF-8 boundary, closing any open Markdown code fence within both budgets.
+/// hold on a valid UTF-8 boundary, guaranteeing zero unclosed or mutated Markdown code fences.
 pub(super) fn trim_utf8_fence_safe_to_dual_budget(
     s: &str,
     max_bytes: usize,
     max_wire_bytes: usize,
 ) -> String {
-    if max_bytes == 0 || max_wire_bytes == 0 {
+    if max_bytes == 0 || max_wire_bytes == 0 || s.is_empty() {
         return String::new();
     }
-    if s.len() <= max_bytes && json_escaped_len(s) <= max_wire_bytes {
+    let fits_bytes = s.len() <= max_bytes;
+    let fits_wire = max_wire_bytes == usize::MAX || json_escaped_len(s) <= max_wire_bytes;
+    if fits_bytes && fits_wire {
         return s.to_owned();
     }
-    let mut end = prefix_end_within_cost(s, max_bytes, false).min(prefix_end_within_cost(
-        s,
-        max_wire_bytes,
-        true,
-    ));
-    for _ in 0..16 {
-        let prefix = &s[..end];
-        let mut tracker = FenceTracker::new();
-        tracker.feed_str(prefix);
-        let Some(close) = tracker.closing_line() else {
-            return prefix.to_owned();
-        };
-        let suffix = if prefix.is_empty() || prefix.ends_with('\n') {
-            close
-        } else {
-            format!("\n{close}")
-        };
-        let suffix_bytes = suffix.len();
-        let suffix_wire = json_escaped_len(&suffix);
-        if suffix_bytes > max_bytes || suffix_wire > max_wire_bytes {
-            return prefix.to_owned();
-        }
-        let target_bytes = max_bytes - suffix_bytes;
-        let target_wire = max_wire_bytes - suffix_wire;
-        if prefix.len() <= target_bytes && json_escaped_len(prefix) <= target_wire {
-            let mut out = String::with_capacity(prefix.len() + suffix.len());
-            out.push_str(prefix);
-            out.push_str(&suffix);
-            return out;
-        }
-        let next_end = prefix_end_within_cost(s, target_bytes, false).min(prefix_end_within_cost(
-            s,
-            target_wire,
-            true,
-        ));
-        if next_end == end {
-            return String::new();
-        }
-        end = next_end;
+
+    let toggles = scan_fence_toggles(s);
+    let mut end = dual_prefix_end_up_to(s, s.len(), max_bytes, max_wire_bytes);
+    if end == 0 {
+        return String::new();
     }
-    s[..end].to_owned()
+
+    // Resolve active open fence at `end`, retreating cleanly before any opening fence line
+    // if `end` falls inside `[open.line_start .. open.after_nl]` so opening fence lengths
+    // and info strings are never truncated or mutated.
+    let mut active_open: Option<(usize, usize, &str)> = None;
+    let mut closed_on_partial_close_line = false;
+    for span in &toggles {
+        if span.line_start >= end {
+            break;
+        }
+        match &span.kind {
+            ToggleKind::Open { close_line } => {
+                if end < span.after_nl {
+                    end = span.line_start;
+                    active_open = None;
+                    break;
+                }
+                active_open = Some((span.line_start, span.after_nl, close_line.as_str()));
+            }
+            ToggleKind::Close => {
+                if end >= span.after_nl {
+                    active_open = None;
+                } else {
+                    if let Some((open_start, open_after_nl, _)) = active_open {
+                        let mut probe = FenceTracker::new();
+                        probe.feed_line(&s[open_start..open_after_nl]);
+                        probe.feed_line(&s[span.line_start..end]);
+                        if !probe.is_open() {
+                            active_open = None;
+                            closed_on_partial_close_line = true;
+                        } else {
+                            end = span.line_start;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((open_start, open_after_nl, close)) = active_open else {
+        // Outside any open fence (and not ending on a valid closing fence line): guard against
+        // slicing a non-fence backtick line (e.g. "```foo`bar") right before its later backtick.
+        if !closed_on_partial_close_line && end > 0 && !s[..end].ends_with('\n') {
+            let last_line_start = s[..end].rfind('\n').map_or(0, |nl| nl + 1);
+            let mut probe = FenceTracker::new();
+            probe.feed_line(&s[last_line_start..end]);
+            if probe.is_open() {
+                end = if last_line_start > 0 {
+                    last_line_start
+                } else {
+                    non_forging_prefix_of_non_fence_line(&s[..end])
+                };
+            }
+        }
+        return s[..end].to_owned();
+    };
+
+    // An opening fence `[open_start .. open_after_nl]` (ending with `\n`) is active at `end`.
+    // Note `close` consists solely of ASCII `` ` `` or `~`, so `json_escaped_len(close) == close.len()`.
+    let close_len = close.len();
+    let min_bytes = open_after_nl.saturating_add(close_len);
+    let min_wire = if max_wire_bytes == usize::MAX {
+        0
+    } else {
+        json_escaped_len(&s[..open_after_nl]).saturating_add(close_len)
+    };
+    if min_bytes > max_bytes || min_wire > max_wire_bytes {
+        // Budget cannot physically hold both the intact opening fence line and its closing line;
+        // retreat before `open_start` (preserving all pre-fence content, or "" if `open_start == 0`).
+        return s[..open_start].to_owned();
+    }
+
+    // Fast path: check if a newline-terminated prefix up to `end` fits `close` directly without extra `\n`.
+    let cand_no_nl = dual_prefix_end_up_to(
+        s,
+        end,
+        max_bytes - close_len,
+        if max_wire_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            max_wire_bytes - close_len
+        },
+    );
+    if cand_no_nl >= open_after_nl && s[..cand_no_nl].ends_with('\n') {
+        let mut out = String::with_capacity(cand_no_nl + close_len);
+        out.push_str(&s[..cand_no_nl]);
+        out.push_str(close);
+        return out;
+    }
+
+    // General path: reserve `"\n" + close` (`1 + close_len` raw bytes, `2 + close_len` wire bytes).
+    let nl_close_bytes = 1 + close_len;
+    let nl_close_wire = 2 + close_len;
+    if max_bytes < nl_close_bytes
+        || (max_wire_bytes != usize::MAX && max_wire_bytes < nl_close_wire)
+    {
+        let mut out = String::with_capacity(open_after_nl + close_len);
+        out.push_str(&s[..open_after_nl]);
+        out.push_str(close);
+        return out;
+    }
+
+    let mut k = dual_prefix_end_up_to(
+        s,
+        end,
+        max_bytes - nl_close_bytes,
+        if max_wire_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            max_wire_bytes - nl_close_wire
+        },
+    );
+    if k <= open_after_nl {
+        let mut out = String::with_capacity(open_after_nl + close_len);
+        out.push_str(&s[..open_after_nl]);
+        out.push_str(close);
+        return out;
+    }
+
+    // Guard against cutting a code line like "```not_closing" into "```" and prematurely
+    // closing the fence before our appended closing fence (which would re-open a new fence).
+    if !s[..k].ends_with('\n') {
+        let last_line_start = s[..k].rfind('\n').map_or(0, |nl| nl + 1);
+        let mut probe = FenceTracker::new();
+        probe.feed_line(&s[open_start..open_after_nl]);
+        probe.feed_line(&s[last_line_start..k]);
+        if !probe.is_open() {
+            k = last_line_start;
+        }
+    }
+
+    if s[..k].ends_with('\n') {
+        let mut out = String::with_capacity(k + close_len);
+        out.push_str(&s[..k]);
+        out.push_str(close);
+        out
+    } else {
+        let mut out = String::with_capacity(k + 1 + close_len);
+        out.push_str(&s[..k]);
+        out.push('\n');
+        out.push_str(close);
+        out
+    }
 }
 
 fn is_fence_like_line(line: &str) -> bool {
@@ -381,17 +524,14 @@ mod tests {
 
     #[test]
     fn fence_tracker_follows_commonmark_rules() {
-        // 4-space indented backticks do not open a fence.
         let mut t = FenceTracker::new();
         t.feed_str("    ```rust\nlet x = 1;\n");
         assert!(!t.is_open());
 
-        // Info string containing backtick does not open a backtick fence.
         let mut t = FenceTracker::new();
         t.feed_str("```foo`bar\nnot fenced\n");
         assert!(!t.is_open());
 
-        // Nested 3-backtick fence inside 4-backtick fence stays open until 4+ backticks.
         let mut t = FenceTracker::new();
         t.feed_str("````md\n```rust\nfn main() {}\n```\nstill inside\n");
         assert!(t.is_open());
@@ -404,7 +544,6 @@ mod tests {
         t.feed_line("  ````  ");
         assert!(!t.is_open());
 
-        // Malformed closing fence with trailing text does not close.
         let mut t = FenceTracker::new();
         t.feed_str("~~~python\nprint(1)\n~~~ extra\n");
         assert!(t.is_open());
@@ -412,7 +551,6 @@ mod tests {
         t.feed_line("~~~~\r");
         assert!(!t.is_open());
 
-        // Mismatched fence char does not close.
         let mut t = FenceTracker::new();
         t.feed_str("```json\n{}\n~~~\n");
         assert!(t.is_open());
@@ -438,7 +576,6 @@ mod tests {
         assert!(out.contains("Header line"));
         assert!(out.contains("Footer line"));
 
-        // Tilde fence.
         let mut tilde = String::from("~~~~yaml\n");
         for i in 0..80 {
             tilde.push_str(&format!("key_{i:02}: val_{i:02}_0123456789\n"));
@@ -450,14 +587,12 @@ mod tests {
         tt.feed_str(&out_t);
         assert!(!tt.is_open(), "unclosed tilde fence:\n{out_t}");
 
-        // Tiny budget regression check.
         assert_eq!(truncate_head_tail("aaaa\nbbbb", 8, None).len(), 8);
     }
 
     #[test]
     fn render_collected_converges_wire_bytes_and_spills_once() {
-        // Exactly 8,800 raw bytes, but heavy '\\' and '\n' pushes JSON-escaped length > 13,000 B.
-        let unit = "C:\\\\a\\\\b\\\\\"c\"\n"; // 11 raw bytes, 18 escaped bytes -> ~14,400 escaped for 8,800 raw
+        let unit = "C:\\\\a\\\\b\\\\\"c\"\n";
         let mut raw = unit.repeat(8_800 / unit.len());
         while raw.len() < 8_800 {
             raw.push('\\');
@@ -475,7 +610,7 @@ mod tests {
             items: vec![OutputItem::Text { text: raw }],
             gaps: Vec::new(),
         };
-        let max_tokens = 8_800 / BYTES_PER_TOKEN; // 2,200
+        let max_tokens = 8_800 / BYTES_PER_TOKEN;
         let (items, truncated) =
             render_collected(collected, max_tokens, false, Some(&mut spill_cb));
         assert!(truncated);
@@ -532,7 +667,6 @@ mod tests {
                 if line.contains("Footer line MUST stay outside") && tracker.is_open() {
                     footer_in_fence = true;
                 }
-                // Check for mangled/partial opening fence lines injected by mid-line slicing.
                 assert!(
                     !line.starts_with("```ru") || line == "```rust",
                     "truncated opening fence at max_bytes={max_bytes}: {line:?}\nfull:\n{out}"
@@ -556,9 +690,8 @@ mod tests {
 
     #[test]
     fn render_collected_reports_truncated_when_wire_exceeded_resolved_by_dedup() {
-        // Two identical passing sections: raw bytes <= 8_800, wire bytes > 9_200.
-        let line = "path\\to\\file\\with\\escapes\\n\n"; // 28 raw, 34 escaped
-        let body = line.repeat(140); // 3,920 raw, 4,760 escaped each
+        let line = "path\\to\\file\\with\\escapes\\n\n";
+        let body = line.repeat(140);
         let combined = format!("=== sec_a ===\n{body}\n=== sec_b ===\n{body}");
         assert!(
             combined.len() <= ANTIGRAVITY_CONSERVATIVE_RAW_BYTES,
@@ -580,7 +713,7 @@ mod tests {
             items: vec![OutputItem::Text { text: combined }],
             gaps: Vec::new(),
         };
-        let max_tokens = ANTIGRAVITY_CONSERVATIVE_RAW_BYTES / BYTES_PER_TOKEN; // 2_200
+        let max_tokens = ANTIGRAVITY_CONSERVATIVE_RAW_BYTES / BYTES_PER_TOKEN;
         let (items, truncated) =
             render_collected(collected, max_tokens, false, Some(&mut spill_cb));
         assert_eq!(spill_calls, 1, "spill callback must be called once");
@@ -605,10 +738,7 @@ mod tests {
 
     #[test]
     fn trim_utf8_fence_safe_to_dual_budget_respects_both_raw_and_wire_caps() {
-        // Construct unclosed code block: raw len == 8_800, wire len == 9_201, trailing \x00.
-        // Header "```text\n" is 8 raw / 9 wire. Trailing "\x00" is 1 raw / 6 wire.
-        // Remaining 8_791 raw bytes need 9_201 - 9 - 6 = 9_186 wire bytes -> 395 backslashes.
-        let backslashes = 9_186 - 8_791; // 395
+        let backslashes = 9_186 - 8_791;
         let mut s = String::from("```text\n");
         s.push_str(&"\\".repeat(backslashes));
         s.push_str(&"a".repeat(8_791 - backslashes));
@@ -663,5 +793,232 @@ mod tests {
         let mut rt = FenceTracker::new();
         rt.feed_str(text);
         assert!(!rt.is_open(), "rendered output left unclosed fence");
+    }
+
+    #[test]
+    fn bug06_micro_budgets_long_opening_fences_and_forged_lines_never_leave_open_or_mutated_fences()
+    {
+        // 1. Micro-budget smaller than opening+closing fence at byte 0 -> "" (zero unclosed fence).
+        assert_eq!(
+            trim_utf8_fence_safe_to_bytes("```rust\nfn main() {}\n```", 5),
+            ""
+        );
+        assert_eq!(
+            trim_utf8_fence_safe_to_bytes("``````rust\nfn main() {}\n``````", 9),
+            ""
+        );
+
+        // 2. Pre-fence text is ALWAYS preserved even when budget falls inside a long opening fence
+        //    or cannot fit opening + closing fence.
+        let with_intro = "Intro OK\n``````rust\nlet x = 1;\n``````\n";
+        for budget in 9..26 {
+            let out = trim_utf8_fence_safe_to_bytes(with_intro, budget);
+            assert_eq!(out, "Intro OK\n", "budget={budget} out={out:?}");
+            let mut t = FenceTracker::new();
+            t.feed_str(&out);
+            assert!(!t.is_open());
+        }
+        // At budget == 26 ("Intro OK\n" [9] + "``````rust\n" [11] + "``````" [6] = 26),
+        // the intact 6-backtick opening fence + closing fence fit without mutating fence length!
+        assert_eq!(
+            trim_utf8_fence_safe_to_bytes(with_intro, 26),
+            "Intro OK\n``````rust\n``````"
+        );
+
+        // 3. Non-fence backtick line ("```foo`bar") cut mid-line never forges an unclosed fence.
+        let non_fence = "Header\n```foo`bar\nplain\n";
+        for budget in 1..non_fence.len() {
+            let out = trim_utf8_fence_safe_to_bytes(non_fence, budget);
+            assert!(out.len() <= budget);
+            let mut t = FenceTracker::new();
+            t.feed_str(&out);
+            assert!(!t.is_open(), "forged fence at budget={budget}: {out:?}");
+        }
+
+        // 4. Adversarial pseudo-closing line inside code block ("```not_closing") never re-opens fence.
+        let pseudo_close = "```rust\n```not_closing_line\nmore\n```\n";
+        for budget in 1..pseudo_close.len() {
+            let out = trim_utf8_fence_safe_to_bytes(pseudo_close, budget);
+            assert!(out.len() <= budget);
+            let mut t = FenceTracker::new();
+            t.feed_str(&out);
+            assert!(
+                !t.is_open(),
+                "pseudo-close re-opened fence at budget={budget}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug06_property_fuzz_3_to_10_fences_escaped_json_and_cjk_invariants() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, lo: usize, hi_excl: usize) -> usize {
+                lo + (self.next_u64() as usize % (hi_excl - lo))
+            }
+        }
+
+        let mut rng = SplitMix64(0xB06F_E4CE_2026_0407);
+        let infos = ["", "rust", "json", "ts", "中文_info", "  py  "];
+        let atoms = [
+            "plain_ascii",
+            "\"escaped\\json\\path\"\t\x01\x07",
+            "中文多字节测试🚀🔥漢字",
+            "```inline`code`line",
+            "~~~not_closing_extra",
+            "   ```````not_closing",
+            "\x00\x1f\"\\\\",
+        ];
+
+        for case_idx in 0..160 {
+            let mut doc = String::new();
+            let mut source_open_lines: Vec<String> = Vec::new();
+            let segments = rng.range(1, 6);
+            if rng.range(0, 3) > 0 {
+                doc.push_str(atoms[rng.range(0, atoms.len())]);
+                doc.push('\n');
+            }
+            for _ in 0..segments {
+                let ch = if rng.range(0, 2) == 0 { '`' } else { '~' };
+                let run = rng.range(3, 11); // 3..=10 backticks or tildes
+                let indent = " ".repeat(rng.range(0, 4));
+                let info = infos[rng.range(0, infos.len())];
+                let eol = if rng.range(0, 4) == 0 { "\r\n" } else { "\n" };
+                let open_header = format!(
+                    "{indent}{}{info}",
+                    std::iter::repeat_n(ch, run).collect::<String>()
+                );
+                source_open_lines.push(open_header.clone());
+                doc.push_str(&open_header);
+                doc.push_str(eol);
+                let lines = rng.range(1, 6);
+                for _ in 0..lines {
+                    doc.push_str(atoms[rng.range(0, atoms.len())]);
+                    doc.push_str(eol);
+                }
+                if rng.range(0, 4) > 0 {
+                    let close_run = run + rng.range(0, 3);
+                    let close_indent = " ".repeat(rng.range(0, 4));
+                    doc.push_str(&close_indent);
+                    doc.push_str(&std::iter::repeat_n(ch, close_run).collect::<String>());
+                    doc.push_str(eol);
+                }
+            }
+
+            let toggles = scan_fence_toggles(&doc);
+            source_open_lines.clear();
+            for t in &toggles {
+                if matches!(t.kind, ToggleKind::Open { .. }) {
+                    let raw_line = doc[t.line_start..t.after_nl]
+                        .strip_suffix('\n')
+                        .unwrap_or(&doc[t.line_start..t.after_nl]);
+                    let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                    source_open_lines.push(raw_line.to_owned());
+                }
+            }
+            let first_open = toggles.iter().find_map(|t| match &t.kind {
+                ToggleKind::Open { close_line } => Some((t.line_start, t.after_nl, close_line)),
+                ToggleKind::Close => None,
+            });
+
+            for sample in 0..18 {
+                let max_bytes = if sample < 12 {
+                    sample * 3 + (case_idx % 5)
+                } else {
+                    rng.range(1, doc.len() + 16)
+                };
+                let max_wire = if sample % 2 == 0 {
+                    max_bytes.saturating_add(rng.range(0, 24)).max(1)
+                } else {
+                    usize::MAX
+                };
+                let out = trim_utf8_fence_safe_to_dual_budget(&doc, max_bytes, max_wire);
+
+                // Invariant 1: Strict dual-budget compliance.
+                assert!(
+                    out.len() <= max_bytes,
+                    "case={case_idx} out.len()={} > max_bytes={max_bytes}",
+                    out.len()
+                );
+                if max_wire != usize::MAX {
+                    assert!(
+                        json_escaped_len(&out) <= max_wire,
+                        "case={case_idx} wire={} > max_wire={max_wire}",
+                        json_escaped_len(&out)
+                    );
+                }
+
+                let did_trim = doc.len() > max_bytes
+                    || (max_wire != usize::MAX && json_escaped_len(&doc) > max_wire);
+                if !did_trim {
+                    assert_eq!(out, doc);
+                    continue;
+                }
+
+                // Invariant 2: Whenever trimming occurs, NEVER return an unclosed CommonMark fence.
+                let mut tracker = FenceTracker::new();
+                for line in out.split('\n') {
+                    let was_open = tracker.is_open();
+                    tracker.feed_line(line);
+                    if !was_open && tracker.is_open() {
+                        let clean = line.strip_suffix('\r').unwrap_or(line);
+                        // Invariant 3: Every opening fence line in `out` must match an intact
+                        // opening fence header from `doc` (never shortened or mutated!).
+                        assert!(
+                            source_open_lines.iter().any(|src| src == clean),
+                            "case={case_idx} mutated opening fence {clean:?} not in {source_open_lines:?}\nout={out:?}"
+                        );
+                    }
+                }
+                assert!(
+                    !tracker.is_open(),
+                    "case={case_idx} max_bytes={max_bytes} max_wire={max_wire} left open fence:\n{out:?}\ndoc:\n{doc:?}"
+                );
+
+                // Invariant 4: Never drop to empty if pre-fence text fits >= 1 char OR first open+close fits.
+                if max_bytes > 0 && max_wire > 0 {
+                    let first_char_fits = doc.chars().next().is_some_and(|ch| {
+                        let mut b = [0u8; 4];
+                        let s = ch.encode_utf8(&mut b);
+                        s.len() <= max_bytes
+                            && (max_wire == usize::MAX || json_escaped_len(s) <= max_wire)
+                    });
+                    if let Some((open_start, open_after_nl, close_line)) = first_open {
+                        if open_start > 0 && first_char_fits {
+                            // Ensure pre-fence isn't itself a forged non-fence backtick at byte 0 with <1 char
+                            let pre_end =
+                                dual_prefix_end_up_to(&doc, open_start, max_bytes, max_wire);
+                            if pre_end > 0
+                                && !doc[..pre_end].starts_with("```")
+                                && !doc[..pre_end].starts_with(" ```")
+                                && !doc[..pre_end].starts_with("  ```")
+                                && !doc[..pre_end].starts_with("   ```")
+                            {
+                                assert!(
+                                    !out.is_empty(),
+                                    "case={case_idx} dropped pre-fence text at max_bytes={max_bytes} max_wire={max_wire}"
+                                );
+                            }
+                        } else if open_start == 0 && open_after_nl < doc.len() {
+                            let min_b = open_after_nl + close_line.len();
+                            let min_w = json_escaped_len(&doc[..open_after_nl]) + close_line.len();
+                            if min_b <= max_bytes && (max_wire == usize::MAX || min_w <= max_wire) {
+                                assert!(
+                                    !out.is_empty(),
+                                    "case={case_idx} dropped closable fence at max_bytes={max_bytes} max_wire={max_wire}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

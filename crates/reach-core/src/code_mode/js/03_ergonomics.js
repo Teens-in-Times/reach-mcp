@@ -34,7 +34,7 @@
   function stripLineNumbers(text, hintOffset) {
     if (text.length === 0) return "";
     const hasTrailingNl = apply(strEndsWith, text, ["\n"]);
-    const lines = apply(strSplit, text, ["\n"]);
+    const lines = splitLiteral(text, "\n");
     const count = hasTrailingNl ? lines.length - 1 : lines.length;
     if (count === 0) return text;
     const firstLine = own(lines, 0);
@@ -103,7 +103,7 @@
             const trimmed = apply(strEndsWith, raw, ["\n"])
               ? apply(strSlice, raw, [0, -1])
               : raw;
-            const parts = apply(strSplit, trimmed, ["\n"]);
+            const parts = splitLiteral(trimmed, "\n");
             const out = [];
             for (let i = 0; i < parts.length; i++) {
               const line = own(parts, i);

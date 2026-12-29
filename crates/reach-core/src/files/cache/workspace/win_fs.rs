@@ -3,7 +3,10 @@
 //! hard-link probes, and NTFS per-directory case-sensitivity checks.
 #![cfg(windows)]
 
-use super::{clock_lru::FileMetaStamp, is_ignore_control_name};
+use super::{
+    clock_lru::{FileMetaStamp, FileUniqueId},
+    is_ignore_control_name,
+};
 use crate::util::{rwlock_read_or_recover, rwlock_write_or_recover};
 use std::{
     collections::HashMap,
@@ -156,12 +159,17 @@ pub(crate) fn stamp_and_links_from_file(file: &File) -> Option<(FileMetaStamp, u
         )
     };
     let file_id = if ok != 0 {
-        u128::from_le_bytes(id_info.FileId.Identifier)
-            ^ (u128::from(id_info.VolumeSerialNumber) << 64)
+        FileUniqueId::new(
+            id_info.VolumeSerialNumber,
+            u128::from_le_bytes(id_info.FileId.Identifier),
+        )
     } else {
-        (u128::from(bhfi.dwVolumeSerialNumber) << 64)
-            | (u128::from(bhfi.nFileIndexHigh) << 32)
-            | u128::from(bhfi.nFileIndexLow)
+        let idx = (u128::from(bhfi.nFileIndexHigh) << 32) | u128::from(bhfi.nFileIndexLow);
+        if bhfi.dwVolumeSerialNumber == 0 || idx == 0 {
+            FileUniqueId::NONE
+        } else {
+            FileUniqueId::new(u64::from(bhfi.dwVolumeSerialNumber), idx)
+        }
     };
     Some((
         FileMetaStamp {

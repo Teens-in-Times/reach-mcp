@@ -152,6 +152,31 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
                             break;
                         }
                     }
+                    WorkerMsg::OutputTextContinuation { text, .. } => {
+                        if !output_truncated_sent {
+                            let bytes = text.len().max(1);
+                            if !try_reserve_output_bytes(
+                                inflight_output_bytes,
+                                bytes,
+                                output_budget_bytes,
+                            ) {
+                                output_truncated_sent = true;
+                                if event_tx.send(RuntimeEvent::OutputTruncated).is_err() {
+                                    break;
+                                }
+                            } else if event_tx
+                                .send(RuntimeEvent::OutputTextContinuation(text))
+                                .is_err()
+                            {
+                                let _ = inflight_output_bytes.try_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(bytes)),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     WorkerMsg::OutputImage {
                         data,
                         mime_type,

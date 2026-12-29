@@ -85,6 +85,7 @@ fn extract_node_key_specs(entry: &NodeConfigEntry) -> Result<Vec<(AuthAlgorithm,
 #[derive(Clone)]
 pub struct NodeRegistry {
     nodes: HashMap<String, RegisteredNode>,
+    registered_snis: HashSet<String>,
 }
 
 impl NodeRegistry {
@@ -139,7 +140,13 @@ impl NodeRegistry {
         }
         fps.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
         fps.dedup();
-        Ok((Self { nodes }, fps))
+        Ok((
+            Self {
+                nodes,
+                registered_snis: seen_snis,
+            },
+            fps,
+        ))
     }
 
     pub fn from_entries(entries: Vec<(String, String, ServerAuthKey)>) -> Result<Self> {
@@ -177,7 +184,20 @@ impl NodeRegistry {
                 "duplicate node_id '{node_id}' in registry"
             );
         }
-        Ok(Self { nodes })
+        Ok(Self {
+            nodes,
+            registered_snis: seen_snis,
+        })
+    }
+
+    /// Return the normalized set of all currently registered `sni_label` hostnames.
+    pub fn registered_sni_set(&self) -> &HashSet<String> {
+        &self.registered_snis
+    }
+
+    /// Return `true` iff `sni_label` is currently registered in this `NodeRegistry`.
+    pub fn contains_sni(&self, sni_label: &str) -> bool {
+        self.registered_snis.contains(sni_label)
     }
 
     /// Authenticate an incoming `AuthFrame` against the registry.
@@ -260,6 +280,8 @@ mod tests {
         .unwrap();
 
         let reg = NodeRegistry::load_file(&nodes_path).unwrap();
+        assert!(reg.contains_sni("a.relay.test"));
+        assert!(!reg.contains_sni("b.relay.test"));
         let sn = [1u8; 32];
         let cn = [2u8; 32];
         let hk1 = HostAuthKey::load(AuthAlgorithm::HmacSha256, &k1_path).unwrap();

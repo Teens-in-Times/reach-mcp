@@ -69,6 +69,7 @@ pub(super) async fn rollback(
     let config = admin.hand.config.clone();
     let audit = admin.hand.audit.clone();
     let snapshots = admin.hand.snapshots.clone();
+    let workspace_cache = admin.hand.workspace_cache.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let _gate = _gate;
@@ -118,19 +119,26 @@ pub(super) async fn rollback(
             fail_from(e)
         })?;
         let restore_id = Uuid::new_v4();
-        let commit = crate::journal::commit_with_options(
+        let commit = match crate::journal::commit_with_options(
             &jobs.recovery_root(),
             restore_id,
             &group.owner,
             &plan,
             config.advanced.durability,
             true,
-        )
-        .map_err(|e| {
-            let _ = audit.record(&principal, "admin:journal_rollback", started, false);
-            internal(e)
-        })?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                for change in &plan {
+                    workspace_cache.invalidate_tree(&change.path);
+                    snapshots.invalidate_owner_path(&group.owner, &change.path);
+                }
+                let _ = audit.record(&principal, "admin:journal_rollback", started, false);
+                return Err(internal(e));
+            }
+        };
         for change in &plan {
+            workspace_cache.invalidate_tree(&change.path);
             snapshots.invalidate_owner_path(&group.owner, &change.path);
         }
         if !commit.receipt.success {
@@ -156,6 +164,12 @@ pub(super) async fn rollback(
         }
         jobs.mark_recovery_reverted(&group.task_ids);
         let _ = audit.record(&principal, "admin:journal_rollback", started, true);
+        if let Err(e) = audit.event(
+            "journal.rollback",
+            &format!("{}:{}", group.owner, group.group_id),
+        ) {
+            eprintln!("Management audit failed: {e}");
+        }
         let restored_files: Vec<String> = commit
             .receipt
             .files

@@ -2442,3 +2442,187 @@ test("track 04 [P2-6]: sparse array Array.prototype[i] pollution does not leak i
     assert.ok(!out.includes("POISONED"), `${label} leaked Array.prototype[1]: ${out}`);
   }
 });
+
+test("S2 BUG-09/10/11/12: BufferProto + NativeWeakSet, init-captured atob/btoa, WHATWG windows-1252 TextDecoder, and pure path.posix", () => {
+  // BUG-09 & BUG-10: BufferProto inheritance, subarray/slice/toString(enc, start, end), and anti-spoofing
+  const { context } = createSandbox({ platform: "win32" });
+  const bufRes = vm.runInContext(
+    `(() => {
+      const b = Buffer.from("abcdef", "utf8");
+      const proto = Object.getPrototypeOf(b);
+      const sub = b.subarray(1, 5);
+      const slc = b.slice(1, 3);
+      slc[0] = 0x42; // 'B' (zero-copy view parity with Node Buffer.prototype.slice/subarray)
+      const spoofCreate = Object.create(proto);
+      const spoofSetProto = Object.setPrototypeOf(new Uint8Array(4), proto);
+      let spoofToStringErr = "";
+      try {
+        proto.toString.call(spoofSetProto, "hex");
+      } catch (e) {
+        spoofToStringErr = e.name;
+      }
+      return {
+        protoFrozen: Object.isFrozen(proto),
+        isUint8: b instanceof Uint8Array && sub instanceof Uint8Array && slc instanceof Uint8Array,
+        isBufMain: Buffer.isBuffer(b),
+        isBufSub: Buffer.isBuffer(sub),
+        isBufSlc: Buffer.isBuffer(slc),
+        isBufPlainU8: Buffer.isBuffer(new Uint8Array(4)),
+        isBufSpoofCreate: Buffer.isBuffer(spoofCreate),
+        isBufSpoofSetProto: Buffer.isBuffer(spoofSetProto),
+        spoofToStringErr,
+        subStr: sub.toString("utf8"),
+        subHexSlice: sub.toString("hex", 1, 3),
+        parentAfterMut: b.toString("utf8"),
+        b64Roundtrip: Buffer.from(Buffer.from("Reach 🚀").toString("base64"), "base64").toString("utf8"),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(bufRes.protoFrozen, true);
+  assert.equal(bufRes.isUint8, true);
+  assert.equal(bufRes.isBufMain, true);
+  assert.equal(bufRes.isBufSub, true);
+  assert.equal(bufRes.isBufSlc, true);
+  assert.equal(bufRes.isBufPlainU8, false);
+  assert.equal(bufRes.isBufSpoofCreate, false);
+  assert.equal(bufRes.isBufSpoofSetProto, false);
+  assert.equal(bufRes.spoofToStringErr, "TypeError");
+  assert.equal(bufRes.subStr, "Bcde");
+  assert.equal(bufRes.subHexSlice, "6364");
+  assert.equal(bufRes.parentAfterMut, "aBcdef");
+  assert.equal(bufRes.b64Roundtrip, "Reach 🚀");
+
+  // BUG-09: Even if an embedding context pre-seeds writable/configurable global atob/btoa or user
+  // code attempts post-init mutation/shadowing, 05_base64.js locks the globals and 05_buffer.js
+  // invokes the init-captured native references via Reflect.apply.
+  {
+    const customCtx = vm.createContext({
+      text: () => {},
+      image: () => {},
+      content: () => {},
+      tools: {},
+      ALL_TOOLS: [],
+      setTimeout,
+      atob: () => "PRE_SEED_HIJACK",
+      btoa: () => "PRE_SEED_HIJACK",
+    });
+    vm.runInContext(loadConcatenatedHelpers(), customCtx, { filename: "helpers.js" });
+    const atobDesc = vm.runInContext('Object.getOwnPropertyDescriptor(globalThis, "atob")', customCtx);
+    const btoaDesc = vm.runInContext('Object.getOwnPropertyDescriptor(globalThis, "btoa")', customCtx);
+    assert.equal(atobDesc.writable, false);
+    assert.equal(atobDesc.configurable, false);
+    assert.equal(btoaDesc.writable, false);
+    assert.equal(btoaDesc.configurable, false);
+    assert.throws(
+      () => vm.runInContext('"use strict"; globalThis.atob = () => "PWN";', customCtx),
+      (err) => err.name === "TypeError",
+    );
+    assert.equal(
+      vm.runInContext(
+        'Buffer.from(Buffer.from("Reach 🚀", "utf8").toString("base64"), "base64").toString("utf8")',
+        customCtx,
+      ),
+      "Reach 🚀",
+    );
+  }
+
+  // BUG-11: Exact 256-byte parity between sandbox TextDecoder and Node WHATWG TextDecoder
+  const all256 = Uint8Array.from({ length: 256 }, (_, i) => i);
+  const expectedWin1252 = new TextDecoder("windows-1252").decode(all256);
+  assert.throws(
+    () => vm.runInContext('new TextDecoder("1252")', context),
+    (err) => err.name === "RangeError",
+  );
+  for (const label of [
+    "windows-1252",
+    "CP1252",
+    "x-cp1252",
+    "cp819",
+    "csisolatin1",
+    "latin1",
+    "iso-8859-1",
+    "iso8859-1",
+    "ascii",
+    "us-ascii",
+  ]) {
+    const got = vm.runInContext(
+      `(() => {
+        const td = new TextDecoder(${JSON.stringify(label)});
+        const arr = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) arr[i] = i;
+        return { encoding: td.encoding, text: td.decode(arr) };
+      })()`,
+      context,
+    );
+    assert.equal(got.encoding, "windows-1252", `encoding mismatch for ${label}`);
+    assert.equal(got.text, expectedWin1252, `256-byte CP1252 mismatch for ${label}`);
+  }
+  // Buffer latin1 remains 1:1 0x00..0xFF byte mapping
+  assert.equal(
+    vm.runInContext('Buffer.from([0x80, 0x93, 0x94, 0xe9]).toString("latin1").charCodeAt(0)', context),
+    0x80,
+  );
+
+  // BUG-12: path.posix preserves literal backslashes and rejects drive/UNC roots even on win32 host
+  context.__winSample = "dir\\sub\\file.txt";
+  context.__winSeg = "dir\\a";
+  const winPosix = vm.runInContext(
+    `({
+      diffFromWinPath: path !== path.posix,
+      selfPosix: path.posix.posix === path.posix,
+      posixFrozen: Object.isFrozen(path.posix),
+      winBase: path.basename(__winSample),
+      posixBase: path.posix.basename(__winSample),
+      posixDir: path.posix.dirname(__winSample),
+      posixJoin: path.posix.join(__winSeg, "b", "../c.txt"),
+      winDriveAbs: path.isAbsolute("C:/foo/bar"),
+      posixDriveAbs: path.posix.isAbsolute("C:/foo/bar"),
+      posixUncNorm: path.posix.normalize("//server/share/dir/../file.txt"),
+      winUncNorm: path.normalize("//server/share/dir/../file.txt"),
+      reqPathIsWin: require("path") === path.win32,
+      reqPosixIsPosix: require("path/posix") === path.posix,
+      reqNodePosixIsPosix: require("node:path/posix") === path.posix,
+      reqWin32IsWin32: require("path/win32") === path.win32,
+      reqNodeWin32IsWin32: require("node:path/win32") === path.win32,
+    })`,
+    context,
+  );
+  assert.equal(winPosix.diffFromWinPath, true);
+  assert.equal(winPosix.selfPosix, true);
+  assert.equal(winPosix.posixFrozen, true);
+  assert.equal(winPosix.winBase, "file.txt");
+  assert.equal(winPosix.posixBase, "dir\\sub\\file.txt");
+  assert.equal(winPosix.posixDir, ".");
+  assert.equal(winPosix.posixJoin, "dir\\a/c.txt");
+  assert.equal(winPosix.winDriveAbs, true);
+  assert.equal(winPosix.posixDriveAbs, false);
+  assert.equal(winPosix.posixUncNorm, "/server/share/file.txt");
+  assert.equal(winPosix.winUncNorm, "//server/share/file.txt");
+  assert.equal(winPosix.reqPathIsWin, true);
+  assert.equal(winPosix.reqPosixIsPosix, true);
+  assert.equal(winPosix.reqNodePosixIsPosix, true);
+  assert.equal(winPosix.reqWin32IsWin32, true);
+  assert.equal(winPosix.reqNodeWin32IsWin32, true);
+
+  // On Linux host, path === path.posix, require("path/posix") is pure POSIX, and require("path/win32") is pure win32
+  const linuxCtx = createSandbox({ platform: "linux" }).context;
+  linuxCtx.__lnxSample = "a\\b.rs";
+  const linuxPosix = vm.runInContext(
+    `({
+      sameAsPosix: path === path.posix,
+      reqPosix: require("path/posix") === path.posix,
+      reqNodePosix: require("node:path/posix") === path.posix,
+      reqWin32: require("path/win32") === path.win32,
+      reqNodeWin32: require("node:path/win32") === path.win32,
+      baseBackslash: path.basename(__lnxSample),
+    })`,
+    linuxCtx,
+  );
+  assert.equal(linuxPosix.sameAsPosix, true);
+  assert.equal(linuxPosix.reqPosix, true);
+  assert.equal(linuxPosix.reqNodePosix, true);
+  assert.equal(linuxPosix.reqWin32, true);
+  assert.equal(linuxPosix.reqNodeWin32, true);
+  assert.equal(linuxPosix.baseBackslash, "a\\b.rs");
+});

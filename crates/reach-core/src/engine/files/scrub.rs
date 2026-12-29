@@ -32,17 +32,18 @@ pub(super) fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
             if matches!(work, Work::Mutation(Mutation::Edit(_))) {
                 err.message = "Edit target did not match current file".into();
                 err.recovery = "Verify expected_sha256 and target text before retrying.".into();
-            } else if matches!(work, Work::Mutation(Mutation::Write(_)))
-                && (err.message.contains("existing file") || err.message.contains("already exists"))
-            {
-                err.message = "Target file already exists".into();
-                err.recovery = "Use replace or append mode if overwriting is intended.".into();
-            } else if err.message.contains("current v=")
-                || (matches!(work, Work::Mutation(Mutation::Write(_)))
-                    && err.message.contains("lines"))
-            {
-                err.message = "Version mismatch against current file".into();
-                err.recovery = "Provide the current file version before retrying.".into();
+            } else if matches!(work, Work::Mutation(Mutation::Write(_))) {
+                if err.message.contains("existing file") || err.message.contains("already exists") {
+                    err.message = "Target file already exists".into();
+                    err.recovery = "Use replace or append mode if overwriting is intended.".into();
+                } else if err.message.contains("current v=") || err.message.contains("lines") {
+                    err.message = "Version mismatch against current file".into();
+                    err.recovery = "Provide the current file version before retrying.".into();
+                } else {
+                    err.message = "Write conflict against current workspace state".into();
+                    err.recovery =
+                        "Verify expected_sha256 and target state before retrying.".into();
+                }
             } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
                 err.message = "Patch context did not match current file".into();
                 err.recovery = "Verify expected_sha256 and patch context before retrying.".into();
@@ -52,7 +53,7 @@ pub(super) fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
             } else if matches!(work, Work::Mutation(Mutation::Delete(_))) {
                 err.message = "Delete conflict against current workspace state".into();
                 err.recovery = "Verify expected_sha256 and target state before retrying.".into();
-            } else if matches!(work, Work::Recover { .. }) {
+            } else {
                 err.message = "File conflict against current workspace state".into();
                 err.recovery = "Verify expected_sha256 and current state before retrying.".into();
             }
@@ -78,7 +79,7 @@ pub(super) fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
 pub(in crate::engine) fn scrub_write_only_receipt(
     receipt: &mut crate::changes::Receipt,
     work: &Work,
-    is_preview: bool,
+    _is_preview: bool,
 ) {
     if let Some(err) = receipt.error.take() {
         receipt.error = Some(scrub_write_only_error(err, work));
@@ -93,17 +94,13 @@ pub(in crate::engine) fn scrub_write_only_receipt(
         f.line_delta = None;
         f.edit_spans = None;
         f.seam_preview = None;
+        // Unconditionally zero line counts for `!can_read` callers across all mutations
+        // (both preview and committed Edit/Write/ApplyPatch/Delete/Recover) so line deltas
+        // never leak original file line counts or occurrence counts.
+        f.added_lines = 0;
+        f.removed_lines = 0;
         if let Some(err) = f.error.take() {
             f.error = Some(scrub_write_only_error(err, work));
-        }
-        if is_preview
-            || matches!(
-                work,
-                Work::Mutation(Mutation::Delete(_)) | Work::Recover { .. }
-            )
-        {
-            f.added_lines = 0;
-            f.removed_lines = 0;
         }
     }
 }
@@ -167,5 +164,82 @@ pub(in crate::engine) fn delete_if_exists_missing_receipt(
         }
     } else {
         delete_noop_receipt(target_path, preview, cwd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operation::WriteArgs;
+
+    #[test]
+    fn scrub_write_only_receipt_zeros_line_counts_for_committed_write_and_edit() {
+        let mut receipt = changes::Receipt {
+            preview: false,
+            success: true,
+            crash_atomic: true,
+            not_found: false,
+            files: vec![changes::FileReceipt {
+                path: PathBuf::from("secret.txt"),
+                before_sha256: Some("abc".into()),
+                sha256: Some("def".into()),
+                outcome: changes::Outcome::Applied,
+                error: None,
+                diff: "+new\n-old".into(),
+                diff_truncated: true,
+                added_lines: 4,
+                removed_lines: 17,
+                matched_by: Some("exact".into()),
+                total_lines: Some(17),
+                line_delta: Some(-13),
+                edit_spans: Some(vec![changes::EditSpan {
+                    start_line: 1,
+                    end_line: 4,
+                    delta: 0,
+                }]),
+                seam_preview: Some("1: secret".into()),
+            }],
+            error: None,
+            cwd: None,
+        };
+        let work = Work::Mutation(Mutation::Edit(
+            serde_json::from_str(r#"{"path":"secret.txt"}"#).unwrap(),
+        ));
+        scrub_write_only_receipt(&mut receipt, &work, false);
+        let f = &receipt.files[0];
+        assert_eq!(f.added_lines, 0);
+        assert_eq!(f.removed_lines, 0);
+        assert!(f.diff.is_empty());
+        assert!(f.before_sha256.is_none());
+        assert!(f.sha256.is_none());
+        assert!(f.total_lines.is_none());
+        assert!(f.line_delta.is_none());
+        assert!(f.seam_preview.is_none());
+    }
+
+    #[test]
+    fn scrub_write_only_error_write_conflict_has_fallback_generic_scrub() {
+        let work = Work::Mutation(Mutation::Write(WriteArgs {
+            path: "secret.txt".into(),
+            content: "x".into(),
+            append: false,
+            expected_sha256: None,
+            preview: false,
+            cwd: None,
+            operation_id: None,
+        }));
+        let err = Failure::new(
+            Code::Conflict,
+            "Unexpected conflict: disk sha256=deadbeef12345678 snippet='top_secret_token'",
+            "Inspect line 42: top_secret_token",
+        );
+        let scrubbed = scrub_write_only_error(err, &work);
+        assert!(!scrubbed.message.contains("deadbeef"));
+        assert!(!scrubbed.message.contains("top_secret_token"));
+        assert!(!scrubbed.recovery.contains("top_secret_token"));
+        assert_eq!(
+            scrubbed.message,
+            "Write conflict against current workspace state"
+        );
     }
 }

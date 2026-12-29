@@ -1,6 +1,7 @@
 #![cfg(windows)]
 use crate::{
     terminal::{self, State, Terminals},
+    tests::support::{PrincipalBuilder, open_test_hand},
     types::format_proc_id,
 };
 use serde::de::DeserializeOwned;
@@ -693,29 +694,10 @@ async fn windows_fast_exit_preserves_crash_output_for_piped_and_pty() {
 
 #[tokio::test]
 async fn windows_conpty_newline_guardrail_live_and_telemetry() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = crate::ReachHome::new(dir.path().join(".reach-home"));
-    let mut cfg = crate::Config::for_home(&home, dir.path().to_path_buf());
-    cfg.listen = "127.0.0.1:0".parse().unwrap();
-    cfg.admin_listen = None;
-    let hand = crate::engine::Hand::open(cfg).unwrap();
-    let p = crate::auth::Principal {
-        credential_id: "cred-conpty".into(),
-        id: "alice".into(),
-        scopes: vec!["*".into()],
-        path_mode: crate::auth::PathMode::Allow,
-        roots: vec![dir.path().to_path_buf()],
-        denied_paths: vec![],
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-        default_cwd: Some(dir.path().to_path_buf()),
-        request_default_cwd: None,
-    };
+    let (dir, hand) = open_test_hand();
+    let p = PrincipalBuilder::full("alice", dir.path())
+        .cred_id("cred-conpty")
+        .build();
 
     let rewrites = || hand.audit.telemetry().snapshot().ergonomics.alias_rewrites;
     let base = rewrites();

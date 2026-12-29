@@ -48,6 +48,30 @@ impl RetainedItem {
         Self::Content(item)
     }
 
+    /// Wrap a streaming continuation slice of a split oversized `OutputItem::Text` in 4 KiB
+    /// blocks with `continues_prefix = true` so `HeadTailOutput` can evict in O(1) while
+    /// `move_into` coalesces surviving bytes into the preceding `OutputItem::Text` without `\n`.
+    fn continuation(text: &str) -> Self {
+        let bytes = text.len();
+        let mut suffix = text;
+        let mut blocks = VecDeque::with_capacity(bytes.div_ceil(TEXT_BLOCK_BYTES));
+        while !suffix.is_empty() {
+            let mut end = floor_char_boundary(suffix, suffix.len().min(TEXT_BLOCK_BYTES));
+            if end == 0 {
+                end = ceil_char_boundary(suffix, 1);
+            }
+            blocks.push_back(suffix[..end].to_owned());
+            suffix = &suffix[end..];
+        }
+        Self::Partial(Box::new(PartialText {
+            blocks,
+            front_offset: 0,
+            bytes,
+            omitted: 0,
+            continues_prefix: true,
+        }))
+    }
+
     /// Evict bytes after the retained prefix and keep any surviving suffix in 4 KiB blocks.
     fn text_suffix(text: &str, prefix_len: usize, bytes_to_evict: usize) -> Self {
         let tail = &text[prefix_len..];
@@ -124,6 +148,7 @@ impl RetainedItem {
                 loss,
             ),
             Self::Partial(text) => {
+                let prev_items_len = output.items.len();
                 let can_append_prev = text.continues_prefix
                     && matches!(output.items.last(), Some(OutputItem::Text { .. }));
                 if !can_append_prev {
@@ -135,6 +160,20 @@ impl RetainedItem {
                 if let Some(OutputItem::Text { text: retained }) = output.items.get_mut(item_index)
                 {
                     let text_offset = retained.len();
+                    if can_append_prev {
+                        // Relocate any middle `Gap` recorded at `(prev_items_len, 0)` onto the
+                        // exact seam offset `(item_index, text_offset)` inside the unified string.
+                        let seam = OutputBoundary {
+                            item_index,
+                            text_offset,
+                        };
+                        if let Some(last_gap) = output.gaps.last_mut()
+                            && last_gap.boundary.item_index == prev_items_len
+                            && last_gap.boundary.text_offset == 0
+                        {
+                            last_gap.boundary = seam;
+                        }
+                    }
                     retained.reserve_exact(text.bytes);
                     for (i, block) in text.blocks.into_iter().enumerate() {
                         let start = if i == 0 {
@@ -461,6 +500,13 @@ impl BoundedOutput {
             return;
         }
         self.push_retained(RetainedItem::retain(item));
+    }
+
+    pub(crate) fn push_text_continuation(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.push_retained(RetainedItem::continuation(&text));
     }
 
     fn push_retained(&mut self, item: RetainedItem) {

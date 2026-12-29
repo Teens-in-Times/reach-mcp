@@ -96,6 +96,10 @@ pub(super) enum WorkerMsg {
         cell_seq: u64,
         text: String,
     },
+    OutputTextContinuation {
+        cell_seq: u64,
+        text: String,
+    },
     OutputImage {
         cell_seq: u64,
         data: String,
@@ -149,6 +153,7 @@ impl WorkerMsg {
         match self {
             Self::OutputBatch { cell_seq, .. }
             | Self::OutputText { cell_seq, .. }
+            | Self::OutputTextContinuation { cell_seq, .. }
             | Self::OutputImage { cell_seq, .. }
             | Self::OutputAudio { cell_seq, .. }
             | Self::OutputBlob { cell_seq, .. }

@@ -90,7 +90,8 @@
   const strTrim = NativeString.prototype.trim;
   const strToLowerCase = NativeString.prototype.toLowerCase;
   const strIncludes = NativeString.prototype.includes;
-  const strSplit = NativeString.prototype.split;
+  const strIndexOf = NativeString.prototype.indexOf;
+  const strLastIndexOf = NativeString.prototype.lastIndexOf;
   const arrJoin = Array.prototype.join;
   const arrPush = Array.prototype.push;
   const arrMap = Array.prototype.map;

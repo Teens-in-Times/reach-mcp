@@ -252,8 +252,9 @@ pub(super) fn compute_outside_ignore_signature(canon_root: &Path) -> u64 {
             mix_u64(&mut h, stamp.size);
             mix_u64(&mut h, stamp.mtime_ns as u64);
             mix_u64(&mut h, (stamp.mtime_ns >> 64) as u64);
-            mix_u64(&mut h, stamp.file_id as u64);
-            mix_u64(&mut h, (stamp.file_id >> 64) as u64);
+            mix_u64(&mut h, stamp.file_id.volume);
+            mix_u64(&mut h, stamp.file_id.id as u64);
+            mix_u64(&mut h, (stamp.file_id.id >> 64) as u64);
         } else {
             mix_u64(&mut h, 0);
         }
@@ -338,7 +339,10 @@ pub(super) fn read_uncached_two_stage(
     };
     let probe_target = hint_len
         .map_or(binary_probe_bytes, |l| {
-            (l as usize).saturating_add(1).min(binary_probe_bytes)
+            usize::try_from(l)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+                .min(binary_probe_bytes)
         })
         .max(1);
     let mut buf = Vec::with_capacity(probe_target);
@@ -369,10 +373,13 @@ pub(super) fn read_uncached_two_stage(
         };
     }
     let probe_len = buf.len();
+    let max_target = usize::try_from(max_file_bytes)
+        .unwrap_or(usize::MAX - 1)
+        .saturating_add(1);
     let full_target = hint_len
-        .map(|l| (l as usize).saturating_add(1))
+        .map(|l| usize::try_from(l).unwrap_or(usize::MAX).saturating_add(1))
         .unwrap_or(64 * 1024)
-        .min(max_file_bytes as usize + 1);
+        .min(max_target);
     if read_into_vec(&mut f, &mut buf, full_target).is_none() {
         return SearchReadResult::SkipUnreadable;
     }

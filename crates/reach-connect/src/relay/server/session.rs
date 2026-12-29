@@ -1,7 +1,7 @@
 //! Relay accept loop, blind L4 SNI forwarding path, and authenticated control session handler.
 
 use anyhow::Result;
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -50,6 +50,7 @@ pub(super) async fn run_relay_loop(
     drain_timeout: Duration,
 ) -> Result<()> {
     let router = RelayRouter::new();
+    runtime.registry.bind_router(router.clone());
     let mut tasks = JoinSet::new();
 
     loop {
@@ -68,7 +69,8 @@ pub(super) async fn run_relay_loop(
             },
         };
         configure_tcp_stream(&tcp);
-        let Some(conn_permit) = runtime.limits.try_acquire_conn(peer_addr.ip()) else {
+        let peer_ip = peer_addr.ip();
+        let Some(conn_permit) = runtime.limits.try_acquire_conn(peer_ip) else {
             drop(tcp);
             continue;
         };
@@ -77,7 +79,7 @@ pub(super) async fn run_relay_loop(
         let stop = stop.clone();
         tasks.spawn(async move {
             let _permit = conn_permit;
-            let _ = handle_connection(tcp, rt, router, stop).await;
+            let _ = handle_connection(tcp, peer_ip, rt, router, stop).await;
         });
     }
 
@@ -101,11 +103,12 @@ async fn drain_join_set<T: 'static>(tasks: &mut JoinSet<T>, drain_timeout: Durat
 
 async fn handle_connection(
     mut tcp: TcpStream,
+    peer_ip: IpAddr,
     rt: Arc<RelayRuntime>,
     router: RelayRouter,
     stop: CancellationToken,
 ) -> Result<()> {
-    let Some(pre_sni_permit) = rt.limits.try_acquire_pre_sni() else {
+    let Some(pre_sni_permit) = rt.limits.try_acquire_pre_sni_for_ip(peer_ip) else {
         return Ok(());
     };
     let peek = peek_client_hello_sni(&mut tcp).await;
@@ -166,9 +169,13 @@ async fn handle_connection(
         }
     }
 
-    // Blind L4 forward path: never terminate business TLS.
+    // Blind L4 forward path: never terminate business TLS, and drop immediately if `sni`
+    // has been removed from the latest `nodes.json` registry snapshot.
+    if !rt.registry.snapshot().contains_sni(&sni) {
+        return Ok(());
+    }
     let Some(active) = router.lookup(&sni) else {
-        // Unregistered SNI: immediate silent close.
+        // Unregistered or offline SNI: immediate silent close.
         return Ok(());
     };
     let Some(_stream_permit) = rt.limits.try_acquire_stream() else {
@@ -271,6 +278,27 @@ where
         return Ok(());
     }
 
+    struct EpochReservationGuard<'a> {
+        router: &'a RelayRouter,
+        registry: &'a ReloadableRegistry,
+        sni_label: &'a str,
+        epoch: u64,
+    }
+
+    impl Drop for EpochReservationGuard<'_> {
+        fn drop(&mut self) {
+            self.router.remove_if_current(self.sni_label, self.epoch);
+            self.registry.prune_bound_router_idle();
+        }
+    }
+
+    let _epoch_guard = EpochReservationGuard {
+        router: &router,
+        registry: &rt.registry,
+        sni_label: &sni_label,
+        epoch: auth.next_epoch,
+    };
+
     // Send AuthOk only to the single CAS winner, before starting yamux.
     if !matches!(
         tokio::time::timeout(
@@ -285,7 +313,6 @@ where
         .await,
         Ok(Ok(()))
     ) {
-        router.remove_if_current(&sni_label, auth.next_epoch);
         return Ok(());
     }
 
@@ -305,7 +332,6 @@ where
     }
 
     let _ = mux_task.await;
-    router.remove_if_current(&sni_label, auth.next_epoch);
     Ok(())
 }
 

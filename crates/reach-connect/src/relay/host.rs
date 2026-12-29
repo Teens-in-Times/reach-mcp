@@ -40,6 +40,7 @@ const HOST_ACCEPT_RATE_PER_SEC: f64 = 100.0;
 const HOST_ACCEPT_BURST: f64 = 200.0;
 const SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const INNER_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_EPOCH_FAST_RETRIES: u8 = 3;
 
 #[derive(Clone)]
 pub struct RelayHostConfig {
@@ -131,6 +132,7 @@ impl CachedTlsConnector {
 #[derive(Debug)]
 struct EpochConflictError {
     message: String,
+    advanced: bool,
 }
 
 impl std::fmt::Display for EpochConflictError {
@@ -141,8 +143,20 @@ impl std::fmt::Display for EpochConflictError {
 
 impl std::error::Error for EpochConflictError {}
 
-fn is_epoch_conflict(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<EpochConflictError>().is_some()
+fn epoch_conflict_advanced(err: &anyhow::Error) -> Option<bool> {
+    err.downcast_ref::<EpochConflictError>().map(|e| e.advanced)
+}
+
+/// Decides whether a `409` epoch conflict qualifies for an immediate fast retry (up to 3 times)
+/// without exponential backoff. Only strictly advancing server epochs (`advanced == true`) earn
+/// a fast retry; stalled/regressing conflicts fall back immediately to normal backoff.
+pub(crate) fn should_fast_retry_epoch_conflict(advanced: bool, fast_retries_used: &mut u8) -> bool {
+    if advanced && *fast_retries_used < MAX_EPOCH_FAST_RETRIES {
+        *fast_retries_used += 1;
+        true
+    } else {
+        false
+    }
 }
 
 /// Extract structured `current_epoch` or fall back to legacy `"current=<N>"` parsing.
@@ -200,7 +214,7 @@ pub async fn run_relay_host<A: StreamAcceptor>(
     let epoch_hint = Arc::new(AtomicU64::new(0));
     let mut tls_cache: Option<CachedTlsConnector> = None;
     let mut backoff_secs = 1u64;
-    let mut fast_retry_used = false;
+    let mut fast_retries_used = 0u8;
 
     loop {
         if stop.is_cancelled() {
@@ -229,18 +243,20 @@ pub async fn run_relay_host<A: StreamAcceptor>(
                 if stop.is_cancelled() {
                     break;
                 }
-                if is_epoch_conflict(&err) && !fast_retry_used {
-                    fast_retry_used = true;
+                if let Some(advanced) = epoch_conflict_advanced(&err)
+                    && should_fast_retry_epoch_conflict(advanced, &mut fast_retries_used)
+                {
                     status.set("reconnecting", Some(err.to_string()), false);
                     continue;
                 }
                 status.set("reconnecting", Some(err.to_string()), false);
             }
         }
+        // Entering normal backoff resets the fast-retry counter for the next connection attempt.
+        fast_retries_used = 0;
         let sleep_secs = if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
             // First retry after a stable session always starts at 1s (not immediately 2s).
             backoff_secs = next_backoff_secs(1);
-            fast_retry_used = false;
             1
         } else {
             let cur = backoff_secs;
@@ -326,7 +342,7 @@ pub async fn run_single_session_cached<A: StreamAcceptor>(
             )
             .await
             .context("control auth timed out")??;
-            epoch_hint.store(accepted, Ordering::Release);
+            let _ = epoch_hint.fetch_max(accepted, Ordering::AcqRel);
             status.set("connected", None, false);
             let session_stop = stop.child_token();
             let ka_task = spawn_ws_keepalive(ws.keepalive(), session_stop.clone());
@@ -360,7 +376,7 @@ pub async fn run_single_session_cached<A: StreamAcceptor>(
             )
             .await
             .context("control auth timed out")??;
-            epoch_hint.store(accepted, Ordering::Release);
+            let _ = epoch_hint.fetch_max(accepted, Ordering::AcqRel);
             status.set("connected", None, false);
             let session_stop = stop.child_token();
             let target = cfg.target;
@@ -400,9 +416,8 @@ where
     ensure!(challenge.v == 1, "unsupported relay protocol version");
     let server_nonce = crate::crypto::hex_decode_fixed::<32>(&challenge.server_nonce)?;
     let client_nonce = random_bytes::<32>()?;
-    let base_epoch = epoch_hint
-        .load(Ordering::Acquire)
-        .max(challenge.current_epoch);
+    let prev_hint = epoch_hint.load(Ordering::Acquire);
+    let base_epoch = prev_hint.max(challenge.current_epoch);
     let next_epoch = base_epoch.checked_add(1).context("relay epoch overflow")?;
     let auth = build_auth_frame(
         &cfg.control_sni,
@@ -423,9 +438,11 @@ where
             current_epoch,
         } => {
             if let Some(current) = extract_conflict_epoch(code, current_epoch, &message) {
-                epoch_hint.store(current, Ordering::Release);
+                let prev = epoch_hint.fetch_max(current, Ordering::AcqRel);
+                let advanced = current > prev.max(base_epoch);
                 return Err(anyhow::Error::new(EpochConflictError {
                     message: format!("relay authentication rejected ({code}): {message}"),
+                    advanced,
                 }));
             }
             bail!("relay authentication rejected ({code}): {message}")

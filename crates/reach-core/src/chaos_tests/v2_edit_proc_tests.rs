@@ -5,9 +5,9 @@
 
 use super::prng_tests::Rng;
 use crate::{
-    Config,
     auth::{PathMode, Principal, Store},
     engine::Hand,
+    tests::support::{PrincipalBuilder, canonical_tempdir, open_hand_in_dir},
 };
 use axum::{
     Router,
@@ -24,42 +24,15 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let canon = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
-    (dir, crate::policy::clean_path(&canon))
-}
-
 fn make_principal(dir: &Path) -> Principal {
-    Principal {
-        credential_id: "cred-v2-chaos".into(),
-        id: "chaos-user".into(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::default(),
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
+    PrincipalBuilder::full("chaos-user", dir)
+        .cred_id("cred-v2-chaos")
+        .path_mode(PathMode::default())
+        .build()
 }
 
 fn make_hand(dir: &Path) -> Hand {
-    let home = crate::ReachHome::new(dir.join(".reach-data"));
-    let mut cfg: Config = serde_json::from_value(json!({
-        "listen": "127.0.0.1:0",
-        "default_cwd": dir
-    }))
-    .expect("deserialize Config");
-    cfg.bind_home(&home);
-    cfg.default_cwd = dir.to_path_buf();
-    Hand::open(cfg).expect("open Hand")
+    open_hand_in_dir(dir)
 }
 
 async fn exec_json(hand: &Hand, p: &Principal, name: &str, args: Value) -> Result<Value, String> {

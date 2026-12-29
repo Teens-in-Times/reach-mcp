@@ -1,84 +1,48 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Wave 2 · W2-D comprehensive integration & adversarial regression suite:
-//! - `P1-4` Terminal flow-control hardening:
-//!   - `wait_for`: `port:<N>` dual-stack (`127.0.0.1` + `[::1]`) delayed bind, timeout,
-//!     cancellation, invalid port rejection (`port:0`, `port:99999`, `port:abc`), and
-//!     anti-false-positive guard when child exits early (`EADDRINUSE`) against an external port;
-//!   - `wait_for`: `@exit` full process exit + pipe drain (including early stdout/stderr close)
-//!     and timeout behavior;
-//!   - `wait_for`: `/pattern/ims` 2 KiB / 16 KiB CRLF-safe multiline overlap window, `start_cursor`
-//!     exclusion of pre-send prompt output, overlapping boundary match (`aba` across `ab`+`a`),
-//!     ANSI escape stripping offset alignment, mid-line `^` guard, `/bin/sh` literal preservation,
-//!     and invalid regex fail-closed errors;
-//!   - `100ms LINE_GRACE` non-PTY stdout/stderr line-completeness alignment, alternating burst
-//!     integrity, zero-starvation single-line prompt flushing, and split 3-byte UTF-8 holdback;
-//!   - `stdin_desynced` circuit breaker on stalled pipe writes (exact confirmed byte count,
-//!     write handle kept open with **zero spurious EOF**, subsequent `proc_send` fail-closed,
-//!     `proc_read` and `proc_send({ close: true })` still functional, and exited-session guard).
-//! - `P1-6` Non-UTF-8 lossless encoding engine (`Read`, `Edit`, `Write`, `Rename`, `Grep`):
-//!   - UTF-8 (plain & BOM), UTF-16LE/BE (BOM, 2-byte empty BOM, NUL-free CJK `漢字`, BOM-less),
-//!     Windows-1252 (`0x80..=0x9F`), IBM866 (`REACH_FALLBACK_ENCODING`), and Windows CJK
-//!     (`CP936` GBK / `CP932` Shift-JIS on `#[cfg(windows)]`) 100% byte-identical roundtrip;
-//!   - Fail-closed rejection (zero disk mutation) on corrupted mixed UTF-8, truncated UTF-8 tails,
-//!     undefined CP1252 bytes, odd/unpaired-surrogate/NUL UTF-16, binary NUL files, and
-//!     unmappable replacement characters;
-//!   - `!can_read` write-only error scrubbing (zero secret file content / line count / SHA-256 leak);
-//!   - `Grep` fallback decoding on non-UTF-8 files, binary skipping, and non-fatal `lossy decode`
-//!     warning annotation.
+//! - `P1-4` Terminal flow-control hardening (`wait_for`: `port:<N>`, `@exit`, `/pattern/ims`,
+//!   `100ms LINE_GRACE`, split UTF-8 holdback, and `stdin_desynced` circuit breaker).
+//! - `P1-6` Non-UTF-8 lossless encoding engine (`Read`, `Edit`, `Write`, `Rename`, `Grep`)
+//!   and `!can_read` write-only secret scrubbing.
 
+mod common;
+
+use common::{
+    HandFixture, LoopbackGate, PrincipalSpec, PythonProcBuilder, ScopedEnvGuard,
+    TestWorkspaceBuilder, encode_utf16be, encode_utf16le, poll_until_async, python_bin,
+    release_proc_gate, sha256_hex,
+};
 use reach_core::{
-    Config,
-    auth::{PathMode, Principal},
+    auth::Principal,
     engine::Hand,
     error::Code,
     terminal::{Delivery, State, Terminals},
-    types::{OutputEncoding, ProcOpenArgs, ProcReadArgs},
+    types::{OutputEncoding, ProcReadArgs},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+#[track_caller]
+fn poll_once_pending<'a, 'b, F: std::future::Future>(
+    fut: &'a mut std::pin::Pin<&'b mut F>,
+) -> impl std::future::Future<Output = ()> + 'a
+where
+    'b: 'a,
+{
+    let caller = std::panic::Location::caller();
+    std::future::poll_fn(move |cx| {
+        assert!(
+            fut.as_mut().poll(cx).is_pending(),
+            "expected future to remain Pending before gate release at {caller}"
+        );
+        std::task::Poll::Ready(())
+    })
+}
+
 use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
-    path::Path,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
-
-fn make_principal(dir: &Path, id: &str, scopes: &[&str]) -> Principal {
-    Principal {
-        credential_id: format!("cred-{id}"),
-        id: id.to_owned(),
-        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-        path_mode: PathMode::default(),
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
-}
-
-fn open_test_hand(dir: &Path) -> Hand {
-    let mut cfg: Config =
-        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": dir}))
-            .expect("config");
-    cfg.auth_file = dir.join(".reach-state/auth.json");
-    cfg.state_dir = dir.join(".reach-state");
-    cfg.default_cwd = dir.to_path_buf();
-    Hand::open(cfg).expect("open Hand")
-}
 
 async fn call_tool(hand: &Hand, p: &Principal, name: &str, args: Value) -> Result<Value, Value> {
     match hand.execute_for(p, name, args).await {
@@ -94,10 +58,6 @@ async fn call_tool(hand: &Hand, p: &Principal, name: &str, args: Value) -> Resul
     }
 }
 
-fn python_bin() -> &'static str {
-    if cfg!(windows) { "python" } else { "python3" }
-}
-
 // ============================================================================
 // 1. P1-4: `wait_for` (`port:<N>`, `@exit`, `/regex/ims`, literal compat)
 // ============================================================================
@@ -107,13 +67,26 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // 1a. Reject invalid port specs before any process side effect.
-    let sleeper: ProcOpenArgs = serde_json::from_value(json!({
-        "argv": [python_bin(), "-c", "import time; time.sleep(5)"],
-        "pty": false
-    }))
-    .unwrap();
-    let rec_sleep = mgr.create("alice", d.path(), sleeper).unwrap();
+    // 1a. Reject invalid port specs before any process side effect (parked on stdin EOF, zero sleep).
+    // Reserve a bound-but-NON-listening loopback TCP socket in the child so no concurrent test/process
+    // can claim the ephemeral port during 1b (`connect()` still gets ECONNREFUSED until closed).
+    let park_proc = PythonProcBuilder::new()
+        .raw_py(concat!(
+            "s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "s4.bind(('127.0.0.1', 0))\n",
+            "port = s4.getsockname()[1]\n",
+            "s6 = None\n",
+            "try:\n",
+            "    s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+            "    s6.bind(('::1', port))\n",
+            "except OSError:\n",
+            "    pass\n",
+            "sys.stdout.buffer.write(f'RESERVED_PORT:{port}:END\\n'.encode('ascii'))\n",
+            "sys.stdout.buffer.flush()\n",
+        ))
+        .park_until_stdin_eof()
+        .into_proc_open_args(false);
+    let rec_sleep = mgr.create("alice", d.path(), park_proc).unwrap();
     let sleep_id = rec_sleep.proc_id();
 
     for bad in [
@@ -154,10 +127,22 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
         assert_eq!(send_err.code, Code::InvalidArguments);
     }
 
-    // 1b. Timeout and CancellationToken responsiveness when port never opens.
-    let unused_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let unused_port = unused_listener.local_addr().unwrap().port();
-    drop(unused_listener);
+    // 1b. Timeout and CancellationToken responsiveness when port never opens (non-listening reserved socket).
+    let reserved_out = common::wait_proc_ready(&mgr, "alice", &sleep_id, ":END", 4_000).await;
+    let unused_port: u16 = reserved_out
+        .stream
+        .as_ref()
+        .and_then(|st| st.text.as_deref())
+        .unwrap_or("")
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("RESERVED_PORT:")
+                .and_then(|s| s.strip_suffix(":END"))
+        })
+        .expect("RESERVED_PORT line")
+        .parse()
+        .expect("parse reserved port");
 
     let t_timeout = Instant::now();
     let timed_out = mgr
@@ -176,25 +161,21 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
     assert!(timed_out.state.active());
 
     let ct = CancellationToken::new();
-    let ct_trigger = ct.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(70)).await;
-        ct_trigger.cancel();
-    });
     let t_cancel = Instant::now();
-    let _ = mgr
-        .read_cancellable(
-            "alice",
-            ProcReadArgs {
-                id: sleep_id.clone(),
-                wait_for: Some(format!("port:{unused_port}")),
-                wait_ms: reach_core::types::Number::new(5_000),
-                ..Default::default()
-            },
-            Some(&ct),
-        )
-        .await
-        .unwrap();
+    let cancel_fut = mgr.read_cancellable(
+        "alice",
+        ProcReadArgs {
+            id: sleep_id.clone(),
+            wait_for: Some(format!("port:{unused_port}")),
+            wait_ms: reach_core::types::Number::new(5_000),
+            ..Default::default()
+        },
+        Some(&ct),
+    );
+    tokio::pin!(cancel_fut);
+    poll_once_pending(&mut cancel_fut).await;
+    ct.cancel();
+    let _ = cancel_fut.await.unwrap();
     assert!(
         t_cancel.elapsed() < Duration::from_millis(600),
         "cancellation took {:?}",
@@ -208,43 +189,62 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
         .await
         .unwrap();
 
-    // 1c. Delayed IPv4 bind matches promptly once child binds 127.0.0.1:port.
-    let probe_v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port_v4 = probe_v4.local_addr().unwrap().port();
-    drop(probe_v4);
-
-    let py_v4 = format!(
-        "import socket, time\ntime.sleep(0.24)\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {port_v4}))\ns.listen(4)\nprint('BOUND_V4', flush=True)\ntime.sleep(2)\n"
-    );
-    let rec_v4 = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-c", py_v4],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // 1c. Delayed IPv4 listen matches promptly once child transitions bound socket -> listen(4)
+    // (eliminates drop+rebind TOCTOU: child owns the bound ephemeral port before stdin fence!).
+    let args_v4 = PythonProcBuilder::new()
+        .raw_py(concat!(
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "s.bind(('127.0.0.1', 0))\n",
+            "port_v4 = s.getsockname()[1]\n",
+            "s6_guard = None\n",
+            "try:\n",
+            "    s6_guard = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+            "    s6_guard.bind(('::1', port_v4))\n",
+            "except OSError:\n",
+            "    pass\n",
+            "sys.stdout.buffer.write(f'READY_V4:{port_v4}:END\\n'.encode('ascii'))\n",
+            "sys.stdout.buffer.flush()\n",
+        ))
+        .wait_stdin_fence()
+        .raw_py("s.listen(4)\n")
+        .emit_ready("BOUND_V4")
+        .park_until_stdin_eof()
+        .into_proc_open_args(false);
+    let rec_v4 = mgr.create("alice", d.path(), args_v4).unwrap();
     let id_v4 = rec_v4.proc_id();
+    let ready_v4 = common::wait_proc_ready(&mgr, "alice", &id_v4, ":END", 4_000).await;
+    let port_v4: u16 = ready_v4
+        .stream
+        .as_ref()
+        .and_then(|st| st.text.as_deref())
+        .unwrap_or("")
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("READY_V4:")
+                .and_then(|s| s.strip_suffix(":END"))
+        })
+        .expect("READY_V4:<port> line")
+        .parse()
+        .expect("parse port_v4");
+    let v4_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: id_v4.clone(),
+            wait_for: Some(format!("port:{port_v4}")),
+            wait_ms: reach_core::types::Number::new(4_000),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(v4_fut);
+    // Deterministically prove `port:<N>` blocks while unbound before releasing the bind gate.
+    poll_once_pending(&mut v4_fut).await;
     let t_v4 = Instant::now();
-    let rr_v4 = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: id_v4.clone(),
-                wait_for: Some(format!("port:{port_v4}")),
-                wait_ms: reach_core::types::Number::new(4_000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    release_proc_gate(&mgr, "alice", &id_v4, "BIND_V4").await;
+    let rr_v4 = v4_fut.await.unwrap();
     assert!(
-        t_v4.elapsed() >= Duration::from_millis(80)
-            && t_v4.elapsed() < Duration::from_millis(1_800),
-        "IPv4 port:<N> must wait for delayed bind (>=80ms) and return promptly, took {:?}",
+        t_v4.elapsed() < Duration::from_millis(1_800),
+        "IPv4 port:<N> must return promptly after bind, took {:?}",
         t_v4.elapsed()
     );
     assert!(rr_v4.state.active());
@@ -256,42 +256,60 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
         .await
         .unwrap();
 
-    // 1d. Delayed IPv6 `[::1]:port` bind (when IPv6 loopback is available on host).
-    if let Ok(probe_v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
-        let port_v6 = probe_v6.local_addr().unwrap().port();
-        drop(probe_v6);
-        let py_v6 = format!(
-            "import socket, time\ntime.sleep(0.20)\ns = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('::1', {port_v6}))\ns.listen(4)\ntime.sleep(2)\n"
-        );
-        let rec_v6 = mgr
-            .create(
-                "alice",
-                d.path(),
-                serde_json::from_value(json!({
-                    "argv": [python_bin(), "-c", py_v6],
-                    "pty": false
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+    // 1d. Delayed IPv6 `[::1]:port` listen (when IPv6 loopback is available on host; zero TOCTOU).
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        let args_v6 = PythonProcBuilder::new()
+            .raw_py(concat!(
+                "s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n",
+                "s.bind(('::1', 0))\n",
+                "port_v6 = s.getsockname()[1]\n",
+                "s4_guard = None\n",
+                "try:\n",
+                "    s4_guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+                "    s4_guard.bind(('127.0.0.1', port_v6))\n",
+                "except OSError:\n",
+                "    pass\n",
+                "sys.stdout.buffer.write(f'READY_V6:{port_v6}:END\\n'.encode('ascii'))\n",
+                "sys.stdout.buffer.flush()\n",
+            ))
+            .wait_stdin_fence()
+            .raw_py("s.listen(4)\n")
+            .park_until_stdin_eof()
+            .into_proc_open_args(false);
+        let rec_v6 = mgr.create("alice", d.path(), args_v6).unwrap();
         let id_v6 = rec_v6.proc_id();
+        let ready_v6 = common::wait_proc_ready(&mgr, "alice", &id_v6, ":END", 4_000).await;
+        let port_v6: u16 = ready_v6
+            .stream
+            .as_ref()
+            .and_then(|st| st.text.as_deref())
+            .unwrap_or("")
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("READY_V6:")
+                    .and_then(|s| s.strip_suffix(":END"))
+            })
+            .expect("READY_V6:<port> line")
+            .parse()
+            .expect("parse port_v6");
+        let v6_fut = mgr.read(
+            "alice",
+            ProcReadArgs {
+                id: id_v6.clone(),
+                wait_for: Some(format!("port:{port_v6}")),
+                wait_ms: reach_core::types::Number::new(4_000),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(v6_fut);
+        poll_once_pending(&mut v6_fut).await;
         let t_v6 = Instant::now();
-        let rr_v6 = mgr
-            .read(
-                "alice",
-                ProcReadArgs {
-                    id: id_v6.clone(),
-                    wait_for: Some(format!("port:{port_v6}")),
-                    wait_ms: reach_core::types::Number::new(4_000),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        release_proc_gate(&mgr, "alice", &id_v6, "BIND_V6").await;
+        let rr_v6 = v6_fut.await.unwrap();
         assert!(
-            t_v6.elapsed() >= Duration::from_millis(80)
-                && t_v6.elapsed() < Duration::from_millis(1_800),
-            "IPv6 port:<N> must wait for delayed bind (>=80ms) and return promptly, took {:?}",
+            t_v6.elapsed() < Duration::from_millis(1_800),
+            "IPv6 port:<N> must return promptly after bind, took {:?}",
             t_v6.elapsed()
         );
         assert!(rr_v6.state.active());
@@ -306,20 +324,17 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
         // IPv6 `[::1]` EADDRINUSE anti-false-positive guard
         let ext_v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let ext_port_v6 = ext_v6.local_addr().unwrap().port();
-        let py_crash_v6 = format!(
-            "import socket, sys\ns = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\ntry:\n    s.bind(('::1', {ext_port_v6}))\nexcept OSError:\n    sys.stderr.write('EADDRINUSE_V6\\n')\n    sys.exit(99)\n"
-        );
-        let rec_cv6 = mgr
-            .create(
-                "alice",
-                d.path(),
-                serde_json::from_value(json!({
-                    "argv": [python_bin(), "-c", py_crash_v6],
-                    "pty": false
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+        let crash_v6 = PythonProcBuilder::new()
+            .raw_py(&format!(
+                "s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)\n\
+                 try:\n\
+                 \x20   s.bind(('::1', {ext_port_v6}))\n\
+                 except OSError:\n\
+                 \x20   os.write(2, b'EADDRINUSE_V6\\n')\n\
+                 \x20   sys.exit(99)\n"
+            ))
+            .into_proc_open_args(false);
+        let rec_cv6 = mgr.create("alice", d.path(), crash_v6).unwrap();
         let rr_cv6 = mgr
             .read(
                 "alice",
@@ -341,20 +356,17 @@ async fn w2d_wait_for_port_ipv4_ipv6_timeout_cancel_invalid_and_eaddrinuse_guard
     // with `EADDRINUSE` -> must abort wait on process exit without waiting full 4s or claiming active.
     let ext_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let ext_port = ext_listener.local_addr().unwrap().port();
-    let py_crash = format!(
-        "import socket, sys\ns = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\ntry:\n    s.bind(('127.0.0.1', {ext_port}))\nexcept OSError:\n    sys.stderr.write('EADDRINUSE\\n')\n    sys.exit(98)\n"
-    );
-    let rec_crash = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-c", py_crash],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    let crash_v4 = PythonProcBuilder::new()
+        .raw_py(&format!(
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+             try:\n\
+             \x20   s.bind(('127.0.0.1', {ext_port}))\n\
+             except OSError:\n\
+             \x20   os.write(2, b'EADDRINUSE\\n')\n\
+             \x20   sys.exit(98)\n"
+        ))
+        .into_proc_open_args(false);
+    let rec_crash = mgr.create("alice", d.path(), crash_v4).unwrap();
     let id_crash = rec_crash.proc_id();
     let t_crash = Instant::now();
     let rr_crash = mgr
@@ -384,32 +396,57 @@ async fn w2d_wait_for_at_exit_handles_normal_exit_early_pipe_close_and_timeout()
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // Normal exit + output drain + early stdio close (> 150ms after stdio EOF!)
-    let py_early_close = "import os, sys, time\nos.write(1, b'FINAL_OUT\\n')\nos.close(1)\nos.close(2)\ntime.sleep(0.28)\nsys.exit(17)\n";
-    let rec = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-c", py_early_close],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // Normal exit + output drain + early stdio close (> 150ms after stdio EOF!):
+    // Child closes stdout/stderr immediately, parks on stdin until we confirm `@exit` stays
+    // active past the 150ms post-EOF grace window, then exits 17 on gate release.
+    let early_close = PythonProcBuilder::new()
+        .write_stdout_bytes(b"FINAL_OUT\n")
+        .raw_py("os.close(1)\nos.close(2)")
+        .wait_stdin_fence()
+        .exit(17)
+        .into_proc_open_args(false);
+    let rec = mgr.create("alice", d.path(), early_close).unwrap();
     let pid = rec.proc_id();
-    let rr = mgr
+    common::poll_until_bool(
+        Duration::from_secs(3),
+        || {
+            mgr.list("alice")
+                .iter()
+                .any(|r| r.terminal_id == rec.terminal_id && r.output_closed && r.state.active())
+        },
+        "expected stdout/stderr EOF while child remains active on stdin fence",
+    );
+    let still_alive = mgr
         .read(
             "alice",
             ProcReadArgs {
-                id: pid,
+                id: pid.clone(),
+                cursor: Some(0),
                 wait_for: Some("@exit".into()),
-                wait_ms: reach_core::types::Number::new(4_000),
+                wait_ms: reach_core::types::Number::new(180),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
+    assert!(
+        still_alive.state.active(),
+        "@exit must keep waiting past 150ms post-EOF grace while process is alive"
+    );
+    let exit_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: pid.clone(),
+            cursor: Some(0),
+            wait_for: Some("@exit".into()),
+            wait_ms: reach_core::types::Number::new(4_000),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(exit_fut);
+    poll_once_pending(&mut exit_fut).await;
+    release_proc_gate(&mgr, "alice", &pid, "EXIT_NOW").await;
+    let rr = exit_fut.await.unwrap();
     assert_eq!(rr.state, State::Exited);
     assert_eq!(rr.exit_code, Some(17));
     assert_eq!(
@@ -417,18 +454,12 @@ async fn w2d_wait_for_at_exit_handles_normal_exit_early_pipe_close_and_timeout()
         Some("FINAL_OUT\n")
     );
 
-    // Timeout when process stays alive past `wait_ms`
-    let rec_long = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-c", "import sys, time; sys.stdout.write('alive\\n'); sys.stdout.flush(); time.sleep(5)"],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // Timeout when process stays alive past `wait_ms` (zero `sleep(5)`: parks on stdin EOF).
+    let long_args = PythonProcBuilder::new()
+        .emit_ready("alive")
+        .park_until_stdin_eof()
+        .into_proc_open_args(false);
+    let rec_long = mgr.create("alice", d.path(), long_args).unwrap();
     let long_id = rec_long.proc_id();
     let t0 = Instant::now();
     let rr_timeout = mgr
@@ -459,55 +490,39 @@ async fn w2d_wait_for_regex_multiline_window_pre_send_cursor_ansi_and_invalid_sy
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // Interactive REPL emitting ANSI-colored prompts, CRLF multiline blocks > 8 KiB, and
-    // overlapping boundary tokens.
-    let repl_py = r#"
-import sys, time
-
-out = sys.stdout.buffer
-out.write(b"\x1b[32mREPL>\x1b[0m ")
-out.flush()
-
-for raw in sys.stdin:
-    cmd = raw.strip()
+    // Binary-safe cross-platform interactive REPL emitting ANSI prompts, CRLF multiline blocks > 8 KiB,
+    // and overlapping boundary tokens.
+    let repl_args = PythonProcBuilder::new()
+        .raw_py(
+            r#"
+os.write(1, b"\x1b[32mREPL>\x1b[0m ")
+while True:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        break
+    cmd = raw.decode("utf-8", "replace").strip()
     if cmd == "slow_cmd":
-        time.sleep(0.22)
-        out.write(b"VALUE=42\r\n\x1b[1;32mREPL>\x1b[0m ")
-        out.flush()
+        os.write(1, b"SLOW_ACK\r\n")
+        _ = sys.stdin.buffer.readline()
+        os.write(1, b"VALUE=42\r\n\x1b[1;32mREPL>\x1b[0m ")
     elif cmd == "multiline_10k":
-        out.write(b"BEGIN_BLOCK\r\n")
-        out.flush()
-        time.sleep(0.05)
-        out.write(b"x" * 10240 + b"\r\nEND_BLOCK\r\n")
-        out.flush()
+        os.write(1, b"BEGIN_BLOCK\r\n")
+        os.write(1, b"x" * 10240 + b"\r\nEND_BLOCK\r\n")
     elif cmd == "prep_overlap":
-        out.write(b"PREFIX_ab")
-        out.flush()
+        os.write(1, b"PREFIX_ab")
     elif cmd == "finish_overlap":
-        time.sleep(0.20)
-        out.write(b"a_DONE\n")
-        out.flush()
+        _ = sys.stdin.buffer.readline()
+        os.write(1, b"a_DONE\n")
     elif cmd == "midline_anchor":
-        out.write(b"z" * 3000 + b"ANCHOR_HIT")
-        out.flush()
-        time.sleep(0.18)
-        out.write(b"\r\nANCHOR_HIT\r\n")
-        out.flush()
+        os.write(1, b"z" * 3000 + b"ANCHOR_HIT")
+        _ = sys.stdin.buffer.readline()
+        os.write(1, b"\r\nANCHOR_HIT\r\n")
     elif cmd == "path_literal":
-        out.write(b"shell=/bin/sh ready\n")
-        out.flush()
-"#;
-    let rec = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", repl_py],
-                "pty": false
-            }))
-            .unwrap(),
+        os.write(1, b"shell=/bin/sh ready\n")
+"#,
         )
-        .unwrap();
+        .into_proc_open_args(false);
+    let rec = mgr.create("alice", d.path(), repl_args).unwrap();
     let pid = rec.proc_id();
 
     // Wait for initial ANSI prompt via case-insensitive `/repl>\s$/i`.
@@ -549,27 +564,49 @@ for raw in sys.stdin:
         assert_eq!(err.code, Code::InvalidArguments);
     }
 
-    // `proc_send` with `/REPL>\s$/` MUST exclude the pre-send `REPL> ` prompt and wait ~220ms
-    // for the new post-command `REPL> `!
-    let t_send = Instant::now();
-    let sr = mgr
-        .send(
-            "alice",
-            serde_json::from_value(json!({
-                "id": pid,
-                "text": "slow_cmd\n",
-                "wait_for": r"/REPL>\s$/",
-                "wait_ms": 3000
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    // `proc_send` with `/REPL>\s$/` MUST exclude the pre-send `REPL> ` prompt and wait for post-cmd `REPL> `!
+    let slow_args: reach_core::types::ProcSendArgs = serde_json::from_value(json!({
+        "id": pid,
+        "text": "slow_cmd\n",
+        "wait_for": r"/REPL>\s$/",
+        "wait_ms": 3000
+    }))
+    .unwrap();
+    let mgr_slow = mgr.clone();
+    let slow_task = tokio::spawn(async move { mgr_slow.send("alice", slow_args).await.unwrap() });
+    poll_until_async(
+        Duration::from_secs(3),
+        || {
+            let mgr = &mgr;
+            let pid = pid.clone();
+            async move {
+                let snap = mgr
+                    .read(
+                        "alice",
+                        ProcReadArgs {
+                            id: pid,
+                            cursor: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                snap.stream
+                    .as_ref()
+                    .and_then(|s| s.text.as_deref())
+                    .filter(|txt| txt.contains("SLOW_ACK"))
+                    .map(|_| ())
+            }
+        },
+        || "expected child to acknowledge slow_cmd while proc_send remains waiting".to_owned(),
+    )
+    .await;
     assert!(
-        t_send.elapsed() >= Duration::from_millis(160),
-        "must not false-match pre-send prompt! elapsed={:?}",
-        t_send.elapsed()
+        !slow_task.is_finished(),
+        "proc_send wait_for must NOT false-match pre-send REPL> prompt before gate release"
     );
+    release_proc_gate(&mgr, "alice", &pid, "RELEASE_SLOW").await;
+    let sr = slow_task.await.unwrap();
     let sr_text = sr
         .stream
         .as_ref()
@@ -612,21 +649,22 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-    let t_ov = Instant::now();
-    let ov = mgr
-        .send(
-            "alice",
-            serde_json::from_value(json!({
-                "id": pid,
-                "text": "finish_overlap\n",
-                "wait_for": "/aba/",
-                "wait_ms": 2000
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(t_ov.elapsed() >= Duration::from_millis(80));
+    let ov_args: reach_core::types::ProcSendArgs = serde_json::from_value(json!({
+        "id": pid,
+        "text": "finish_overlap\n",
+        "wait_for": "/aba/",
+        "wait_ms": 3000
+    }))
+    .unwrap();
+    let mgr_ov = mgr.clone();
+    let ov_task = tokio::spawn(async move { mgr_ov.send("alice", ov_args).await.unwrap() });
+    tokio::task::yield_now().await;
+    assert!(
+        !ov_task.is_finished(),
+        "overlapping /aba/ must remain waiting until trailing `a_DONE` arrives"
+    );
+    release_proc_gate(&mgr, "alice", &pid, "RELEASE_OVERLAP").await;
+    let ov = ov_task.await.unwrap();
     assert!(
         ov.stream
             .as_ref()
@@ -635,27 +673,51 @@ for raw in sys.stdin:
             .contains("a_DONE")
     );
 
-    // Mid-line `^` guard: 3000 `'z'` bytes + `"ANCHOR_HIT"` mid-line must NOT match `/^ANCHOR_HIT/`;
-    // waits ~180ms for real `\r\nANCHOR_HIT\r\n`!
-    let t_anchor = Instant::now();
-    let anc = mgr
-        .send(
-            "alice",
-            serde_json::from_value(json!({
-                "id": pid,
-                "text": "midline_anchor\n",
-                "wait_for": "/^ANCHOR_HIT$/",
-                "wait_ms": 3000
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    // Mid-line `^` guard: 3000 `'z'` bytes + `"ANCHOR_HIT"` mid-line must NOT match `/^ANCHOR_HIT$/`
+    let pre_anchor_cursor = ov.stream.as_ref().map(|s| s.next_cursor).unwrap_or(0);
+    let anc_args: reach_core::types::ProcSendArgs = serde_json::from_value(json!({
+        "id": pid,
+        "text": "midline_anchor\n",
+        "wait_for": "/^ANCHOR_HIT$/",
+        "wait_ms": 3000
+    }))
+    .unwrap();
+    let mgr_anc = mgr.clone();
+    let anc_task = tokio::spawn(async move { mgr_anc.send("alice", anc_args).await.unwrap() });
+    poll_until_async(
+        Duration::from_secs(3),
+        || {
+            let mgr = &mgr;
+            let pid = pid.clone();
+            async move {
+                let snap = mgr
+                    .read(
+                        "alice",
+                        ProcReadArgs {
+                            id: pid,
+                            cursor: Some(pre_anchor_cursor),
+                            limit: reach_core::types::Number::new(12_000),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                snap.stream
+                    .as_ref()
+                    .and_then(|s| s.text.as_deref())
+                    .filter(|txt| txt.contains("ANCHOR_HIT"))
+                    .map(|_| ())
+            }
+        },
+        || "expected mid-line ANCHOR_HIT to flush before releasing newline-anchored hit".to_owned(),
+    )
+    .await;
     assert!(
-        t_anchor.elapsed() >= Duration::from_millis(130),
-        "mid-line window cut must not false-trigger `^`: elapsed={:?}",
-        t_anchor.elapsed()
+        !anc_task.is_finished(),
+        "mid-line window cut must NOT false-trigger `^` before newline-anchored ANCHOR_HIT arrives"
     );
+    release_proc_gate(&mgr, "alice", &pid, "RELEASE_ANCHOR").await;
+    let anc = anc_task.await.unwrap();
     assert!(
         anc.stream
             .as_ref()
@@ -705,26 +767,15 @@ async fn w2d_line_grace_prevents_midline_tearing_releases_prompts_and_defers_spl
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // 2a. stdout writes `"hello "` -> 25ms later stderr writes `"WARN\n"` -> 25ms later stdout writes `"world\n"`
-    let py_split_line = r#"
-import os, time
-os.write(1, b"hello ")
-time.sleep(0.025)
-os.write(2, b"WARN\n")
-time.sleep(0.025)
-os.write(1, b"world\n")
-"#;
-    let rec1 = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_split_line],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // 2a. stdout writes `"hello "` -> 20ms later stderr writes `"WARN\n"` -> 20ms later stdout writes `"world\n"`
+    let split_line_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b"hello ")
+        .sleep_ms(20)
+        .write_stderr_bytes(b"WARN\n")
+        .sleep_ms(20)
+        .write_stdout_bytes(b"world\n")
+        .into_proc_open_args(false);
+    let rec1 = mgr.create("alice", d.path(), split_line_args).unwrap();
     let rr1 = mgr
         .read(
             "alice",
@@ -744,26 +795,15 @@ os.write(1, b"world\n")
         "100ms LINE_GRACE must prevent stderr from tearing stdout mid-line"
     );
 
-    // 2b. Single-line prompt `"> "` without newline + stderr notice after 15ms when stdout never
-    // emits `\n`: both must be visible promptly after ~100ms LINE_GRACE with zero deadlock!
-    let py_prompt = r#"
-import os, time
-os.write(1, b">>> ")
-time.sleep(0.015)
-os.write(2, b"BG_NOTICE\n")
-time.sleep(3)
-"#;
-    let rec2 = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_prompt],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // 2b. Single-line prompt `">>> "` without newline + stderr notice after 15ms when stdout never
+    // emits `\n`: both flush promptly after ~100ms LINE_GRACE while process parks on stdin EOF!
+    let prompt_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b">>> ")
+        .sleep_ms(15)
+        .write_stderr_bytes(b"BG_NOTICE\n")
+        .park_until_stdin_eof()
+        .into_proc_open_args(false);
+    let rec2 = mgr.create("alice", d.path(), prompt_args).unwrap();
     let id2 = rec2.proc_id();
     let t_prompt = Instant::now();
     let rr2 = mgr
@@ -797,25 +837,16 @@ time.sleep(3)
         .unwrap();
 
     // 2c. Alternating multi-line stdout/stderr bursts preserve line boundaries and lose zero lines.
-    let py_burst = r#"
-import os, time
-for i in range(12):
-    os.write(1, f"OUT_{i:02d}_partA_".encode())
-    os.write(2, f"ERR_{i:02d}\n".encode())
-    time.sleep(0.004)
-    os.write(1, f"partB\n".encode())
-"#;
-    let rec_burst = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_burst],
-                "pty": false
-            }))
-            .unwrap(),
+    let burst_args = PythonProcBuilder::new()
+        .raw_py(
+            "for i in range(12):\n\
+             \x20   os.write(1, f'OUT_{i:02d}_partA_'.encode())\n\
+             \x20   os.write(2, f'ERR_{i:02d}\\n'.encode())\n\
+             \x20   time.sleep(0.004)\n\
+             \x20   os.write(1, b'partB\\n')\n",
         )
-        .unwrap();
+        .into_proc_open_args(false);
+    let rec_burst = mgr.create("alice", d.path(), burst_args).unwrap();
     let rr_burst = mgr
         .read(
             "alice",
@@ -849,26 +880,29 @@ for i in range(12):
     }
 
     // 2d. 3-byte UTF-8 CJK scalar (`"中"` = `E4 B8 AD`) split across chunks with an intervening
-    // timed-out `proc_read` while process is alive -> ZERO `U+FFFD` replacement characters!
-    let py_utf8_split = r#"
-import os, time
-os.write(1, b"CJK:\xe4")
-time.sleep(0.28)
-os.write(1, b"\xb8\xad!\n")
-time.sleep(0.1)
-"#;
-    let rec3 = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_utf8_split],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // timed-out `proc_read` while process is deterministically parked on `stdin.readline()` -> ZERO `U+FFFD`!
+    let utf8_split_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b"CJK:\xe4")
+        .wait_stdin_fence()
+        .write_stdout_bytes(b"\xb8\xad!\n")
+        .into_proc_open_args(false);
+    let rec3 = mgr.create("alice", d.path(), utf8_split_args).unwrap();
     let id3 = rec3.proc_id();
+    // Wait until ASCII prefix `"CJK:"` has entered the session buffer while `\xe4` sits at tail.
+    let _ = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: id3.clone(),
+                cursor: Some(0),
+                wait_for: Some("CJK:".into()),
+                wait_ms: reach_core::types::Number::new(3_000),
+                encoding: OutputEncoding::Text,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let first_half = mgr
         .read(
             "alice",
@@ -876,7 +910,7 @@ time.sleep(0.1)
                 id: id3.clone(),
                 cursor: Some(0),
                 wait_for: Some("!".into()),
-                wait_ms: reach_core::types::Number::new(120),
+                wait_ms: reach_core::types::Number::new(40),
                 encoding: OutputEncoding::Text,
                 ..Default::default()
             },
@@ -888,11 +922,14 @@ time.sleep(0.1)
         .as_ref()
         .and_then(|s| s.text.as_deref())
         .unwrap_or("");
+    assert_eq!(t_part1, "CJK:");
     assert!(
         !t_part1.contains('\u{FFFD}'),
         "split UTF-8 lead byte must be held back while live, got {t_part1:?}"
     );
     let next_cur = first_half.stream.as_ref().unwrap().next_cursor;
+    // Deterministically release child to emit continuation bytes `\xb8\xad!\n` and exit!
+    let _ = release_proc_gate(&mgr, "alice", &id3, "GO").await;
     let second_half = mgr
         .read(
             "alice",
@@ -929,66 +966,17 @@ async fn w2d_stdin_desynced_trips_on_stalled_pipe_keeps_handle_open_without_eof_
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // Child sleeps 750ms without reading stdin (allowing our sequential 8 KiB sends up to 256 KiB
-    // to saturate the OS pipe buffer and trip the 140ms stall timeout), then wakes up and drains
-    // stdin in chunks to prove that NO EOF was sent when the write timed out!
-    let py_staller = r#"
-import os, sys, time
-sys.stdout.write("READY_STALL\n")
-sys.stdout.flush()
-time.sleep(0.75)
-# Drain whatever entered the pipe buffer, then check if the pipe is STILL OPEN (no EOF!)
-# vs closed (spurious EOF!). Use Win32 PeekNamedPipe on Windows and select.select on POSIX.
-drained = 0
-if os.name == "nt":
-    import ctypes, msvcrt
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    h = ctypes.c_void_p(msvcrt.get_osfhandle(0))
-    avail = ctypes.c_ulong(0)
-    while True:
-        ok = kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None)
-        if not ok:
-            err = ctypes.get_last_error()
-            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}_ERR={err}\n")
-            sys.stdout.flush()
-            break
-        if avail.value == 0:
-            sys.stdout.write(f"NO_EOF_DRAINED={drained}\n")
-            sys.stdout.flush()
-            break
-        chunk = os.read(0, min(avail.value, 65536))
-        if len(chunk) == 0:
-            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}\n")
-            sys.stdout.flush()
-            break
-        drained += len(chunk)
-else:
-    import select
-    while True:
-        r, _, _ = select.select([0], [], [], 0.02)
-        if not r:
-            sys.stdout.write(f"NO_EOF_DRAINED={drained}\n")
-            sys.stdout.flush()
-            break
-        chunk = os.read(0, 65536)
-        if len(chunk) == 0:
-            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}\n")
-            sys.stdout.flush()
-            break
-        drained += len(chunk)
-time.sleep(2)
-"#;
-    let rec = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_staller],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    // Out-of-band `LoopbackGate` replaces arbitrary `time.sleep(0.75)` + `time.sleep(2)`:
+    // child parks with 0% CPU without reading `stdin` until parent deterministically releases `stall_gate`,
+    // then drains `stdin` via `PeekNamedPipe` / `select` to prove ZERO spurious EOF occurred!
+    let mut stall_gate = LoopbackGate::bind();
+    let exit_gate = LoopbackGate::bind();
+    let staller_args = PythonProcBuilder::new()
+        .wait_loopback_gate(stall_gate.port(), Some("READY_STALL"))
+        .drain_and_check_pipe_open()
+        .wait_loopback_gate(exit_gate.port(), None)
+        .into_proc_open_args(false);
+    let rec = mgr.create("alice", d.path(), staller_args).unwrap();
     let pid = rec.proc_id();
     let _ = mgr
         .read(
@@ -1002,13 +990,11 @@ time.sleep(2)
         )
         .await
         .unwrap();
+    stall_gate.accept_and_hold();
 
     assert_eq!(mgr.session_stdin_desynced("alice", &pid).unwrap(), None);
-    mgr.set_session_stdin_stall_ms("alice", &pid, 140).unwrap();
+    mgr.set_session_stdin_stall_ms("alice", &pid, 100).unwrap();
 
-    // Send 8 KiB chunks (matching `proc_send`'s 8 KiB per-call cap) until the OS pipe buffer
-    // fills and a chunk stalls, WITH `eof: true` on each attempt once full to prove that failing
-    // on a stalled write NEVER closes the pipe handle to emit a spurious EOF!
     let chunk_8k = "A".repeat(8 * 1024);
     let mut pre_filled_bytes = 0usize;
     let mut stalled_opt = None;
@@ -1077,7 +1063,7 @@ time.sleep(2)
             "alice",
             ProcReadArgs {
                 id: pid.clone(),
-                wait_ms: reach_core::types::Number::new(60),
+                wait_ms: reach_core::types::Number::new(40),
                 ..Default::default()
             },
         )
@@ -1086,8 +1072,8 @@ time.sleep(2)
     assert!(t_conc_read.elapsed() < Duration::from_millis(800));
     assert!(conc_rr.state.active());
 
-    // Child wakes up and confirms pipe handle remained OPEN (zero EOF sent) and received exact
-    // `confirmed` bytes!
+    // Deterministically release child from `stall_gate` so it drains pipe and verifies zero EOF!
+    stall_gate.release();
     let check_rr = mgr
         .read(
             "alice",
@@ -1137,28 +1123,32 @@ time.sleep(2)
 
 #[tokio::test]
 async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
-    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
-    let d = tempfile::tempdir().unwrap();
-    let hand = open_test_hand(d.path());
-    let rw = make_principal(d.path(), "dev", &["*"]);
+    let _env_guard = ScopedEnvGuard::set("REACH_FALLBACK_ENCODING", "windows-1252");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8_bom("utf8_bom.txt", "alpha = 1\r\nbeta = 2\r\n")
+            .file_bytes("empty_utf16le.txt", b"\xFF\xFE".to_vec())
+            .file_utf16le_bom("kanji_utf16le.txt", "漢字\r\n値=10\r\n")
+            .file_utf16be_bom("config_utf16be.ini", "[section]\nmode = legacy\n")
+            .file_utf16le_bomless("bomless_utf16le.txt", "key_one = 100\r\nkey_two = 200\r\n")
+            .file_cp1252("notes_cp1252.txt", "Quote: “café” — €50\r\n")
+            .build(),
+    );
+    let rw = fx.alice();
 
     // 4a. UTF-8 with BOM (`EF BB BF`) preserves BOM on Read + Edit
-    let utf8_bom_path = d.path().join("utf8_bom.txt");
-    fs::write(&utf8_bom_path, b"\xEF\xBB\xBFalpha = 1\r\nbeta = 2\r\n").unwrap();
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "utf8_bom.txt" }))
-        .await
-        .unwrap();
-    let r_utf8_bom = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "utf8_bom.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "utf8_bom.txt" }))
+        .await;
+    let r_utf8_bom = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "utf8_bom.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_utf8_bom["encoding"], "utf8_bom");
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1167,71 +1157,53 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "new_string": "beta = 20"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
-        fs::read(&utf8_bom_path).unwrap(),
+        fx.workspace.read_bytes("utf8_bom.txt"),
         b"\xEF\xBB\xBFalpha = 1\r\nbeta = 20\r\n"
     );
 
     // 4b. UTF-16LE BOM (`FF FE`), UTF-16BE BOM (`FE FF`), 2-byte empty BOM, NUL-free CJK (`漢字`),
     // and BOM-less UTF-16LE
-    let empty_le = d.path().join("empty_utf16le.txt");
-    fs::write(&empty_le, b"\xFF\xFE").unwrap();
-    let r_empty_le = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "empty_utf16le.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let r_empty_le = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "empty_utf16le.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_empty_le["encoding"], "utf16_le_bom");
     assert_eq!(r_empty_le["total_lines"], 1);
 
-    // CJK `漢字\n値=10\n` in UTF-16LE with BOM (note `漢字` = `22 6F 57 5B`, zero NUL bytes!)
-    let cjk_le_path = d.path().join("kanji_utf16le.txt");
-    let mut cjk_le_bytes = vec![0xFF, 0xFE];
-    for u in "漢字\r\n値=10\r\n".encode_utf16() {
-        cjk_le_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(&cjk_le_path, &cjk_le_bytes).unwrap();
-    let r_cjk_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "kanji_utf16le.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let cjk_le_bytes = fx.workspace.read_bytes("kanji_utf16le.txt");
+    let r_cjk_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "kanji_utf16le.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_cjk_meta["encoding"], "utf16_le_bom");
-    let r_cjk_le = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "kanji_utf16le.txt", "raw": true }),
-    )
-    .await
-    .unwrap();
+    let r_cjk_le = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "kanji_utf16le.txt", "raw": true }),
+        )
+        .await;
     assert!(sha256_hex(&cjk_le_bytes).starts_with(r_cjk_le["sha256"].as_str().unwrap()));
     assert_eq!(r_cjk_le["text"], "漢字\n値=10");
 
     // Multi-range read on UTF-16LE BOM (W2-C + W2-D integration)
-    let r_cjk_multi = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "kanji_utf16le.txt:1,2" }),
-    )
-    .await
-    .unwrap();
+    let r_cjk_multi = fx
+        .exec_ok(&rw, "Read", json!({ "path": "kanji_utf16le.txt:1,2" }))
+        .await;
     assert_eq!(r_cjk_multi["encoding"], "utf16_le_bom");
     assert!(r_cjk_multi["text"].as_str().unwrap().contains("1: 漢字"));
     assert!(r_cjk_multi["text"].as_str().unwrap().contains("2: 値=10"));
 
     // Edit omitting `expected_sha256` (verifies Read auto-seeded raw-byte OCC SHA-256!)
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1240,35 +1212,27 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "new_string": "値=99"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     let mut expected_cjk_le = vec![0xFF, 0xFE];
-    for u in "漢字\r\n値=99\r\n".encode_utf16() {
-        expected_cjk_le.extend_from_slice(&u.to_le_bytes());
-    }
-    assert_eq!(fs::read(&cjk_le_path).unwrap(), expected_cjk_le);
+    expected_cjk_le.extend_from_slice(&encode_utf16le("漢字\r\n値=99\r\n"));
+    assert_eq!(
+        fx.workspace.read_bytes("kanji_utf16le.txt"),
+        expected_cjk_le
+    );
 
     // UTF-16BE with BOM (`FE FF`)
-    let be_path = d.path().join("config_utf16be.ini");
-    let mut be_bytes = vec![0xFE, 0xFF];
-    for u in "[section]\nmode = legacy\n".encode_utf16() {
-        be_bytes.extend_from_slice(&u.to_be_bytes());
-    }
-    fs::write(&be_path, &be_bytes).unwrap();
-    let r_be_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "config_utf16be.ini", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let r_be_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "config_utf16be.ini", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_be_meta["encoding"], "utf16_be_bom");
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "config_utf16be.ini" }))
-        .await
-        .unwrap();
-    call_tool(
-        &hand,
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "config_utf16be.ini" }))
+        .await;
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1277,35 +1241,24 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "new_string": "mode = modern"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     let mut expected_be = vec![0xFE, 0xFF];
-    for u in "[section]\nmode = modern\n".encode_utf16() {
-        expected_be.extend_from_slice(&u.to_be_bytes());
-    }
-    assert_eq!(fs::read(&be_path).unwrap(), expected_be);
+    expected_be.extend_from_slice(&encode_utf16be("[section]\nmode = modern\n"));
+    assert_eq!(fx.workspace.read_bytes("config_utf16be.ini"), expected_be);
 
     // BOM-less UTF-16LE
-    let bomless_path = d.path().join("bomless_utf16le.txt");
-    let bomless_bytes: Vec<u8> = "key_one = 100\r\nkey_two = 200\r\n"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    fs::write(&bomless_path, &bomless_bytes).unwrap();
-    let r_bomless_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "bomless_utf16le.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let r_bomless_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "bomless_utf16le.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_bomless_meta["encoding"], "utf16_le");
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "bomless_utf16le.txt" }))
-        .await
-        .unwrap();
-    call_tool(
-        &hand,
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "bomless_utf16le.txt" }))
+        .await;
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1314,33 +1267,26 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "new_string": "key_two = 250"
         }),
     )
-    .await
-    .unwrap();
-    let expected_bomless: Vec<u8> = "key_one = 100\r\nkey_two = 250\r\n"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    assert_eq!(fs::read(&bomless_path).unwrap(), expected_bomless);
+    .await;
+    assert_eq!(
+        fx.workspace.read_bytes("bomless_utf16le.txt"),
+        encode_utf16le("key_one = 100\r\nkey_two = 250\r\n")
+    );
 
     // 4c. Windows-1252 (`CP1252`) Read + Edit + Rename lossless roundtrip
-    let cp1252_path = d.path().join("notes_cp1252.txt");
-    let cp1252_orig = b"Quote: \x93caf\xe9\x94 \x97 \x8050\r\n";
-    fs::write(&cp1252_path, cp1252_orig).unwrap();
-    let r_cp_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "notes_cp1252.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let r_cp_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "notes_cp1252.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_cp_meta["encoding"], "windows1252");
-    let r_cp = call_tool(&hand, &rw, "Read", json!({ "path": "notes_cp1252.txt" }))
-        .await
-        .unwrap();
+    let r_cp = fx
+        .exec_ok(&rw, "Read", json!({ "path": "notes_cp1252.txt" }))
+        .await;
     assert!(r_cp["text"].as_str().unwrap().contains("“café” — €50"));
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1349,13 +1295,11 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "new_string": "€75"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     let expected_cp1252 = b"Quote: \x93caf\xe9\x94 \x97 \x8075\r\n";
-    assert_eq!(fs::read(&cp1252_path).unwrap(), expected_cp1252);
+    assert_eq!(fx.workspace.read_bytes("notes_cp1252.txt"), expected_cp1252);
 
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Rename",
         json!({
@@ -1363,83 +1307,43 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
             "to": "notes_cp1252_renamed.txt"
         }),
     )
-    .await
-    .unwrap();
-    assert!(!cp1252_path.exists());
+    .await;
+    assert!(!fx.workspace.join("notes_cp1252.txt").exists());
     assert_eq!(
-        fs::read(d.path().join("notes_cp1252_renamed.txt")).unwrap(),
+        fx.workspace.read_bytes("notes_cp1252_renamed.txt"),
         expected_cp1252
     );
-}
-
-static ENV_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct ScopedFallbackEnvGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    prev: Option<String>,
-}
-
-impl ScopedFallbackEnvGuard {
-    fn set(val: &str) -> Self {
-        let lock = ENV_FALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("REACH_FALLBACK_ENCODING").ok();
-        // SAFETY: serialized across all tests in this binary via `ENV_FALLBACK_LOCK`.
-        unsafe {
-            std::env::set_var("REACH_FALLBACK_ENCODING", val);
-        }
-        Self { _lock: lock, prev }
-    }
-
-    fn update(&self, val: &str) {
-        // SAFETY: serialized via `_lock`.
-        unsafe {
-            std::env::set_var("REACH_FALLBACK_ENCODING", val);
-        }
-    }
-}
-
-impl Drop for ScopedFallbackEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: serialized via `_lock`.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var("REACH_FALLBACK_ENCODING", v),
-                None => std::env::remove_var("REACH_FALLBACK_ENCODING"),
-            }
-        }
-    }
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
-    let d = tempfile::tempdir().unwrap();
-    let hand = open_test_hand(d.path());
-    let rw = make_principal(d.path(), "dev", &["*"]);
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_gbk("legacy_gbk.txt", "中文测试 = 1\r\n状态 = 旧\r\n")
+            .file_bytes("trunc_gbk.txt", b"\xd6\xd0\xd6".to_vec())
+            .file_bytes(
+                "legacy_sjis.txt",
+                b"\x93\xfa\x96\x7b\x8c\xea = 1\r\n".to_vec(),
+            )
+            .build(),
+    );
+    let rw = fx.alice();
 
-    // Explicit `REACH_FALLBACK_ENCODING=gbk` (CP936): "中文测试 = 1\r\n状态 = 旧\r\n"
-    // GBK bytes: 中(D6 D0) 文(CE C4) 测(B2 E2) 试(CA D4) ` = 1\r\n` 状(D7 B4) 态(CC AC) ` = ` 旧(BE C9) `\r\n`
-    let gbk_orig: &[u8] =
-        b"\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4 = 1\r\n\xd7\xb4\xcc\xac = \xbe\xc9\r\n";
-    let gbk_path = d.path().join("legacy_gbk.txt");
-    fs::write(&gbk_path, gbk_orig).unwrap();
-
-    let env_guard = ScopedFallbackEnvGuard::set("gbk");
-    let r_gbk_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "legacy_gbk.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let mut env_guard = ScopedEnvGuard::set("REACH_FALLBACK_ENCODING", "gbk");
+    let r_gbk_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "legacy_gbk.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_gbk_meta["encoding"], "gbk");
-    let r_gbk = call_tool(&hand, &rw, "Read", json!({ "path": "legacy_gbk.txt" }))
-        .await
-        .unwrap();
+    let r_gbk = fx
+        .exec_ok(&rw, "Read", json!({ "path": "legacy_gbk.txt" }))
+        .await;
     assert!(r_gbk["text"].as_str().unwrap().contains("中文测试 = 1"));
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1448,17 +1352,15 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
             "new_string": "状态 = 新"
         }),
     )
-    .await
-    .unwrap();
-    // 新 in GBK = D0 C2
+    .await;
     let gbk_expected: &[u8] =
         b"\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4 = 1\r\n\xd7\xb4\xcc\xac = \xd0\xc2\r\n";
-    assert_eq!(fs::read(&gbk_path).unwrap(), gbk_expected);
+    assert_eq!(fx.workspace.read_bytes("legacy_gbk.txt"), gbk_expected);
 
     // GBK fail-closed on unmappable emoji (`🚀`) and truncated trailing lead byte (`0xD6`)
     assert!(
         call_tool(
-            &hand,
+            &fx.hand,
             &rw,
             "Edit",
             json!({
@@ -1470,12 +1372,10 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
         .await
         .is_err()
     );
-    assert_eq!(fs::read(&gbk_path).unwrap(), gbk_expected);
-    let trunc_gbk = d.path().join("trunc_gbk.txt");
-    fs::write(&trunc_gbk, b"\xd6\xd0\xd6").unwrap();
+    assert_eq!(fx.workspace.read_bytes("legacy_gbk.txt"), gbk_expected);
     assert!(
         call_tool(
-            &hand,
+            &fx.hand,
             &rw,
             "Edit",
             json!({
@@ -1490,9 +1390,9 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
     );
 
     // Verify Grep through WorkspaceCache finds Chinese text inside the real GBK (CP936) file
-    let gbk_grep = call_tool(&hand, &rw, "Grep", json!({ "pattern": "状态 = 新" }))
-        .await
-        .unwrap();
+    let gbk_grep = fx
+        .exec_ok(&rw, "Grep", json!({ "pattern": "状态 = 新" }))
+        .await;
     let gbk_matches = gbk_grep["matches"].as_array().expect("gbk grep matches");
     assert!(
         gbk_matches
@@ -1502,24 +1402,19 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
     );
 
     // Shift-JIS (CP932): "日本語 = 1\r\n" -> 日(93 FA) 本(96 7B) 語(8C EA)
-    env_guard.update("shift_jis");
-    let sjis_orig: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea = 1\r\n";
-    let sjis_path = d.path().join("legacy_sjis.txt");
-    fs::write(&sjis_path, sjis_orig).unwrap();
-    let r_sjis_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "legacy_sjis.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    env_guard.update("REACH_FALLBACK_ENCODING", "shift_jis");
+    let r_sjis_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "legacy_sjis.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_sjis_meta["encoding"], "shift_jis");
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "legacy_sjis.txt" }))
-        .await
-        .unwrap();
-    call_tool(
-        &hand,
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "legacy_sjis.txt" }))
+        .await;
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -1528,10 +1423,9 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
             "new_string": "日本語 = 2"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
-        fs::read(&sjis_path).unwrap(),
+        fx.workspace.read_bytes("legacy_sjis.txt"),
         b"\x93\xfa\x96\x7b\x8c\xea = 2\r\n"
     );
     drop(env_guard);
@@ -1539,20 +1433,17 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
 
 #[tokio::test]
 async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets() {
-    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
-    let d = tempfile::tempdir().unwrap();
-    let hand = open_test_hand(d.path());
-    let rw = make_principal(d.path(), "dev", &["*"]);
-    let write_only = make_principal(d.path(), "blind-writer", &["write"]);
+    let _env_guard = ScopedEnvGuard::set("REACH_FALLBACK_ENCODING", "windows-1252");
+    let fx = HandFixture::new();
+    let rw = fx.alice();
+    let write_only = fx.principal(PrincipalSpec::custom("blind-writer", &["write"]));
 
     let secret_marker = "ULTRA_SECRET_VAULT_KEY_88412";
     let cases: &[(&str, Vec<u8>)] = &[
-        // 1. Binary with NUL byte
         (
             "binary_nul.bin",
             format!("{secret_marker}\0trailing\n").into_bytes(),
         ),
-        // 2. ELF header
         (
             "elf_header.bin",
             [
@@ -1561,17 +1452,12 @@ async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets()
             ]
             .concat(),
         ),
-        // 3. Odd-length UTF-16LE BOM
         ("odd_utf16.txt", vec![0xFF, 0xFE, b'A', 0x00, b'B']),
-        // 4. Unpaired high surrogate UTF-16LE BOM
         ("surrogate_utf16.txt", vec![0xFF, 0xFE, 0x00, 0xD8]),
-        // 5. Truncated multi-byte UTF-8 tail (`🍎` = F0 9F 8D 8E truncated to F0 9F 8D:
-        //    invalid in UTF-8, explicit/auto CP1252, GBK/GB18030, Shift-JIS, EUC-KR, and Big5!)
         (
             "truncated_utf8.txt",
             [secret_marker.as_bytes(), b" \xf0\x9f\x8d"].concat(),
         ),
-        // 6. Mixed valid UTF-8 + undefined CP1252 byte `0x81`
         (
             "mixed_corrupt.txt",
             [secret_marker.as_bytes(), " 中文 ".as_bytes(), b"\x81\n"].concat(),
@@ -1579,15 +1465,12 @@ async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets()
     ];
 
     for (name, raw) in cases {
-        let p = d.path().join(name);
-        fs::write(&p, raw).unwrap();
+        let p = fx.workspace.write_bytes(name, raw);
         let sha = sha256_hex(raw);
 
-        // Both `rw` and `write_only` (`!can_read`) must fail closed with `unsupported_encoding`
-        // AND `write_only` error must NEVER leak `secret_marker`, SHA-256, or line counts!
         for principal in [&rw, &write_only] {
             let err_val = call_tool(
-                &hand,
+                &fx.hand,
                 principal,
                 "Edit",
                 json!({
@@ -1616,109 +1499,81 @@ async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets()
         );
     }
 
-    // Unmappable character (`🚀`) in a valid Windows-1252 file under `!can_read` write-only mode:
-    // must fail closed without modifying disk AND without leaking file contents!
-    let cp_secret_path = d.path().join("secret_cp1252.txt");
+    // Unmappable character (`🚀`) in a valid Windows-1252 file under `!can_read` write-only mode
     let cp_secret_bytes = [secret_marker.as_bytes(), b" \x93caf\xe9\x94\r\n"].concat();
-    fs::write(&cp_secret_path, &cp_secret_bytes).unwrap();
+    let cp_secret_path = fx
+        .workspace
+        .write_bytes("secret_cp1252.txt", &cp_secret_bytes);
     let cp_sha = sha256_hex(&cp_secret_bytes);
 
-    let wo_unmappable = call_tool(
-        &hand,
-        &write_only,
-        "Edit",
-        json!({
-            "path": "secret_cp1252.txt",
-            "old_string": "café",
-            "new_string": "café 🚀",
-            "expected_sha256": cp_sha
-        }),
-    )
-    .await
-    .expect_err("unmappable char must fail closed");
-    let wo_str = serde_json::to_string(&wo_unmappable).unwrap();
-    assert!(wo_str.contains("unsupported_encoding"), "{wo_str}");
-    assert!(
-        !wo_str.contains(secret_marker) && !wo_str.contains("café"),
-        "write-only error must not leak target content: {wo_str}"
-    );
+    let wo_unmappable = fx
+        .exec_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "secret_cp1252.txt",
+                "old_string": "café",
+                "new_string": "café 🚀",
+                "expected_sha256": cp_sha
+            }),
+        )
+        .await;
+    assert_eq!(wo_unmappable.code, "unsupported_encoding");
+    wo_unmappable.assert_write_only_scrubbed(&[secret_marker, "café"], &[&cp_sha]);
     assert_eq!(fs::read(&cp_secret_path).unwrap(), cp_secret_bytes);
 
-    // Also test write-only `Conflict` (non-matching `old_string`) on a valid UTF-16LE file:
-    // `scrub_write_only_error` must scrub `Closest context` so `secret_marker` never leaks!
-    let utf16_secret_path = d.path().join("secret_utf16.txt");
+    // Write-only `Conflict` (non-matching `old_string`) on a valid UTF-16LE file
     let mut utf16_secret_bytes = vec![0xFF, 0xFE];
-    for u in format!("{secret_marker}\nvisible_line = 1\n").encode_utf16() {
-        utf16_secret_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(&utf16_secret_path, &utf16_secret_bytes).unwrap();
+    utf16_secret_bytes.extend_from_slice(&encode_utf16le(&format!(
+        "{secret_marker}\nvisible_line = 1\n"
+    )));
+    fx.workspace
+        .write_bytes("secret_utf16.txt", &utf16_secret_bytes);
     let utf16_sha = sha256_hex(&utf16_secret_bytes);
 
-    let wo_conflict = call_tool(
-        &hand,
-        &write_only,
-        "Edit",
-        json!({
-            "path": "secret_utf16.txt",
-            "old_string": "ULTRA_SECRET_VAULT_KEY_WRONG",
-            "new_string": "patched",
-            "expected_sha256": utf16_sha
-        }),
-    )
-    .await
-    .expect_err("mismatch must fail");
-    let wo_conflict_str = serde_json::to_string(&wo_conflict).unwrap();
-    assert!(
-        !wo_conflict_str.contains(secret_marker) && !wo_conflict_str.contains("visible_line"),
-        "write-only conflict on UTF-16 must never leak recovery snippet: {wo_conflict_str}"
-    );
+    let wo_conflict = fx
+        .exec_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "secret_utf16.txt",
+                "old_string": "ULTRA_SECRET_VAULT_KEY_WRONG",
+                "new_string": "patched",
+                "expected_sha256": utf16_sha
+            }),
+        )
+        .await;
+    wo_conflict.assert_write_only_scrubbed(&[secret_marker, "visible_line"], &[&utf16_sha]);
 }
 
 #[tokio::test]
 async fn w2d_grep_searches_non_utf8_files_skips_binary_and_flags_lossy_decode() {
-    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
-    let d = tempfile::tempdir().unwrap();
-    let hand = open_test_hand(d.path());
-    let rw = make_principal(d.path(), "dev", &["*"]);
+    let _env_guard = ScopedEnvGuard::set("REACH_FALLBACK_ENCODING", "windows-1252");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf16le_bom("a_utf16.txt", "header\nTARGET_NEEDLE_ALPHA = 123\nfooter\n")
+            .file_cp1252("b_cp1252.txt", "note: “TARGET_NEEDLE_ALPHA” €99\n")
+            .file_bytes(
+                "c_lossy.txt",
+                b"prefix \x81 TARGET_NEEDLE_ALPHA suffix\n".to_vec(),
+            )
+            .file_bytes(
+                "d_binary.bin",
+                b"\x7fELF\x00\x01TARGET_NEEDLE_ALPHA\x00\n".to_vec(),
+            )
+            .build(),
+    );
+    let rw = fx.alice();
 
-    // 1. UTF-16LE with BOM
-    let mut utf16_bytes = vec![0xFF, 0xFE];
-    for u in "header\nTARGET_NEEDLE_ALPHA = 123\nfooter\n".encode_utf16() {
-        utf16_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(d.path().join("a_utf16.txt"), &utf16_bytes).unwrap();
-
-    // 2. Windows-1252 clean lossless file
-    fs::write(
-        d.path().join("b_cp1252.txt"),
-        b"note: \x93TARGET_NEEDLE_ALPHA\x94 \x8099\n",
-    )
-    .unwrap();
-
-    // 3. Lossy non-UTF-8 text file (contains undefined CP1252 byte `0x81` alongside text, zero NULs)
-    fs::write(
-        d.path().join("c_lossy.txt"),
-        b"prefix \x81 TARGET_NEEDLE_ALPHA suffix\n",
-    )
-    .unwrap();
-
-    // 4. True binary file with NUL bytes containing the ASCII needle -> MUST be skipped!
-    fs::write(
-        d.path().join("d_binary.bin"),
-        b"\x7fELF\x00\x01TARGET_NEEDLE_ALPHA\x00\n",
-    )
-    .unwrap();
-
-    let res = call_tool(
-        &hand,
-        &rw,
-        "Grep",
-        json!({
-            "pattern": "TARGET_NEEDLE_ALPHA"
-        }),
-    )
-    .await
-    .unwrap();
+    let res = fx
+        .exec_ok(
+            &rw,
+            "Grep",
+            json!({
+                "pattern": "TARGET_NEEDLE_ALPHA"
+            }),
+        )
+        .await;
 
     let matches = res["matches"].as_array().expect("matches array");
     let paths: Vec<&str> = matches.iter().filter_map(|m| m["path"].as_str()).collect();
@@ -1732,7 +1587,6 @@ async fn w2d_grep_searches_non_utf8_files_skips_binary_and_flags_lossy_decode() 
         "binary file should increment skipped count: {res}"
     );
 
-    // Lossless UTF-16 and CP1252 matches must NOT carry a lossy warning, whereas `c_lossy.txt` MUST!
     let utf16_m = &matches[0];
     assert_eq!(utf16_m["line"], 2);
     assert!(utf16_m["enclosing_symbol"].is_null(), "{utf16_m}");
@@ -1760,18 +1614,19 @@ async fn w2d_pty_proc_send_wait_for_regex_ignores_pre_existing_screen_prompt_and
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
 
-    // 1. PTY mode (`pty: true`): child prints `REPL> ` BEFORE reading input, then sleeps 180ms
-    // after receiving `ping` before printing `PONG_PTY\nREPL> `.
-    // `proc_send(..., wait_for="/REPL>\\s*$/")` MUST NOT false-match the pre-send PTY screen!
+    // 1. PTY mode (`pty: true`): parks on `sys.stdin.readline()` after emitting post-command prompt
+    // instead of sleeping 1.0s!
     let py_pty_repl = r#"
-import sys, time
+import sys
 sys.stdout.write("BOOT_BANNER\nREPL> ")
 sys.stdout.flush()
 line = sys.stdin.readline()
-time.sleep(0.18)
+sys.stdout.write("PTY_WORKING:" + line.strip() + "\n")
+sys.stdout.flush()
+_ = sys.stdin.readline()
 sys.stdout.write("PONG_PTY:" + line.strip() + "\nREPL> ")
 sys.stdout.flush()
-time.sleep(1.0)
+_ = sys.stdin.readline()
 "#;
     let rec_pty = mgr
         .create(
@@ -1807,25 +1662,48 @@ time.sleep(1.0)
         "pre-send PTY screen must already display REPL>: {boot_screen:?}"
     );
 
-    let t_send = Instant::now();
-    let send_res = mgr
-        .send(
-            "alice",
-            serde_json::from_value(json!({
-                "id": pty_id,
-                "text": "ping_cmd\n",
-                "wait_for": "/REPL>\\s*$/",
-                "wait_ms": 4_000
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    let pty_send_args: reach_core::types::ProcSendArgs = serde_json::from_value(json!({
+        "id": pty_id,
+        "text": "ping_cmd\n",
+        "wait_for": "/REPL>\\s*$/",
+        "wait_ms": 4_000
+    }))
+    .unwrap();
+    let mgr_pty = mgr.clone();
+    let pty_send_task =
+        tokio::spawn(async move { mgr_pty.send("alice", pty_send_args).await.unwrap() });
+    poll_until_async(
+        Duration::from_secs(3),
+        || {
+            let mgr = &mgr;
+            let pty_id = pty_id.clone();
+            async move {
+                let snap = mgr
+                    .read(
+                        "alice",
+                        ProcReadArgs {
+                            id: pty_id,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                snap.screen
+                    .as_ref()
+                    .map(|sc| sc.lines.join("\n"))
+                    .filter(|txt| txt.contains("PTY_WORKING:ping_cmd"))
+                    .map(|_| ())
+            }
+        },
+        || "expected PTY_WORKING:ping_cmd on screen before releasing post-cmd REPL>".to_owned(),
+    )
+    .await;
     assert!(
-        t_send.elapsed() >= Duration::from_millis(120),
-        "PTY proc_send wait_for must NOT match pre-send screen prompt immediately: {:?}",
-        t_send.elapsed()
+        !pty_send_task.is_finished(),
+        "PTY proc_send wait_for must NOT match pre-send screen prompt before post-cmd REPL>"
     );
+    release_proc_gate(&mgr, "alice", &pty_id, "RELEASE_PTY_REPL").await;
+    let send_res = pty_send_task.await.unwrap();
     let post_text = format!(
         "{}\n{}",
         send_res
@@ -1852,36 +1730,36 @@ time.sleep(1.0)
         .unwrap();
 
     // 2. `@exit` on an ALREADY-EXITED process must return immediately (< 400ms) with full output.
-    let rec_done = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-c", "import sys; sys.stdout.write('DONE_FAST\\n'); sys.exit(23)"],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    let done_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b"DONE_FAST\n")
+        .exit(23)
+        .into_proc_open_args(false);
+    let rec_done = mgr.create("alice", d.path(), done_args).unwrap();
     let done_id = rec_done.proc_id();
-    // Wait until exited first
-    for _ in 0..40 {
-        let poll = mgr
-            .read(
-                "alice",
-                ProcReadArgs {
-                    id: done_id.clone(),
-                    cursor: Some(0),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        if poll.state == State::Exited {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until_async(
+        Duration::from_secs(3),
+        || {
+            let mgr = &mgr;
+            let id = done_id.clone();
+            async move {
+                let poll = mgr
+                    .read(
+                        "alice",
+                        ProcReadArgs {
+                            id,
+                            cursor: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                (poll.state == State::Exited).then_some(())
+            }
+        },
+        || format!("proc {done_id} did not exit within 3s"),
+    )
+    .await;
+
     let t_already = Instant::now();
     let rr_already = mgr
         .read(
@@ -1909,31 +1787,16 @@ time.sleep(1.0)
     );
 
     // 3. `/m` + CRLF `^`/`$`, escaped slashes `/\/api\/v1\/ok/i`, literal Unix path `/tmp/foo/i`,
-    //    and `> 16 KiB` multiline window non-match boundary.
-    let py_edges = r#"
-import sys, time
-sys.stdout.write("noise\r\nROUTE /API/V1/OK\r\nANCHOR_LINE\r\n")
-sys.stdout.flush()
-time.sleep(0.20)
-sys.stdout.write("tmp/foo should_not_match_literal_path\n")
-sys.stdout.flush()
-time.sleep(0.20)
-sys.stdout.write("mounted /tmp/foo/i ready\n")
-sys.stdout.flush()
-sys.stdout.write("BEGIN_BIG\n" + ("x" * 18500) + "\nEND_BIG\n")
-sys.stdout.flush()
-"#;
-    let rec_edges = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_edges],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    //    and `> 16 KiB` multiline window non-match boundary — gated via `stdin.readline()` fences (zero `sleep(0.20)`!).
+    let edges_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b"noise\r\nROUTE /API/V1/OK\r\nANCHOR_LINE\r\n")
+        .wait_stdin_fence()
+        .write_stdout_bytes(b"tmp/foo should_not_match_literal_path\nTRAP_EMITTED\n")
+        .wait_stdin_fence()
+        .write_stdout_bytes(b"mounted /tmp/foo/i ready\n")
+        .raw_py("os.write(1, b'BEGIN_BIG\\n' + (b'x' * 18500) + b'\\nEND_BIG\\n')")
+        .into_proc_open_args(false);
+    let rec_edges = mgr.create("alice", d.path(), edges_args).unwrap();
     let edges_id = rec_edges.proc_id();
     let rr_esc = mgr
         .read(
@@ -1957,7 +1820,46 @@ sys.stdout.flush()
             .contains("ANCHOR_LINE")
     );
 
-    // Literal path `/tmp/foo/i` must wait for actual `/tmp/foo/i`, NOT match `tmp/foo`!
+    // Release stage 1 (`tmp/foo should_not_match_literal_path`) and verify `/tmp/foo/i` does NOT false-match!
+    let _ = release_proc_gate(&mgr, "alice", &edges_id, "STAGE1").await;
+    let _ = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: edges_id.clone(),
+                cursor: Some(0),
+                wait_for: Some("TRAP_EMITTED".into()),
+                wait_ms: reach_core::types::Number::new(3_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rr_no_false = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: edges_id.clone(),
+                cursor: Some(0),
+                wait_for: Some("/tmp/foo/i".into()),
+                wait_ms: reach_core::types::Number::new(35),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !rr_no_false
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("")
+            .contains("/tmp/foo/i ready"),
+        "literal `/tmp/foo/i` must not treat `/.../i` as regex matching `tmp/foo`"
+    );
+
+    // Release stage 2 (`mounted /tmp/foo/i ready` + `BEGIN_BIG...END_BIG`).
+    let _ = release_proc_gate(&mgr, "alice", &edges_id, "STAGE2").await;
     let rr_lit_path = mgr
         .read(
             "alice",
@@ -1988,7 +1890,7 @@ sys.stdout.flush()
                 id: edges_id,
                 cursor: Some(0),
                 wait_for: Some("/BEGIN_BIG[\\s\\S]+END_BIG/".into()),
-                wait_ms: reach_core::types::Number::new(200),
+                wait_ms: reach_core::types::Number::new(80),
                 ..Default::default()
             },
         )
@@ -2003,24 +1905,13 @@ async fn w2d_line_grace_64k_spill_exit_utf8_flush_and_direct_manage_close_on_des
     let mgr = Terminals::open(d.path()).unwrap();
 
     // 1. > 64 KiB stderr burst while stdout holds an open line + incomplete trailing UTF-8 at exit.
-    let py_spill = r#"
-import os, sys, time
-os.write(1, b"OPEN_STDOUT:")
-os.write(2, b"E" * 70000 + b"\n")
-os.write(1, b"TAIL_UTF8:\xe4\xb8")
-sys.exit(0)
-"#;
-    let rec = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", py_spill],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    let spill_args = PythonProcBuilder::new()
+        .write_stdout_bytes(b"OPEN_STDOUT:")
+        .raw_py("os.write(2, b'E' * 70000 + b'\\n')")
+        .write_stdout_bytes(b"TAIL_UTF8:\xe4\xb8")
+        .exit(0)
+        .into_proc_open_args(false);
+    let rec = mgr.create("alice", d.path(), spill_args).unwrap();
     let pid = rec.proc_id();
     let rr = mgr
         .read(
@@ -2073,18 +1964,12 @@ sys.exit(0)
     );
 
     // 2. Direct `Terminals::close` (`proc_manage` kill/close) on an active `stdin_desynced` session
-    //    must terminate cleanly in < 1s without hanging on the input worker!
-    let rec_desync = mgr
-        .create(
-            "alice",
-            d.path(),
-            serde_json::from_value(json!({
-                "argv": [python_bin(), "-u", "-c", "import sys, time; sys.stdout.write('RDY\\n'); sys.stdout.flush(); time.sleep(30)"],
-                "pty": false
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    //    must terminate cleanly in < 1s without hanging on the input worker (zero `sleep(30)` via `LoopbackGate`)!
+    let mut hold_gate = LoopbackGate::bind();
+    let desync_args = PythonProcBuilder::new()
+        .wait_loopback_gate(hold_gate.port(), Some("RDY"))
+        .into_proc_open_args(false);
+    let rec_desync = mgr.create("alice", d.path(), desync_args).unwrap();
     let did = rec_desync.proc_id();
     let _ = mgr
         .read(
@@ -2098,6 +1983,7 @@ sys.exit(0)
         )
         .await
         .unwrap();
+    hold_gate.accept_and_hold();
     mgr.set_session_stdin_stall_ms("alice", &did, 80).unwrap();
     let chunk = "Z".repeat(8 * 1024);
     for _ in 0..32 {
@@ -2127,66 +2013,75 @@ sys.exit(0)
 
 #[tokio::test]
 async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbols() {
-    let env_guard = ScopedFallbackEnvGuard::set("windows-1252");
-    let d = tempfile::tempdir().unwrap();
-    let hand = open_test_hand(d.path());
-    let rw = make_principal(d.path(), "dev", &["*"]);
-    let write_only = make_principal(d.path(), "blind-writer", &["write"]);
+    let mut env_guard = ScopedEnvGuard::set("REACH_FALLBACK_ENCODING", "windows-1252");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf16be_bomless("bomless_utf16be.txt", "alpha = 1\nbeta = 2\ngamma = 3\n")
+            .file_utf16le_bom("staged_utf16.ini", "k1 = old1\r\nk2 = old2\r\nk3 = old3\r\n")
+            .file_cp1252("batch_cp1252.txt", "title = “Alpha”\nprice = €10\n")
+            .file_cp1252(
+                "nested_grep/sub/clean_cp1252.rs",
+                "pub fn compute_euro_price() -> &'static str {\n    // “GREP_SYM_TARGET” €42\n    \"ok\"\n}\n",
+            )
+            .file_bytes(
+                "nested_grep/sub/lossy_cp1252.rs",
+                b"pub fn broken_legacy_fn() {\n    // \x81 GREP_SYM_TARGET\n}\n".to_vec(),
+            )
+            .file_utf8(
+                "nested_grep/sub/plain_utf8.rs",
+                "pub fn utf8_fn() {\n    // GREP_SYM_TARGET\n}\n",
+            )
+            .build(),
+    );
+    let rw = fx.alice();
+    let write_only = fx.principal(PrincipalSpec::custom("blind-writer", &["write"]));
 
-    // ------------------------------------------------------------------------
     // 1. > 1 MiB (`large_stream.rs`) UTF-16LE BOM & CP1252 streaming Read + slices + OCC Edit
-    // ------------------------------------------------------------------------
     let mut big_utf16 = vec![0xFF, 0xFE];
     let total_utf16_lines = 18_000usize;
     for i in 1..=total_utf16_lines {
         let line = format!("UTF16_LINE_{i:05} = café_{i:05}_padding_0123456789\r\n");
-        for u in line.encode_utf16() {
-            big_utf16.extend_from_slice(&u.to_le_bytes());
-        }
+        big_utf16.extend_from_slice(&encode_utf16le(&line));
     }
     assert!(
         big_utf16.len() > 1_200_000,
         "must exceed 1 MiB to exercise large_stream.rs: {}",
         big_utf16.len()
     );
-    let big_utf16_path = d.path().join("huge_utf16le.txt");
-    fs::write(&big_utf16_path, &big_utf16).unwrap();
+    let big_utf16_path = fx.workspace.write_bytes("huge_utf16le.txt", &big_utf16);
     let big_utf16_sha = sha256_hex(&big_utf16);
 
-    let r_meta = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "huge_utf16le.txt", "metadata_only": true }),
-    )
-    .await
-    .unwrap();
+    let r_meta = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "huge_utf16le.txt", "metadata_only": true }),
+        )
+        .await;
     assert_eq!(r_meta["encoding"], "utf16_le_bom");
     assert_eq!(r_meta["total_lines"], total_utf16_lines);
     assert!(big_utf16_sha.starts_with(r_meta["sha256"].as_str().unwrap()));
 
-    let r_slice = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "huge_utf16le.txt", "start_line": 1000, "end_line": 1002 }),
-    )
-    .await
-    .unwrap();
+    let r_slice = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "huge_utf16le.txt", "start_line": 1000, "end_line": 1002 }),
+        )
+        .await;
     let slice_txt = r_slice["text"].as_str().unwrap();
     assert!(slice_txt.contains("UTF16_LINE_01000 = café_01000"));
     assert!(slice_txt.contains("UTF16_LINE_01002 = café_01002"));
     assert!(!slice_txt.contains('\u{FFFD}'));
     assert!(big_utf16_sha.starts_with(r_slice["sha256"].as_str().unwrap()));
 
-    let r_tail = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "huge_utf16le.txt", "tail": 3 }),
-    )
-    .await
-    .unwrap();
+    let r_tail = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "huge_utf16le.txt", "tail": 3 }),
+        )
+        .await;
     assert!(
         r_tail["text"]
             .as_str()
@@ -2194,9 +2089,7 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
             .contains(&format!("UTF16_LINE_{total_utf16_lines:05}"))
     );
 
-    // Implicit OCC seeded by > 1 MiB streaming Read must allow direct Edit preserving UTF-16LE BOM!
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -2205,8 +2098,7 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
             "new_string": "UTF16_LINE_01001 = PATCHED_LARGE_UTF16"
         }),
     )
-    .await
-    .unwrap();
+    .await;
     let edited_big_utf16 = fs::read(&big_utf16_path).unwrap();
     assert!(edited_big_utf16.starts_with(b"\xFF\xFE"));
     assert_ne!(edited_big_utf16, big_utf16);
@@ -2214,53 +2106,36 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
     // > 1 MiB CP1252 streaming Read
     let mut big_cp1252 = Vec::with_capacity(1_200_000);
     for i in 1..=26_000usize {
-        big_cp1252.extend_from_slice(format!("CP1252_{i:05} = ",).as_bytes());
+        big_cp1252.extend_from_slice(format!("CP1252_{i:05} = ").as_bytes());
         big_cp1252.extend_from_slice(b"\x93caf\xe9 \x80100\x94 padding_abcdef012345\n");
     }
     assert!(big_cp1252.len() > 1_150_000);
-    let big_cp_path = d.path().join("huge_cp1252.txt");
-    fs::write(&big_cp_path, &big_cp1252).unwrap();
+    fx.workspace.write_bytes("huge_cp1252.txt", &big_cp1252);
     let big_cp_sha = sha256_hex(&big_cp1252);
-    let r_cp_tail = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "huge_cp1252.txt", "tail": 2 }),
-    )
-    .await
-    .unwrap();
+    let r_cp_tail = fx
+        .exec_ok(&rw, "Read", json!({ "path": "huge_cp1252.txt", "tail": 2 }))
+        .await;
     assert_eq!(r_cp_tail["encoding"], "windows1252");
     assert!(r_cp_tail["text"].as_str().unwrap().contains("“café €100”"));
     assert!(big_cp_sha.starts_with(r_cp_tail["sha256"].as_str().unwrap()));
 
-    // ------------------------------------------------------------------------
     // 2. `since_sha256` & `auto_diff` on non-UTF-8 files + BOM-less UTF-16BE roundtrip
-    // ------------------------------------------------------------------------
-    let mut bomless_be = Vec::new();
-    for u in "alpha = 1\nbeta = 2\ngamma = 3\n".encode_utf16() {
-        bomless_be.extend_from_slice(&u.to_be_bytes());
-    }
-    let be_path = d.path().join("bomless_utf16be.txt");
-    fs::write(&be_path, &bomless_be).unwrap();
-    let r_be1 = call_tool(&hand, &rw, "Read", json!({ "path": "bomless_utf16be.txt" }))
-        .await
-        .unwrap();
+    let r_be1 = fx
+        .exec_ok(&rw, "Read", json!({ "path": "bomless_utf16be.txt" }))
+        .await;
     assert_eq!(r_be1["encoding"], "utf16_be");
     let be_sha1 = r_be1["sha256"].as_str().unwrap().to_owned();
 
-    // `since_sha256` matching current hash -> `unchanged: true`
-    let r_be_unch = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "bomless_utf16be.txt", "since_sha256": be_sha1 }),
-    )
-    .await
-    .unwrap();
+    let r_be_unch = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "bomless_utf16be.txt", "since_sha256": be_sha1 }),
+        )
+        .await;
     assert_eq!(r_be_unch["unchanged"], true);
 
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -2269,72 +2144,57 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
             "new_string": "beta = 200"
         }),
     )
-    .await
-    .unwrap();
-    let mut expected_be = Vec::new();
-    for u in "alpha = 1\nbeta = 200\ngamma = 3\n".encode_utf16() {
-        expected_be.extend_from_slice(&u.to_be_bytes());
-    }
-    assert_eq!(fs::read(&be_path).unwrap(), expected_be);
+    .await;
+    assert_eq!(
+        fx.workspace.read_bytes("bomless_utf16be.txt"),
+        encode_utf16be("alpha = 1\nbeta = 200\ngamma = 3\n")
+    );
 
-    // After edit, `Read(since_sha256 = old_sha)` must NOT falsely report unchanged and must return clean text!
-    let r_be_after = call_tool(
-        &hand,
-        &rw,
-        "Read",
-        json!({ "path": "bomless_utf16be.txt", "since_sha256": be_sha1 }),
-    )
-    .await
-    .unwrap();
+    let r_be_after = fx
+        .exec_ok(
+            &rw,
+            "Read",
+            json!({ "path": "bomless_utf16be.txt", "since_sha256": be_sha1 }),
+        )
+        .await;
     assert!(r_be_after["unchanged"].is_null());
     assert!(r_be_after["text"].as_str().unwrap().contains("beta = 200"));
     assert_ne!(r_be_after["sha256"].as_str().unwrap(), be_sha1);
 
-    // ------------------------------------------------------------------------
     // 3. Multi-hunk Staged Draft (`draft_id` + `patch`) & Same-File Batch Atomic Rollback on non-UTF-8
-    // ------------------------------------------------------------------------
-    let mut draft_utf16 = vec![0xFF, 0xFE];
-    for u in "k1 = old1\r\nk2 = old2\r\nk3 = old3\r\n".encode_utf16() {
-        draft_utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    let draft_path = d.path().join("staged_utf16.ini");
-    fs::write(&draft_path, &draft_utf16).unwrap();
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "staged_utf16.ini" }))
-        .await
-        .unwrap();
+    let draft_utf16 = fx.workspace.read_bytes("staged_utf16.ini");
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "staged_utf16.ini" }))
+        .await;
 
-    // Hunk 0 matches, Hunk 1 fails -> must stage a 5-minute draft (`draft_id`)!
-    let partial_err = call_tool(
-        &hand,
-        &rw,
-        "Edit",
-        json!({
-            "path": "staged_utf16.ini",
-            "edits": [
-                { "old_string": "k1 = old1", "new_string": "k1 = new1" },
-                { "old_string": "k2 = NONEXISTENT", "new_string": "k2 = new2" }
-            ]
-        }),
-    )
-    .await
-    .expect_err("partial multi-hunk edit must fail and stage draft");
+    let partial_err = fx
+        .exec_err(
+            &rw,
+            "Edit",
+            json!({
+                "path": "staged_utf16.ini",
+                "edits": [
+                    { "old_string": "k1 = old1", "new_string": "k1 = new1" },
+                    { "old_string": "k2 = NONEXISTENT", "new_string": "k2 = new2" }
+                ]
+            }),
+        )
+        .await;
     assert_eq!(
-        fs::read(&draft_path).unwrap(),
+        fx.workspace.read_bytes("staged_utf16.ini"),
         draft_utf16,
         "staging a draft must not modify disk bytes yet"
     );
-    let err_msg = partial_err["error"]["message"].as_str().unwrap_or("");
     let draft_marker = "draft_id=\"";
-    let start_idx = err_msg
+    let start_idx = partial_err
+        .message
         .find(draft_marker)
-        .unwrap_or_else(|| panic!("expected draft_id in staged error: {partial_err}"))
+        .unwrap_or_else(|| panic!("expected draft_id in staged error: {:?}", partial_err))
         + draft_marker.len();
-    let end_idx = err_msg[start_idx..].find('"').unwrap() + start_idx;
-    let draft_id = &err_msg[start_idx..end_idx];
+    let end_idx = partial_err.message[start_idx..].find('"').unwrap() + start_idx;
+    let draft_id = &partial_err.message[start_idx..end_idx];
 
-    // Resume staged draft with corrected hunk 1 -> must commit exact UTF-16LE BOM + CRLF bytes!
-    call_tool(
-        &hand,
+    fx.exec_ok(
         &rw,
         "Edit",
         json!({
@@ -2344,25 +2204,21 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
             }
         }),
     )
-    .await
-    .unwrap();
+    .await;
     let mut expected_draft_utf16 = vec![0xFF, 0xFE];
-    for u in "k1 = new1\r\nk2 = new2\r\nk3 = old3\r\n".encode_utf16() {
-        expected_draft_utf16.extend_from_slice(&u.to_le_bytes());
-    }
-    assert_eq!(fs::read(&draft_path).unwrap(), expected_draft_utf16);
+    expected_draft_utf16
+        .extend_from_slice(&encode_utf16le("k1 = new1\r\nk2 = new2\r\nk3 = old3\r\n"));
+    assert_eq!(
+        fx.workspace.read_bytes("staged_utf16.ini"),
+        expected_draft_utf16
+    );
 
-    // Same-file multi-step `files: [...]` on CP1252 where step 1 is valid and step 2 has unmappable `🚀`:
-    // entire batch must roll back atomically (0 bytes modified on disk)!
-    let cp_batch_orig = b"title = \x93Alpha\x94\nprice = \x8010\n";
-    let cp_batch_path = d.path().join("batch_cp1252.txt");
-    fs::write(&cp_batch_path, cp_batch_orig).unwrap();
-    let _ = call_tool(&hand, &rw, "Read", json!({ "path": "batch_cp1252.txt" }))
-        .await
-        .unwrap();
-    assert!(
-        call_tool(
-            &hand,
+    let cp_batch_orig = fx.workspace.read_bytes("batch_cp1252.txt");
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "batch_cp1252.txt" }))
+        .await;
+    let _ = fx
+        .exec_err(
             &rw,
             "Edit",
             json!({
@@ -2372,59 +2228,43 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
                 ]
             }),
         )
-        .await
-        .is_err()
-    );
+        .await;
     assert_eq!(
-        fs::read(&cp_batch_path).unwrap(),
+        fx.workspace.read_bytes("batch_cp1252.txt"),
         cp_batch_orig,
         "failed step 2 must atomically prevent step 1 from touching disk"
     );
 
-    // Write-only (`!can_read`) normal CP1252 `old_string` mismatch (`Conflict`) scrubbing check
     let secret_cp_msg = "TOP_SECRET_CP1252_TOKEN_991";
     let wo_cp_bytes = [secret_cp_msg.as_bytes(), b"\nitem = \x8055\n"].concat();
-    let wo_cp_path = d.path().join("wo_cp1252.txt");
-    fs::write(&wo_cp_path, &wo_cp_bytes).unwrap();
+    fx.workspace.write_bytes("wo_cp1252.txt", &wo_cp_bytes);
     let wo_cp_sha = sha256_hex(&wo_cp_bytes);
-    let wo_cp_err = call_tool(
-        &hand,
-        &write_only,
-        "Edit",
-        json!({
-            "path": "wo_cp1252.txt",
-            "old_string": "item = €999",
-            "new_string": "item = €0",
-            "expected_sha256": wo_cp_sha
-        }),
-    )
-    .await
-    .expect_err("mismatch must fail");
-    let wo_cp_dump = serde_json::to_string(&wo_cp_err).unwrap();
-    assert!(
-        !wo_cp_dump.contains(secret_cp_msg)
-            && !wo_cp_dump.contains("€55")
-            && !wo_cp_dump.contains(&wo_cp_sha[..8]),
-        "write-only CP1252 conflict leaked content or hash: {wo_cp_dump}"
-    );
+    let wo_cp_err = fx
+        .exec_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "wo_cp1252.txt",
+                "old_string": "item = €999",
+                "new_string": "item = €0",
+                "expected_sha256": wo_cp_sha
+            }),
+        )
+        .await;
+    wo_cp_err.assert_write_only_scrubbed(&[secret_cp_msg, "€55"], &[&wo_cp_sha]);
 
-    // ------------------------------------------------------------------------
     // 4. `REACH_FALLBACK_ENCODING` env override (`ibm866` roundtrip & `utf-8` strict disable)
-    // ------------------------------------------------------------------------
     {
-        // "Привет = 1\n" in IBM866: П(8F) р(E0) и(A8) в(A2) е(A5) т(E2)
         let ibm_orig = b"\x8f\xe0\xa8\xa2\xa5\xe2 = 1\n";
-        let ibm_path = d.path().join("cyrillic_866.txt");
-        fs::write(&ibm_path, ibm_orig).unwrap();
+        fx.workspace.write_bytes("cyrillic_866.txt", ibm_orig);
 
-        env_guard.update("ibm866");
-        let r_ibm = call_tool(&hand, &rw, "Read", json!({ "path": "cyrillic_866.txt" }))
-            .await
-            .unwrap();
+        env_guard.update("REACH_FALLBACK_ENCODING", "ibm866");
+        let r_ibm = fx
+            .exec_ok(&rw, "Read", json!({ "path": "cyrillic_866.txt" }))
+            .await;
         assert_eq!(r_ibm["encoding"], "ibm866");
         assert!(r_ibm["text"].as_str().unwrap().contains("Привет = 1"));
-        call_tool(
-            &hand,
+        fx.exec_ok(
             &rw,
             "Edit",
             json!({
@@ -2433,17 +2273,15 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
                 "new_string": "Привет = 2"
             }),
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
-            fs::read(&ibm_path).unwrap(),
+            fx.workspace.read_bytes("cyrillic_866.txt"),
             b"\x8f\xe0\xa8\xa2\xa5\xe2 = 2\n"
         );
 
-        // Setting `REACH_FALLBACK_ENCODING=utf-8` disables codepage fallback strictly on both Read and Edit!
-        env_guard.update("utf-8");
+        env_guard.update("REACH_FALLBACK_ENCODING", "utf-8");
         let disabled_read =
-            call_tool(&hand, &rw, "Read", json!({ "path": "batch_cp1252.txt" })).await;
+            call_tool(&fx.hand, &rw, "Read", json!({ "path": "batch_cp1252.txt" })).await;
         match disabled_read {
             Err(e) => assert!(
                 serde_json::to_string(&e)
@@ -2464,59 +2302,35 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
         }
         assert!(
             call_tool(
-                &hand,
+                &fx.hand,
                 &rw,
                 "Edit",
                 json!({
                     "path": "batch_cp1252.txt",
                     "old_string": "Alpha",
                     "new_string": "Beta",
-                    "expected_sha256": sha256_hex(cp_batch_orig)
+                    "expected_sha256": sha256_hex(&cp_batch_orig)
                 }),
             )
             .await
             .is_err(),
             "REACH_FALLBACK_ENCODING=utf-8 must reject non-UTF-8 CP1252 edits"
         );
-        env_guard.update("windows-1252");
+        env_guard.update("REACH_FALLBACK_ENCODING", "windows-1252");
     }
 
-    // ------------------------------------------------------------------------
     // 5. Grep nested subdirectory non-UTF-8, `files_only: true`, and AST symbols (+ lossy suffix)
-    // ------------------------------------------------------------------------
-    let sub_dir = d.path().join("nested_grep").join("sub");
-    fs::create_dir_all(&sub_dir).unwrap();
-    // Clean CP1252 Rust file in subdirectory
-    fs::write(
-        sub_dir.join("clean_cp1252.rs"),
-        b"pub fn compute_euro_price() -> &'static str {\n    // \x93GREP_SYM_TARGET\x94 \x8042\n    \"ok\"\n}\n",
-    )
-    .unwrap();
-    // Lossy non-UTF-8 Rust file in subdirectory (undefined CP1252 byte `0x81`)
-    fs::write(
-        sub_dir.join("lossy_cp1252.rs"),
-        b"pub fn broken_legacy_fn() {\n    // \x81 GREP_SYM_TARGET\n}\n",
-    )
-    .unwrap();
-    // Plain UTF-8 file in same directory (must NEVER get polluted by lossy warning)
-    fs::write(
-        sub_dir.join("plain_utf8.rs"),
-        b"pub fn utf8_fn() {\n    // GREP_SYM_TARGET\n}\n",
-    )
-    .unwrap();
-
-    let grep_files = call_tool(
-        &hand,
-        &rw,
-        "Grep",
-        json!({
-            "path": "nested_grep",
-            "pattern": "GREP_SYM_TARGET",
-            "files_only": true
-        }),
-    )
-    .await
-    .unwrap();
+    let grep_files = fx
+        .exec_ok(
+            &rw,
+            "Grep",
+            json!({
+                "path": "nested_grep",
+                "pattern": "GREP_SYM_TARGET",
+                "files_only": true
+            }),
+        )
+        .await;
     let file_list: Vec<&str> = grep_files["matches"]
         .as_array()
         .unwrap()
@@ -2532,18 +2346,17 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
         ]
     );
 
-    let grep_syms = call_tool(
-        &hand,
-        &rw,
-        "Grep",
-        json!({
-            "path": "nested_grep",
-            "pattern": "GREP_SYM_TARGET",
-            "include_symbols": true
-        }),
-    )
-    .await
-    .unwrap();
+    let grep_syms = fx
+        .exec_ok(
+            &rw,
+            "Grep",
+            json!({
+                "path": "nested_grep",
+                "pattern": "GREP_SYM_TARGET",
+                "include_symbols": true
+            }),
+        )
+        .await;
     let sym_matches = grep_syms["matches"].as_array().unwrap();
     assert_eq!(sym_matches.len(), 3);
     let lossy_sym = sym_matches[1]["enclosing_symbol"].as_str().unwrap_or("");

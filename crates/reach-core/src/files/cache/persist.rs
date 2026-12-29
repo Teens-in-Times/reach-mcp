@@ -76,14 +76,19 @@ impl PersistCoordinator {
         (latest, coord)
     }
 
+    #[cfg(test)]
+    pub(super) fn dirty_count(&self) -> usize {
+        self.dirty_count.load(Ordering::Acquire)
+    }
+
     /// Record a mutation and flush if the dirty batch or debounce window elapsed.
     pub(super) fn mark_dirty_and_maybe_flush(&self, latest: &LatestStore) {
         if !self.enabled {
             return;
         }
         let dirty = self.dirty_count.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(path) = self.take_flush_path(dirty >= PERSIST_DIRTY_BATCH) {
-            self.write_snapshot_serialized(&path, latest);
+        if let Some((path, taken)) = self.take_flush_path(dirty >= PERSIST_DIRTY_BATCH) {
+            self.write_snapshot_serialized(&path, taken, latest);
         }
     }
 
@@ -93,18 +98,30 @@ impl PersistCoordinator {
         if !self.enabled || self.dirty_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        if let Some(path) = self.take_flush_path(true) {
-            self.write_snapshot_serialized(&path, latest);
+        if let Some((path, taken)) = self.take_flush_path(true) {
+            self.write_snapshot_serialized(&path, taken, latest);
         }
     }
 
-    fn write_snapshot_serialized(&self, path: &Path, latest: &LatestStore) {
-        let _flush_guard = lock_or_recover(&self.flush_lock);
-        let snapshot = PersistedReadCache {
-            version: CACHE_VERSION,
-            owners: latest.snapshot_for_persist(),
+    fn write_snapshot_serialized(&self, path: &Path, taken: usize, latest: &LatestStore) {
+        let res = {
+            let _flush_guard = lock_or_recover(&self.flush_lock);
+            let snapshot = PersistedReadCache {
+                version: CACHE_VERSION,
+                owners: latest.snapshot_for_persist(),
+            };
+            write_cache_atomic(path, &snapshot)
         };
-        let _ = write_cache_atomic(path, &snapshot);
+        match res {
+            Ok(()) => {
+                if let Some(persist) = lock_or_recover(&self.state).as_mut() {
+                    persist.last_flush = Instant::now();
+                }
+            }
+            Err(_) => {
+                self.dirty_count.fetch_add(taken, Ordering::AcqRel);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -112,17 +129,17 @@ impl PersistCoordinator {
         self.dirty_count.store(0, Ordering::Release);
     }
 
-    fn take_flush_path(&self, force: bool) -> Option<PathBuf> {
-        let mut guard = lock_or_recover(&self.state);
-        let persist = guard.as_mut()?;
+    fn take_flush_path(&self, force: bool) -> Option<(PathBuf, usize)> {
+        let guard = lock_or_recover(&self.state);
+        let persist = guard.as_ref()?;
         if !force && persist.last_flush.elapsed().as_secs() < PERSIST_DEBOUNCE_SECS {
             return None;
         }
-        if self.dirty_count.swap(0, Ordering::AcqRel) == 0 {
+        let taken = self.dirty_count.swap(0, Ordering::AcqRel);
+        if taken == 0 {
             return None;
         }
-        persist.last_flush = Instant::now();
-        Some(persist.path.clone())
+        Some((persist.path.clone(), taken))
     }
 }
 
@@ -140,4 +157,39 @@ fn write_cache_atomic(path: &Path, data: &PersistedReadCache) -> std::io::Result
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bug05_failed_atomic_flush_restores_dirty_count_and_retries_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("read-cache.json");
+        let (latest, coord) = PersistCoordinator::open(cache_path.clone());
+
+        // Point target `read-cache.json` at an existing directory so `tmp.persist(path)` fails.
+        fs::create_dir(&cache_path).expect("create obstructing directory");
+
+        // Trigger batch flush (>= PERSIST_DIRTY_BATCH = 32) and explicit flush_if_dirty:
+        // neither may lose `dirty_count` when `write_cache_atomic` fails!
+        for _ in 0..PERSIST_DIRTY_BATCH {
+            coord.mark_dirty_and_maybe_flush(&latest);
+        }
+        assert_eq!(coord.dirty_count(), PERSIST_DIRTY_BATCH);
+
+        coord.flush_if_dirty(&latest);
+        assert_eq!(
+            coord.dirty_count(),
+            PERSIST_DIRTY_BATCH,
+            "failed flush must preserve dirty_count for subsequent retry"
+        );
+
+        // Remove obstructing directory and retry flush: dirty_count clears to 0 and file persists.
+        fs::remove_dir(&cache_path).expect("remove obstructing directory");
+        coord.flush_if_dirty(&latest);
+        assert_eq!(coord.dirty_count(), 0);
+        assert!(cache_path.is_file());
+    }
 }

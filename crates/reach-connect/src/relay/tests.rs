@@ -1271,3 +1271,126 @@ async fn mode_b_proxy_enforces_semaphore_cap_and_drains_on_stop() {
         .unwrap();
     assert!(res.is_ok());
 }
+
+#[tokio::test]
+async fn bug23_sni_peek_reassembles_17500b_two_record_pq_client_hello_with_zero_byte_loss() {
+    // Construct a synthetic 17,500-byte PQ hybrid ClientHello (> 16,384 single TLS record max).
+    // Header + base fields + GREASE + ECH + SNI ("pq-node.reach.internal") is ~265 bytes, so
+    // an extra key_share payload of 17,235 bytes yields ~17,500 bytes total.
+    let hs = build_synthetic_client_hello(Some("pq-node.reach.internal"), false, 17_235, true);
+    assert!(
+        (17_450..=17_600).contains(&hs.len()),
+        "expected ~17,500 B ClientHello, got {}",
+        hs.len()
+    );
+
+    // Split across two valid `0x16` TLS records (each <= 16,384 B) plus trailing app/CCS bytes.
+    let split = 16_000;
+    let rec1 = wrap_tls_record(0x16, 0x01, &hs[..split]);
+    let rec2 = wrap_tls_record(0x16, 0x03, &hs[split..]);
+    let trailing = wrap_tls_record(0x14, 0x03, &[0x01]);
+
+    let mut full_wire = Vec::with_capacity(rec1.len() + rec2.len() + trailing.len());
+    full_wire.extend_from_slice(&rec1);
+    full_wire.extend_from_slice(&rec2);
+    full_wire.extend_from_slice(&trailing);
+
+    let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+    let expected = full_wire.clone();
+    let writer = tokio::spawn(async move {
+        client.write_all(&full_wire[..8_192]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        client.write_all(&full_wire[8_192..]).await.unwrap();
+        client.shutdown().await.unwrap();
+    });
+
+    let peek = peek_client_hello_sni(&mut server)
+        .await
+        .expect("17,500 B 2-record PQ ClientHello must succeed");
+    assert_eq!(peek.sni.as_deref(), Some("pq-node.reach.internal"));
+
+    let mut prefixed = PrefixedStream::new(peek.raw_buf, server);
+    let mut replayed = Vec::new();
+    prefixed.read_to_end(&mut replayed).await.unwrap();
+    writer.await.unwrap();
+    assert_eq!(
+        replayed.len(),
+        expected.len(),
+        "zero-byte-loss replay length mismatch"
+    );
+    assert_eq!(replayed, expected);
+}
+
+#[test]
+fn bug25_router_rejects_bad_initial_epoch_without_residue_and_preserves_registered_epochs_on_reload()
+ {
+    use crate::relay::host::should_fast_retry_epoch_conflict;
+    use std::collections::HashSet;
+
+    let router = RelayRouter::new();
+    assert_eq!(router.slot_count(), 0);
+
+    // 1. Probing a brand-new SNI with invalid initial epochs (`0 -> 2`, `1 -> 2`, `0 -> 0`)
+    // MUST return `EpochMismatch { current_epoch: 0 }` and insert ZERO entries into the map.
+    for (exp, next) in [(0, 2), (1, 2), (0, 0), (5, 6)] {
+        let err = router
+            .try_reserve_epoch("probe.relay.test", exp, next, CancellationToken::new())
+            .expect_err("must reject invalid initial epoch");
+        assert_eq!(err, RouteConflict::EpochMismatch { current_epoch: 0 });
+        assert_eq!(
+            router.slot_count(),
+            0,
+            "invalid epoch probe ({exp}->{next}) leaked a HashMap slot!"
+        );
+    }
+
+    // 2. Legitimate registration advances `kept.relay.test` to epoch 2 and `removed.relay.test` to epoch 1.
+    router
+        .try_reserve_epoch("kept.relay.test", 0, 1, CancellationToken::new())
+        .expect("kept 0->1");
+    router
+        .try_reserve_epoch("kept.relay.test", 1, 2, CancellationToken::new())
+        .expect("kept 1->2");
+    router.remove_if_current("kept.relay.test", 2);
+
+    router
+        .try_reserve_epoch("removed.relay.test", 0, 1, CancellationToken::new())
+        .expect("removed 0->1");
+    router.remove_if_current("removed.relay.test", 1);
+    assert_eq!(router.slot_count(), 2);
+    assert_eq!(router.current_epoch("kept.relay.test"), 2);
+
+    // 3. Hot-reload where `kept.relay.test` stays registered (even though disconnected/idle!)
+    // and `removed.relay.test` is removed from `nodes.json`:
+    // - `removed.relay.test` idle slot is pruned (`pruned == 1`);
+    // - `kept.relay.test` MUST retain `epoch == 2` so replay of `epoch == 1` or `2` is rejected!
+    let mut registered = HashSet::new();
+    registered.insert("kept.relay.test".to_owned());
+    let pruned = router.prune_unregistered_idle(&registered);
+    assert_eq!(pruned, 1);
+    assert_eq!(router.slot_count(), 1);
+    assert_eq!(router.current_epoch("kept.relay.test"), 2);
+    assert_eq!(
+        router.try_reserve_epoch("kept.relay.test", 0, 1, CancellationToken::new()),
+        Err(RouteConflict::EpochMismatch { current_epoch: 2 })
+    );
+    router
+        .try_reserve_epoch("kept.relay.test", 2, 3, CancellationToken::new())
+        .expect("kept must advance 2->3 cleanly");
+    assert_eq!(router.current_epoch("kept.relay.test"), 3);
+
+    // 4. Host 409 fast-retry helper allows up to 3 fast retries on strictly advancing epochs,
+    // and refuses non-advancing conflicts immediately.
+    let mut retries = 0u8;
+    assert!(should_fast_retry_epoch_conflict(true, &mut retries));
+    assert!(should_fast_retry_epoch_conflict(true, &mut retries));
+    assert!(should_fast_retry_epoch_conflict(true, &mut retries));
+    assert!(!should_fast_retry_epoch_conflict(true, &mut retries));
+
+    let mut stalled_retries = 0u8;
+    assert!(!should_fast_retry_epoch_conflict(
+        false,
+        &mut stalled_retries
+    ));
+    assert_eq!(stalled_retries, 0);
+}

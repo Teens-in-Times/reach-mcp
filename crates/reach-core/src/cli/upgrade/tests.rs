@@ -502,3 +502,250 @@ fn core_only_rollback_on_full_backup_preserves_connect_and_auto_rollback_preserv
         "clean core-only automatic rollback must remove .rollback/"
     );
 }
+
+#[test]
+fn rollback_incomplete_never_restarts_previous_daemon() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+
+    let bin = archive::primary_bin_rel();
+    let conn = archive::connect_bin_rel();
+    fs::write(install_dir.join(bin), b"good-reach-v1").expect("reach v1");
+    fs::write(install_dir.join(conn), b"good-connect-v1").expect("connect v1");
+
+    let zip_path = tmp.path().join("bad-v2.zip");
+    build_test_zip(
+        &zip_path,
+        &[(bin, b"bad-reach-v2"), (conn, b"bad-connect-v2")],
+    );
+
+    let mut restart_previous_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v2.0.0-broken",
+        false,
+        || Ok(()),
+        |dir| {
+            // Inject single-file rollback fault: corrupt the backed-up `reach-connect` inside
+            // `.rollback/` by removing it so restoring `backed_up` fails on that file.
+            let backed_conn = dir.join(ROLLBACK_DIR_NAME).join(conn);
+            fs::remove_file(&backed_conn).expect("inject missing backup fault");
+            anyhow::bail!("simulated post-swap health check failure")
+        },
+        |_| {
+            restart_previous_called = true;
+        },
+    )
+    .expect_err("must fail with RollbackIncomplete");
+
+    assert!(
+        matches!(
+            tx_err,
+            super::transaction::UpgradeTxError::RollbackIncomplete(_)
+        ),
+        "expected RollbackIncomplete, got {tx_err:?}"
+    );
+    assert!(
+        !restart_previous_called,
+        "restart_previous MUST NEVER be called when restore_failures is non-empty!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preswap_refuses_symlinked_live_binary_without_following_link() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+    let outside = tmp.path().join("outside-target");
+    fs::write(&outside, b"protected-outside-binary").expect("write outside");
+
+    let bin = archive::primary_bin_rel();
+    std::os::unix::fs::symlink(&outside, install_dir.join(bin)).expect("symlink live bin");
+
+    let zip_path = tmp.path().join("v2.zip");
+    build_test_zip(&zip_path, &[(bin, b"new-reach-v2")]);
+
+    let mut stop_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v2.0.0",
+        true,
+        || {
+            stop_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject symlinked live target in PreSwap");
+
+    assert!(
+        matches!(tx_err, super::transaction::UpgradeTxError::PreSwap(_)),
+        "expected PreSwap error, got {tx_err:?}"
+    );
+    assert!(
+        !stop_called,
+        "PreSwap check must reject symlink before stopping services"
+    );
+    assert_eq!(
+        fs::read(&outside).expect("outside intact"),
+        b"protected-outside-binary"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_refuses_symlinked_live_binary_before_stopping_services() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    let bin = archive::primary_bin_rel();
+    fs::create_dir_all(&install_dir).expect("mkdir");
+    fs::write(install_dir.join(bin), b"v1-bin").expect("write v1");
+
+    let zip_v2 = tmp.path().join("v2.zip");
+    build_test_zip(&zip_v2, &[(bin, b"v2-bin")]);
+    execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2,
+        "v2.0.0",
+        true,
+        || Ok(()),
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect("upgrade to v2");
+
+    // Replace live binary with a symlink to an outside file before running rollback.
+    let outside = tmp.path().join("outside-bin");
+    fs::write(&outside, b"protected-outside").expect("write outside");
+    fs::remove_file(install_dir.join(bin)).expect("rm live");
+    std::os::unix::fs::symlink(&outside, install_dir.join(bin)).expect("symlink live");
+
+    let mut stop_called = false;
+    let Err(err) = super::transaction::execute_rollback_transaction(
+        &install_dir,
+        true,
+        |_| {
+            stop_called = true;
+            Ok(())
+        },
+        |_, _| Ok(()),
+    ) else {
+        panic!("rollback must reject symlinked live target");
+    };
+    assert!(
+        err.to_string().contains("non-regular or symlinked"),
+        "unexpected err: {err:#}"
+    );
+    assert!(
+        !stop_called,
+        "rollback must refuse symlinked live target BEFORE stopping services"
+    );
+    assert_eq!(fs::read(&outside).expect("outside"), b"protected-outside");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+
+    let outside_x64 = tmp.path().join("outside-x64");
+    fs::create_dir_all(&outside_x64).expect("mkdir outside-x64");
+    let sentinel = outside_x64.join("OpenConsole.exe");
+    fs::write(&sentinel, b"protected-outside-openconsole").expect("write sentinel");
+
+    let junction_x64 = install_dir.join("x64");
+    let mklink_out = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction_x64)
+        .arg(&outside_x64)
+        .output()
+        .expect("run mklink /J for x64");
+    assert!(
+        mklink_out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink_out.stderr)
+    );
+
+    // Note: std `FileType::is_symlink()` is `false` on NTFS junctions (`IO_REPARSE_TAG_MOUNT_POINT`),
+    // so this directly exercises `FILE_ATTRIBUTE_REPARSE_POINT` enforcement in `is_meta_dir_non_symlink`
+    // on the managed `x64/OpenConsole.exe` subdirectory payload.
+    let bin = archive::primary_bin_rel();
+    fs::write(install_dir.join(bin), b"v1-reach").expect("write v1 bin");
+    let zip_v2 = tmp.path().join("v2.zip");
+    build_test_zip(
+        &zip_v2,
+        &[
+            (bin, b"v2-reach"),
+            ("x64/OpenConsole.exe", b"hijacked-openconsole"),
+        ],
+    );
+
+    let mut stop_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2,
+        "v2.0.0",
+        true,
+        || {
+            stop_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject NTFS directory junction intermediate path in PreSwap");
+    assert!(
+        matches!(tx_err, super::transaction::UpgradeTxError::PreSwap(_)),
+        "expected PreSwap error on intermediate junction, got {tx_err:?}"
+    );
+    assert!(
+        !stop_called,
+        "PreSwap check must reject NTFS directory junction before stopping services"
+    );
+    assert_eq!(
+        fs::read(&sentinel).expect("sentinel intact"),
+        b"protected-outside-openconsole"
+    );
+
+    // Also verify `.rollback` directory junction is rejected before stopping services.
+    fs::remove_dir(&junction_x64).expect("remove x64 junction");
+    let outside_rb = tmp.path().join("outside-rollback");
+    fs::create_dir_all(&outside_rb).expect("mkdir outside-rollback");
+    let junction_rb = install_dir.join(ROLLBACK_DIR_NAME);
+    let mklink_rb = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction_rb)
+        .arg(&outside_rb)
+        .output()
+        .expect("run mklink /J for rollback");
+    assert!(mklink_rb.status.success());
+
+    let zip_v2_bin_only = tmp.path().join("v2-bin.zip");
+    build_test_zip(&zip_v2_bin_only, &[(bin, b"v2-reach")]);
+    let mut stop_rb_called = false;
+    let rb_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2_bin_only,
+        "v2.0.0",
+        true,
+        || {
+            stop_rb_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject NTFS directory junction at .rollback in PreSwap");
+    assert!(matches!(
+        rb_err,
+        super::transaction::UpgradeTxError::PreSwap(_)
+    ));
+    assert!(!stop_rb_called);
+}

@@ -1,78 +1,30 @@
+mod common;
+
+use common::{HandFixture, PrincipalSpec, TestWorkspaceBuilder, cell_text};
 use reach_core::{
     Config,
-    auth::{PathMode, Principal},
+    auth::Principal,
     code_mode::{CodeMode, ExecArgs, InputsArg},
     engine::Hand,
 };
 use serde_json::json;
-use std::{fs, path::Path};
+use std::fs;
 
-fn test_principal(dir: &Path, scopes: &[&str]) -> Principal {
-    Principal {
-        credential_id: "cred-v043".into(),
-        id: "v043-user".into(),
-        scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
-        path_mode: PathMode::default(),
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
-}
-
-fn test_hand(dir: &Path) -> Hand {
-    let mut cfg: Config =
-        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": dir}))
-            .expect("config via serde");
-    cfg.auth_file = dir.join(".reach-data/auth.json");
-    cfg.state_dir = dir.join(".reach-data");
-    cfg.default_cwd = dir.to_path_buf();
-    let mut hand = Hand::open(cfg).expect("open Hand");
-    hand.code_mode = std::sync::Arc::new(CodeMode::with_worker_exe(std::path::PathBuf::from(
-        env!("CARGO_BIN_EXE_reach"),
-    )));
-    hand
-}
-
-async fn exec_err_msg(
-    hand: &Hand,
-    p: &Principal,
-    name: &str,
-    args: serde_json::Value,
-) -> (String, String) {
-    match hand.execute_for(p, name, args).await {
-        Err(e) => (e.message, e.recovery),
-        Ok(reply) => {
-            assert!(
-                reply.execution_failed(),
-                "expected {name} failure, got success"
-            );
-            let v = serde_json::to_value(&reply).unwrap();
-            (
-                v["error"]["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                v["error"]["recovery"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            )
-        }
-    }
+fn setup_v043_fixture(ws: TestWorkspaceBuilder) -> (HandFixture, Principal, Principal) {
+    let fx = HandFixture::with_workspace(ws.build());
+    let rw = fx.principal(PrincipalSpec::custom("v043-user", &["*"]).with_cred_id("cred-v043"));
+    let wo = fx.principal(
+        PrincipalSpec::custom("v043-user", &["write", "edit"]).with_cred_id("cred-v043"),
+    );
+    (fx, rw, wo)
 }
 
 #[test]
 fn v043_host_adaptive_output_token_precedence() {
     let dir = tempfile::tempdir().unwrap();
-    let mut p = test_principal(dir.path(), &["*"]);
+    let mut p = PrincipalSpec::custom("v043-user", &["*"])
+        .with_cred_id("cred-v043")
+        .build(dir.path());
 
     // 1. Default without client profile -> 10_000
     assert_eq!(p.effective_max_output_tokens(10_000), 10_000);
@@ -101,27 +53,21 @@ fn v043_host_adaptive_output_token_precedence() {
 
 #[tokio::test]
 async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
-    let dir = tempfile::tempdir().unwrap();
-    let fpath = dir.path().join("target.rs");
-    fs::write(&fpath, "fn alpha() {}\nfn beta() {}\n").unwrap();
-
-    let hand = test_hand(dir.path());
-    let rw = test_principal(dir.path(), &["*"]);
-    let wo = test_principal(dir.path(), &["write", "edit"]);
+    let (fx, rw, wo) = setup_v043_fixture(
+        TestWorkspaceBuilder::new().file_utf8("target.rs", "fn alpha() {}\nfn beta() {}\n"),
+    );
 
     // 1. grep -> edit works WITHOUT calling read first (implicit OCC seeded by grep)
-    let grep_reply = hand
-        .execute_for(
+    let _ = fx
+        .exec_ok(
             &rw,
             "Grep",
             json!({ "pattern": "alpha", "path": "target.rs" }),
         )
-        .await
-        .expect("grep");
-    assert!(!grep_reply.execution_failed());
+        .await;
 
-    let edit_reply = hand
-        .execute_for(
+    let edit_json = fx
+        .exec_ok(
             &rw,
             "Edit",
             json!({
@@ -130,10 +76,7 @@ async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
                 "new_string": "fn alpha_v2() {}"
             }),
         )
-        .await
-        .expect("edit after grep");
-    assert!(!edit_reply.execution_failed());
-    let edit_json = serde_json::to_value(&edit_reply).unwrap();
+        .await;
     let seam = edit_json["files"][0]["seam_preview"]
         .as_str()
         .expect("single-file edit should attach seam_preview");
@@ -141,70 +84,69 @@ async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
     assert!(seam.len() <= 240);
 
     // 2. write conflict on unread existing file (readable cred) surfaces current v=<sha8> and line count
-    let unread = dir.path().join("unread.rs");
-    fs::write(&unread, "a\nb\nc\n").unwrap();
-    let (rw_msg, _) = exec_err_msg(
-        &hand,
-        &rw,
-        "Write",
-        json!({ "path": "unread.rs", "content": "overwrite" }),
-    )
-    .await;
+    fx.workspace.write_utf8("unread.rs", "a\nb\nc\n");
+    let rw_err = fx
+        .exec_err(
+            &rw,
+            "Write",
+            json!({ "path": "unread.rs", "content": "overwrite" }),
+        )
+        .await;
     assert!(
-        rw_msg.contains("current v=") && rw_msg.contains("3 lines"),
-        "expected current v= & 3 lines, got: {rw_msg}"
+        rw_err.message.contains("current v=") && rw_err.message.contains("3 lines"),
+        "expected current v= & 3 lines, got: {}",
+        rw_err.message
     );
 
     // 3. write conflict on write-only (!can_read) cred MUST NOT leak current v= or line count
-    let (wo_msg, wo_rec) = exec_err_msg(
-        &hand,
-        &wo,
-        "Write",
-        json!({ "path": "unread.rs", "content": "overwrite" }),
-    )
-    .await;
+    let wo_err = fx
+        .exec_err(
+            &wo,
+            "Write",
+            json!({ "path": "unread.rs", "content": "overwrite" }),
+        )
+        .await;
+    wo_err.assert_write_only_scrubbed(&[], &[]);
     assert!(
-        !wo_msg.contains("current v=")
-            && !wo_msg.contains("3 lines")
-            && !wo_rec.contains("current v="),
-        "write-only conflict leaked hash or line count: msg={wo_msg} rec={wo_rec}"
+        !wo_err.message.contains("current v=")
+            && !wo_err.message.contains("3 lines")
+            && !wo_err.recovery.contains("current v="),
+        "write-only conflict leaked hash or line count: msg={} rec={}",
+        wo_err.message,
+        wo_err.recovery
     );
 
     // 4. AmbiguousMatch includes ±2-line contexts on rw, scrubbed on write-only
-    let dup = dir.path().join("dup.rs");
-    fs::write(&dup, "let a = 1;\nfoo();\nlet b = 2;\nfoo();\nlet c = 3;\n").unwrap();
-    let _ = hand
-        .execute_for(&rw, "Read", json!({ "path": "dup.rs" }))
-        .await
-        .unwrap();
-    let (rw_amb_msg, rw_amb_rec) = exec_err_msg(
-        &hand,
-        &rw,
-        "Edit",
-        json!({ "path": "dup.rs", "old_string": "foo();", "new_string": "bar();" }),
-    )
-    .await;
-    let rw_amb_both = format!("{rw_amb_msg}\n{rw_amb_rec}");
+    fx.workspace.write_utf8(
+        "dup.rs",
+        "let a = 1;\nfoo();\nlet b = 2;\nfoo();\nlet c = 3;\n",
+    );
+    let _ = fx.exec_ok(&rw, "Read", json!({ "path": "dup.rs" })).await;
+    let rw_amb = fx
+        .exec_err(
+            &rw,
+            "Edit",
+            json!({ "path": "dup.rs", "old_string": "foo();", "new_string": "bar();" }),
+        )
+        .await;
+    let rw_amb_both = rw_amb.combined_text();
     assert!(
         rw_amb_both.contains("let a = 1") && rw_amb_both.contains("let b = 2"),
         "expected inline ±2-line context on rw AmbiguousMatch, got: {rw_amb_both}"
     );
 
-    let (wo_amb_msg, wo_amb_rec) = exec_err_msg(
-        &hand,
-        &wo,
-        "Edit",
-        json!({ "path": "dup.rs", "old_string": "foo();", "new_string": "bar();" }),
-    )
-    .await;
-    assert!(
-        !wo_amb_msg.contains("let a = 1") && !wo_amb_rec.contains("let a = 1"),
-        "write-only AmbiguousMatch leaked file content: msg={wo_amb_msg} rec={wo_amb_rec}"
-    );
+    let wo_amb = fx
+        .exec_err(
+            &wo,
+            "Edit",
+            json!({ "path": "dup.rs", "old_string": "foo();", "new_string": "bar();" }),
+        )
+        .await;
+    wo_amb.assert_write_only_scrubbed(&["let a = 1", "let b = 2"], &[]);
 
     // 5. Write-only edit receipt scrubs seam_preview
-    let wo_edit = hand
-        .execute_for(
+    let wo_json = fx
+        .exec_ok(
             &wo,
             "Edit",
             json!({
@@ -213,9 +155,7 @@ async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
                 "new_string": "fn beta_v2() {}"
             }),
         )
-        .await
-        .expect("wo edit");
-    let wo_json = serde_json::to_value(&wo_edit).unwrap();
+        .await;
     assert!(
         wo_json["files"][0].get("seam_preview").is_none(),
         "write-only edit leaked seam_preview: {wo_json}"
@@ -224,25 +164,19 @@ async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
 
 #[tokio::test]
 async fn v043_auto_full_read_400_lines_and_aliases() {
-    let dir = tempfile::tempdir().unwrap();
-    let f350 = dir.path().join("medium.txt");
     let content350: String = (1..=350).map(|i| format!("line {i}\n")).collect();
-    fs::write(&f350, &content350).unwrap();
-
-    let f450 = dir.path().join("large.txt");
     let content450: String = (1..=450).map(|i| format!("line {i}\n")).collect();
-    fs::write(&f450, &content450).unwrap();
-
-    let hand = test_hand(dir.path());
-    let p = test_principal(dir.path(), &["*"]);
+    let (fx, p, _) = setup_v043_fixture(
+        TestWorkspaceBuilder::new()
+            .file_utf8("medium.txt", &content350)
+            .file_utf8("large.txt", &content450)
+            .file_utf8("sub/a.rs", "fn needle(x) {}\n"),
+    );
 
     // <= 400 lines and <= 16 KiB returns full file without truncation
-    let r350 = serde_json::to_value(
-        hand.execute_for(&p, "Read", json!({ "path": "medium.txt" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let r350 = fx
+        .exec_ok(&p, "Read", json!({ "path": "medium.txt" }))
+        .await;
     assert_eq!(r350["total_lines"], 350);
     assert!(
         r350.get("next_offset").is_none(),
@@ -251,58 +185,45 @@ async fn v043_auto_full_read_400_lines_and_aliases() {
     assert!(r350["text"].as_str().unwrap().contains("350: line 350"));
 
     // > 400 lines paginates at default 200 lines
-    let r450 = serde_json::to_value(
-        hand.execute_for(&p, "Read", json!({ "path": "large.txt" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let r450 = fx.exec_ok(&p, "Read", json!({ "path": "large.txt" })).await;
     assert_eq!(r450["total_lines"], 450);
     assert_eq!(r450["next_offset"], 201);
 
     // Aliases: Glob { path }, Grep { file_glob, literal }, Shell { timeout_ms, wait_seconds }
-    let sub = dir.path().join("sub");
-    fs::create_dir_all(&sub).unwrap();
-    fs::write(sub.join("a.rs"), "fn needle(x) {}\n").unwrap();
-
-    let g = serde_json::to_value(
-        hand.execute_for(&p, "Glob", json!({ "pattern": "*.rs", "path": "sub" }))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let g = fx
+        .exec_ok(&p, "Glob", json!({ "pattern": "*.rs", "path": "sub" }))
+        .await;
     assert_eq!(g["matches"].as_array().unwrap().len(), 1);
 
-    let gr = serde_json::to_value(
-        hand.execute_for(
+    let gr = fx
+        .exec_ok(
             &p,
             "Grep",
             json!({ "pattern": "needle(x)", "file_glob": "*.rs", "literal": true }),
         )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
+        .await;
     assert_eq!(gr["matches"].as_array().unwrap().len(), 1);
 
     // Shell timeout_ms > 86_400_000 is rejected; conflicting timeout_s + timeout_ms rejected
     assert!(
-        hand.execute_for(
-            &p,
-            "Shell",
-            json!({ "command": "echo ok", "timeout_ms": 90_000_000 })
-        )
-        .await
-        .is_err()
+        fx.hand
+            .execute_for(
+                &p,
+                "Shell",
+                json!({ "command": "echo ok", "timeout_ms": 90_000_000 })
+            )
+            .await
+            .is_err()
     );
     assert!(
-        hand.execute_for(
-            &p,
-            "Shell",
-            json!({ "command": "echo ok", "timeout_s": 5, "timeout_ms": 5000 })
-        )
-        .await
-        .is_err()
+        fx.hand
+            .execute_for(
+                &p,
+                "Shell",
+                json!({ "command": "echo ok", "timeout_s": 5, "timeout_ms": 5000 })
+            )
+            .await
+            .is_err()
     );
     // ExecArgs accepts timeout_ms alias for yield_ms
     let parsed_exec: ExecArgs =
@@ -312,9 +233,7 @@ async fn v043_auto_full_read_400_lines_and_aliases() {
 
 #[tokio::test]
 async fn v043_v8_spill_query_and_idempotent_wait_cell() {
-    let dir = tempfile::tempdir().unwrap();
-    let hand = std::sync::Arc::new(test_hand(dir.path()));
-    let p = test_principal(dir.path(), &["*"]);
+    let (fx, p, _) = setup_v043_fixture(TestWorkspaceBuilder::new());
     let other = Principal {
         credential_id: "cred-other".into(),
         id: "other".into(),
@@ -322,11 +241,9 @@ async fn v043_v8_spill_query_and_idempotent_wait_cell() {
     };
 
     // 1. Native Rust load(key, { section, grep, offset, limit }) inside V8 worker
-    let out = hand
-        .code_mode
-        .execute(
-            std::sync::Arc::clone(&hand) as std::sync::Arc<dyn reach_core::code_mode::CodeModeHost>,
-            p.clone(),
+    let out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code: r#"
@@ -340,22 +257,14 @@ async fn v043_v8_spill_query_and_idempotent_wait_cell() {
                 "#
                 .into(),
                 inputs: InputsArg::default(),
-                cwd: Some(dir.path().to_path_buf()),
+                cwd: Some(fx.root().to_path_buf()),
                 yield_ms: Some(15_000),
                 max_output_tokens: None,
             },
         )
         .await
         .expect("exec spill_query");
-    let combined = out
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            reach_core::code_mode::OutputItem::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let combined = cell_text(&out.items);
     assert!(combined.contains("needle_hit"), "combined: {combined}");
     assert!(
         combined.contains("available: alpha, beta"),
@@ -368,16 +277,14 @@ async fn v043_v8_spill_query_and_idempotent_wait_cell() {
     assert!(combined.contains("next_offset=4"), "combined: {combined}");
 
     // 2. Idempotent Wait on finished cell (first Wait consumes, second Wait returns already_finished)
-    let yielded = hand
-        .code_mode
-        .execute(
-            std::sync::Arc::clone(&hand) as std::sync::Arc<dyn reach_core::code_mode::CodeModeHost>,
-            p.clone(),
+    let yielded = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code: "await new Promise(r => setTimeout(r, 150)); return 'done';".into(),
                 inputs: InputsArg::default(),
-                cwd: Some(dir.path().to_path_buf()),
+                cwd: Some(fx.root().to_path_buf()),
                 yield_ms: Some(10),
                 max_output_tokens: None,
             },
@@ -385,14 +292,16 @@ async fn v043_v8_spill_query_and_idempotent_wait_cell() {
         .await
         .expect("yielded cell");
     let cid = yielded.cell_id.clone();
-    let first = hand
+    let first = fx
+        .hand
         .code_mode
         .wait_cell(&p, &cid, Some(5_000), None)
         .await
         .expect("first wait");
     assert!(!first.already_finished);
 
-    let second = hand
+    let second = fx
+        .hand
         .code_mode
         .wait_cell(&p, &cid, Some(1_000), None)
         .await
@@ -401,7 +310,8 @@ async fn v043_v8_spill_query_and_idempotent_wait_cell() {
 
     // Other principal still gets uniform NotFound
     assert!(
-        hand.code_mode
+        fx.hand
+            .code_mode
             .wait_cell(&other, &cid, Some(1_000), None)
             .await
             .is_err()
@@ -630,45 +540,46 @@ async fn v043_host_profile_boundaries_and_false_positives() {
 
 #[tokio::test]
 async fn v043_ambiguous_match_context_and_write_only_scrub() {
-    let dir = tempfile::tempdir().unwrap();
-    let hand = test_hand(dir.path());
-    let rw = test_principal(dir.path(), &["*"]);
-    let wo = test_principal(dir.path(), &["write", "edit"]);
+    let mut six_content = String::new();
+    for i in 1..=6 {
+        six_content.push_str(&format!("many_before_{i}\nmany_call();\nmany_after_{i}\n"));
+    }
+    let (fx, rw, wo) = setup_v043_fixture(
+        TestWorkspaceBuilder::new()
+            .file_utf8(
+                "three_hits.rs",
+                "ctx_before_1\n\
+                 target_call();\n\
+                 ctx_after_1\n\
+                 sep_a\n\
+                 ctx_before_2\n\
+                 target_call();\n\
+                 ctx_after_2\n\
+                 sep_b\n\
+                 ctx_before_3\n\
+                 target_call();\n\
+                 ctx_after_3\n",
+            )
+            .file_utf8("six_hits.rs", &six_content),
+    );
 
     // 1. 2-5 hits (3 hits): readable cred gets `Match L...:` and ±2-line context for each hit
-    let three_hits = dir.path().join("three_hits.rs");
-    fs::write(
-        &three_hits,
-        "ctx_before_1\n\
-         target_call();\n\
-         ctx_after_1\n\
-         sep_a\n\
-         ctx_before_2\n\
-         target_call();\n\
-         ctx_after_2\n\
-         sep_b\n\
-         ctx_before_3\n\
-         target_call();\n\
-         ctx_after_3\n",
-    )
-    .unwrap();
-    let _ = hand
-        .execute_for(&rw, "Read", json!({ "path": "three_hits.rs" }))
-        .await
-        .unwrap();
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "three_hits.rs" }))
+        .await;
 
-    let (rw_msg, rw_rec) = exec_err_msg(
-        &hand,
-        &rw,
-        "Edit",
-        json!({
-            "path": "three_hits.rs",
-            "old_string": "target_call();",
-            "new_string": "renamed_call();"
-        }),
-    )
-    .await;
-    let rw_both = format!("{rw_msg}\n{rw_rec}");
+    let rw_err = fx
+        .exec_err(
+            &rw,
+            "Edit",
+            json!({
+                "path": "three_hits.rs",
+                "old_string": "target_call();",
+                "new_string": "renamed_call();"
+            }),
+        )
+        .await;
+    let rw_both = rw_err.combined_text();
     assert!(
         rw_both.contains("Match L2:")
             && rw_both.contains("Match L6:")
@@ -690,29 +601,22 @@ async fn v043_ambiguous_match_context_and_write_only_scrub() {
     }
 
     // 2. >5 hits (6 hits): readable cred omits `Match L...:` context blocks
-    let six_hits = dir.path().join("six_hits.rs");
-    let mut content = String::new();
-    for i in 1..=6 {
-        content.push_str(&format!("many_before_{i}\nmany_call();\nmany_after_{i}\n"));
-    }
-    fs::write(&six_hits, content).unwrap();
-    let _ = hand
-        .execute_for(&rw, "Read", json!({ "path": "six_hits.rs" }))
-        .await
-        .unwrap();
+    let _ = fx
+        .exec_ok(&rw, "Read", json!({ "path": "six_hits.rs" }))
+        .await;
 
-    let (rw6_msg, rw6_rec) = exec_err_msg(
-        &hand,
-        &rw,
-        "Edit",
-        json!({
-            "path": "six_hits.rs",
-            "old_string": "many_call();",
-            "new_string": "other_call();"
-        }),
-    )
-    .await;
-    let rw6_both = format!("{rw6_msg}\n{rw6_rec}");
+    let rw6_err = fx
+        .exec_err(
+            &rw,
+            "Edit",
+            json!({
+                "path": "six_hits.rs",
+                "old_string": "many_call();",
+                "new_string": "other_call();"
+            }),
+        )
+        .await;
+    let rw6_both = rw6_err.combined_text();
     assert!(
         !rw6_both.contains("Match L")
             && !rw6_both.contains("many_before_")
@@ -721,70 +625,56 @@ async fn v043_ambiguous_match_context_and_write_only_scrub() {
     );
 
     // 3. `!can_read` write-only cred completely scrubs context headers and line content
-    let (wo_msg, wo_rec) = exec_err_msg(
-        &hand,
-        &wo,
-        "Edit",
-        json!({
-            "path": "three_hits.rs",
-            "old_string": "target_call();",
-            "new_string": "renamed_call();"
-        }),
-    )
-    .await;
-    for secret in ["Match L", "ctx_before_", "ctx_after_", "target_call"] {
-        assert!(
-            !wo_msg.contains(secret) && !wo_rec.contains(secret),
-            "write-only AmbiguousMatch leaked `{secret}`: msg={wo_msg} rec={wo_rec}"
-        );
-    }
+    let wo_err = fx
+        .exec_err(
+            &wo,
+            "Edit",
+            json!({
+                "path": "three_hits.rs",
+                "old_string": "target_call();",
+                "new_string": "renamed_call();"
+            }),
+        )
+        .await;
+    wo_err.assert_write_only_scrubbed(&["ctx_before_", "ctx_after_", "target_call"], &[]);
 }
 
 #[tokio::test]
 async fn v043_write_replace_conflict_lines_and_write_only_scrub() {
-    let dir = tempfile::tempdir().unwrap();
-    let fpath = dir.path().join("replace_target.rs");
-    fs::write(&fpath, "line 1\nline 2\nline 3\nline 4\n").unwrap();
-
-    let hand = test_hand(dir.path());
-    let rw = test_principal(dir.path(), &["*"]);
-    let wo = test_principal(dir.path(), &["write", "edit"]);
+    let (fx, rw, wo) = setup_v043_fixture(
+        TestWorkspaceBuilder::new()
+            .file_utf8("replace_target.rs", "line 1\nline 2\nline 3\nline 4\n"),
+    );
 
     // 1. Readable cred (`can_read`) gets both `lines` and `current v=` on Write(Replace) conflict
-    let (rw_msg, _) = exec_err_msg(
-        &hand,
-        &rw,
-        "Write",
-        json!({
-            "path": "replace_target.rs",
-            "content": "replaced",
-            "expected_sha256": "00000000"
-        }),
-    )
-    .await;
+    let rw_err = fx
+        .exec_err(
+            &rw,
+            "Write",
+            json!({
+                "path": "replace_target.rs",
+                "content": "replaced",
+                "expected_sha256": "00000000"
+            }),
+        )
+        .await;
     assert!(
-        rw_msg.contains("4 lines") && rw_msg.contains("current v="),
-        "expected 4 lines and current v= on rw Write(Replace) conflict, got: {rw_msg}"
+        rw_err.message.contains("4 lines") && rw_err.message.contains("current v="),
+        "expected 4 lines and current v= on rw Write(Replace) conflict, got: {}",
+        rw_err.message
     );
 
     // 2. Write-only cred (`!can_read`) scrubs line count and hash from both message and recovery
-    let (wo_msg, wo_rec) = exec_err_msg(
-        &hand,
-        &wo,
-        "Write",
-        json!({
-            "path": "replace_target.rs",
-            "content": "replaced",
-            "expected_sha256": "00000000"
-        }),
-    )
-    .await;
-    assert!(
-        !wo_msg.contains("4 lines")
-            && !wo_msg.contains("lines")
-            && !wo_msg.contains("current v=")
-            && !wo_rec.contains("4 lines")
-            && !wo_rec.contains("current v="),
-        "write-only Write(Replace) conflict leaked line count or hash: msg={wo_msg} rec={wo_rec}"
-    );
+    let wo_err = fx
+        .exec_err(
+            &wo,
+            "Write",
+            json!({
+                "path": "replace_target.rs",
+                "content": "replaced",
+                "expected_sha256": "00000000"
+            }),
+        )
+        .await;
+    wo_err.assert_write_only_scrubbed(&["4 lines", "lines"], &[]);
 }

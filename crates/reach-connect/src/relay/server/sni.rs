@@ -14,7 +14,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TLS_RECORD_LEN: usize = 16_384;
-pub const MAX_PREFIX_BUF: usize = MAX_TLS_RECORD_LEN + 64;
+/// Multi-record ClientHello reassembly cap (`32,832 B`): permits a post-quantum hybrid
+/// `ClientHello` spanning up to 2 full `0x16` TLS records (`2 * 16,384 + 64` record header slack)
+/// while keeping individual TLS records strictly bounded at `MAX_TLS_RECORD_LEN` (16,384 B).
+pub const MAX_PREFIX_BUF: usize = 2 * MAX_TLS_RECORD_LEN + 64;
 
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
@@ -115,8 +118,13 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result
             rec_len > 0 && rec_len <= MAX_TLS_RECORD_LEN,
             "invalid TLS record length {rec_len}"
         );
+        let next_raw_len = raw_buf
+            .len()
+            .checked_add(5)
+            .and_then(|n| n.checked_add(rec_len))
+            .ok_or_else(|| anyhow::anyhow!("TLS ClientHello prefix length overflow"))?;
         ensure!(
-            raw_buf.len() + 5 + rec_len <= MAX_PREFIX_BUF,
+            next_raw_len <= MAX_PREFIX_BUF,
             "TLS ClientHello prefix exceeds {MAX_PREFIX_BUF} bytes"
         );
 
@@ -135,7 +143,10 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result
                 | (usize::from(hs_buf[2]) << 8)
                 | usize::from(hs_buf[3]);
             ensure!(
-                hs_len > 0 && 4 + hs_len <= MAX_PREFIX_BUF,
+                hs_len > 0
+                    && hs_len
+                        .checked_add(4)
+                        .is_some_and(|total| total <= 2 * MAX_TLS_RECORD_LEN),
                 "invalid ClientHello length {hs_len}"
             );
             expected_hs_len = Some(hs_len);
@@ -255,7 +266,7 @@ fn parse_client_hello_sni(body: &[u8]) -> Result<Option<String>> {
             let list_len = usize::from(read_u16(body, &mut ep)?);
             ensure!(list_len >= 1, "empty SNI server_name_list");
             ensure!(
-                ep + list_len == data_end,
+                ep.checked_add(list_len) == Some(data_end),
                 "invalid SNI extension list length"
             );
             while ep < data_end {

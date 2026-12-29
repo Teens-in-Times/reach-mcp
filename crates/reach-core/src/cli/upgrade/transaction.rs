@@ -19,7 +19,7 @@ use reach_core::{
         UpgradeOperation, UpgradePhase, UpgradeStatusRecord, cleanup_home_upgrade_staging_except,
         is_regular_non_symlink, read_regular_file_bounded, read_upgrade_status,
         sanitize_error_summary, try_acquire_upgrade_lock, validate_sha256_hex,
-        write_upgrade_status,
+        write_upgrade_status, {is_meta_dir_non_symlink, is_meta_regular_non_symlink},
     },
 };
 use sha2::{Digest, Sha256};
@@ -44,6 +44,33 @@ impl UpgradeTxError {
             Self::PreSwap(e) | Self::RolledBack(e) | Self::RollbackIncomplete(e) => e,
         }
     }
+}
+
+fn ensure_no_intermediate_symlinks(base_dir: &Path, rel: impl AsRef<Path>) -> Result<()> {
+    let mut cur = base_dir.to_path_buf();
+    let rel = rel.as_ref();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    ensure!(
+                        is_meta_dir_non_symlink(&meta),
+                        "Refusing to traverse non-directory, symlinked, or reparse-point intermediate path {}",
+                        cur.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(anyhow::Error::from(e).context(format!(
+                        "Failed to inspect intermediate directory {}",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Outcome returned by `execute_rollback_transaction`.
@@ -115,6 +142,44 @@ where
         }
     };
 
+    // Pre-verify before stopping services that every existing target in `install_dir` is a regular
+    // non-symlink file (never follow symlinks, directories, FIFOs, or reparse points).
+    let rollback_probe = install_dir.join(ROLLBACK_DIR_NAME);
+    if let Ok(rb_meta) = fs::symlink_metadata(&rollback_probe)
+        && !is_meta_dir_non_symlink(&rb_meta)
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(UpgradeTxError::PreSwap(anyhow!(
+            "Refusing to use symlinked, reparse-point, or non-directory rollback path {}",
+            rollback_probe.display()
+        )));
+    }
+    for rel in &staged_files {
+        if let Err(e) = ensure_no_intermediate_symlinks(install_dir, rel) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(UpgradeTxError::PreSwap(e));
+        }
+        let live_path = install_dir.join(rel);
+        match fs::symlink_metadata(&live_path) {
+            Ok(meta) => {
+                if !is_meta_regular_non_symlink(&meta) {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(UpgradeTxError::PreSwap(anyhow!(
+                        "Refusing to replace non-regular or symlinked target path {}",
+                        live_path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpgradeTxError::PreSwap(anyhow::Error::from(e).context(
+                    format!("Failed to inspect target path {}", live_path.display()),
+                )));
+            }
+        }
+    }
+
     // Stop running services gracefully before swapping binaries.
     if let Err(e) = stop_services() {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -141,33 +206,54 @@ where
 
     let mut backed_up = Vec::new();
     let mut added_files = Vec::new();
+    let abort_preswap = |backed_up: &[String], err: anyhow::Error| -> UpgradeTxError {
+        for prev in backed_up {
+            let _ = rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev));
+        }
+        let _ = fs::remove_dir_all(&rollback_dir);
+        let _ = fs::remove_dir_all(&staging_dir);
+        UpgradeTxError::PreSwap(err)
+    };
+
     for rel in &staged_files {
         let live_path = install_dir.join(rel);
-        if live_path.is_file() {
+        let exists_regular = match fs::symlink_metadata(&live_path) {
+            Ok(meta) => {
+                if !is_meta_regular_non_symlink(&meta) {
+                    return Err(abort_preswap(
+                        &backed_up,
+                        anyhow!(
+                            "Refusing to back up or replace non-regular or symlinked target path {}",
+                            live_path.display()
+                        ),
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(abort_preswap(
+                    &backed_up,
+                    anyhow::Error::from(e)
+                        .context(format!("Failed to inspect {}", live_path.display())),
+                ));
+            }
+        };
+        if exists_regular {
             let backup_path = rollback_dir.join(rel);
             if let Some(parent) = backup_path.parent()
                 && let Err(e) = fs::create_dir_all(parent)
             {
-                for prev in &backed_up {
-                    let _ = rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev));
-                }
-                let _ = fs::remove_dir_all(&rollback_dir);
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(UpgradeTxError::PreSwap(e.into()));
+                return Err(abort_preswap(&backed_up, e.into()));
             }
             if let Err(err) = rename_with_retry(&live_path, &backup_path) {
-                // Restore already moved files and remove partial rollback slot before aborting.
-                for prev in &backed_up {
-                    let _ = rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev));
-                }
-                let _ = fs::remove_dir_all(&rollback_dir);
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(UpgradeTxError::PreSwap(anyhow::Error::from(err).context(
-                    format!(
+                return Err(abort_preswap(
+                    &backed_up,
+                    anyhow::Error::from(err).context(format!(
                         "Failed to move {} into rollback slot (is another process locking it?)",
                         live_path.display()
-                    ),
-                )));
+                    )),
+                ));
             }
             backed_up.push(rel.clone());
         } else {
@@ -254,8 +340,8 @@ where
                 restore_failures.push(format!("{rel}: {re}"));
             }
         }
-        restart_previous(install_dir);
         if restore_failures.is_empty() {
+            restart_previous(install_dir);
             // All backed-up binaries were renamed back into install_dir; remove the now-empty
             // rollback directory so a ghost rollback.json is never left behind.
             let _ = fs::remove_dir_all(&rollback_dir);
@@ -263,6 +349,8 @@ where
                 "Upgrade failed; automatically rolled back to previous version",
             )));
         }
+        // Do NOT invoke `restart_previous` when restoration failed on one or more files,
+        // preventing launch of a mixed-version or corrupted daemon state.
         return Err(UpgradeTxError::RollbackIncomplete(err.context(format!(
             "Upgrade failed; automatic rollback encountered restore errors: {}",
             restore_failures.join("; ")
@@ -309,8 +397,8 @@ where
         }
         let clean = archive::sanitize_archive_rel_path(rel)?;
         ensure!(
-            rollback_dir.join(&clean).is_file(),
-            "Rollback slot is missing backed-up file '{rel}'"
+            is_regular_non_symlink(&rollback_dir.join(&clean)),
+            "Rollback slot is missing backed-up regular file '{rel}'"
         );
         safe_files.push(clean);
     }
@@ -325,6 +413,36 @@ where
             continue;
         }
         safe_added.push(archive::sanitize_archive_rel_path(rel)?);
+    }
+
+    // Pre-verify before stopping services that every existing live target path in `install_dir`
+    // is a regular non-symlink file so rollback never follows symlinks or fails mid-stop on a directory.
+    if let Ok(rb_meta) = fs::symlink_metadata(&rollback_dir) {
+        ensure!(
+            is_meta_dir_non_symlink(&rb_meta),
+            "Refusing to roll back from symlinked or reparse-point rollback directory {}",
+            rollback_dir.display()
+        );
+    }
+    for clean_rel in safe_files.iter().chain(safe_added.iter()) {
+        ensure_no_intermediate_symlinks(install_dir, clean_rel)?;
+        let live_path = install_dir.join(clean_rel);
+        match fs::symlink_metadata(&live_path) {
+            Ok(meta) => {
+                ensure!(
+                    is_meta_regular_non_symlink(&meta),
+                    "Refusing to roll back over non-regular or symlinked target path {}",
+                    live_path.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "Failed to inspect target path {} before rollback",
+                    live_path.display()
+                )));
+            }
+        }
     }
 
     stop_services(effective_core_only)?;
@@ -452,15 +570,15 @@ fn prepare_upgrade_archive(
 ) -> Result<PreparedArchive> {
     if let Some(local_file) = opts.file.as_deref() {
         ensure!(
-            local_file.is_file(),
-            "Archive file not found: {}",
+            is_regular_non_symlink(local_file),
+            "Archive file not found or is a symlink/non-regular file: {}",
             local_file.display()
         );
         let expected_sha = if let Some(sha) = opts.sha256.as_deref() {
             Some(sha.to_owned())
         } else if let Some(parent) = local_file.parent() {
             let adjacent_sums = parent.join("SHA256SUMS.txt");
-            if adjacent_sums.is_file() {
+            if is_regular_non_symlink(&adjacent_sums) {
                 let text = fs::read_to_string(&adjacent_sums)?;
                 let sums = archive::parse_sha256sums(&text)?;
                 let name = local_file

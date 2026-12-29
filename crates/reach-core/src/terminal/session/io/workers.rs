@@ -253,7 +253,118 @@ where
         })
 }
 
+/// Arm at most one per-session grace timer when `PipedLineMerger` holds cross-stream partial bytes
+/// (`100ms LINE_GRACE`), using a double-checked `SeqCst` flag so blocking Windows pipe readers
+/// flush overdue lines right on schedule without requiring an active `proc_read` caller.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn schedule_piped_grace_flush(
+    session: &Arc<Session>,
+    stop_reading: &Arc<AtomicBool>,
+    grace_armed: &Arc<AtomicBool>,
+) {
+    let Some(first_deadline) = session.next_piped_grace_deadline() else {
+        return;
+    };
+    if grace_armed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    struct DisarmOnDrop {
+        flag: Arc<AtomicBool>,
+        active: bool,
+    }
+    impl Drop for DisarmOnDrop {
+        fn drop(&mut self) {
+            if self.active {
+                self.flag.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let weak = Arc::downgrade(session);
+    let stop = Arc::clone(stop_reading);
+    let armed = Arc::clone(grace_armed);
+
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let mut guard = DisarmOnDrop {
+                flag: Arc::clone(&armed),
+                active: true,
+            };
+            let mut deadline = first_deadline;
+            loop {
+                let wait_dur = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_add(Duration::from_millis(2));
+                tokio::time::sleep(wait_dur).await;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(s) = weak.upgrade() else {
+                    break;
+                };
+                s.flush_overdue_piped_lines();
+                armed.store(false, Ordering::SeqCst);
+                guard.active = false;
+                let Some(next_dl) = s.next_piped_grace_deadline() else {
+                    break;
+                };
+                if armed
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    break;
+                }
+                guard.active = true;
+                deadline = next_dl;
+            }
+        });
+    } else if std::thread::Builder::new()
+        .name("reach-piped-grace".into())
+        .spawn(move || {
+            let mut guard = DisarmOnDrop {
+                flag: Arc::clone(&armed),
+                active: true,
+            };
+            let mut deadline = first_deadline;
+            loop {
+                let wait_dur = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_add(Duration::from_millis(2));
+                std::thread::sleep(wait_dur);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(s) = weak.upgrade() else {
+                    break;
+                };
+                s.flush_overdue_piped_lines();
+                armed.store(false, Ordering::SeqCst);
+                guard.active = false;
+                let Some(next_dl) = s.next_piped_grace_deadline() else {
+                    break;
+                };
+                if armed
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    break;
+                }
+                guard.active = true;
+                deadline = next_dl;
+            }
+        })
+        .is_err()
+    {
+        grace_armed.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_piped_stream_thread(
     name: &'static str,
     stream: PipedStream,
@@ -262,6 +373,7 @@ pub(super) fn spawn_piped_stream_thread(
     open_streams: Arc<AtomicUsize>,
     handle_slot: ReaderHandleSlot,
     stop_reading: Arc<AtomicBool>,
+    grace_armed: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
@@ -279,6 +391,7 @@ pub(super) fn spawn_piped_stream_thread(
                     Ok(0) => break,
                     Ok(n) => {
                         read_session.push_piped_stream(stream, &b[..n]);
+                        schedule_piped_grace_flush(&read_session, &stop_reading, &grace_armed);
                     }
                     Err(e) => {
                         if !stop_reading.load(Ordering::Acquire)
@@ -395,12 +508,15 @@ pub(super) fn spawn_piped_input_thread(
                         }
                         let stall_ms = session.stdin_stall_ms.load(Ordering::Acquire);
                         let cancel = AtomicBool::new(false);
-                        let _ = writer.write_all_timeout(
+                        if let Err(fail) = writer.write_all_timeout(
                             &b,
                             Duration::from_millis(stall_ms.max(10)),
                             &cancel,
                             &session.stdin_shutdown,
-                        );
+                        ) && fail.should_desync_session()
+                        {
+                            session.record_stdin_desynced(fail.bytes_written, fail.total);
+                        }
                     }
                 }
             }
@@ -548,6 +664,7 @@ pub(super) fn finalize_piped_exit(
     err: Option<Failure>,
     drained: bool,
 ) {
+    exit_session.flush_overdue_piped_lines();
     exit_session.update(|r| {
         if !drained {
             r.output_closed = true;
@@ -571,4 +688,124 @@ pub(super) fn finalize_piped_exit(
         exit_session.mark_output_drained();
     }
     exit_session.mark_exited();
+}
+
+#[cfg(test)]
+mod worker_bug_tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn make_test_piped_session(root: &std::path::Path) -> Arc<Session> {
+        let rec = Record {
+            terminal_id: Uuid::new_v4(),
+            pty: false,
+            owner: "tester".into(),
+            cwd: root.to_path_buf(),
+            program: "test-prog".into(),
+            pid: Some(12345),
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: 1,
+            last_client_ms: 1,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "fp".into(),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        };
+        Session::new(
+            root.to_path_buf(),
+            rec,
+            Some(Output::new(24, 80, 64 * 1024)),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bug18_stalled_response_write_marks_piped_session_stdin_desynced() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = make_test_piped_session(dir.path());
+        // Shorten stall timeout to 20ms so pipe saturation trips StallTimeout immediately.
+        session.stdin_stall_ms.store(20, Ordering::Release);
+
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let child_stdin = child.stdin.take().expect("child stdin");
+
+        let (_sender, responses, receiver) = input_channel();
+        let handle = spawn_piped_input_thread(
+            Arc::clone(&session),
+            PipedStdinWriter::new(child_stdin),
+            receiver,
+        )
+        .expect("spawn piped input");
+
+        // Enqueue a 512 KiB Message::Response payload (> 64 KiB pipe buffer, unread by `sleep`).
+        assert!(responses.try_send(vec![b'R'; 512 * 1024]));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while session.ensure_stdin_writable().is_ok() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.ensure_stdin_writable().is_err(),
+            "stalled Message::Response write must trip stdin_desynced"
+        );
+
+        session.stdin_shutdown.signal();
+        drop(_sender);
+        drop(responses);
+        let _ = handle.join();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn bug20_schedule_piped_grace_flush_releases_held_cross_stream_bytes_without_polling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = make_test_piped_session(dir.path());
+        let stop_reading = Arc::new(AtomicBool::new(false));
+        let grace_armed = Arc::new(AtomicBool::new(false));
+
+        // 1. stdout writes an incomplete line (no trailing newline), opening a line on Stdout.
+        session.push_piped_stream(PipedStream::Stdout, b"stdout-half ");
+        // 2. stderr writes while Stdout's line is within 100ms LINE_GRACE -> held in PipedLineMerger!
+        session.push_piped_stream(PipedStream::Stderr, b"[stderr-held]\n");
+        assert!(
+            session.next_piped_grace_deadline().is_some(),
+            "cross-stream bytes must initially be held during LINE_GRACE"
+        );
+
+        // Schedule the background grace flush (pure OS thread branch, matching Windows pipe reader threads).
+        schedule_piped_grace_flush(&session, &stop_reading, &grace_armed);
+
+        // Wait ~180ms without calling proc_read or flush_overdue_piped_lines manually.
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(
+            session.next_piped_grace_deadline().is_none(),
+            "background grace timer must flush overdue held lines automatically"
+        );
+        let stream_text = lock_or_recover(&session.output)
+            .as_ref()
+            .and_then(|o| o.stream(0, 4096).ok()?.text)
+            .unwrap_or_default();
+        assert!(
+            stream_text.contains("stdout-half [stderr-held]\n"),
+            "got stream_text={stream_text:?}"
+        );
+        assert!(!grace_armed.load(Ordering::Acquire));
+    }
 }

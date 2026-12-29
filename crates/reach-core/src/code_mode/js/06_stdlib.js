@@ -5,95 +5,34 @@
   const StdlibSetTimeout = globalThis.setTimeout;
   const StdlibEncodeURIComponent = globalThis.encodeURIComponent;
   const StdlibDecodeURIComponent = globalThis.decodeURIComponent;
-  const arrSlice = Array.prototype.slice;
-  const strIndexOf = NativeString.prototype.indexOf;
-  const strLastIndexOf = NativeString.prototype.lastIndexOf;
-  const WIN_DRIVE_PREFIX_RE = /^([A-Za-z]:)/;
-  const BACKSLASH_RE = /\\/g;
-
-  function toPosixSlashes(p) {
-    if (typeof p !== "string") {
-      throw new NativeTypeError("Path must be a string");
-    }
-    return apply(regexReplace, BACKSLASH_RE, [p, "/"]);
+  function isAsciiAlpha(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
   }
 
-  function splitRootPrefix(p) {
-    const drive = apply(regexpExec, WIN_DRIVE_PREFIX_RE, [p]);
-    if (drive) {
-      const prefix = own(drive, 1);
-      const rest = apply(strSlice, p, [prefix.length]);
-      if (apply(strStartsWith, rest, ["/"])) {
-        return { root: `${prefix}/`, rest: apply(strSlice, rest, [1]), isAbs: true };
-      }
-      return { root: prefix, rest, isAbs: false };
+  function replaceAllLiteral(str, needle, replacement) {
+    if (needle.length === 0) return str;
+    let idx = apply(strIndexOf, str, [needle, 0]);
+    if (idx < 0) return str;
+    const out = newArr();
+    const needleLen = needle.length;
+    let start = 0;
+    while (idx >= 0) {
+      pushNull(out, apply(strSlice, str, [start, idx]));
+      pushNull(out, replacement);
+      start = idx + needleLen;
+      idx = apply(strIndexOf, str, [needle, start]);
     }
-    if (apply(strStartsWith, p, ["//"])) {
-      const after = apply(strSlice, p, [2]);
-      if (HOST_PLATFORM === "win32") {
-        const parts = apply(strSplit, after, ["/"]);
-        if (parts.length >= 2 && own(parts, 0).length > 0 && own(parts, 1).length > 0) {
-          const unc = `//${own(parts, 0)}/${own(parts, 1)}`;
-          const rem = apply(arrJoin, apply(arrSlice, parts, [2]), ["/"]);
-          return { root: `${unc}/`, rest: rem, isAbs: true };
-        }
-      }
-      return { root: "/", rest: after, isAbs: true };
-    }
-    if (apply(strStartsWith, p, ["/"])) {
-      return { root: "/", rest: apply(strSlice, p, [1]), isAbs: true };
-    }
-    return { root: "", rest: p, isAbs: false };
+    pushNull(out, apply(strSlice, str, [start]));
+    return apply(arrJoin, out, [""]);
   }
 
-  function pathNormalize(raw) {
-    const s = toPosixSlashes(raw);
-    if (s.length === 0) return ".";
-    const trailingSlash = apply(strEndsWith, s, ["/"]) && s.length > 1;
-    const { root, rest, isAbs } = splitRootPrefix(s);
-    const parts = apply(strSplit, rest, ["/"]);
-    const stack = newArr();
-    for (let i = 0; i < parts.length; i++) {
-      const seg = own(parts, i);
-      if (seg === "" || seg === ".") continue;
-      if (seg === "..") {
-        if (stack.length > 0 && own(stack, stack.length - 1) !== "..") {
-          stack.length -= 1;
-        } else if (!isAbs) {
-          pushNull(stack, "..");
-        }
-      } else {
-        pushNull(stack, seg);
-      }
-    }
-    const body = apply(arrJoin, stack, ["/"]);
-    if (isAbs) {
-      if (body.length === 0) return root;
-      return trailingSlash ? `${root}${body}/` : `${root}${body}`;
-    }
-    if (root.length > 0) {
-      if (body.length === 0) return `${root}.`;
-      return trailingSlash ? `${root}${body}/` : `${root}${body}`;
-    }
-    if (body.length === 0) return trailingSlash ? "./" : ".";
-    return trailingSlash ? `${body}/` : body;
-  }
-
-  function pathJoin(...segments) {
-    const parts = newArr();
-    for (let i = 0; i < segments.length; i++) {
-      const seg = own(segments, i);
-      if (typeof seg !== "string") {
-        throw new NativeTypeError("path.join arguments must be strings");
-      }
-      if (seg.length > 0) pushNull(parts, seg);
-    }
-    if (parts.length === 0) return ".";
-    return pathNormalize(apply(arrJoin, parts, ["/"]));
-  }
-
-  function pathIsAbsolute(raw) {
-    return splitRootPrefix(toPosixSlashes(raw)).isAbs;
+  function pushSafeArray(arr, val) {
+    defineProperty(arr, arr.length, {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   function stripTrailingSlash(s, rootLen) {
@@ -102,76 +41,203 @@
     return apply(strSlice, s, [0, end]);
   }
 
-  function pathDirname(raw) {
-    const s = toPosixSlashes(raw);
-    if (s.length === 0) return ".";
-    const { root } = splitRootPrefix(s);
-    const trimmed = stripTrailingSlash(s, root.length);
-    if (trimmed.length <= root.length) {
-      return root.length > 0 ? root : ".";
-    }
-    let idx = trimmed.length - 1;
-    while (idx >= root.length && trimmed[idx] !== "/") idx--;
-    if (idx < root.length) {
-      return root.length > 0 ? root : ".";
-    }
-    const dir = stripTrailingSlash(apply(strSlice, trimmed, [0, idx]), root.length);
-    return dir.length === 0 ? (root.length > 0 ? root : ".") : dir;
-  }
-
-  function pathBasename(raw, ext) {
-    const s = toPosixSlashes(raw);
-    if (s.length === 0) return "";
-    const { root } = splitRootPrefix(s);
-    const trimmed = stripTrailingSlash(s, root.length);
-    if (trimmed.length <= root.length) return "";
-    let idx = trimmed.length - 1;
-    while (idx >= root.length && trimmed[idx] !== "/") idx--;
-    let base = apply(strSlice, trimmed, [idx + 1]);
-    if (typeof ext === "string" && ext.length > 0 && apply(strEndsWith, base, [ext])) {
-      base = apply(strSlice, base, [0, base.length - ext.length]);
-    }
-    return base;
-  }
-
-  function pathExtname(raw) {
-    const base = pathBasename(raw);
-    if (base.length <= 1) return "";
-    let dot = -1;
-    for (let i = base.length - 1; i >= 1; i--) {
-      if (base[i] === ".") {
-        dot = i;
-        break;
+  // BUG-12: Separate pure-POSIX `path.posix` (where `\` is a literal filename char and `C:` / `//srv/share`
+  // are never treated as Windows roots) from `win32` host `path` normalization.
+  function makePathApi(winMode) {
+    function normPathInput(p) {
+      if (typeof p !== "string") {
+        throw new NativeTypeError("Path must be a string");
       }
+      return winMode ? replaceAllLiteral(p, "\\", "/") : p;
     }
-    return dot <= 0 ? "" : apply(strSlice, base, [dot]);
+
+    function splitRoot(p) {
+      if (winMode) {
+        if (
+          p.length >= 2 &&
+          apply(strCharCodeAt, p, [1]) === 58 &&
+          isAsciiAlpha(apply(strCharCodeAt, p, [0]))
+        ) {
+          const prefix = apply(strSlice, p, [0, 2]);
+          const rest = apply(strSlice, p, [2]);
+          if (apply(strStartsWith, rest, ["/"])) {
+            return { root: `${prefix}/`, rest: apply(strSlice, rest, [1]), isAbs: true };
+          }
+          return { root: prefix, rest, isAbs: false };
+        }
+        if (apply(strStartsWith, p, ["//"])) {
+          const after = apply(strSlice, p, [2]);
+          const parts = splitLiteral(after, "/");
+          if (parts.length >= 2 && own(parts, 0).length > 0 && own(parts, 1).length > 0) {
+            const unc = `//${own(parts, 0)}/${own(parts, 1)}`;
+            const remParts = newArr();
+            for (let i = 2; i < parts.length; i++) {
+              pushNull(remParts, own(parts, i));
+            }
+            const rem = apply(arrJoin, remParts, ["/"]);
+            return { root: `${unc}/`, rest: rem, isAbs: true };
+          }
+          return { root: "/", rest: after, isAbs: true };
+        }
+      }
+      if (apply(strStartsWith, p, ["/"])) {
+        let idx = 1;
+        while (idx < p.length && p[idx] === "/") idx++;
+        return { root: "/", rest: apply(strSlice, p, [idx]), isAbs: true };
+      }
+      return { root: "", rest: p, isAbs: false };
+    }
+
+    function normalizeImpl(raw) {
+      const s = normPathInput(raw);
+      if (s.length === 0) return ".";
+      const trailingSlash = apply(strEndsWith, s, ["/"]) && s.length > 1;
+      const { root, rest, isAbs } = splitRoot(s);
+      const parts = splitLiteral(rest, "/");
+      const stack = newArr();
+      for (let i = 0; i < parts.length; i++) {
+        const seg = own(parts, i);
+        if (seg === "" || seg === ".") continue;
+        if (seg === "..") {
+          if (stack.length > 0 && own(stack, stack.length - 1) !== "..") {
+            stack.length -= 1;
+          } else if (!isAbs) {
+            pushNull(stack, "..");
+          }
+        } else {
+          pushNull(stack, seg);
+        }
+      }
+      const body = apply(arrJoin, stack, ["/"]);
+      if (isAbs) {
+        if (body.length === 0) return root;
+        return trailingSlash ? `${root}${body}/` : `${root}${body}`;
+      }
+      if (root.length > 0) {
+        if (body.length === 0) return `${root}.`;
+        return trailingSlash ? `${root}${body}/` : `${root}${body}`;
+      }
+      if (body.length === 0) return trailingSlash ? "./" : ".";
+      return trailingSlash ? `${body}/` : body;
+    }
+
+    function joinImpl(...segments) {
+      const parts = newArr();
+      for (let i = 0; i < segments.length; i++) {
+        const seg = own(segments, i);
+        if (typeof seg !== "string") {
+          throw new NativeTypeError("path.join arguments must be strings");
+        }
+        if (seg.length > 0) pushNull(parts, seg);
+      }
+      if (parts.length === 0) return ".";
+      return normalizeImpl(apply(arrJoin, parts, ["/"]));
+    }
+
+    function isAbsoluteImpl(raw) {
+      return splitRoot(normPathInput(raw)).isAbs;
+    }
+
+    function dirnameImpl(raw) {
+      const s = normPathInput(raw);
+      if (s.length === 0) return ".";
+      const { root } = splitRoot(s);
+      const trimmed = stripTrailingSlash(s, root.length);
+      if (trimmed.length <= root.length) {
+        return root.length > 0 ? root : ".";
+      }
+      let idx = trimmed.length - 1;
+      while (idx >= root.length && trimmed[idx] !== "/") idx--;
+      if (idx < root.length) {
+        return root.length > 0 ? root : ".";
+      }
+      const dir = stripTrailingSlash(apply(strSlice, trimmed, [0, idx]), root.length);
+      return dir.length === 0 ? (root.length > 0 ? root : ".") : dir;
+    }
+
+    function basenameImpl(raw, ext) {
+      const s = normPathInput(raw);
+      if (s.length === 0) return "";
+      const { root } = splitRoot(s);
+      const trimmed = stripTrailingSlash(s, root.length);
+      if (trimmed.length <= root.length) return "";
+      let idx = trimmed.length - 1;
+      while (idx >= root.length && trimmed[idx] !== "/") idx--;
+      let base = apply(strSlice, trimmed, [idx + 1]);
+      if (typeof ext === "string" && ext.length > 0 && apply(strEndsWith, base, [ext])) {
+        base = apply(strSlice, base, [0, base.length - ext.length]);
+      }
+      return base;
+    }
+
+    function extnameImpl(raw) {
+      const base = basenameImpl(raw);
+      if (base.length <= 1) return "";
+      let dot = -1;
+      for (let i = base.length - 1; i >= 1; i--) {
+        if (base[i] === ".") {
+          dot = i;
+          break;
+        }
+      }
+      return dot <= 0 ? "" : apply(strSlice, base, [dot]);
+    }
+
+    function resolveImpl(...segments) {
+      let resolved = "";
+      let isAbs = false;
+      for (let i = segments.length - 1; i >= 0 && !isAbs; i--) {
+        const seg = own(segments, i);
+        if (typeof seg !== "string") throw new NativeTypeError("path.resolve arguments must be strings");
+        if (seg.length === 0) continue;
+        resolved = resolved.length > 0 ? `${seg}/${resolved}` : seg;
+        isAbs = splitRoot(normPathInput(seg)).isAbs;
+      }
+      if (!isAbs) {
+        const base = typeof globalThis.cd === "function" ? globalThis.cd() : ".";
+        resolved = resolved.length > 0 ? `${base}/${resolved}` : base;
+      }
+      const norm = normalizeImpl(resolved);
+      const { root } = splitRoot(norm);
+      return norm.length > root.length ? stripTrailingSlash(norm, root.length) : norm;
+    }
+
+    return setPrototypeOf(
+      {
+        sep: "/",
+        join: joinImpl,
+        resolve: resolveImpl,
+        dirname: dirnameImpl,
+        basename: basenameImpl,
+        extname: extnameImpl,
+        normalize: normalizeImpl,
+        isAbsolute: isAbsoluteImpl,
+      },
+      null,
+    );
   }
 
-  function pathResolve(...segments) {
-    let resolved = "";
-    let isAbs = false;
-    for (let i = segments.length - 1; i >= 0 && !isAbs; i--) {
-      const seg = own(segments, i);
-      if (typeof seg !== "string") throw new NativeTypeError("path.resolve arguments must be strings");
-      if (seg.length === 0) continue;
-      resolved = resolved.length > 0 ? `${seg}/${resolved}` : seg;
-      isAbs = splitRootPrefix(toPosixSlashes(seg)).isAbs;
-    }
-    if (!isAbs) {
-      const base = typeof globalThis.cd === "function" ? globalThis.cd() : ".";
-      resolved = resolved.length > 0 ? `${base}/${resolved}` : base;
-    }
-    const norm = pathNormalize(resolved);
-    const { root } = splitRootPrefix(norm);
-    return norm.length > root.length ? stripTrailingSlash(norm, root.length) : norm;
+  const pathPosixObj = makePathApi(false);
+  const pathWin32Obj = makePathApi(true);
+  for (const target of [pathPosixObj, pathWin32Obj]) {
+    defineProperty(target, "posix", {
+      value: pathPosixObj,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    defineProperty(target, "win32", {
+      value: pathWin32Obj,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    freeze(target);
   }
 
-  const pathObj = setPrototypeOf(
-    { sep: "/", join: pathJoin, resolve: pathResolve, dirname: pathDirname, basename: pathBasename, extname: pathExtname, normalize: pathNormalize, isAbsolute: pathIsAbsolute },
-    null,
-  );
-  defineProperty(pathObj, "posix", { value: pathObj, enumerable: true, writable: false, configurable: false });
-  freeze(pathObj);
+  const pathObj = HOST_PLATFORM === "win32" ? pathWin32Obj : pathPosixObj;
+  // Preserved for 06_url_process.js relative URL resolution (`pathDirname(b.pathname || "/")`).
+  const pathDirname = pathPosixObj.dirname;
   defineLocked(globalThis, "path", pathObj);
 
   function sleep(ms) {
@@ -185,11 +251,9 @@
 
   // Pure-JS URLSearchParams & URL (zero network capability).
   const USP_ENTRIES = new NativeWeakMap();
-  const PLUS_RE = /\+/g;
-  const PCT_SPACE_RE = /%20/g;
 
   function decodeQueryPart(s) {
-    const sp = apply(regexReplace, PLUS_RE, [NativeString(s), " "]);
+    const sp = replaceAllLiteral(NativeString(s), "+", " ");
     try {
       return StdlibDecodeURIComponent(sp);
     } catch {
@@ -198,7 +262,11 @@
   }
 
   function encodeQueryPart(s) {
-    return apply(regexReplace, PCT_SPACE_RE, [StdlibEncodeURIComponent(NativeString(s)), "+"]);
+    return replaceAllLiteral(StdlibEncodeURIComponent(NativeString(s)), "%20", "+");
+  }
+
+  function makePair(k, v) {
+    return setPrototypeOf([k, v], null);
   }
 
   function URLSearchParams(init) {
@@ -207,35 +275,44 @@
     if (typeof init === "string") {
       const q = apply(strStartsWith, init, ["?"]) ? apply(strSlice, init, [1]) : init;
       if (q.length > 0) {
-        const parts = apply(strSplit, q, ["&"]);
+        const parts = splitLiteral(q, "&");
         for (let i = 0; i < parts.length; i++) {
           const seg = own(parts, i);
           if (seg.length === 0) continue;
           const eq = apply(strIndexOf, seg, ["="]);
-          if (eq < 0) pushNull(list, [decodeQueryPart(seg), ""]);
-          else pushNull(list, [decodeQueryPart(apply(strSlice, seg, [0, eq])), decodeQueryPart(apply(strSlice, seg, [eq + 1]))]);
+          if (eq < 0) pushNull(list, makePair(decodeQueryPart(seg), ""));
+          else {
+            pushNull(
+              list,
+              makePair(
+                decodeQueryPart(apply(strSlice, seg, [0, eq])),
+                decodeQueryPart(apply(strSlice, seg, [eq + 1])),
+              ),
+            );
+          }
         }
       }
     } else if (isArray(init)) {
-      for (let i = 0; i < init.length; i++) {
+      const initLen = init.length;
+      for (let i = 0; i < initLen; i++) {
         const pair = own(init, i);
         if (!isArray(pair) || pair.length !== 2) {
           throw new NativeTypeError("URLSearchParams sequence entry must be [key, value]");
         }
-        pushNull(list, [NativeString(own(pair, 0)), NativeString(own(pair, 1))]);
+        pushNull(list, makePair(NativeString(own(pair, 0)), NativeString(own(pair, 1))));
       }
     } else if (init && typeof init === "object") {
       const existing = apply(weakMapGet, USP_ENTRIES, [init]);
       if (existing) {
         for (let i = 0; i < existing.length; i++) {
           const p = own(existing, i);
-          pushNull(list, [own(p, 0), own(p, 1)]);
+          pushNull(list, makePair(own(p, 0), own(p, 1)));
         }
       } else {
         const keys = objectKeys(init);
         for (let i = 0; i < keys.length; i++) {
           const k = own(keys, i);
-          pushNull(list, [k, NativeString(own(init, k))]);
+          pushNull(list, makePair(k, NativeString(own(init, k))));
         }
       }
     }
@@ -249,7 +326,7 @@
   }
 
   defineLocked(URLSearchParams.prototype, "append", function append(k, v) {
-    pushNull(uspList(this), [NativeString(k), NativeString(v)]);
+    pushNull(uspList(this), makePair(NativeString(k), NativeString(v)));
   });
   defineLocked(URLSearchParams.prototype, "get", function get(k) {
     const key = NativeString(k);
@@ -266,7 +343,7 @@
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const p = own(list, i);
-      if (own(p, 0) === key) apply(arrPush, out, [own(p, 1)]);
+      if (own(p, 0) === key) pushSafeArray(out, own(p, 1));
     }
     return out;
   });
@@ -291,14 +368,14 @@
       const p = own(list, i);
       if (own(p, 0) === key) {
         if (!replaced) {
-          pushNull(next, [key, val]);
+          pushNull(next, makePair(key, val));
           replaced = true;
         }
       } else {
         pushNull(next, p);
       }
     }
-    if (!replaced) pushNull(next, [key, val]);
+    if (!replaced) pushNull(next, makePair(key, val));
     apply(weakMapSet, USP_ENTRIES, [this, next]);
   });
   defineLocked(URLSearchParams.prototype, "delete", function del(k, v) {
@@ -318,7 +395,7 @@
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const p = own(list, i);
-      apply(arrPush, out, [[own(p, 0), own(p, 1)]]);
+      pushSafeArray(out, [own(p, 0), own(p, 1)]);
     }
     return apply(arrayIterator, out, []);
   });
@@ -327,7 +404,7 @@
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const p = own(list, i);
-      apply(arrPush, out, [own(p, 0)]);
+      pushSafeArray(out, own(p, 0));
     }
     return apply(arrayIterator, out, []);
   });
@@ -336,7 +413,7 @@
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const p = own(list, i);
-      apply(arrPush, out, [own(p, 1)]);
+      pushSafeArray(out, own(p, 1));
     }
     return apply(arrayIterator, out, []);
   });
@@ -353,17 +430,13 @@
   });
   defineLocked(URLSearchParams.prototype, "sort", function sort() {
     const list = uspList(this);
-    const next = [];
+    const next = newArr();
     for (let i = 0; i < list.length; i++) {
       const p = own(list, i);
-      apply(arrPush, next, [[own(p, 0), own(p, 1)]]);
+      pushNull(next, makePair(own(p, 0), own(p, 1)));
     }
     apply(arrSort, next, [(a, b) => (own(a, 0) < own(b, 0) ? -1 : own(a, 0) > own(b, 0) ? 1 : 0)]);
-    const stored = newArr();
-    for (let i = 0; i < next.length; i++) {
-      pushNull(stored, own(next, i));
-    }
-    apply(weakMapSet, USP_ENTRIES, [this, stored]);
+    apply(weakMapSet, USP_ENTRIES, [this, next]);
   });
   defineProperty(URLSearchParams.prototype, "size", {
     get() {
@@ -390,4 +463,3 @@
   freeze(URLSearchParams.prototype);
   freeze(URLSearchParams);
   defineLocked(globalThis, "URLSearchParams", URLSearchParams);
-

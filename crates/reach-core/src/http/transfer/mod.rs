@@ -7,7 +7,10 @@ mod put;
 
 pub(super) use put::handle_put_file;
 
-use crate::{auth::Principal, engine::Hand, error::Code, files as file_ops, policy::Policy};
+use crate::{
+    auth::Principal, engine::Hand, error::Code, files as file_ops, policy::Policy,
+    transfer::TicketRecord,
+};
 use axum::{
     body::Body,
     extract::{Extension, Path as AxumPath, Query, State},
@@ -152,39 +155,63 @@ pub(super) async fn handle_get_or_head_file(
 }
 
 /// `GET` / `HEAD` `/transfer/{ticket}` (ticket-authenticated, live revocation & policy re-verified).
+/// Consumes `TicketRecord` and `Principal` already verified and injected by `middleware::authenticate`
+/// to eliminate duplicate ticket-table lookups, falling back to direct lookup if invoked without middleware.
 pub(super) async fn handle_transfer_ticket(
     State(hand): State<Hand>,
     AxumPath(ticket): AxumPath<String>,
     method: Method,
     headers: HeaderMap,
+    ext_rec: Option<Extension<TicketRecord>>,
+    ext_principal: Option<Extension<Principal>>,
 ) -> Response {
-    let Some(rec) = hand.transfer_tickets.get(&ticket) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            "Download ticket is invalid or expired",
-        );
-    };
-
-    // Re-verify that the issuing credential is still active and still permitted to read the path.
-    let store = match hand.auth_cache.load().await {
-        Ok(s) => s,
-        Err(_) => {
-            return json_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Credential store unavailable",
-            );
+    let rec = match ext_rec {
+        Some(Extension(rec)) => {
+            if rec.expires_at <= Instant::now() {
+                return json_err(
+                    StatusCode::NOT_FOUND,
+                    "Download ticket is invalid or expired",
+                );
+            }
+            rec
+        }
+        None => {
+            let Some(rec) = hand.transfer_tickets.get(&ticket) else {
+                return json_err(
+                    StatusCode::NOT_FOUND,
+                    "Download ticket is invalid or expired",
+                );
+            };
+            rec
         }
     };
-    let Some(cred_id) = rec.credential_id.as_deref() else {
-        return json_err(StatusCode::UNAUTHORIZED, "Ticket has no credential binding");
+
+    let principal = match ext_principal {
+        Some(Extension(p)) => p,
+        None => {
+            let store = match hand.auth_cache.load().await {
+                Ok(s) => s,
+                Err(_) => {
+                    return json_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Credential store unavailable",
+                    );
+                }
+            };
+            let Some(cred_id) = rec.credential_id.as_deref() else {
+                return json_err(StatusCode::UNAUTHORIZED, "Ticket has no credential binding");
+            };
+            let Some(principal) = store.refresh_principal(cred_id) else {
+                hand.transfer_tickets.revoke_credential(cred_id);
+                return json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "Issuing credential has been revoked",
+                );
+            };
+            principal
+        }
     };
-    let Some(principal) = store.refresh_principal(cred_id) else {
-        hand.transfer_tickets.revoke_credential(cred_id);
-        return json_err(
-            StatusCode::UNAUTHORIZED,
-            "Issuing credential has been revoked",
-        );
-    };
+
     let started = Instant::now();
     if !principal.allows("Read") {
         hand.audit

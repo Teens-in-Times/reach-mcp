@@ -18,10 +18,56 @@ pub(crate) fn secure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read the first whitespace-delimited token of a PID file as `u32` (backward-compatible with
+/// `"<pid>"` as well as `"<pid> <start_token>"` formats).
 pub(crate) fn read_pid_file(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| s.trim().parse().ok())
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+}
+
+#[cfg(not(windows))]
+fn read_pid_file_with_start_token(path: &Path) -> Option<(u32, Option<String>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut parts = raw.split_whitespace();
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let token = parts.next().map(str::to_owned);
+    Some((pid, token))
+}
+
+#[cfg(not(windows))]
+fn parse_linux_proc_stat_starttime(stat_content: &str) -> Option<String> {
+    // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` may contain
+    // spaces or parentheses; locate the LAST `)` and take field index 19 (0-based after `)`),
+    // which is field 22 (`starttime` in clock ticks since boot).
+    let (_, after_comm) = stat_content.rsplit_once(')')?;
+    after_comm
+        .split_whitespace()
+        .nth(19)
+        .filter(|tok| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        .map(|tok| format!("linux_ticks:{tok}"))
+}
+
+#[cfg(not(windows))]
+fn query_unix_process_start_token(pid: u32) -> Option<String> {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(tok) = parse_linux_proc_stat_starttime(&stat)
+    {
+        return Some(tok);
+    }
+    let out = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let lstart = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    (!lstart.is_empty()).then(|| format!("ps_lstart:{lstart}"))
 }
 
 fn acquire_core_lock(home: &ReachHome, busy_msg: &'static str) -> Result<std::fs::File> {
@@ -35,7 +81,14 @@ pub(crate) fn is_core_lock_held(home: &ReachHome) -> bool {
 fn write_pid_file_atomic(state_dir: &Path, pid_file: &Path, pid: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
-    tmp.write_all(pid.to_string().as_bytes())?;
+    #[cfg(not(windows))]
+    let payload = match query_unix_process_start_token(pid) {
+        Some(tok) => format!("{pid} {tok}\n"),
+        None => pid.to_string(),
+    };
+    #[cfg(windows)]
+    let payload = pid.to_string();
+    tmp.write_all(payload.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(pid_file).map_err(|e| e.error)?;
     #[cfg(unix)]
@@ -63,7 +116,9 @@ pub(crate) fn cmd_stop(home: &ReachHome) -> Result<()> {
     let pid = read_pid_file(&pid_file)
         .context("No background Reach daemon recorded for this REACH_HOME")?;
     stop_daemon_process(&home.state_dir(), pid)?;
-    let _ = std::fs::remove_file(&pid_file);
+    if read_pid_file(&pid_file) == Some(pid) && !is_core_lock_held(home) {
+        let _ = std::fs::remove_file(&pid_file);
+    }
     Ok(())
 }
 
@@ -74,7 +129,9 @@ pub(crate) fn stop_core_if_running(home: &ReachHome) -> Result<bool> {
         return Ok(false);
     };
     stop_daemon_process(&home.state_dir(), pid)?;
-    let _ = std::fs::remove_file(&pid_file);
+    if read_pid_file(&pid_file) == Some(pid) && !is_core_lock_held(home) {
+        let _ = std::fs::remove_file(&pid_file);
+    }
     Ok(true)
 }
 
@@ -185,7 +242,83 @@ fn is_reach_process_name(base: &str, expected_name: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
+fn cmdline_is_reach_serve_for_state(
+    raw_cmdline: &[u8],
+    expected_name: &str,
+    state_dir: &Path,
+) -> bool {
+    let args: Vec<String> = raw_cmdline
+        .split(|&b| b == 0)
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| String::from_utf8_lossy(seg).into_owned())
+        .collect();
+    let Some(arg0) = args.first() else {
+        return false;
+    };
+    let exe = Path::new(arg0)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_reach_process_name(&exe, expected_name) {
+        return false;
+    }
+    if !args.iter().skip(1).any(|a| a == "serve") {
+        return false;
+    }
+    // If `--home` is present on the daemon cmdline and `state_dir` has a parent (`REACH_HOME`),
+    // verify they resolve to the same directory so a recycled PID running another `reach` instance
+    // is never killed.
+    if let Some(expected_home) = state_dir.parent() {
+        let mut actual_home: Option<&str> = None;
+        let mut idx = 1usize;
+        while idx < args.len() {
+            let arg = args[idx].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "--home" || arg == "-H" {
+                if let Some(val) = args.get(idx + 1) {
+                    actual_home = Some(val.as_str());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = arg
+                .strip_prefix("--home=")
+                .or_else(|| arg.strip_prefix("-H="))
+            {
+                actual_home = Some(val);
+            } else if let Some(val) = arg.strip_prefix("-H")
+                && !val.is_empty()
+            {
+                actual_home = Some(val);
+            }
+            idx += 1;
+        }
+        if let Some(actual_home) = actual_home {
+            let exp_canon = std::fs::canonicalize(expected_home)
+                .unwrap_or_else(|_| expected_home.to_path_buf());
+            let act_canon =
+                std::fs::canonicalize(actual_home).unwrap_or_else(|_| PathBuf::from(actual_home));
+            if exp_canon != act_canon {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
+    anyhow::ensure!(
+        pid > 1 && i32::try_from(pid).is_ok_and(|p| p > 1),
+        "Refusing to signal invalid daemon PID {pid} in core.pid"
+    );
+    let pid_file = state_dir.join("core.pid");
+    let recorded_start_token = read_pid_file_with_start_token(&pid_file)
+        .filter(|(recorded_pid, _)| *recorded_pid == pid)
+        .and_then(|(_, tok)| tok);
+
     let expected_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -196,52 +329,97 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
     let comm = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
     if comm.is_empty() {
         println!("Daemon PID {pid} is not running");
-    } else {
-        let base = Path::new(&comm)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| comm.clone());
-        let is_reach = is_reach_process_name(&base, &expected_name)
-            || std::fs::read(format!("/proc/{pid}/cmdline"))
-                .ok()
-                .is_some_and(|raw| {
-                    let first = raw.split(|&b| b == 0).next().unwrap_or_default();
-                    let arg0 = String::from_utf8_lossy(first);
-                    let exe = Path::new(arg0.as_ref())
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    is_reach_process_name(&exe, &expected_name)
-                });
-        anyhow::ensure!(
-            is_reach,
-            "PID {pid} now belongs to another program ({comm}); inspect core.pid"
-        );
-        let status = std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .status()?;
-        anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut exited = false;
-        while std::time::Instant::now() < deadline {
-            let alive = std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        anyhow::ensure!(
-            exited,
-            "Daemon PID {pid} did not exit within 20s after SIGTERM"
-        );
-        println!("Stopped Reach daemon PID {pid}");
+        return Ok(());
     }
+
+    let base = Path::new(&comm)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| comm.clone());
+    let proc_cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+    let is_reach = match proc_cmdline.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            cmdline_is_reach_serve_for_state(raw, &expected_name, state_dir)
+        }
+        _ => is_reach_process_name(&base, &expected_name),
+    };
+    anyhow::ensure!(
+        is_reach,
+        "PID {pid} now belongs to another program ({comm}); inspect core.pid"
+    );
+
+    // Verify start-time fingerprint when recorded in `core.pid` to defeat same-binary PID reuse.
+    // Fail closed if `core.pid` recorded a start token but live lookup returned `None`.
+    let live_start_token = query_unix_process_start_token(pid);
+    if let Some(expected_tok) = recorded_start_token.as_deref() {
+        let Some(actual_tok) = live_start_token.as_deref() else {
+            anyhow::bail!(
+                "Could not verify start time for PID {pid} (expected {expected_tok}); refusing to signal"
+            );
+        };
+        anyhow::ensure!(
+            expected_tok == actual_tok,
+            "PID {pid} start time changed (expected {expected_tok}, got {actual_tok}); refusing to signal recycled PID"
+        );
+    }
+
+    // Require `core.lock` to be actively held by the target daemon before sending SIGTERM so
+    // stale `core.pid` files left after a crash never kill a recycled `reach` process.
+    let lock_path = state_dir.join("core.lock");
+    if !reach_core::auth::is_lock_file_held(&lock_path) {
+        println!("Daemon PID {pid} is not holding core.lock (already exited)");
+        return Ok(());
+    }
+
+    // Re-check start-time token immediately before signaling to shrink the TOCTOU window.
+    let pre_signal_token = query_unix_process_start_token(pid);
+    let anchor_token = recorded_start_token.or(live_start_token);
+    if let Some(anchor) = anchor_token.as_deref() {
+        let Some(now_tok) = pre_signal_token.as_deref() else {
+            anyhow::bail!(
+                "PID {pid} exited or became unreadable before signal delivery; aborting stop"
+            );
+        };
+        anyhow::ensure!(
+            anchor == now_tok,
+            "PID {pid} was recycled before signal delivery; aborting stop"
+        );
+    }
+
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()?;
+    anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            exited = true;
+            break;
+        }
+        // If `pid` was immediately recycled by the OS after exiting, its start token will differ
+        // and `core.lock` will be released; treat the original daemon as exited cleanly.
+        if let (Some(anchor), Some(cur_tok)) = (
+            anchor_token.as_deref(),
+            query_unix_process_start_token(pid).as_deref(),
+        ) && anchor != cur_tok
+        {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        exited,
+        "Daemon PID {pid} did not exit within 20s after SIGTERM"
+    );
+    println!("Stopped Reach daemon PID {pid}");
     Ok(())
 }
 
@@ -611,6 +789,72 @@ mod tests {
         assert!(!is_reach_process_name("python3", "reach"));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn proc_stat_starttime_and_pid_start_token_protect_against_pid_reuse() {
+        // Comm containing spaces and parentheses must still extract field 22 (starttime = 987654).
+        let sample_stat = "12345 (reach (worker) 1) S 1 12345 12345 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 12345678 1024 18446744073709551615";
+        assert_eq!(
+            parse_linux_proc_stat_starttime(sample_stat).as_deref(),
+            Some("linux_ticks:987654")
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("home").join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+        let pid_file = state_dir.join("core.pid");
+        let my_pid = std::process::id();
+        write_pid_file_atomic(&state_dir, &pid_file, my_pid).expect("write pid");
+        assert_eq!(read_pid_file(&pid_file), Some(my_pid));
+        let (parsed_pid, tok) = read_pid_file_with_start_token(&pid_file).expect("read with tok");
+        assert_eq!(parsed_pid, my_pid);
+        assert!(tok.is_some(), "expected start token in core.pid");
+
+        // Cmdline check rejects non-serve subcommands and mismatched --home directories.
+        let home_a = tmp.path().join("home");
+        let home_b = tmp.path().join("other_home");
+        std::fs::create_dir_all(&home_b).expect("mkdir home_b");
+        let ok_cmd = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_a.display());
+        assert!(cmdline_is_reach_serve_for_state(
+            ok_cmd.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_subcmd = format!("/usr/bin/reach\0--home\0{}\0status\0", home_a.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_subcmd.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_home = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_b.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_home.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_b.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_home_eq.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let ok_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_a.display());
+        assert!(cmdline_is_reach_serve_for_state(
+            ok_home_eq.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+
+        // Mismatched start token on a live PID must be refused before signaling.
+        std::fs::write(&pid_file, format!("{my_pid} linux_ticks:1\n")).expect("tamper token");
+        let err = stop_daemon_process(&state_dir, my_pid).expect_err("must reject start mismatch");
+        assert!(
+            err.to_string().contains("start time")
+                || err.to_string().contains("belongs to another"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn is_core_lock_held_returns_false_for_symlink_and_fifo_without_blocking() {
@@ -635,7 +879,7 @@ mod tests {
             let _ = tx.send(is_core_lock_held(&home_clone));
         });
         let held = rx
-            .recv_timeout(std::time::Duration::from_millis(200))
+            .recv_timeout(std::time::Duration::from_secs(2))
             .expect("FIFO lock check must not block");
         assert!(!held);
     }

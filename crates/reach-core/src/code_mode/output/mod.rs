@@ -167,6 +167,12 @@ impl OutputBuffer {
         self.inner.get_or_insert_default().push(item);
     }
 
+    pub(crate) fn push_text_continuation(&mut self, text: String) {
+        self.inner
+            .get_or_insert_default()
+            .push_text_continuation(text);
+    }
+
     pub(super) fn mark_truncated(&mut self) {
         self.cell_capped = true;
     }

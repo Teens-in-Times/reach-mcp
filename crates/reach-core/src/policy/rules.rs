@@ -19,8 +19,37 @@ use super::{
     },
 };
 
-type PolicyCacheKey = (crate::types::PathMode, Vec<PathBuf>, Vec<PathBuf>);
-type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>);
+type PolicyCacheKey = (crate::types::PathMode, Vec<PathBuf>, Vec<PathBuf>, bool);
+type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>, bool);
+
+/// Returns `true` iff every component of `path` exists on disk, contains no `.` or `..` segments,
+/// and is neither a symlink nor a Windows reparse point. Only entries satisfying this invariant
+/// across both `raw_roots` and `raw_denied` are cached in `BasePolicy::root_cache`, preventing
+/// stale cache hits when a symlink is retargeted or created at a previously missing component.
+fn path_is_existing_without_symlinks(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    let mut saw_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+                saw_root = true;
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if !is_symlink_or_reparse(&meta) => {}
+                    _ => return false,
+                }
+            }
+            Component::CurDir | Component::ParentDir => return false,
+        }
+    }
+    saw_root
+}
 
 /// Pre-normalized, immutable denied-path set + bounded per-credential policy cache owned by a `Hand`.
 #[derive(Clone)]
@@ -67,6 +96,11 @@ impl BasePolicy {
     pub fn invalidate_roots(&self) {
         crate::util::lock_reset_on_poison(&self.root_cache).clear();
     }
+
+    #[cfg(test)]
+    pub(crate) fn cached_entry_count(&self) -> usize {
+        crate::util::lock_reset_on_poison(&self.root_cache).len()
+    }
 }
 
 /// Compiled path access policy for a single principal request.
@@ -103,6 +137,7 @@ impl Policy {
         p: &crate::auth::Principal,
     ) -> Result<Self> {
         let path_mode = p.path_mode;
+        let protect_sensitive_paths = base.protect_sensitive_paths;
         let raw_roots: &[PathBuf] = match path_mode {
             crate::types::PathMode::Allow => {
                 if p.roots.is_empty() {
@@ -121,10 +156,22 @@ impl Policy {
             }
             crate::types::PathMode::All => &[],
         };
-        let cacheable = raw_denied.is_empty();
-        let cache_key = cacheable.then(|| (path_mode, raw_roots.to_vec(), raw_denied.to_vec()));
+        let cacheable = raw_roots
+            .iter()
+            .all(|r| path_is_existing_without_symlinks(r))
+            && raw_denied
+                .iter()
+                .all(|d| path_is_existing_without_symlinks(d));
+        let cache_key = cacheable.then(|| {
+            (
+                path_mode,
+                raw_roots.to_vec(),
+                raw_denied.to_vec(),
+                protect_sensitive_paths,
+            )
+        });
         if let Some(key) = cache_key.as_ref()
-            && let Some((roots, display_roots, denied)) =
+            && let Some((roots, display_roots, denied, cached_protect_sensitive)) =
                 crate::util::lock_reset_on_poison(&base.root_cache)
                     .get(key)
                     .cloned()
@@ -134,7 +181,7 @@ impl Policy {
                 roots,
                 display_roots,
                 denied,
-                protect_sensitive_paths: config.advanced.protect_sensitive_paths,
+                protect_sensitive_paths: cached_protect_sensitive,
             });
         }
         let mut roots = Vec::with_capacity(raw_roots.len());
@@ -168,6 +215,7 @@ impl Policy {
                     Arc::clone(&roots),
                     Arc::clone(&display_roots),
                     Arc::clone(&denied),
+                    protect_sensitive_paths,
                 ),
             );
         }
@@ -176,7 +224,7 @@ impl Policy {
             roots,
             display_roots,
             denied,
-            protect_sensitive_paths: base.protect_sensitive_paths,
+            protect_sensitive_paths,
         })
     }
 

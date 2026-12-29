@@ -459,7 +459,7 @@ pub(in crate::terminal::session) fn scan_output_regex(
     }
     let valid_abs_end = fetched_abs_start + valid_raw.len() as u64;
     // Never match when zero new bytes have arrived past `min_cursor`.
-    if valid_abs_end < min_cursor {
+    if valid_abs_end <= min_cursor {
         return false;
     }
 
@@ -504,6 +504,10 @@ pub(in crate::terminal::session) fn scan_output_regex(
         .unwrap_or(0)
         .min(valid_raw.len().saturating_sub(win_rel));
     let (stripped, min_pos) = strip_ansi_bytes_with_offset(&valid_raw[win_rel..], raw_min_offset);
+    if min_pos >= stripped.len() {
+        *scan_anchor = valid_abs_end;
+        return false;
+    }
 
     let matched = if at_line_start {
         regex_matches_with_min_pos(&compiled.regex, &stripped, 0, min_pos)
@@ -770,5 +774,44 @@ mod tests {
                 .any(|(k, _)| k == &large_pat),
             "> 1 KiB pattern must not be cached"
         );
+    }
+
+    #[test]
+    fn bug19_zero_width_regex_never_matches_stale_pre_cursor_or_ansi_only_post_cursor_bytes() {
+        let mut out = Output::new(24, 80, 64 * 1024);
+        let _ = out.push(b"stale prompt line\n");
+        let min_cursor = out.end();
+        let mut scan_anchor = min_cursor;
+
+        for raw_pat in ["/$/m", r"/\b/", "/a*/", r"/\z/"] {
+            let Some(WaitPredicate::Regex(compiled)) = parse_wait_for(Some(raw_pat)).unwrap()
+            else {
+                panic!("expected regex for {raw_pat}");
+            };
+            assert!(
+                !scan_output_regex(&out, &compiled, min_cursor, &mut scan_anchor, true),
+                "zero new bytes at min_cursor must NOT match {raw_pat}"
+            );
+        }
+
+        // Invisible post-cursor ANSI sequence (zero visible stripped chars) must also not false-match.
+        let _ = out.push(b"\x1b[0m");
+        let Some(WaitPredicate::Regex(eol_re)) = parse_wait_for(Some("/$/m")).unwrap() else {
+            panic!("expected regex");
+        };
+        assert!(
+            !scan_output_regex(&out, &eol_re, min_cursor, &mut scan_anchor, true),
+            "post-cursor ANSI-only bytes must not match stale line end"
+        );
+
+        // Once real visible post-cursor text arrives, zero-width and line-end regexes match promptly.
+        let _ = out.push(b"fresh\n");
+        assert!(scan_output_regex(
+            &out,
+            &eol_re,
+            min_cursor,
+            &mut scan_anchor,
+            true
+        ));
     }
 }

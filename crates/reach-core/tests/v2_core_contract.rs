@@ -1,71 +1,32 @@
+mod common;
+
+use common::{
+    HandFixture, PrincipalSpec, PythonProcBuilder, TestWorkspaceBuilder, poll_until_async,
+};
 use reach_core::{
-    Config, PromptMode, ShellKind, ToolSurface,
-    auth::{PathMode, Principal},
+    PromptMode, ShellKind, ToolSurface,
+    auth::Principal,
     catalog,
-    code_mode::{ExecArgs, InputsArg},
-    engine::Hand,
+    code_mode::{CellStatus, ExecArgs, InputsArg},
     types::{is_cell_id, parse_proc_or_uuid},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
-fn test_principal(dir: &Path) -> Principal {
-    Principal {
-        credential_id: "cred-alice".into(),
-        id: "alice".into(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::default(),
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
-}
-
-fn test_hand(dir: &Path) -> Hand {
-    let mut cfg: Config =
-        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": dir}))
-            .expect("config via serde");
-    cfg.auth_file = dir.join(".reach-data/auth.json");
-    cfg.state_dir = dir.join(".reach-data");
-    cfg.default_cwd = dir.to_path_buf();
-    let mut hand = Hand::open(cfg).expect("open Hand");
-    hand.code_mode = std::sync::Arc::new(reach_core::code_mode::CodeMode::with_worker_exe(
-        std::path::PathBuf::from(env!("CARGO_BIN_EXE_reach")),
-    ));
-    hand
-}
-
-async fn exec_json(hand: &Hand, p: &Principal, name: &str, args: Value) -> Result<Value, String> {
-    match hand.execute_for(p, name, args).await {
-        Ok(reply) => {
-            let v = serde_json::to_value(&reply).unwrap();
-            if reply.execution_failed() {
-                let code = v["error"]["code"].as_str().unwrap_or("unknown").to_owned();
-                Err(code)
-            } else {
-                Ok(v)
-            }
-        }
-        Err(e) => Err(serde_json::to_value(e.code)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned()),
-    }
+fn setup_persisted_alice(ws: TestWorkspaceBuilder) -> (HandFixture, Principal) {
+    let fx = HandFixture::with_workspace(ws.build());
+    let (alice, _) = fx
+        .issue_persisted(&[PrincipalSpec::alice()])
+        .into_iter()
+        .next()
+        .expect("persisted alice");
+    (fx, alice)
 }
 
 #[test]
 fn v2_static_prompt_byte_budgets_and_outer_surface() {
-    let p = test_principal(Path::new("/workspace"));
     let cwd = Path::new("/workspace");
+    let p = PrincipalSpec::alice().build(cwd);
 
     let unified = catalog::exposed_with_env_mode_and_surface(
         &p,
@@ -208,203 +169,169 @@ fn v2_id_validation_and_dual_format_inputs() {
 
 #[tokio::test]
 async fn v2_write_occ_edit_dedent_multifile_and_hardlink() {
-    let dir = tempfile::tempdir().unwrap();
-    let hand = test_hand(dir.path());
-    let p = test_principal(dir.path());
+    let fx = HandFixture::new();
+    let p = fx.alice();
 
     // 1. Write auto-creates absent target
-    let w1 = exec_json(
-        &hand,
-        &p,
-        "Write",
-        json!({"path": "a.txt", "content": "hello\n"}),
-    )
-    .await
-    .unwrap();
+    let w1 = fx
+        .exec_ok(&p, "Write", json!({"path": "a.txt", "content": "hello\n"}))
+        .await;
     assert_eq!(w1["success"], true);
 
     // 2. Write blind overwrite on unread existing file MUST fail with Conflict
-    fs::write(dir.path().join("ext.txt"), "original\n").unwrap();
-    let err = exec_json(
-        &hand,
-        &p,
-        "Write",
-        json!({"path": "ext.txt", "content": "clobbered\n"}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err, "conflict");
+    fx.workspace.write_utf8("ext.txt", "original\n");
+    let err = fx
+        .exec_err(
+            &p,
+            "Write",
+            json!({"path": "ext.txt", "content": "clobbered\n"}),
+        )
+        .await;
+    assert_eq!(err.code, "conflict");
 
     // 3. Read populates SnapshotCache -> Write(append: true) works with implicit OCC
-    let r = exec_json(&hand, &p, "Read", json!({"path": "ext.txt"}))
-        .await
-        .unwrap();
+    let r = fx.exec_ok(&p, "Read", json!({"path": "ext.txt"})).await;
     assert!(r["text"].as_str().unwrap().contains("original"));
-    let w2 = exec_json(
-        &hand,
-        &p,
-        "Write",
-        json!({"path": "ext.txt", "content": "appended\n", "append": true}),
-    )
-    .await
-    .unwrap();
+    let w2 = fx
+        .exec_ok(
+            &p,
+            "Write",
+            json!({"path": "ext.txt", "content": "appended\n", "append": true}),
+        )
+        .await;
     assert_eq!(w2["success"], true);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("ext.txt")).unwrap(),
-        "original\nappended\n"
-    );
+    assert_eq!(fx.workspace.read_utf8("ext.txt"), "original\nappended\n");
 
     // 4. Tier-3 Dedent Match on brace language (.rs) with trailing-newline alignment
-    let rs = dir.path().join("demo.rs");
-    fs::write(
-        &rs,
+    fx.workspace.write_utf8(
+        "demo.rs",
         "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
-    )
-    .unwrap();
-    let _ = exec_json(&hand, &p, "Read", json!({"path": "demo.rs"}))
-        .await
-        .unwrap();
-    let ed = exec_json(
-        &hand,
-        &p,
-        "Edit",
-        json!({
-            "path": "demo.rs",
-            "old_string": "let a = 1;\nlet b = 2;\n",
-            "new_string": "let a = 10;\nlet b = 20;"
-        }),
-    )
-    .await
-    .unwrap();
+    );
+    let _ = fx.exec_ok(&p, "Read", json!({"path": "demo.rs"})).await;
+    let ed = fx
+        .exec_ok(
+            &p,
+            "Edit",
+            json!({
+                "path": "demo.rs",
+                "old_string": "let a = 1;\nlet b = 2;\n",
+                "new_string": "let a = 10;\nlet b = 20;"
+            }),
+        )
+        .await;
     assert_eq!(ed["success"], true);
     assert_eq!(ed["files"][0]["matched_by"], "dedent");
     assert_eq!(
-        fs::read_to_string(&rs).unwrap(),
+        fx.workspace.read_utf8("demo.rs"),
         "fn main() {\n    let a = 10;\n    let b = 20;\n    let c = 3;\n}\n"
     );
 
     // 5. Tier-3 Dedent Match STRICTLY FORBIDDEN on indentation-sensitive & unknown extensions
     for name in ["script.py", "cfg.yaml", "Makefile", "noext"] {
-        fs::write(dir.path().join(name), "def f():\n    x = 1\n    y = 2\n").unwrap();
-        let _ = exec_json(&hand, &p, "Read", json!({"path": name}))
-            .await
-            .unwrap();
-        let err = exec_json(
-            &hand,
-            &p,
-            "Edit",
-            json!({
-                "path": name,
-                "old_string": "x = 1\ny = 2",
-                "new_string": "x = 10\ny = 20"
-            }),
-        )
-        .await
-        .unwrap_err();
+        fx.workspace
+            .write_utf8(name, "def f():\n    x = 1\n    y = 2\n");
+        let _ = fx.exec_ok(&p, "Read", json!({"path": name})).await;
+        let err = fx
+            .exec_err(
+                &p,
+                "Edit",
+                json!({
+                    "path": name,
+                    "old_string": "x = 1\ny = 2",
+                    "new_string": "x = 10\ny = 20"
+                }),
+            )
+            .await;
         assert_eq!(
-            err, "conflict",
+            err.code, "conflict",
             "Dedent match must be strictly forbidden for {name}"
         );
         assert_eq!(
-            fs::read_to_string(dir.path().join(name)).unwrap(),
+            fx.workspace.read_utf8(name),
             "def f():\n    x = 1\n    y = 2\n"
         );
     }
 
     // 6. Multi-file atomic Edit + rollback + hard-link alias rejection
-    fs::write(dir.path().join("f1.rs"), "const A: i32 = 1;\n").unwrap();
-    fs::write(dir.path().join("f2.rs"), "const B: i32 = 2;\n").unwrap();
-    let _ = exec_json(&hand, &p, "Read", json!({"path": "f1.rs"}))
-        .await
-        .unwrap();
-    let _ = exec_json(&hand, &p, "Read", json!({"path": "f2.rs"}))
-        .await
-        .unwrap();
+    fx.workspace.write_utf8("f1.rs", "const A: i32 = 1;\n");
+    fx.workspace.write_utf8("f2.rs", "const B: i32 = 2;\n");
+    let _ = fx.exec_ok(&p, "Read", json!({"path": "f1.rs"})).await;
+    let _ = fx.exec_ok(&p, "Read", json!({"path": "f2.rs"})).await;
 
     // Failing file #2 leaves file #1 untouched
-    let bad = exec_json(
-        &hand,
-        &p,
-        "Edit",
-        json!({
-            "files": [
-                {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
-                {"path": "f2.rs", "old_string": "NONEXISTENT", "new_string": "20"}
-            ]
-        }),
-    )
-    .await;
-    assert!(bad.is_err());
-    assert_eq!(
-        fs::read_to_string(dir.path().join("f1.rs")).unwrap(),
-        "const A: i32 = 1;\n"
-    );
+    let _ = fx
+        .exec_err(
+            &p,
+            "Edit",
+            json!({
+                "files": [
+                    {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
+                    {"path": "f2.rs", "old_string": "NONEXISTENT", "new_string": "20"}
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(fx.workspace.read_utf8("f1.rs"), "const A: i32 = 1;\n");
 
     // Atomic success
-    let ok = exec_json(
-        &hand,
-        &p,
-        "Edit",
-        json!({
-            "files": [
-                {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
-                {"path": "f2.rs", "old_string": "= 2;", "new_string": "= 20;"}
-            ]
-        }),
-    )
-    .await
-    .unwrap();
+    let ok = fx
+        .exec_ok(
+            &p,
+            "Edit",
+            json!({
+                "files": [
+                    {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
+                    {"path": "f2.rs", "old_string": "= 2;", "new_string": "= 20;"}
+                ]
+            }),
+        )
+        .await;
     assert_eq!(ok["success"], true);
     assert_eq!(ok["files"].as_array().unwrap().len(), 2);
 
     #[cfg(any(unix, windows))]
     {
-        fs::hard_link(dir.path().join("f1.rs"), dir.path().join("f1_hl.rs")).unwrap();
-        let _ = exec_json(&hand, &p, "Read", json!({"path": "f1_hl.rs"}))
-            .await
-            .unwrap();
-        let hl_err = exec_json(
-            &hand,
-            &p,
-            "Edit",
-            json!({
-                "files": [
-                    {"path": "f1.rs", "old_string": "= 10;", "new_string": "= 11;"},
-                    {"path": "f1_hl.rs", "old_string": "= 10;", "new_string": "= 12;"}
-                ]
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(hl_err, "invalid_arguments");
+        fs::hard_link(fx.workspace.join("f1.rs"), fx.workspace.join("f1_hl.rs")).unwrap();
+        let _ = fx.exec_ok(&p, "Read", json!({"path": "f1_hl.rs"})).await;
+        let hl_err = fx
+            .exec_err(
+                &p,
+                "Edit",
+                json!({
+                    "files": [
+                        {"path": "f1.rs", "old_string": "= 10;", "new_string": "= 11;"},
+                        {"path": "f1_hl.rs", "old_string": "= 10;", "new_string": "= 12;"}
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(hl_err.code, "invalid_arguments");
     }
 }
 
 #[tokio::test]
 async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
-    let dir = tempfile::tempdir().unwrap();
-    let hand = test_hand(dir.path());
-    let p = test_principal(dir.path());
+    let fx = HandFixture::new();
+    let p = fx.alice();
 
     // 1. read(diff: true)
-    let f = dir.path().join("note.rs");
     let mut lines: Vec<String> = (1..=30)
         .map(|i| format!("fn f{i}() {{ let v = {i}; }}"))
         .collect();
-    fs::write(&f, lines.join("\n") + "\n").unwrap();
-    let _ = exec_json(&hand, &p, "Read", json!({"path": "note.rs"}))
-        .await
-        .unwrap();
-    let unchanged = exec_json(&hand, &p, "Read", json!({"path": "note.rs", "diff": true}))
-        .await
-        .unwrap();
+    fx.workspace
+        .write_utf8("note.rs", &(lines.join("\n") + "\n"));
+    let _ = fx.exec_ok(&p, "Read", json!({"path": "note.rs"})).await;
+    let unchanged = fx
+        .exec_ok(&p, "Read", json!({"path": "note.rs", "diff": true}))
+        .await;
     assert_eq!(unchanged["unchanged"], true);
 
     lines[15] = "fn f16() { println!(\"hi\"); }".to_owned();
-    fs::write(&f, lines.join("\n") + "\n").unwrap();
-    let diff = exec_json(&hand, &p, "Read", json!({"path": "note.rs", "diff": true}))
-        .await
-        .unwrap();
+    fx.workspace
+        .write_utf8("note.rs", &(lines.join("\n") + "\n"));
+    let diff = fx
+        .exec_ok(&p, "Read", json!({"path": "note.rs", "diff": true}))
+        .await;
     let diff_txt = diff["diff"]
         .as_str()
         .or_else(|| diff["text"].as_str())
@@ -415,18 +342,15 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
     );
 
     // 2. read(dir, outline: true) strictly <= 16 KiB even with 250 files
-    let sub = dir.path().join("many");
-    fs::create_dir(&sub).unwrap();
     for i in 0..250 {
-        fs::write(
-            sub.join(format!("mod_{i:03}_long_filename_for_budget_test.rs")),
-            format!("pub fn func_{i}_one() {{}}\npub fn func_{i}_two() {{}}\n"),
-        )
-        .unwrap();
+        fx.workspace.write_utf8(
+            format!("many/mod_{i:03}_long_filename_for_budget_test.rs"),
+            &format!("pub fn func_{i}_one() {{}}\npub fn func_{i}_two() {{}}\n"),
+        );
     }
-    let outline = exec_json(&hand, &p, "Read", json!({"path": "many", "outline": true}))
-        .await
-        .unwrap();
+    let outline = fx
+        .exec_ok(&p, "Read", json!({"path": "many", "outline": true}))
+        .await;
     let raw_bytes = serde_json::to_vec(&outline).unwrap().len();
     println!("DIR_OUTLINE_250_FILES_JSON_BYTES={raw_bytes}");
     #[cfg(feature = "ast")]
@@ -441,9 +365,9 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
     let ansi_cmd = "[Console]::Write(\"step1`rstep2`n$([char]27)[32mgreen$([char]27)[0m`n\")";
     #[cfg(not(windows))]
     let ansi_cmd = "printf 'step1\\rstep2\\n\\033[32mgreen\\033[0m\\n'";
-    let sh_res = exec_json(&hand, &p, "Shell", json!({ "command": ansi_cmd }))
-        .await
-        .unwrap();
+    let sh_res = fx
+        .exec_ok(&p, "Shell", json!({ "command": ansi_cmd }))
+        .await;
     assert_eq!(sh_res["exit_code"], 0);
     let out = sh_res["stdout"].as_str().unwrap();
     assert!(
@@ -455,14 +379,9 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
     let seq_cmd = "1..20";
     #[cfg(not(windows))]
     let seq_cmd = "seq 1 20";
-    let quiet_res = exec_json(
-        &hand,
-        &p,
-        "Shell",
-        json!({ "command": seq_cmd, "quiet": true }),
-    )
-    .await
-    .unwrap();
+    let quiet_res = fx
+        .exec_ok(&p, "Shell", json!({ "command": seq_cmd, "quiet": true }))
+        .await;
     assert_eq!(quiet_res["exit_code"], 0);
     assert!(
         quiet_res["spill_key"]
@@ -473,27 +392,20 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
     assert_eq!(quiet_res["stdout"].as_str().unwrap().lines().count(), 5);
 
     // 4. proc_open(pty: false) + proc_send(wait_ms) default plaintext text + explicit base64
-    #[cfg(windows)]
-    let echo_stdin_args = json!({
-        "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write([Console]::In.ReadToEnd())"],
-        "pty": false
-    });
-    #[cfg(not(windows))]
-    let echo_stdin_args = json!({"command": "cat", "pty": false});
-    let opened = exec_json(&hand, &p, "ProcOpen", echo_stdin_args)
-        .await
-        .unwrap();
+    let echo_stdin_args = PythonProcBuilder::new()
+        .raw_py("data = sys.stdin.buffer.read()\nos.write(1, data)")
+        .into_json_args(false);
+    let opened = fx.exec_ok(&p, "ProcOpen", echo_stdin_args).await;
     let pid = opened["id"].as_str().unwrap().to_owned();
     assert!(pid.starts_with("p_"));
 
-    let sent = exec_json(
-        &hand,
-        &p,
-        "ProcSend",
-        json!({"id": pid, "text": "hello v2\n", "eof": true, "wait_ms": 5000}),
-    )
-    .await
-    .unwrap();
+    let sent = fx
+        .exec_ok(
+            &p,
+            "ProcSend",
+            json!({"id": pid, "text": "hello v2\n", "eof": true, "wait_ms": 5000}),
+        )
+        .await;
     assert_eq!(sent["eof_sent"], true);
     let plain = sent["stream"]["text"].as_str().unwrap_or("");
     assert!(
@@ -506,41 +418,27 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
     );
 
     // Explicit encoding: "base64" returns data_base64 and omits text.
-    let b64_read = exec_json(
-        &hand,
-        &p,
-        "ProcRead",
-        json!({"id": pid, "cursor": 0, "encoding": "base64"}),
-    )
-    .await
-    .unwrap();
+    let b64_read = fx
+        .exec_ok(
+            &p,
+            "ProcRead",
+            json!({"id": pid, "cursor": 0, "encoding": "base64"}),
+        )
+        .await;
     assert!(b64_read["stream"]["data_base64"].is_string(), "{b64_read}");
     assert!(b64_read["stream"].get("text").is_none(), "{b64_read}");
 }
 
 #[tokio::test]
 async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_path = dir.path().join(".reach-data/auth.json");
-    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
-    let mut store = reach_core::auth::Store::default();
-    let (_, tok) = store
-        .issue("alice", "Alice", vec!["*".into()], Some(600))
-        .unwrap();
-    store.save(&auth_path).unwrap();
-    let mut p = store.authenticate(&tok).unwrap();
-    p.roots = vec![dir.path().to_path_buf()];
-    p.default_cwd = Some(dir.path().to_path_buf());
-    let hand = std::sync::Arc::new(test_hand(dir.path()));
-    fs::write(dir.path().join("meta.txt"), "line1\nline2\n").unwrap();
+    let (fx, p) =
+        setup_persisted_alice(TestWorkspaceBuilder::new().file_utf8("meta.txt", "line1\nline2\n"));
 
     #[cfg(windows)]
     let seq_cmd = "1..20";
     #[cfg(not(windows))]
     let seq_cmd = "seq 1 20";
 
-    // 1. tools.shell primary + tools.sh transparent alias + same-cell load(r.spill_key)
-    //    + read({ metadata_only: true }) + help("read") & help("sh")
     let code = format!(
         r#"
         const s1 = await tools.shell({{ command: {seq_cmd:?}, quiet: true }});
@@ -563,11 +461,9 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
         }});
         "#
     );
-    let out = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code,
@@ -593,71 +489,47 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
     assert_eq!(v["helpProcSendHasSettleAndWaitFor"], true, "{v}");
 
     // 2. Write OCC: reading a file caches sha256; if externally deleted, write must cleanly recreate it.
-    let target = dir.path().join("recreate.txt");
-    fs::write(&target, "v1\n").unwrap();
-    let _ = exec_json(&hand, &p, "Read", json!({"path": "recreate.txt"}))
-        .await
-        .unwrap();
+    let target = fx.workspace.write_utf8("recreate.txt", "v1\n");
+    let _ = fx
+        .exec_ok(&p, "Read", json!({"path": "recreate.txt"}))
+        .await;
     fs::remove_file(&target).unwrap();
-    let recreated = exec_json(
-        &hand,
-        &p,
-        "Write",
-        json!({"path": "recreate.txt", "content": "v2\n"}),
-    )
-    .await
-    .unwrap();
+    let recreated = fx
+        .exec_ok(
+            &p,
+            "Write",
+            json!({"path": "recreate.txt", "content": "v2\n"}),
+        )
+        .await;
     assert_eq!(recreated["status"], "completed", "{recreated}");
     assert_eq!(fs::read_to_string(&target).unwrap(), "v2\n");
 }
 
 #[tokio::test]
 async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
-    let dir = tempfile::tempdir().unwrap();
-    let hand = test_hand(dir.path());
-    let alice = test_principal(dir.path());
-    let bob = Principal {
-        credential_id: "cred-bob".into(),
-        id: "bob".into(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::default(),
-        roots: vec![dir.path().to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.path().to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    };
-
-    let target = dir.path().join("history.txt");
-    fs::write(&target, "line1 v1\nline2\n").unwrap();
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("history.txt", "line1 v1\nline2\n")
+            .build(),
+    );
+    let alice = fx.alice();
+    let bob = fx.bob();
 
     // 1. alice read v1 -> edit to v2 -> immediate read(diff: true) returns v1->v2 diff.
-    let r1 = exec_json(&hand, &alice, "Read", json!({"path": "history.txt"}))
-        .await
-        .unwrap();
+    let r1 = fx
+        .exec_ok(&alice, "Read", json!({"path": "history.txt"}))
+        .await;
     let v1_sha = r1["sha256"].as_str().unwrap().to_owned();
-    let _ = exec_json(
-        &hand,
-        &alice,
-        "Edit",
-        json!({"path": "history.txt", "old_string": "line1 v1", "new_string": "line1 v2"}),
-    )
-    .await
-    .unwrap();
-    let d12 = exec_json(
-        &hand,
-        &alice,
-        "Read",
-        json!({"path": "history.txt", "diff": true}),
-    )
-    .await
-    .unwrap();
+    let _ = fx
+        .exec_ok(
+            &alice,
+            "Edit",
+            json!({"path": "history.txt", "old_string": "line1 v1", "new_string": "line1 v2"}),
+        )
+        .await;
+    let d12 = fx
+        .exec_ok(&alice, "Read", json!({"path": "history.txt", "diff": true}))
+        .await;
     assert_ne!(
         d12.get("unchanged").and_then(Value::as_bool),
         Some(true),
@@ -676,30 +548,23 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
     );
 
     // 2. alice write v3 -> write v4 -> read(diff: true) returns v3->v4 diff.
-    let _ = exec_json(
-        &hand,
-        &alice,
-        "Write",
-        json!({"path": "history.txt", "content": "line1 v3\nline2\n"}),
-    )
-    .await
-    .unwrap();
-    let _ = exec_json(
-        &hand,
-        &alice,
-        "Write",
-        json!({"path": "history.txt", "content": "line1 v4\nline2\n"}),
-    )
-    .await
-    .unwrap();
-    let d34 = exec_json(
-        &hand,
-        &alice,
-        "Read",
-        json!({"path": "history.txt", "diff": true}),
-    )
-    .await
-    .unwrap();
+    let _ = fx
+        .exec_ok(
+            &alice,
+            "Write",
+            json!({"path": "history.txt", "content": "line1 v3\nline2\n"}),
+        )
+        .await;
+    let _ = fx
+        .exec_ok(
+            &alice,
+            "Write",
+            json!({"path": "history.txt", "content": "line1 v4\nline2\n"}),
+        )
+        .await;
+    let d34 = fx
+        .exec_ok(&alice, "Read", json!({"path": "history.txt", "diff": true}))
+        .await;
     let d34_txt = d34["diff"].as_str().unwrap_or("");
     assert!(
         d34_txt.contains("@@") && d34_txt.contains("-line1 v3") && d34_txt.contains("+line1 v4"),
@@ -707,51 +572,36 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
     );
 
     // 3. Explicit since_sha256 matching current v4 strictly returns unchanged: true.
-    let r4 = exec_json(&hand, &alice, "Read", json!({"path": "history.txt"}))
-        .await
-        .unwrap();
+    let r4 = fx
+        .exec_ok(&alice, "Read", json!({"path": "history.txt"}))
+        .await;
     let v4_sha = r4["sha256"].as_str().unwrap().to_owned();
-    let unchanged_alice = exec_json(
-        &hand,
-        &alice,
-        "Read",
-        json!({"path": "history.txt", "since_sha256": v4_sha}),
-    )
-    .await
-    .unwrap();
+    let unchanged_alice = fx
+        .exec_ok(
+            &alice,
+            "Read",
+            json!({"path": "history.txt", "since_sha256": v4_sha}),
+        )
+        .await;
     assert_eq!(unchanged_alice["unchanged"], true, "{unchanged_alice}");
 
     // 4. Another principal (bob) reads v4 then read(diff: true): must NOT see alice's history diff.
-    let _ = exec_json(&hand, &bob, "Read", json!({"path": "history.txt"}))
-        .await
-        .unwrap();
-    let unchanged_bob = exec_json(
-        &hand,
-        &bob,
-        "Read",
-        json!({"path": "history.txt", "diff": true}),
-    )
-    .await
-    .unwrap();
+    let _ = fx
+        .exec_ok(&bob, "Read", json!({"path": "history.txt"}))
+        .await;
+    let unchanged_bob = fx
+        .exec_ok(&bob, "Read", json!({"path": "history.txt", "diff": true}))
+        .await;
     assert_eq!(unchanged_bob["unchanged"], true, "{unchanged_bob}");
 }
 
 #[tokio::test]
 async fn v211_same_path_files_edit_implicit_occ_and_help_examples_e2e() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_path = dir.path().join(".reach-data/auth.json");
-    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
-    let mut store = reach_core::auth::Store::default();
-    let (_, tok) = store
-        .issue("alice", "Alice", vec!["*".into()], Some(600))
-        .unwrap();
-    store.save(&auth_path).unwrap();
-    let mut p = store.authenticate(&tok).unwrap();
-    p.roots = vec![dir.path().to_path_buf()];
-    p.default_cwd = Some(dir.path().to_path_buf());
-    let hand = std::sync::Arc::new(test_hand(dir.path()));
-    fs::write(dir.path().join("a.rs"), "let x = 1;\nlet y = 2;\n").unwrap();
-    fs::write(dir.path().join("b.rs"), "let z = 3;\n").unwrap();
+    let (fx, p) = setup_persisted_alice(
+        TestWorkspaceBuilder::new()
+            .file_utf8("a.rs", "let x = 1;\nlet y = 2;\n")
+            .file_utf8("b.rs", "let z = 3;\n"),
+    );
 
     let code = r#"
         await Promise.all([tools.read("a.rs"), tools.read("b.rs")]);
@@ -780,11 +630,9 @@ async fn v211_same_path_files_edit_implicit_occ_and_help_examples_e2e() {
     "#
     .to_owned();
 
-    let out = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code,
@@ -806,60 +654,39 @@ async fn v211_same_path_files_edit_implicit_occ_and_help_examples_e2e() {
     assert_eq!(v["mkdirHasWriteAndShell"], true, "{v}");
     assert_eq!(v["helpProcSendHasExample"], true, "{v}");
     assert_eq!(v["helpWriteHasAutoMkdir"], true, "{v}");
-    assert_eq!(
-        fs::read_to_string(dir.path().join("a.rs")).unwrap(),
-        "let x = 10;\nlet y = 20;\n"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path().join("b.rs")).unwrap(),
-        "let z = 30;\n"
-    );
+    assert_eq!(fx.workspace.read_utf8("a.rs"), "let x = 10;\nlet y = 20;\n");
+    assert_eq!(fx.workspace.read_utf8("b.rs"), "let z = 30;\n");
 }
 
 #[tokio::test]
 async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_path = dir.path().join(".reach-data/auth.json");
-    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
-    let mut store = reach_core::auth::Store::default();
-    let (_, tok) = store
-        .issue("alice", "Alice", vec!["*".into()], Some(600))
-        .unwrap();
-    store.save(&auth_path).unwrap();
-    let mut p = store.authenticate(&tok).unwrap();
-    p.roots = vec![dir.path().to_path_buf()];
-    p.default_cwd = Some(dir.path().to_path_buf());
-    let hand = std::sync::Arc::new(test_hand(dir.path()));
+    let (fx, p) =
+        setup_persisted_alice(TestWorkspaceBuilder::new().file_utf8("lines.txt", "l1\nl2\nl3\n"));
 
     // Create two tiny valid PNGs
     for name in ["a.png", "b.png"] {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
-        img.save_with_format(dir.path().join(name), image::ImageFormat::Png)
+        img.save_with_format(fx.workspace.join(name), image::ImageFormat::Png)
             .unwrap();
     }
 
     // Create a >16 MiB sparse file with MP4 ftyp header
     {
         use std::io::Write;
-        let mp4 = dir.path().join("big.mp4");
+        let mp4 = fx.workspace.join("big.mp4");
         let mut f = fs::File::create(&mp4).unwrap();
         f.write_all(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
             .unwrap();
         f.set_len(17 * 1024 * 1024).unwrap();
     }
 
-    // Create a 3-line text file
-    fs::write(dir.path().join("lines.txt"), "l1\nl2\nl3\n").unwrap();
-
     // 1. Default yield_ms is 15_000
     assert_eq!(reach_core::code_mode::schema::DEFAULT_YIELD_TIME_MS, 15_000);
 
     // 2. Top-level return of single image & Promise.all batch auto-emits native image items
-    let single_out = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let single_out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code: r#"return await tools.read("a.png");"#.to_owned(),
@@ -878,11 +705,9 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
     assert_eq!(single_imgs[0].1, "image/png");
     assert!(single_text.contains("a.png"), "{single_text}");
 
-    let batch_out = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let batch_out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code: r#"return await Promise.all([tools.read("a.png"), tools.read("b.png")]);"#
@@ -905,10 +730,10 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
     );
 
     // 3. >16 MiB MP4 early unsupported media error + read eof + path:-N + OCC hints + proc_send close
-    #[cfg(windows)]
-    let sleep_cmd = "Start-Sleep -Seconds 60";
-    #[cfg(not(windows))]
-    let sleep_cmd = "sleep 60";
+    let park_proc_args = PythonProcBuilder::new()
+        .park_until_stdin_eof()
+        .into_json_args(false);
+    let park_proc_json = serde_json::to_string(&park_proc_args).expect("json");
 
     let code = format!(
         r#"
@@ -927,7 +752,7 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
         }}
 
         // proc_send({{ id, close: true }}) terminates process tree inside the same Cell
-        const opened = await tools.proc_open({{ command: {sleep_cmd:?}, pty: false }});
+        const opened = await tools.proc_open({park_proc_json});
         let mutexErr = "";
         try {{
             await tools.proc_send({{ id: opened.id, close: true, text: "hi" }});
@@ -947,11 +772,9 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
         "#
     );
 
-    let out = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let out = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code,
@@ -978,24 +801,11 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
 
 #[tokio::test]
 async fn v213_finished_yielded_cell_survives_delayed_wait_and_frees_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_path = dir.path().join(".reach-data/auth.json");
-    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
-    let mut store = reach_core::auth::Store::default();
-    let (_, tok) = store
-        .issue("alice", "Alice", vec!["*".into()], Some(600))
-        .unwrap();
-    store.save(&auth_path).unwrap();
-    let mut p = store.authenticate(&tok).unwrap();
-    p.roots = vec![dir.path().to_path_buf()];
-    p.default_cwd = Some(dir.path().to_path_buf());
-    let hand = std::sync::Arc::new(test_hand(dir.path()));
+    let (fx, p) = setup_persisted_alice(TestWorkspaceBuilder::new());
 
-    let yielded = hand
-        .code_mode
-        .execute(
-            hand.clone(),
-            p.clone(),
+    let yielded = fx
+        .run_cell_raw(
+            &p,
             false,
             ExecArgs {
                 code: r#"
@@ -1010,27 +820,25 @@ async fn v213_finished_yielded_cell_survives_delayed_wait_and_frees_slot() {
         )
         .await
         .unwrap();
-    assert_eq!(yielded.status, reach_core::code_mode::CellStatus::Yielded);
+    assert_eq!(yielded.status, CellStatus::Yielded);
     let cid = yielded.cell_id.clone();
 
     // Active cell slot & JS runtime/V8 worker must be released as soon as the cell completes.
-    let mut freed = false;
-    for _ in 0..80 {
-        if hand.code_mode.active_count() == 0 {
-            freed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(freed, "finished yielded cell must release active_count");
+    poll_until_async(
+        Duration::from_secs(3),
+        || async { (fx.hand.code_mode.active_count() == 0).then_some(()) },
+        || format!("active_count={}", fx.hand.code_mode.active_count()),
+    )
+    .await;
 
     // Delayed Wait still retrieves the full final output cleanly.
-    let done = hand
+    let done = fx
+        .hand
         .code_mode
         .wait_cell(&p, &cid, Some(2_000), None)
         .await
         .unwrap();
-    assert_eq!(done.status, reach_core::code_mode::CellStatus::Completed);
+    assert_eq!(done.status, CellStatus::Completed);
     let rendered = done.render().0;
     assert!(rendered.contains("v213_cached_final_result"), "{rendered}");
 }

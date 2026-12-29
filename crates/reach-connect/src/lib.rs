@@ -15,3 +15,6 @@ pub mod ssh;
 pub mod status;
 pub mod status_file;
 pub mod tls;
+
+#[cfg(test)]
+pub(crate) mod tests;

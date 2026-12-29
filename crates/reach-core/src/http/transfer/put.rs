@@ -121,7 +121,8 @@ fn check_if_match_against_disk(cond: &IfMatchCond, target: &Path) -> Result<(), 
             }
             true
         }
-        Err(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Box::new(internal_err(e))),
     };
     match cond {
         IfMatchCond::Any => {
@@ -309,7 +310,6 @@ pub(in crate::http) async fn handle_put_file(
     }
     let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
     let tmp_path = canon_parent.join(format!(".reach_put_{suffix_hex}.tmp"));
-    let mut cleanup = TempCleanup::new(tmp_path.clone());
 
     let mut tmp_file = match open_temp_file_nofollow(&tmp_path).await {
         Ok(f) => f,
@@ -319,7 +319,10 @@ pub(in crate::http) async fn handle_put_file(
             return internal_err(e);
         }
     };
+    let mut cleanup = TempCleanup::new(tmp_path.clone());
 
+    // Stream upload body into temp file WITHOUT holding `mutation_gate` so slow/large uploads
+    // never block concurrent `tools.edit` / `tools.write` / `PUT /files` mutations.
     let (written, hasher) = match stream_upload_body_to_file(
         body,
         &mut tmp_file,
@@ -347,7 +350,7 @@ pub(in crate::http) async fn handle_put_file(
     }
     drop(tmp_file);
 
-    // Re-verify credential liveness, Write scope, canonical policy, and `If-Match` before rename.
+    // Re-verify credential liveness & scopes before acquiring `mutation_gate`.
     let store = match hand.auth_cache.load().await {
         Ok(s) => s,
         Err(_) => {
@@ -384,13 +387,26 @@ pub(in crate::http) async fn handle_put_file(
             "Read scope is no longer permitted to use If-Match on PUT /files",
         );
     }
+
+    let sha256 = format!("{:x}", hasher.finalize());
+
+    // Acquire `mutation_gate` AFTER body streaming completes, and execute canonical policy check,
+    // `symlink_metadata`, `If-Match` verification, atomic `std::fs::rename`, AND both
+    // `WorkspaceCache` + `SnapshotCache` updates inside ONE `spawn_blocking` critical section
+    // while `_gate` is held so concurrent mutations can never regress the OCC SHA-256 baseline.
+    let gate = hand.jobs.mutation_gate.clone().lock_owned().await;
     let base_policy_c = hand.base_policy.clone();
     let config_c = hand.config.clone();
     let fresh_principal_c = fresh_principal.clone();
     let telemetry_c2 = hand.audit.telemetry_arc();
+    let workspace_cache_c = hand.workspace_cache.clone();
+    let snapshots_c = hand.snapshots.clone();
+    let sha256_c = sha256.clone();
     let resolved_c = resolved.clone();
     let if_match_c = if_match.clone();
+    let tmp_path_for_rename = tmp_path.clone();
     let target = match tokio::task::spawn_blocking(move || {
+        let _gate = gate;
         let policy = Policy::with_base(&base_policy_c, &config_c, &fresh_principal_c)
             .map_err(|e| Box::new(failure_to_response(e)))?;
         let target = policy.check_canonical_mutation(&resolved_c).map_err(|e| {
@@ -402,14 +418,35 @@ pub(in crate::http) async fn handle_put_file(
             }
             Box::new(failure_to_response(e))
         })?;
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && (meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta))
-        {
+        if target.parent() != tmp_path_for_rename.parent() {
             return Err(Box::new(json_err(
-                StatusCode::FORBIDDEN,
-                "Target path must not be a directory or symlink",
+                StatusCode::CONFLICT,
+                "Target parent directory changed concurrently during upload",
             )));
         }
+        match std::fs::symlink_metadata(&tmp_path_for_rename) {
+            Ok(tmp_meta)
+                if tmp_meta.is_file() && !crate::policy::is_symlink_or_reparse(&tmp_meta) => {}
+            _ => {
+                return Err(Box::new(json_err(
+                    StatusCode::CONFLICT,
+                    "Staged upload temporary file was modified or replaced before commit",
+                )));
+            }
+        }
+        let existed_before = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta) {
+                    return Err(Box::new(json_err(
+                        StatusCode::FORBIDDEN,
+                        "Target path must not be a directory or symlink",
+                    )));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(Box::new(internal_err(e))),
+        };
         if let Some(ref cond) = if_match_c {
             if !fresh_principal_c.allows("Read") {
                 return Err(Box::new(json_err(
@@ -419,6 +456,9 @@ pub(in crate::http) async fn handle_put_file(
             }
             check_if_match_against_disk(cond, &target)?;
         }
+        std::fs::rename(&tmp_path_for_rename, &target).map_err(|e| Box::new(internal_err(e)))?;
+        workspace_cache_c.invalidate_file_mutation(&target, !existed_before);
+        snapshots_c.record_written_sha256(&fresh_principal_c.id, &target, &sha256_c);
         Ok::<_, Box<Response>>(target)
     })
     .await
@@ -435,17 +475,7 @@ pub(in crate::http) async fn handle_put_file(
             return internal_err(e);
         }
     };
-
-    if let Err(e) = tokio::fs::rename(&tmp_path, &target).await {
-        hand.audit
-            .try_record(&fresh_principal, "TransferWrite", started, false);
-        return internal_err(e);
-    }
     cleanup.disarm();
-
-    let sha256 = format!("{:x}", hasher.finalize());
-    hand.snapshots
-        .record_written_sha256(&fresh_principal.id, &target, &sha256);
     hand.audit
         .try_record(&fresh_principal, "TransferWrite", started, true);
     (

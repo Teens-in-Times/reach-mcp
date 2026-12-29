@@ -144,10 +144,40 @@ pub(super) fn query_active_windows_codepages() -> (u32, u32, u32) {
     unsafe { (GetConsoleOutputCP(), GetOEMCP(), GetACP()) }
 }
 
+/// 256-byte lookup table mapping `true` to NUL (`0x00`) and forbidden binary C0 control bytes
+/// (`0x01..=0x1F` excluding TAB `0x09`, LF `0x0A`, FF `0x0C`, CR `0x0D`, ESC `0x1B`).
+pub(super) const FORBIDDEN_BINARY_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        if b != (b'\t' as usize)
+            && b != (b'\n' as usize)
+            && b != 0x0C
+            && b != (b'\r' as usize)
+            && b != 0x1B
+        {
+            lut[b] = true;
+        }
+        b += 1;
+    }
+    lut
+};
+
 #[inline]
-pub(super) fn is_forbidden_binary_control(b: u8) -> bool {
-    // Allow TAB (0x09), LF (0x0A), FF (0x0C), CR (0x0D), ESC (0x1B). Reject NUL and binary C0 controls.
-    b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | 0x1B))
+pub(super) const fn is_forbidden_binary_control(b: u8) -> bool {
+    FORBIDDEN_BINARY_BYTE_LUT[b as usize]
+}
+
+/// Single-pass 256-byte LUT scan checking the entire slice for NUL (`0x00`) or forbidden binary
+/// C0 control bytes simultaneously (eliminating `> 128 KiB` mid-file C0 blind spots).
+#[inline]
+pub(super) fn contains_nul_or_forbidden_c0(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if FORBIDDEN_BINARY_BYTE_LUT[b as usize] {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -164,11 +194,7 @@ pub(super) fn decode_cp1252(bytes: &[u8], strict: bool) -> Result<(String, bool)
     let mut had_lossy = false;
     for &b in bytes {
         if is_forbidden_binary_control(b) {
-            return Err(if b == 0 || !strict {
-                EncodingError::BinaryOrNul
-            } else {
-                EncodingError::UnsupportedOrInvalidBytes
-            });
+            return Err(EncodingError::BinaryOrNul);
         }
         if !(0x80..0xA0).contains(&b) {
             out.push(b as char);
@@ -213,11 +239,7 @@ pub(super) fn decode_ibm866_strict(bytes: &[u8]) -> Result<String, EncodingError
     let mut out = String::with_capacity(bytes.len() + bytes.len() / 4);
     for &b in bytes {
         if is_forbidden_binary_control(b) {
-            return Err(if b == 0 {
-                EncodingError::BinaryOrNul
-            } else {
-                EncodingError::UnsupportedOrInvalidBytes
-            });
+            return Err(EncodingError::BinaryOrNul);
         }
         if b < 0x80 {
             out.push(b as char);
@@ -327,7 +349,7 @@ pub(super) fn win32_decode_codepage(
     if bytes.is_empty() {
         return Ok((String::new(), false));
     }
-    if memchr::memchr(0, bytes).is_some() {
+    if contains_nul_or_forbidden_c0(bytes) {
         return Err(EncodingError::BinaryOrNul);
     }
     let cb = i32::try_from(bytes.len()).map_err(|_| EncodingError::InputTooLarge)?;
