@@ -43,33 +43,6 @@ const MAX_WAIT_PASSES: usize = 64;
 #[derive(Debug)]
 pub(crate) struct Job(OwnedHandle);
 
-struct TerminateOnDrop {
-    job: HANDLE,
-    armed: bool,
-}
-
-impl TerminateOnDrop {
-    fn new(job: HANDLE) -> Self {
-        Self { job, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TerminateOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            // SAFETY: `self.job` is borrowed from `&Job` for the duration of
-            // `terminate_and_wait`, so it remains a valid Job Object handle.
-            unsafe {
-                let _ = TerminateJobObject(self.job, 1);
-            }
-        }
-    }
-}
-
 fn remaining_wait_ms(deadline: Instant) -> u32 {
     let ms = deadline
         .saturating_duration_since(Instant::now())
@@ -224,7 +197,13 @@ impl Job {
         grace: Duration,
     ) -> io::Result<()> {
         let job = self.handle();
-        let mut guard = TerminateOnDrop::new(job);
+        let guard = scopeguard::guard(job, |j| {
+            // SAFETY: `j` is borrowed from `&Job` for the duration of
+            // `terminate_and_wait`, so it remains a valid Job Object handle.
+            unsafe {
+                let _ = TerminateJobObject(j, 1);
+            }
+        });
         let deadline = Instant::now() + grace;
         let mut exited_pids = HashSet::<usize>::new();
 
@@ -329,7 +308,7 @@ impl Job {
         }
 
         let res = self.terminate();
-        guard.disarm();
+        scopeguard::ScopeGuard::into_inner(guard);
         res
     }
 }

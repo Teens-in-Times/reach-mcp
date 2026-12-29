@@ -11,6 +11,7 @@ base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
 getrandom = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -19,13 +20,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2.workspace = true
 subtle.workspace = true
+time = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 yamux.workspace = true
 
-[dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }

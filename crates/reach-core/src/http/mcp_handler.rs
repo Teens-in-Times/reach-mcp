@@ -9,7 +9,6 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestConte
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -22,20 +21,10 @@ pub(super) struct ClientProfile {
     pub(super) is_antigravity: bool,
 }
 
-struct ProfileSlot {
-    profile: ClientProfile,
-    seq: u64,
-}
-
 /// Bounded per-credential LRU cache (`capacity = 256`) unifying `client_output_defaults`
 /// and `client_antigravity_flags`. Evicts only the least-recently-used `credential_id` when full
 /// instead of `map.clear()`, preserving active Antigravity host-deadline and token-cap profiles.
-pub(super) struct BoundedClientProfiles {
-    capacity: usize,
-    next_seq: u64,
-    entries: HashMap<String, ProfileSlot>,
-    lru_order: BTreeMap<u64, String>,
-}
+pub(super) struct BoundedClientProfiles(hashlink::LruCache<String, ClientProfile>);
 
 impl BoundedClientProfiles {
     pub(super) fn new() -> Self {
@@ -43,61 +32,15 @@ impl BoundedClientProfiles {
     }
 
     pub(super) fn with_capacity(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            capacity: cap,
-            next_seq: 0,
-            entries: HashMap::with_capacity(cap),
-            lru_order: BTreeMap::new(),
-        }
-    }
-
-    fn bump_seq(&mut self) -> u64 {
-        if self.next_seq == u64::MAX {
-            let ordered_ids: Vec<String> = self.lru_order.values().cloned().collect();
-            self.lru_order.clear();
-            let mut next = 0u64;
-            for id in ordered_ids {
-                if let Some(slot) = self.entries.get_mut(&id) {
-                    slot.seq = next;
-                    self.lru_order.insert(next, id);
-                    next += 1;
-                }
-            }
-            self.next_seq = next;
-        }
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
+        Self(hashlink::LruCache::new(capacity.max(1)))
     }
 
     pub(super) fn upsert(&mut self, credential_id: String, profile: ClientProfile) {
-        let seq = self.bump_seq();
-        if let Some(existing) = self.entries.get_mut(&credential_id) {
-            self.lru_order.remove(&existing.seq);
-            existing.profile = profile;
-            existing.seq = seq;
-            self.lru_order.insert(seq, credential_id);
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && let Some((_, oldest_id)) = self.lru_order.pop_first()
-        {
-            self.entries.remove(&oldest_id);
-        }
-        self.lru_order.insert(seq, credential_id.clone());
-        self.entries
-            .insert(credential_id, ProfileSlot { profile, seq });
+        self.0.insert(credential_id, profile);
     }
 
     pub(super) fn get_and_touch(&mut self, credential_id: &str) -> Option<ClientProfile> {
-        let old_seq = self.entries.get(credential_id)?.seq;
-        let seq = self.bump_seq();
-        let slot = self.entries.get_mut(credential_id)?;
-        self.lru_order.remove(&old_seq);
-        slot.seq = seq;
-        self.lru_order.insert(seq, credential_id.to_owned());
-        Some(slot.profile)
+        self.0.get(credential_id).copied()
     }
 }
 

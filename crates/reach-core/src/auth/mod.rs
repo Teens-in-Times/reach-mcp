@@ -28,7 +28,7 @@ pub fn now() -> u64 {
 pub fn secret() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS randomness failed: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex::encode(bytes))
 }
 
 /// Validate exact bearer token syntax (`len == 103`, `reach_<32hex>.<64hex>`) without touching disk.

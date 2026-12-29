@@ -110,88 +110,32 @@ fn extract_zip(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Parse a POSIX PAX extended header payload (`<len> <key>=<value>\n`) and extract `path=...` if present.
-fn parse_pax_path(payload: &[u8]) -> Option<String> {
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let rest = &payload[pos..];
-        let sp = rest.iter().position(|&b| b == b' ')?;
-        let rec_len: usize = std::str::from_utf8(&rest[..sp]).ok()?.parse().ok()?;
-        if rec_len == 0 || rec_len > rest.len() || sp + 1 >= rec_len {
-            break;
-        }
-        let body = &rest[sp + 1..rec_len];
-        let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
-        if let Some(val) = trimmed.strip_prefix(b"path=") {
-            return Some(String::from_utf8_lossy(val).into_owned());
-        }
-        pos = pos.checked_add(rec_len)?;
-    }
-    None
-}
-
 /// Pure-Rust POSIX ustar/PAX/GNU-LongName `.tar.gz` extractor enforcing traversal & size budgets.
 fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open tar.gz archive {}", archive_path.display()))?;
-    let mut reader = GzDecoder::new(file);
-    let mut header = [0u8; 512];
+    let reader = GzDecoder::new(file).take(MAX_ARCHIVE_TOTAL_BYTES + 1024 * 1024);
+    let mut archive = tar::Archive::new(reader);
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut next_path_override: Option<String> = None;
 
-    loop {
-        let mut read_n = 0usize;
-        while read_n < 512 {
-            let n = reader.read(&mut header[read_n..])?;
-            if n == 0 {
-                break;
-            }
-            read_n += n;
-        }
-        if read_n == 0 || header.iter().all(|&b| b == 0) {
-            break;
-        }
-        ensure!(read_n == 512, "Truncated tar header in archive");
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
         file_count += 1;
         ensure!(
             file_count <= MAX_ARCHIVE_FILES,
             "Archive exceeds entry limit ({MAX_ARCHIVE_FILES})"
         );
 
-        let name = tar_cstr(&header[0..100]);
-        let prefix = tar_cstr(&header[345..500]);
-        let ustar_raw = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let size = parse_tar_octal(&header[124..136])?;
-        let typeflag = header[156];
+        let raw_name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let size = entry.size();
         ensure!(
             size <= MAX_SINGLE_FILE_BYTES,
-            "Archive entry '{ustar_raw}' exceeds single-file size budget"
+            "Archive entry '{raw_name}' exceeds single-file size budget"
         );
 
-        match typeflag {
-            b'x' => {
-                ensure!(size <= MAX_TAR_META_BYTES, "PAX header exceeds size budget");
-                let mut meta = vec![0u8; size as usize];
-                reader.read_exact(&mut meta)?;
-                if let Some(p) = parse_pax_path(&meta) {
-                    next_path_override = Some(p);
-                }
-            }
-            b'L' => {
-                ensure!(
-                    size <= MAX_TAR_META_BYTES,
-                    "GNU LongName exceeds size budget"
-                );
-                let mut meta = vec![0u8; size as usize];
-                reader.read_exact(&mut meta)?;
-                next_path_override = Some(tar_cstr(&meta));
-            }
-            b'g' => {
+        match entry.header().entry_type() {
+            tar::EntryType::XGlobalHeader => {
                 ensure!(
                     size <= MAX_TAR_META_BYTES,
                     "PAX global header exceeds size budget"
@@ -203,77 +147,46 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
                     total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
                     "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
                 );
-                let mut limited = (&mut reader).take(size);
-                let _ = io::copy(&mut limited, &mut io::sink())?;
             }
-            b'1' | b'2' => {
-                bail!("Archive link entry rejected: '{ustar_raw}'");
+            tar::EntryType::Link | tar::EntryType::Symlink => {
+                bail!("Archive link entry rejected: '{raw_name}'");
             }
-            b'3' | b'4' | b'6' => {
-                bail!("Archive special device/FIFO entry rejected: '{ustar_raw}'");
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                bail!("Archive special device/FIFO entry rejected: '{raw_name}'");
             }
-            b'5' | 0 | b'0' => {
-                let full_raw = next_path_override.take().unwrap_or(ustar_raw);
-                let rel = sanitize_archive_rel_path(&full_raw)?;
-                let out_path = staging_dir.join(&rel);
-                if typeflag == b'5' {
-                    fs::create_dir_all(&out_path)?;
-                } else {
-                    total_bytes = total_bytes
-                        .checked_add(size)
-                        .context("Archive size overflow")?;
-                    ensure!(
-                        total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
-                        "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
-                    );
-                    if let Some(parent) = out_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let mut out_file = File::create(&out_path)?;
-                    let mut limited = (&mut reader).take(size);
-                    let copied = io::copy(&mut limited, &mut out_file)?;
-                    ensure!(
-                        copied == size,
-                        "Truncated tar entry payload for '{full_raw}'"
-                    );
+            tar::EntryType::Directory => {
+                let rel = sanitize_archive_rel_path(&raw_name)?;
+                fs::create_dir_all(staging_dir.join(rel))?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let rel = sanitize_archive_rel_path(&raw_name)?;
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .context("Archive size overflow")?;
+                ensure!(
+                    total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
+                    "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                );
+                let out_path = staging_dir.join(rel);
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
                 }
+                let mut out_file = File::create(&out_path)?;
+                let copied = io::copy(&mut entry, &mut out_file)?;
+                ensure!(
+                    copied == size,
+                    "Truncated tar entry payload for '{raw_name}'"
+                );
             }
             other => {
-                bail!("Unsupported tar entry type 0x{other:02x} for '{ustar_raw}'");
+                bail!(
+                    "Unsupported tar entry type 0x{:02x} for '{raw_name}'",
+                    other.as_byte()
+                );
             }
-        }
-        let rem = (size % 512) as usize;
-        if rem != 0 {
-            let mut pad = [0u8; 512];
-            reader.read_exact(&mut pad[..512 - rem])?;
         }
     }
     Ok(())
-}
-
-fn tar_cstr(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn parse_tar_octal(bytes: &[u8]) -> Result<u64> {
-    if bytes.first().is_some_and(|&b| (b & 0x80) != 0) {
-        let mut val = 0u64;
-        for &b in &bytes[1..] {
-            if (val >> 56) != 0 {
-                bail!("Tar base-256 size overflow");
-            }
-            val = (val << 8) | u64::from(b);
-        }
-        return Ok(val);
-    }
-    let s = tar_cstr(bytes);
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(trimmed, 8)
-        .with_context(|| format!("Invalid octal size '{trimmed}' in tar header"))
 }
 
 /// Locate the root inside `staging_dir` containing managed files (handles flat or single-dir archives).
@@ -315,28 +228,24 @@ fn find_managed_in(root: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
 
     fn build_tar_gz_with_pax_global(size: usize) -> Vec<u8> {
-        let mut tar = Vec::new();
-        let mut hdr = [0u8; 512];
-        let name = b"pax_global_header";
-        hdr[..name.len()].copy_from_slice(name);
-        let size_octal = format!("{size:011o}\0");
-        hdr[124..136].copy_from_slice(size_octal.as_bytes());
-        hdr[156] = b'g';
-        tar.extend_from_slice(&hdr);
-        tar.resize(tar.len() + size, b'a');
-        let rem = size % 512;
-        if rem != 0 {
-            tar.resize(tar.len() + (512 - rem), 0);
-        }
-        // Two zero blocks end-of-archive.
-        tar.resize(tar.len() + 1024, 0);
-
-        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(&tar).expect("gzip write");
-        enc.finish().expect("gzip finish")
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(size as u64);
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        builder
+            .append_data(
+                &mut header,
+                "pax_global_header",
+                io::repeat(b'a').take(size as u64),
+            )
+            .expect("append pax global");
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
     }
 
     #[test]

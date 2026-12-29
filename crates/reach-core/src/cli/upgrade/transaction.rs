@@ -80,16 +80,6 @@ pub(super) struct RollbackOutcome {
     pub(super) restored_files: usize,
 }
 
-struct RemoveFileOnDrop(Option<PathBuf>);
-
-impl Drop for RemoveFileOnDrop {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// Core atomic swap transaction (staging -> single-slot `.rollback/` -> swap -> verify -> auto-rollback).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_upgrade_transaction<FStop, FVerify, FRestartPrev>(
@@ -519,13 +509,7 @@ fn copy_and_hash_to_staging(src: &Path, dst: &Path) -> Result<String> {
         output.write_all(&buf[..n])?;
     }
     output.flush()?;
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Pick the staged filename for a local archive. If the original file name cannot be used as a
@@ -713,11 +697,16 @@ pub(crate) fn cmd_upgrade(
     config: Option<&Config>,
     opts: UpgradeOptions,
 ) -> Result<()> {
-    let _cleanup_staged_guard = RemoveFileOnDrop(if opts.cleanup_staged_archive {
-        opts.file.clone()
-    } else {
-        None
-    });
+    let _cleanup_staged_guard = scopeguard::guard(
+        opts.cleanup_staged_archive
+            .then(|| opts.file.clone())
+            .flatten(),
+        |path| {
+            if let Some(p) = path {
+                let _ = fs::remove_file(p);
+            }
+        },
+    );
 
     let install_dir = resolve_install_dir(opts.install_dir.clone())?;
     ensure_dir_writable(&install_dir)?;

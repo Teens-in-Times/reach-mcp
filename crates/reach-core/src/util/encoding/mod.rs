@@ -181,14 +181,8 @@ pub(crate) fn with_test_fallback_encoding_policy<R>(
     policy: FallbackEncodingPolicy,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Reset(Option<FallbackEncodingPolicy>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_FALLBACK_OVERRIDE.with(|c| c.set(self.0));
-        }
-    }
     let prev = TEST_FALLBACK_OVERRIDE.with(|c| c.replace(Some(policy)));
-    let _guard = Reset(prev);
+    scopeguard::defer!(TEST_FALLBACK_OVERRIDE.with(|c| c.set(prev)));
     f()
 }
 

@@ -11,23 +11,14 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 use uuid::Uuid;
 
 impl Jobs {
     fn drain_cleanup_under_lock(&self) -> Result<()> {
-        struct ResetRunning<'a>(&'a AtomicBool);
-        impl Drop for ResetRunning<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
         self.cleanup_running.store(true, Ordering::Release);
-        let _reset = ResetRunning(&self.cleanup_running);
+        scopeguard::defer!(self.cleanup_running.store(false, Ordering::Release));
         let mut res = Ok(());
         while self.cleanup_dirty.swap(false, Ordering::AcqRel) {
             if let Err(e) = self.cleanup_pass() {

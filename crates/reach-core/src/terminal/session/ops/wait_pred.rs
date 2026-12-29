@@ -7,7 +7,6 @@ use crate::terminal_output::{Output, Screen, Stream};
 use base64::Engine as _;
 use regex::{Regex, RegexBuilder};
 use std::{
-    collections::VecDeque,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Mutex, OnceLock},
 };
@@ -40,7 +39,8 @@ impl<'a> WaitPredicate<'a> {
     }
 }
 
-static WAIT_REGEX_CACHE: OnceLock<Mutex<VecDeque<(String, CompiledWaitRegex)>>> = OnceLock::new();
+static WAIT_REGEX_CACHE: OnceLock<Mutex<hashlink::LruCache<String, CompiledWaitRegex>>> =
+    OnceLock::new();
 
 fn regex_may_span_lines(pattern: &str, flag_s: bool, flag_m: bool) -> bool {
     flag_s
@@ -62,17 +62,10 @@ fn compile_or_get_cached_regex(
     flag_s: bool,
 ) -> Result<CompiledWaitRegex> {
     let cacheable = cache_key.len() <= WAIT_FOR_CACHE_MAX_PATTERN_BYTES;
-    let store = WAIT_REGEX_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    if cacheable {
-        let mut guard = lock_or_recover(store);
-        if let Some(idx) = guard.iter().position(|(k, _)| k == cache_key) {
-            let entry = guard.remove(idx);
-            if let Some((k, v)) = entry {
-                let out = v.clone();
-                guard.push_back((k, v));
-                return Ok(out);
-            }
-        }
+    let store =
+        WAIT_REGEX_CACHE.get_or_init(|| Mutex::new(hashlink::LruCache::new(WAIT_FOR_CACHE_MAX)));
+    if cacheable && let Some(cached) = lock_or_recover(store).get(cache_key).cloned() {
+        return Ok(cached);
     }
     let regex = RegexBuilder::new(pattern)
         .multi_line(true)
@@ -89,11 +82,8 @@ fn compile_or_get_cached_regex(
     };
     if cacheable {
         let mut guard = lock_or_recover(store);
-        if !guard.iter().any(|(k, _)| k == cache_key) {
-            if guard.len() >= WAIT_FOR_CACHE_MAX {
-                guard.pop_front();
-            }
-            guard.push_back((cache_key.to_owned(), compiled.clone()));
+        if !guard.contains_key(cache_key) {
+            guard.insert(cache_key.to_owned(), compiled.clone());
         }
     }
     Ok(compiled)
@@ -757,10 +747,9 @@ mod tests {
                 Some(WaitPredicate::Regex(_))
             ));
         }
-        assert!(
-            lock_or_recover(WAIT_REGEX_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))).len()
-                <= 32
-        );
+        let store = WAIT_REGEX_CACHE
+            .get_or_init(|| Mutex::new(hashlink::LruCache::new(WAIT_FOR_CACHE_MAX)));
+        assert!(lock_or_recover(store).len() <= 32);
 
         let large_pat = format!("/{}/", "a".repeat(1_100));
         assert!(large_pat.len() > 1_024);
@@ -769,9 +758,7 @@ mod tests {
             Some(WaitPredicate::Regex(_))
         ));
         assert!(
-            !lock_or_recover(WAIT_REGEX_CACHE.get_or_init(|| Mutex::new(VecDeque::new())))
-                .iter()
-                .any(|(k, _)| k == &large_pat),
+            !lock_or_recover(store).contains_key(&large_pat),
             "> 1 KiB pattern must not be cached"
         );
     }

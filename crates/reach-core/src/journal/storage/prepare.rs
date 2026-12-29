@@ -16,7 +16,7 @@ use std::fs::File;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use uuid::Uuid;
 
@@ -178,17 +178,11 @@ fn prepare_directory(
     strict: bool,
     precomputed_hashes: Option<Vec<HashPair>>,
 ) -> Result<PreparedJournal> {
-    struct DirCleanupGuard(Option<PathBuf>);
-    impl Drop for DirCleanupGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = fs::remove_dir_all(dir);
-            }
-        }
-    }
     let directory = root.join(id.to_string());
     ensure_dir_on_not_found(root, || fs::create_dir(&directory))?;
-    let mut dir_guard = DirCleanupGuard(Some(directory.clone()));
+    let dir_guard = scopeguard::guard(directory.clone(), |dir| {
+        let _ = fs::remove_dir_all(dir);
+    });
     #[cfg(not(windows))]
     if strict {
         File::open(root)?.sync_all()?;
@@ -225,7 +219,7 @@ fn prepare_directory(
     };
     let manifest_len = persist_manifest_dir(root, &m, strict)?;
     disk_bytes += manifest_len;
-    dir_guard.0 = None;
+    scopeguard::ScopeGuard::into_inner(dir_guard);
     Ok(PreparedJournal {
         manifest: Some(m),
         hashes,

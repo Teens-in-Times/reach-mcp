@@ -272,28 +272,18 @@ pub(super) fn schedule_piped_grace_flush(
         return;
     }
 
-    struct DisarmOnDrop {
-        flag: Arc<AtomicBool>,
-        active: bool,
-    }
-    impl Drop for DisarmOnDrop {
-        fn drop(&mut self) {
-            if self.active {
-                self.flag.store(false, Ordering::SeqCst);
-            }
-        }
-    }
-
     let weak = Arc::downgrade(session);
     let stop = Arc::clone(stop_reading);
     let armed = Arc::clone(grace_armed);
 
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         rt.spawn(async move {
-            let mut guard = DisarmOnDrop {
-                flag: Arc::clone(&armed),
-                active: true,
-            };
+            let armed_on_drop = Arc::clone(&armed);
+            let mut guard = scopeguard::guard(true, move |active| {
+                if active {
+                    armed_on_drop.store(false, Ordering::SeqCst);
+                }
+            });
             let mut deadline = first_deadline;
             loop {
                 let wait_dur = deadline
@@ -308,7 +298,7 @@ pub(super) fn schedule_piped_grace_flush(
                 };
                 s.flush_overdue_piped_lines();
                 armed.store(false, Ordering::SeqCst);
-                guard.active = false;
+                *guard = false;
                 let Some(next_dl) = s.next_piped_grace_deadline() else {
                     break;
                 };
@@ -318,17 +308,19 @@ pub(super) fn schedule_piped_grace_flush(
                 {
                     break;
                 }
-                guard.active = true;
+                *guard = true;
                 deadline = next_dl;
             }
         });
     } else if std::thread::Builder::new()
         .name("reach-piped-grace".into())
         .spawn(move || {
-            let mut guard = DisarmOnDrop {
-                flag: Arc::clone(&armed),
-                active: true,
-            };
+            let armed_on_drop = Arc::clone(&armed);
+            let mut guard = scopeguard::guard(true, move |active| {
+                if active {
+                    armed_on_drop.store(false, Ordering::SeqCst);
+                }
+            });
             let mut deadline = first_deadline;
             loop {
                 let wait_dur = deadline
@@ -343,7 +335,7 @@ pub(super) fn schedule_piped_grace_flush(
                 };
                 s.flush_overdue_piped_lines();
                 armed.store(false, Ordering::SeqCst);
-                guard.active = false;
+                *guard = false;
                 let Some(next_dl) = s.next_piped_grace_deadline() else {
                     break;
                 };
@@ -353,7 +345,7 @@ pub(super) fn schedule_piped_grace_flush(
                 {
                     break;
                 }
-                guard.active = true;
+                *guard = true;
                 deadline = next_dl;
             }
         })

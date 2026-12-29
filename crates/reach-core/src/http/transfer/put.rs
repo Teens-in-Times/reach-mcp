@@ -12,7 +12,7 @@ use axum::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
@@ -22,28 +22,6 @@ pub(super) const UPLOAD_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_UPLOAD_TOTAL_DURATION: Duration = Duration::from_secs(1800);
 
 /// RAII guard that removes the temporary upload file if the handler exits early or is cancelled.
-struct TempCleanup {
-    path: Option<PathBuf>,
-}
-
-impl TempCleanup {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempCleanup {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
 async fn open_temp_file_nofollow(path: &Path) -> std::io::Result<tokio::fs::File> {
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -308,7 +286,7 @@ pub(in crate::http) async fn handle_put_file(
             "Failed to generate temporary filename entropy: {e}"
         ));
     }
-    let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let suffix_hex = hex::encode(rand_suffix);
     let tmp_path = canon_parent.join(format!(".reach_put_{suffix_hex}.tmp"));
 
     let mut tmp_file = match open_temp_file_nofollow(&tmp_path).await {
@@ -319,7 +297,9 @@ pub(in crate::http) async fn handle_put_file(
             return internal_err(e);
         }
     };
-    let mut cleanup = TempCleanup::new(tmp_path.clone());
+    let cleanup = scopeguard::guard(tmp_path.clone(), |p| {
+        let _ = std::fs::remove_file(p);
+    });
 
     // Stream upload body into temp file WITHOUT holding `mutation_gate` so slow/large uploads
     // never block concurrent `tools.edit` / `tools.write` / `PUT /files` mutations.
@@ -388,7 +368,7 @@ pub(in crate::http) async fn handle_put_file(
         );
     }
 
-    let sha256 = format!("{:x}", hasher.finalize());
+    let sha256 = hex::encode(hasher.finalize());
 
     // Acquire `mutation_gate` AFTER body streaming completes, and execute canonical policy check,
     // `symlink_metadata`, `If-Match` verification, atomic `std::fs::rename`, AND both
@@ -475,7 +455,7 @@ pub(in crate::http) async fn handle_put_file(
             return internal_err(e);
         }
     };
-    cleanup.disarm();
+    scopeguard::ScopeGuard::into_inner(cleanup);
     hand.audit
         .try_record(&fresh_principal, "TransferWrite", started, true);
     (
@@ -589,7 +569,9 @@ mod tests {
     async fn slow_upload_body_hits_total_deadline_and_cleans_temp_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let tmp_path = tmp.path().join("slow.tmp");
-        let cleanup = TempCleanup::new(tmp_path.clone());
+        let cleanup = scopeguard::guard(tmp_path.clone(), |p| {
+            let _ = std::fs::remove_file(p);
+        });
         let mut tmp_file = open_temp_file_nofollow(&tmp_path).await.expect("open temp");
 
         // Trickle one chunk every 30ms (faster than frame_timeout=80ms) past total_timeout=100ms.

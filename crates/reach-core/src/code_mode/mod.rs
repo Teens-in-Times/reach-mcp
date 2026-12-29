@@ -457,26 +457,11 @@ impl CodeMode {
         }
         // Roll back the `cells` and `twin_index` entries if `execute` is cancelled, returns early,
         // or panics before ownership is handed off to `run_cell_actor`.
-        struct CellInsertGuard<'a> {
-            cells: &'a Mutex<HashMap<String, CellHandle>>,
-            twin_index: &'a Mutex<HashMap<String, twin::TwinEntry>>,
-            cell_id: String,
-            active: bool,
-        }
-        impl Drop for CellInsertGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    lock_or_recover(self.cells).remove(&self.cell_id);
-                    lock_or_recover(self.twin_index).remove(&self.cell_id);
-                }
-            }
-        }
-        let mut cell_guard = CellInsertGuard {
-            cells: &self.cells,
-            twin_index: &self.twin_index,
-            cell_id: cell_id.clone(),
-            active: true,
-        };
+        let (cells_ref, twin_ref) = (&self.cells, &self.twin_index);
+        let cell_guard = scopeguard::guard(cell_id.clone(), |id| {
+            lock_or_recover(cells_ref).remove(&id);
+            lock_or_recover(twin_ref).remove(&id);
+        });
 
         let code_hash = twin::code_fingerprint(&parsed.code);
         let effective_cwd = cell_cwd
@@ -591,7 +576,7 @@ impl CodeMode {
             let _sleep_guard = sleep_guard;
             run_cell_actor(actor_args).await;
         });
-        cell_guard.active = false;
+        scopeguard::ScopeGuard::into_inner(cell_guard);
 
         let mut out = reply_rx.await.map_err(|_| {
             Failure::new(

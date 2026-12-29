@@ -147,7 +147,7 @@ pub fn clean_path(path: &Path) -> PathBuf {
 }
 
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 pub const SHORT_HASH_LEN: usize = 8;

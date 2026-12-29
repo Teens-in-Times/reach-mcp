@@ -97,18 +97,6 @@ impl Drop for AuditGuard {
     }
 }
 
-struct LiveTailGuard {
-    slot: Arc<Mutex<Vec<Arc<LiveTail>>>>,
-    handle: Arc<LiveTail>,
-}
-
-impl Drop for LiveTailGuard {
-    fn drop(&mut self) {
-        let mut slot = lock_or_recover(&self.slot);
-        slot.retain(|cur| !Arc::ptr_eq(cur, &self.handle));
-    }
-}
-
 pub(super) struct NestedToolCall {
     pub(super) cell_id: String,
     pub(super) id: String,
@@ -187,29 +175,6 @@ pub(super) fn track_durable_task(
     }
     st.ids.push(tid);
     Some((tid, synth))
-}
-
-struct ReplySlotGuard<'a> {
-    reply_slots: &'a Semaphore,
-    inflight_replies: &'a Mutex<HashMap<String, usize>>,
-    call_id: &'a str,
-    armed: bool,
-}
-
-impl ReplySlotGuard<'_> {
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ReplySlotGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && let Some(n) = lock_or_recover(self.inflight_replies).remove(self.call_id)
-        {
-            self.reply_slots.add_permits(n);
-        }
-    }
 }
 
 fn encode_image_reply(img: &crate::image::Image) -> serde_json::Result<String> {
@@ -317,14 +282,13 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
         call.reply_slots.add_permits(prev_kib);
     }
     permit.forget();
-    let guard = ReplySlotGuard {
-        reply_slots: &call.reply_slots,
-        inflight_replies: &call.inflight_replies,
-        call_id: &call.id,
-        armed: true,
-    };
+    let guard = scopeguard::guard((), |()| {
+        if let Some(n) = lock_or_recover(&call.inflight_replies).remove(&call.id) {
+            call.reply_slots.add_permits(n);
+        }
+    });
     if call.tx.send_response(call.id.clone(), raw_val).await {
-        guard.disarm();
+        scopeguard::ScopeGuard::into_inner(guard);
     }
 }
 
@@ -411,10 +375,12 @@ pub(super) async fn execute_nested_tool_call(
     let (live_tail, _live_tail_guard) = if call.op_name == "Shell" || call.op_name == "Sh" {
         let lt = Arc::new(LiveTail::new());
         lock_or_recover(&call.active_live_tail).push(Arc::clone(&lt));
-        let guard = LiveTailGuard {
-            slot: Arc::clone(&call.active_live_tail),
-            handle: Arc::clone(&lt),
-        };
+        let guard = scopeguard::guard(
+            (Arc::clone(&call.active_live_tail), Arc::clone(&lt)),
+            |(slot, handle)| {
+                lock_or_recover(&slot).retain(|cur| !Arc::ptr_eq(cur, &handle));
+            },
+        );
         (Some(lt), Some(guard))
     } else {
         (None, None)
