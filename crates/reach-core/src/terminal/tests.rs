@@ -850,7 +850,8 @@ async fn unix_pty_normal_exit_eio_not_marked_interrupted() {
             "owner1",
             serde_json::from_value(serde_json::json!({
                 "id": opened.proc_id(),
-                "wait_ms": 5000
+                "wait_ms": 5000,
+                "wait_for": "@exit"
             }))
             .unwrap(),
         )
