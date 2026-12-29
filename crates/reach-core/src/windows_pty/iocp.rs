@@ -26,12 +26,7 @@ pub(crate) fn is_ignored_helper_process(exe_name: &str) -> bool {
 
 /// Formats a unique high-entropy named-pipe path to prevent local name squatting.
 pub(crate) fn format_pipe_name(pid: u32, entropy: &[u8; 16]) -> String {
-    let mut hex = String::with_capacity(32);
-    for b in entropy {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    format!(r"\\.\pipe\reach-iocp-{pid}-{hex}")
+    format!(r"\\.\pipe\reach-iocp-{pid}-{}", hex::encode(entropy))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

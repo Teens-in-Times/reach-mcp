@@ -386,7 +386,7 @@ pub fn stream_sha256<R: Read + Seek>(reader: &mut R) -> Result<String> {
     }
     reader.seek(SeekFrom::Start(0))?;
     let digest = hasher.finalize();
-    Ok(hex_lower(&digest))
+    Ok(hex::encode(digest))
 }
 
 /// Computes a full-file SHA-256 hex digest if `total_bytes <= MAX_FULL_HASH_BYTES`, otherwise
@@ -424,7 +424,7 @@ pub fn read_inline_base64<R: Read + Seek>(
             "Use transfer({ action: \"download_ticket\", path }) for streaming download.",
         ));
     }
-    let sha = hex_lower(&Sha256::digest(&raw));
+    let sha = hex::encode(Sha256::digest(&raw));
     let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
     Ok((b64, raw.len(), sha))
 }
@@ -451,16 +451,6 @@ pub fn read_chunk_base64<R: Read + Seek>(
     let eof = byte_offset.saturating_add(bytes_read as u64) >= total_bytes;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
     Ok((b64, bytes_read, eof))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]

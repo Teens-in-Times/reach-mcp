@@ -62,13 +62,7 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Parse standard `SHA256SUMS.txt` (`<64-hex>  <path>` or `<64-hex> *<path>`).

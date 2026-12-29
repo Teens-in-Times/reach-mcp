@@ -248,7 +248,7 @@ fn make_tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
     let size_oct = format!("{size:011o}");
     h[124..135].copy_from_slice(size_oct.as_bytes());
     h[156] = typeflag;
-    h[257..263].copy_from_slice(b"ustar\0");
+    h[257..265].copy_from_slice(b"ustar\x0000");
     h[148..156].fill(b' ');
     let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
     let cksum = format!("{sum:06o}\0 ");

@@ -7,7 +7,7 @@ use super::{
 use crate::util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover};
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, RwLock,
@@ -133,8 +133,7 @@ pub enum TreeLookup<'a> {
 
 #[derive(Default)]
 struct TreeMap {
-    records: HashMap<TreeKey, Arc<TreeRecord>>,
-    fifo: VecDeque<TreeKey>,
+    records: hashlink::LinkedHashMap<TreeKey, Arc<TreeRecord>>,
     store_epoch: u64,
 }
 
@@ -142,13 +141,6 @@ impl TreeMap {
     fn remove_key(&mut self, key: &TreeKey) {
         if let Some(rec) = self.records.remove(key) {
             rec.dirty.store(true, Ordering::Release);
-        }
-    }
-
-    fn compact_fifo(&mut self) {
-        if self.fifo.len() > self.records.len().saturating_mul(2).saturating_add(16) {
-            let records = &self.records;
-            self.fifo.retain(|k| records.contains_key(k));
         }
     }
 }
@@ -307,17 +299,13 @@ impl TreeStore {
         let key = record.key.clone();
         if !guard.records.contains_key(&key) {
             while guard.records.len() >= MAX_CACHED_TREES {
-                let Some(oldest) = guard.fifo.pop_front() else {
+                let Some((_, rec)) = guard.records.pop_front() else {
                     break;
                 };
-                if guard.records.contains_key(&oldest) {
-                    guard.remove_key(&oldest);
-                }
+                rec.dirty.store(true, Ordering::Release);
             }
-            guard.fifo.push_back(key.clone());
         }
         guard.records.insert(key, record);
-        guard.compact_fifo();
         true
     }
 
@@ -347,7 +335,6 @@ impl TreeStore {
         for k in to_remove {
             guard.remove_key(&k);
         }
-        guard.compact_fifo();
     }
 
     /// Invalidate all cached trees associated with `watcher_id`.
@@ -367,7 +354,6 @@ impl TreeStore {
         for k in to_remove {
             guard.remove_key(&k);
         }
-        guard.compact_fifo();
     }
 
     pub(crate) fn clear(&self) {
@@ -377,7 +363,6 @@ impl TreeStore {
             rec.dirty.store(true, Ordering::Release);
         }
         guard.records.clear();
-        guard.fifo.clear();
     }
 
     pub(crate) fn cached_count(&self) -> usize {

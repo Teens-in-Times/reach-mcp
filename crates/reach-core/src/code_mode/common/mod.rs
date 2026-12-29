@@ -339,20 +339,11 @@ impl RuntimeSender {
                         }
                         return;
                     }
-                    struct RetryGuard {
-                        cell: Arc<std::sync::atomic::AtomicUsize>,
-                    }
-                    impl Drop for RetryGuard {
-                        fn drop(&mut self) {
-                            self.cell.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                            GLOBAL_INFLIGHT_RETRIES
-                                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                        }
-                    }
                     // Construct BEFORE `tokio::spawn` so Drop runs even on panic or shutdown.
-                    let guard = RetryGuard {
-                        cell: Arc::clone(retry_inflight),
-                    };
+                    let guard = scopeguard::guard(Arc::clone(retry_inflight), |cell| {
+                        cell.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        GLOBAL_INFLIGHT_RETRIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    });
                     let tx = tx.clone();
                     let active = Arc::clone(cell_active);
                     tokio::spawn(async move {

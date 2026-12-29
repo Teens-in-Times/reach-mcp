@@ -35,7 +35,6 @@ use crate::util::{rwlock_read_or_recover, rwlock_write_or_recover};
 use clock_lru::{ContentShard, UpsertSpec, shard_index};
 use paths::{compute_outside_ignore_signature, read_into_vec, read_uncached_two_stage};
 use std::{
-    collections::{HashMap, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -96,52 +95,12 @@ pub struct SearchTrust {
     pub verified_watcher: Option<Arc<DirWatcher>>,
 }
 
-struct OutsideIgnoreSigStore {
-    sigs: HashMap<String, (u64, u64)>,
-    order: VecDeque<(String, u64)>,
-    next_gen: u64,
-}
-
-impl Default for OutsideIgnoreSigStore {
-    fn default() -> Self {
-        Self {
-            sigs: HashMap::new(),
-            order: VecDeque::new(),
-            next_gen: 1,
-        }
-    }
-}
-
-impl OutsideIgnoreSigStore {
-    fn alloc_gen(&mut self) -> u64 {
-        let g = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1);
-        if self.next_gen == 0 {
-            self.next_gen = 1;
-        }
-        g
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.order.len() > self.sigs.len().saturating_mul(2).saturating_add(64) {
-            let sigs = &self.sigs;
-            self.order
-                .retain(|(k, g)| sigs.get(k).is_some_and(|&(_, cur_g)| cur_g == *g));
-        }
-    }
-
-    fn clear(&mut self) {
-        self.sigs.clear();
-        self.order.clear();
-    }
-}
-
 pub(crate) struct WorkspaceInner {
     enabled: AtomicBool,
     pub(crate) shards: Box<[ContentShard; CACHE_SHARD_COUNT]>,
     pub(crate) trees: TreeStore,
     pub(crate) watchers: WatcherRegistry,
-    outside_ignore_sigs: RwLock<OutsideIgnoreSigStore>,
+    outside_ignore_sigs: RwLock<hashlink::LinkedHashMap<String, u64>>,
 }
 
 impl WorkspaceInner {
@@ -155,7 +114,7 @@ impl WorkspaceInner {
             shards,
             trees: TreeStore::default(),
             watchers: WatcherRegistry::default(),
-            outside_ignore_sigs: RwLock::new(OutsideIgnoreSigStore::default()),
+            outside_ignore_sigs: RwLock::new(hashlink::LinkedHashMap::new()),
         }
     }
 
@@ -329,49 +288,33 @@ impl WorkspaceCache {
         let root_key = normalize_path_key(canon_root, case_sensitive);
         let sig = compute_outside_ignore_signature(canon_root);
         if rwlock_read_or_recover(&self.inner.outside_ignore_sigs)
-            .sigs
             .get(&root_key)
-            .map(|&(s, _)| s)
+            .copied()
             == Some(sig)
         {
             return false;
         }
 
         let mut store = rwlock_write_or_recover(&self.inner.outside_ignore_sigs);
-        let prev = store.sigs.get(&root_key).map(|&(s, _)| s);
+        let prev = store.get(&root_key).copied();
         if prev == Some(sig) {
             return false;
         }
         let mut evicted_keys: Vec<String> = Vec::new();
-        let mut cleared_all = false;
         if prev.is_none() {
-            while store.sigs.len() >= MAX_OUTSIDE_IGNORE_SIGS {
-                let Some((oldest_key, oldest_gen)) = store.order.pop_front() else {
-                    store.clear();
-                    cleared_all = true;
+            while store.len() >= MAX_OUTSIDE_IGNORE_SIGS {
+                let Some((oldest_key, _)) = store.pop_front() else {
                     break;
                 };
-                if store
-                    .sigs
-                    .get(&oldest_key)
-                    .is_some_and(|&(_, cur_g)| cur_g == oldest_gen)
-                {
-                    store.sigs.remove(&oldest_key);
-                    evicted_keys.push(oldest_key);
-                }
+                evicted_keys.push(oldest_key);
             }
         }
-        let gen_num = store.alloc_gen();
-        store.sigs.insert(root_key.clone(), (sig, gen_num));
-        store.order.push_back((root_key.clone(), gen_num));
-        store.compact_if_needed();
+        store.insert(root_key.clone(), sig);
+        store.to_back(&root_key);
 
         // Invalidate TreeStore while holding `outside_ignore_sigs` write lock (`outside_ignore_sigs`
         // -> `trees.map` strict lock order) so concurrent readers never observe an updated
         // signature paired with a pre-invalidation tree snapshot.
-        if cleared_all {
-            self.inner.trees.clear();
-        }
         for evicted_root_key in &evicted_keys {
             self.inner.trees.invalidate_overlapping(evicted_root_key);
         }
@@ -973,9 +916,7 @@ mod tests {
             cache.sync_outside_ignore_rules(root, cs);
         }
         assert_eq!(
-            rwlock_read_or_recover(&cache.inner.outside_ignore_sigs)
-                .sigs
-                .len(),
+            rwlock_read_or_recover(&cache.inner.outside_ignore_sigs).len(),
             MAX_OUTSIDE_IGNORE_SIGS
         );
         assert_eq!(

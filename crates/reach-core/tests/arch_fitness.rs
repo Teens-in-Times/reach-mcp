@@ -1,14 +1,15 @@
-//! Pure-`std` architecture fitness tests enforcing Reach MCP v2.0.x invariants.
+//! Architecture fitness tests enforcing Reach MCP v2.0.x invariants via `syn` AST & `toml`.
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use syn::punctuated::Punctuated;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Attribute, Expr, File, Item, Meta, Stmt, Token};
 
 const PROD_LINE_BUDGET: usize = 1200;
-
-/// Legacy files temporarily allowed above `PROD_LINE_BUDGET`.
-/// Each entry stores `(path_relative_to_src, max_allowed_prod_lines)`.
 const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
-
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
 /// Monotonic ratchet ceiling for legacy `.expect(` calls in non-test production Rust code.
@@ -44,9 +45,8 @@ fn workspace_crate_src_roots() -> Vec<(&'static str, PathBuf)> {
 }
 
 fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|entry| entry.path()))
@@ -74,17 +74,13 @@ fn rel_posix(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-fn is_excluded_from_dag_scan(rel: &str) -> bool {
+fn is_excluded_from_scan(rel: &str) -> bool {
     if rel.ends_with("/tests.rs") || rel == "tests.rs" || rel.ends_with("_tests.rs") {
         return true;
     }
     let mut parts = rel.split('/');
     let _file = parts.next_back();
     parts.any(|dir| dir == "tests" || dir.ends_with("_tests"))
-}
-
-fn is_excluded_from_prod_scan(rel: &str) -> bool {
-    is_excluded_from_dag_scan(rel)
 }
 
 fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
@@ -106,128 +102,157 @@ fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
 /// first unindented `#[cfg(test)]` / `#[cfg(all(test,` that opens an inline test module).
 fn prod_source(content: &str) -> String {
     let lines: Vec<&str> = content.lines().collect();
-    let mut end = lines.len();
-    for (i, _) in lines.iter().enumerate() {
-        if is_inline_test_mod_header(&lines, i) {
-            end = i;
-            break;
-        }
-    }
+    let end = (0..lines.len())
+        .find(|&i| is_inline_test_mod_header(&lines, i))
+        .unwrap_or(lines.len());
     lines[..end].join("\n")
 }
 
-/// Conservatively strips `//` line comments, nested `/* */` block comments,
-/// quoted string literals `"..."`, and raw string literals `r#"..."#`.
-fn strip_comments_and_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+fn meta_requires_test(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(p) => p.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|nested| nested.iter().any(meta_requires_test)),
+        _ => false,
+    }
+}
 
-    while i < len {
-        // Line comment
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment (nested)
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Raw / byte-raw / C-raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
-        let is_raw_start = (bytes[i] == b'r' && (i == 0 || !is_ident_char(bytes[i - 1])))
-            || (bytes[i] == b'r'
-                && i > 0
-                && matches!(bytes[i - 1], b'b' | b'c')
-                && (i == 1 || !is_ident_char(bytes[i - 2])));
-        if is_raw_start {
-            let mut j = i + 1;
-            let mut hashes = 0usize;
-            while j < len && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < len && bytes[j] == b'"' {
-                i = j + 1;
-                while i < len {
-                    if bytes[i] == b'"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && i + 1 + matched < len
-                            && bytes[i + 1 + matched] == b'#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            i += 1 + hashes;
-                            break;
-                        }
-                    }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        // Quoted string literal
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    if i + 1 < len && bytes[i + 1] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Char literal (avoid confusing '"' with string start)
-        if bytes[i] == b'\'' && i + 2 < len {
-            if bytes[i + 1] == b'\\' && i + 3 < len && bytes[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-            if bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-        }
+fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|meta| meta_requires_test(&meta))
+    })
+}
 
-        out.push(bytes[i] as char);
-        i += 1;
+fn retain_punctuated<T, P: Default>(
+    punct: &mut Punctuated<T, P>,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    let old = std::mem::take(punct);
+    for item in old {
+        if keep(&item) {
+            punct.push(item);
+        }
+    }
+}
+
+macro_rules! match_attrs {
+    ($val:expr, $ty:ident :: { $($v:ident),+ }) => {
+        match $val { $( $ty::$v(n) => &n.attrs, )+ _ => &[] }
+    };
+}
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match_attrs!(item, Item::{
+        Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod,
+        Static, Struct, Trait, TraitAlias, Type, Union, Use
+    })
+}
+
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    match_attrs!(expr, Expr::{
+        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const,
+        Continue, Field, ForLoop, Group, If, Index, Infer, Let, Lit, Loop, Macro, Match,
+        MethodCall, Paren, Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try,
+        TryBlock, Tuple, Unary, Unsafe, While, Yield
+    })
+}
+
+fn stmt_has_cfg_test(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Local(l) => has_cfg_test_attr(&l.attrs),
+        Stmt::Item(i) => has_cfg_test_attr(item_attrs(i)),
+        Stmt::Expr(e, _) => has_cfg_test_attr(expr_attrs(e)),
+        Stmt::Macro(m) => has_cfg_test_attr(&m.attrs),
+    }
+}
+
+struct CfgTestStripper;
+
+impl VisitMut for CfgTestStripper {
+    fn visit_file_mut(&mut self, node: &mut File) {
+        node.items.retain(|i| !has_cfg_test_attr(item_attrs(i)));
+        visit_mut::visit_file_mut(self, node);
     }
 
-    out
+    fn visit_item_mod_mut(&mut self, node: &mut syn::ItemMod) {
+        if let Some((_, items)) = &mut node.content {
+            items.retain(|i| !has_cfg_test_attr(item_attrs(i)));
+        }
+        visit_mut::visit_item_mod_mut(self, node);
+    }
+
+    fn visit_item_impl_mut(&mut self, node: &mut syn::ItemImpl) {
+        node.items.retain(|item| {
+            let attrs: &[Attribute] = match item {
+                syn::ImplItem::Const(i) => &i.attrs,
+                syn::ImplItem::Fn(i) => &i.attrs,
+                syn::ImplItem::Type(i) => &i.attrs,
+                syn::ImplItem::Macro(i) => &i.attrs,
+                _ => &[],
+            };
+            !has_cfg_test_attr(attrs)
+        });
+        visit_mut::visit_item_impl_mut(self, node);
+    }
+
+    fn visit_item_trait_mut(&mut self, node: &mut syn::ItemTrait) {
+        node.items.retain(|item| {
+            let attrs: &[Attribute] = match item {
+                syn::TraitItem::Const(i) => &i.attrs,
+                syn::TraitItem::Fn(i) => &i.attrs,
+                syn::TraitItem::Type(i) => &i.attrs,
+                syn::TraitItem::Macro(i) => &i.attrs,
+                _ => &[],
+            };
+            !has_cfg_test_attr(attrs)
+        });
+        visit_mut::visit_item_trait_mut(self, node);
+    }
+
+    fn visit_fields_named_mut(&mut self, node: &mut syn::FieldsNamed) {
+        retain_punctuated(&mut node.named, |f| !has_cfg_test_attr(&f.attrs));
+        visit_mut::visit_fields_named_mut(self, node);
+    }
+
+    fn visit_fields_unnamed_mut(&mut self, node: &mut syn::FieldsUnnamed) {
+        retain_punctuated(&mut node.unnamed, |f| !has_cfg_test_attr(&f.attrs));
+        visit_mut::visit_fields_unnamed_mut(self, node);
+    }
+
+    fn visit_item_enum_mut(&mut self, node: &mut syn::ItemEnum) {
+        retain_punctuated(&mut node.variants, |v| !has_cfg_test_attr(&v.attrs));
+        visit_mut::visit_item_enum_mut(self, node);
+    }
+
+    fn visit_expr_match_mut(&mut self, node: &mut syn::ExprMatch) {
+        node.arms.retain(|a| !has_cfg_test_attr(&a.attrs));
+        visit_mut::visit_expr_match_mut(self, node);
+    }
+
+    fn visit_block_mut(&mut self, node: &mut syn::Block) {
+        node.stmts.retain(|s| !stmt_has_cfg_test(s));
+        visit_mut::visit_block_mut(self, node);
+    }
+
+    fn visit_expr_mut(&mut self, node: &mut Expr) {
+        if has_cfg_test_attr(expr_attrs(node)) {
+            *node = syn::parse_quote!(());
+            return;
+        }
+        visit_mut::visit_expr_mut(self, node);
+    }
+}
+
+/// Parses `prod_src` into a `syn::File`, strips all `#[cfg(test)]` AST nodes, and returns the
+/// pure-production `TokenStream` (comments and string literals already tokenized, spans preserved).
+fn parse_non_test_prod_tokens(prod_src: &str) -> TokenStream {
+    let mut ast: File = syn::parse_file(prod_src).expect("valid Rust syntax in production file");
+    CfgTestStripper.visit_file_mut(&mut ast);
+    ast.into_token_stream()
 }
 
 fn top_level_modules(root: &Path) -> BTreeSet<String> {
@@ -245,9 +270,7 @@ fn top_level_modules(root: &Path) -> BTreeSet<String> {
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && stem != "lib"
-            && stem != "main"
-            && stem != "tests"
+            && !matches!(stem, "lib" | "main" | "tests")
             && !stem.ends_with("_tests")
         {
             mods.insert(stem.to_owned());
@@ -264,107 +287,74 @@ fn top_mod_of(rel: &str) -> String {
     }
 }
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_double_colon(tokens: &[TokenTree], idx: usize) -> bool {
+    matches!(
+        (tokens.get(idx), tokens.get(idx + 1)),
+        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+            if p1.as_char() == ':' && p2.as_char() == ':'
+    )
 }
 
-fn parse_ident(bytes: &[u8], start: usize) -> (String, usize) {
-    let mut end = start;
-    while end < bytes.len() && is_ident_char(bytes[end]) {
-        end += 1;
-    }
-    let ident = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-    (ident, end)
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-/// Parses a `crate::{ ... }` group, recording only top-level module identifiers.
-fn collect_group_top_mods(
-    bytes: &[u8],
-    mut i: usize,
-    known: &BTreeSet<String>,
-    self_mod: &str,
-    deps: &mut BTreeSet<String>,
-) -> usize {
-    let mut expect_top_ident = true;
-    while i < bytes.len() {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-        match bytes[i] {
-            b'}' => {
-                i += 1;
-                break;
-            }
-            b',' => {
-                i += 1;
-                expect_top_ident = true;
-            }
-            b'{' => {
-                // Skip nested `{ ... }` groups belonging to an already-recorded top-level module.
-                let mut depth = 1usize;
-                i += 1;
-                while i < bytes.len() && depth > 0 {
-                    match bytes[i] {
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                expect_top_ident = false;
-            }
-            b if expect_top_ident && (b.is_ascii_alphabetic() || b == b'_') => {
-                let (ident, next) = parse_ident(bytes, i);
-                if ident != self_mod && known.contains(&ident) {
-                    deps.insert(ident);
-                }
-                i = next;
-                expect_top_ident = false;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    i
-}
-
-fn extract_crate_deps(
-    stripped: &str,
+fn record_crate_dep(
+    name: String,
     known: &BTreeSet<String>,
     self_mod: &str,
     deps: &mut BTreeSet<String>,
 ) {
-    let bytes = stripped.as_bytes();
-    let needle = b"crate::";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle && (i == 0 || !is_ident_char(bytes[i - 1])) {
-            let mut j = skip_ws(bytes, i + needle.len());
-            if j < bytes.len() && bytes[j] == b'{' {
-                i = collect_group_top_mods(bytes, j + 1, known, self_mod, deps);
-                continue;
-            }
-            if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
-                let (ident, next) = parse_ident(bytes, j);
-                if ident != self_mod && known.contains(&ident) {
-                    deps.insert(ident);
+    if name != self_mod && known.contains(&name) {
+        deps.insert(name);
+    }
+}
+
+fn scan_tokens_for_crate_deps(
+    stream: TokenStream,
+    known: &BTreeSet<String>,
+    self_mod: &str,
+    deps: &mut BTreeSet<String>,
+) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(id) if id == "crate" && is_double_colon(&tokens, i + 1) => {
+                match tokens.get(i + 3) {
+                    Some(TokenTree::Ident(mod_id)) => {
+                        record_crate_dep(mod_id.to_string(), known, self_mod, deps);
+                        i += 4;
+                        continue;
+                    }
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
+                        let mut at_item_start = true;
+                        for tt in g.stream() {
+                            match tt {
+                                TokenTree::Punct(p) if p.as_char() == ',' => at_item_start = true,
+                                TokenTree::Ident(sub) if at_item_start => {
+                                    record_crate_dep(sub.to_string(), known, self_mod, deps);
+                                    at_item_start = false;
+                                }
+                                _ => at_item_start = false,
+                            }
+                        }
+                        i += 4;
+                        continue;
+                    }
+                    _ => {}
                 }
-                j = next;
             }
-            i = j;
-            continue;
+            TokenTree::Group(g) => scan_tokens_for_crate_deps(g.stream(), known, self_mod, deps),
+            _ => {}
         }
         i += 1;
     }
+}
+
+fn extract_crate_deps(
+    prod_src: &str,
+    known: &BTreeSet<String>,
+    self_mod: &str,
+    deps: &mut BTreeSet<String>,
+) {
+    scan_tokens_for_crate_deps(parse_non_test_prod_tokens(prod_src), known, self_mod, deps);
 }
 
 fn tarjan_nontrivial_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
@@ -378,7 +368,7 @@ fn tarjan_nontrivial_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec
         sccs: Vec<Vec<String>>,
     }
 
-    impl<'a> State<'a> {
+    impl State<'_> {
         fn strongconnect(&mut self, v: &str) {
             let v_idx = self.index;
             self.index += 1;
@@ -393,15 +383,11 @@ fn tarjan_nontrivial_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec
                         self.strongconnect(w);
                         let w_low = self.lowlink[w];
                         let v_low = self.lowlink.get_mut(v).unwrap();
-                        if w_low < *v_low {
-                            *v_low = w_low;
-                        }
+                        *v_low = (*v_low).min(w_low);
                     } else if self.on_stack.contains(w) {
                         let w_idx = self.indices[w];
                         let v_low = self.lowlink.get_mut(v).unwrap();
-                        if w_idx < *v_low {
-                            *v_low = w_idx;
-                        }
+                        *v_low = (*v_low).min(w_idx);
                     }
                 }
             }
@@ -433,7 +419,6 @@ fn tarjan_nontrivial_sccs(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec
         stack: Vec::new(),
         sccs: Vec::new(),
     };
-
     for node in graph.keys() {
         if !state.indices.contains_key(node) {
             state.strongconnect(node);
@@ -456,7 +441,7 @@ fn arch_module_dag_is_acyclic() {
 
         for path in files {
             let rel = rel_posix(&root, &path);
-            if is_excluded_from_dag_scan(&rel) || rel == "lib.rs" || rel == "main.rs" {
+            if is_excluded_from_scan(&rel) || rel == "lib.rs" || rel == "main.rs" {
                 continue;
             }
             let self_mod = top_mod_of(&rel);
@@ -465,9 +450,8 @@ fn arch_module_dag_is_acyclic() {
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
             let prod = prod_source(&content);
-            let stripped = strip_comments_and_strings(&prod);
             let deps = graph.entry(self_mod.clone()).or_default();
-            extract_crate_deps(&stripped, &known, &self_mod, deps);
+            extract_crate_deps(&prod, &known, &self_mod, deps);
         }
 
         let cycles = tarjan_nontrivial_sccs(&graph);
@@ -490,7 +474,7 @@ fn arch_prod_file_line_budget() {
 
         for path in files {
             let rel = rel_posix(&root, &path);
-            if is_excluded_from_prod_scan(&rel) {
+            if is_excluded_from_scan(&rel) {
                 continue;
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
@@ -553,9 +537,8 @@ fn arch_windows_pty_boundary_clean() {
     for path in files {
         let content = fs::read_to_string(&path).expect("failed to read windows_pty file");
         let prod = prod_source(&content);
-        let stripped = strip_comments_and_strings(&prod);
         let mut deps = BTreeSet::new();
-        extract_crate_deps(&stripped, &known_mods, "windows_pty", &mut deps);
+        extract_crate_deps(&prod, &known_mods, "windows_pty", &mut deps);
         for forbidden in WINDOWS_PTY_FORBIDDEN_MODS {
             if deps.contains(*forbidden) {
                 violations.push(format!(
@@ -573,241 +556,104 @@ fn arch_windows_pty_boundary_clean() {
     );
 }
 
-/// Consumes leading `#[ ... ]` outer attributes from `s`, returning the remaining slice on that line.
-fn strip_leading_outer_attrs(mut s: &str) -> &str {
-    loop {
-        let trimmed = s.trim_start();
-        if !trimmed.starts_with("#[") {
-            return trimmed;
-        }
-        let bytes = trimmed.as_bytes();
-        let mut depth = 0usize;
-        let mut idx = 0usize;
-        while idx < bytes.len() {
-            if bytes[idx] == b'[' {
-                depth += 1;
-            } else if bytes[idx] == b']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    idx += 1;
-                    break;
-                }
-            }
-            idx += 1;
-        }
-        s = &trimmed[idx..];
-    }
-}
-
-/// Strips individual `#[cfg(test)]` / `#[cfg(all(test, ...))]` items (functions,
-/// impls, modules, statements, including single-line `#[cfg(test)] stmt;`) from
-/// comment/string-stripped production source while preserving 1-to-1 line numbers.
-fn strip_cfg_test_items(stripped: &str) -> String {
-    let lines: Vec<&str> = stripped.lines().collect();
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
-            // Walk remaining characters on the current line after outer attributes first
-            // so single-line `#[cfg(test)] let _ = 1;` never swallows line `i + 1`.
-            let mut rem = strip_leading_outer_attrs(trimmed);
-            out.push("");
-            i += 1;
-
-            // Skip any subsequent attribute-only / blank lines chained onto the same item.
-            while rem.is_empty() && i < lines.len() {
-                let next_trimmed = lines[i].trim_start();
-                if next_trimmed.is_empty() {
-                    out.push("");
-                    i += 1;
-                } else if next_trimmed.starts_with("#[") {
-                    rem = strip_leading_outer_attrs(next_trimmed);
-                    out.push("");
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Skip the item body: brace-delimited `{ ... }`, `;`-terminated items, or
-            // `,` / enclosing-`}` terminated struct/enum/match fields (so a `#[cfg(test)]`
-            // struct field never swallows subsequent production functions).
-            let mut brace_depth = 0usize;
-            let mut paren_depth = 0usize;
-            let mut bracket_depth = 0usize;
-            let mut saw_brace = false;
-            let mut scan_segment = |seg: &str| -> (bool, Option<usize>) {
-                for (idx, b) in seg.bytes().enumerate() {
-                    match b {
-                        b'{' => {
-                            brace_depth += 1;
-                            saw_brace = true;
-                        }
-                        b'}' => {
-                            if !saw_brace && brace_depth == 0 {
-                                // Unmatched closing `}` belongs to the enclosing struct/enum/block!
-                                return (true, Some(idx));
-                            }
-                            brace_depth = brace_depth.saturating_sub(1);
-                            if saw_brace && brace_depth == 0 {
-                                return (true, None);
-                            }
-                        }
-                        b'(' => paren_depth += 1,
-                        b')' => paren_depth = paren_depth.saturating_sub(1),
-                        b'[' => bracket_depth += 1,
-                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                        b';' | b','
-                            if !saw_brace
-                                && brace_depth == 0
-                                && paren_depth == 0
-                                && bracket_depth == 0 =>
-                        {
-                            return (true, None);
-                        }
-                        _ => {}
-                    }
-                }
-                (false, None)
-            };
-            let mut body_done = false;
-            if !rem.is_empty() {
-                let (done, keep_from) = scan_segment(rem);
-                body_done = done;
-                if let Some(idx) = keep_from
-                    && let Some(last) = out.last_mut()
-                {
-                    *last = &rem[idx..];
-                }
-            }
-            while !body_done && i < lines.len() {
-                let line = lines[i];
-                let (done, keep_from) = scan_segment(line);
-                body_done = done;
-                if let Some(idx) = keep_from {
-                    out.push(&line[idx..]);
-                } else {
-                    out.push("");
-                }
-                i += 1;
-            }
-            continue;
-        }
-        out.push(lines[i]);
-        i += 1;
-    }
-    out.join("\n")
-}
-
 #[derive(Debug, Default)]
 struct ProdPanicScan {
-    /// `(1_based_line, kind)` violations for `.unwrap()`, `.unwrap_unchecked(`,
-    /// `panic!`, `todo!`, and `unimplemented!`.
     forbidden: Vec<(usize, &'static str)>,
-    /// `(1_based_line)` sites of `.expect(`.
     expects: Vec<usize>,
 }
 
-/// Scans comment/string/cfg(test)-stripped production Rust code across line boundaries for:
-/// - Zero-tolerance bans: `.unwrap(`, `.unwrap_unchecked(`, `panic!`, `todo!`, `unimplemented!`
-/// - Ratchet-tracked `.expect(` calls.
-fn scan_prod_panics_and_expects(content: &str) -> ProdPanicScan {
-    let prod = prod_source(content);
-    let stripped = strip_comments_and_strings(&prod);
-    let non_test = strip_cfg_test_items(&stripped);
-    let bytes = non_test.as_bytes();
-    let len = bytes.len();
-
-    // Precompute 1-based line numbers per byte offset.
-    let mut line_of = Vec::with_capacity(len + 1);
-    let mut cur_line = 1usize;
-    for &b in bytes {
-        line_of.push(cur_line);
-        if b == b'\n' {
-            cur_line += 1;
+fn skip_token_turbofish(tokens: &[TokenTree], idx: usize) -> usize {
+    if is_double_colon(tokens, idx)
+        && matches!(tokens.get(idx + 2), Some(TokenTree::Punct(p)) if p.as_char() == '<')
+    {
+        let mut depth = 1usize;
+        let mut p = idx + 3;
+        while p < tokens.len() && depth > 0 {
+            if let TokenTree::Punct(punct) = &tokens[p] {
+                match punct.as_char() {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ => {}
+                }
+            }
+            p += 1;
         }
+        return p;
     }
-    line_of.push(cur_line);
+    idx
+}
 
-    // Optional `::< ... >` turbofish skipper after method identifiers.
-    let skip_optional_turbofish = |mut pos: usize| -> usize {
-        pos = skip_ws(bytes, pos);
-        if pos + 1 < len && bytes[pos] == b':' && bytes[pos + 1] == b':' {
-            let lt = skip_ws(bytes, pos + 2);
-            if lt < len && bytes[lt] == b'<' {
-                let mut depth = 1usize;
-                let mut p = lt + 1;
-                while p < len && depth > 0 {
-                    if bytes[p] == b'<' {
-                        depth += 1;
-                    } else if bytes[p] == b'>' {
-                        depth -= 1;
-                    }
-                    p += 1;
-                }
-                return skip_ws(bytes, p);
-            }
-        }
-        pos
-    };
-
-    let mut scan = ProdPanicScan::default();
+fn scan_token_panics(stream: TokenStream, scan: &mut ProdPanicScan) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0usize;
-    while i < len {
-        // Method calls: `.unwrap(...)` / `.unwrap::<T>()`, `.unwrap_unchecked(...)`, `.expect(...)`
-        if bytes[i] == b'.' {
-            let j = skip_ws(bytes, i + 1);
-            if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
-                let (ident, after_ident) = parse_ident(bytes, j);
-                let k = skip_optional_turbofish(after_ident);
-                if k < len && bytes[k] == b'(' {
-                    match ident.as_str() {
-                        "unwrap" => scan.forbidden.push((line_of[j], ".unwrap()")),
-                        "unwrap_unchecked" => {
-                            scan.forbidden.push((line_of[j], ".unwrap_unchecked("))
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Punct(p) if p.as_char() == '.' => {
+                if let Some(TokenTree::Ident(id)) = tokens.get(i + 1) {
+                    let after = skip_token_turbofish(&tokens, i + 2);
+                    if let Some(TokenTree::Group(g)) = tokens.get(after)
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        let line = id.span().start().line;
+                        match id.to_string().as_str() {
+                            "unwrap" => scan.forbidden.push((line, ".unwrap()")),
+                            "unwrap_unchecked" => scan.forbidden.push((line, ".unwrap_unchecked(")),
+                            "expect" => scan.expects.push(line),
+                            _ => {}
                         }
-                        "expect" => scan.expects.push(line_of[j]),
-                        _ => {}
-                    }
-                    i = after_ident;
-                    continue;
-                }
-            }
-        }
-
-        // Macro invocations (`panic!`, `todo!`, `unimplemented!`) & `panic_any(...)` function calls.
-        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-        {
-            let (ident, after_ident) = parse_ident(bytes, i);
-            let next_tok = skip_ws(bytes, after_ident);
-            if next_tok < len && bytes[next_tok] == b'!' {
-                let delim = skip_ws(bytes, next_tok + 1);
-                if delim < len && matches!(bytes[delim], b'(' | b'[' | b'{') {
-                    let kind = match ident.as_str() {
-                        "panic" => Some("panic!"),
-                        "todo" => Some("todo!"),
-                        "unimplemented" => Some("unimplemented!"),
-                        _ => None,
-                    };
-                    if let Some(k) = kind {
-                        scan.forbidden.push((line_of[i], k));
+                        // Recurse into call arguments without re-triggering on `id`.
+                        scan_token_panics(g.stream(), scan);
+                        i = after + 1;
+                        continue;
                     }
                 }
-            } else if ident == "panic_any" {
-                let call_paren = skip_optional_turbofish(after_ident);
-                if call_paren < len && bytes[call_paren] == b'(' {
-                    scan.forbidden.push((line_of[i], "panic_any("));
+            }
+            TokenTree::Ident(id) => {
+                let preceded_by_dot =
+                    i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                if !preceded_by_dot {
+                    let name = id.to_string();
+                    let line = id.span().start().line;
+                    if matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                        && let Some(TokenTree::Group(g)) = tokens.get(i + 2)
+                    {
+                        let kind = match name.as_str() {
+                            "panic" => Some("panic!"),
+                            "todo" => Some("todo!"),
+                            "unimplemented" => Some("unimplemented!"),
+                            _ => None,
+                        };
+                        if let Some(k) = kind {
+                            scan.forbidden.push((line, k));
+                        }
+                        scan_token_panics(g.stream(), scan);
+                        i += 3;
+                        continue;
+                    } else if name == "panic_any" {
+                        let after = skip_token_turbofish(&tokens, i + 1);
+                        if let Some(TokenTree::Group(g)) = tokens.get(after)
+                            && g.delimiter() == Delimiter::Parenthesis
+                        {
+                            scan.forbidden.push((line, "panic_any("));
+                            scan_token_panics(g.stream(), scan);
+                            i = after + 1;
+                            continue;
+                        }
+                    }
                 }
             }
-            i = after_ident;
-            continue;
+            TokenTree::Group(g) => scan_token_panics(g.stream(), scan),
+            _ => {}
         }
-
         i += 1;
     }
+}
 
+fn scan_prod_panics_and_expects(content: &str) -> ProdPanicScan {
+    let prod = prod_source(content);
+    let tokens = parse_non_test_prod_tokens(&prod);
+    let mut scan = ProdPanicScan::default();
+    scan_token_panics(tokens, &mut scan);
     scan
 }
 
@@ -829,7 +675,7 @@ fn arch_no_prod_unwrap() {
 
         for path in files {
             let rel = rel_posix(&root, &path);
-            if is_excluded_from_prod_scan(&rel) {
+            if is_excluded_from_scan(&rel) {
                 continue;
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
@@ -871,7 +717,7 @@ fn arch_no_prod_unwrap() {
         ratchet_violations.join("\n")
     );
 
-    // Self-check scanner catches multi-line, turbofish, panic_any, cr#"..."#, and same-line #[cfg(test)]!
+    // Self-check AST scanner catches multi-line, turbofish, panic_any, cr#"..."#, and same-line #[cfg(test)]!
     let synthetic = concat!(
         "fn ok() {\n",
         "    let _ = \"panic!(1) .unwrap() todo!() unimplemented!() .expect(1)\";\n",
@@ -971,136 +817,32 @@ fn arch_js_file_line_budget() {
     );
 }
 
-/// Extracts the `package = "..."` value from an inline TOML table `{ ... }` without being
-/// fooled by `"package"` substrings inside quoted string values like `path = "../my-package"`.
-fn extract_inline_table_package(rhs: &str) -> Option<String> {
-    let trimmed = rhs.trim();
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        if let Some(q) = in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && q == '"' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-        } else if ch == '"' || ch == '\'' {
-            in_quote = Some(ch);
-        } else if ch == ',' {
-            parts.push(&inner[start..idx]);
-            start = idx + 1;
-        }
-    }
-    parts.push(&inner[start..]);
-    for entry in parts {
-        if let Some((k, v)) = entry.split_once('=')
-            && k.trim().trim_matches(['"', '\'']) == "package"
+fn collect_dep_table(tbl: &toml::Table, deps: &mut BTreeSet<String>) {
+    for (key, val) in tbl {
+        deps.insert(key.clone());
+        if let Some(pkg) = val
+            .as_table()
+            .and_then(|t| t.get("package"))
+            .and_then(toml::Value::as_str)
         {
-            let pkg = v.trim().trim_matches(['"', '\'']).trim();
-            if !pkg.is_empty() {
-                return Some(pkg.to_owned());
-            }
+            deps.insert(pkg.to_owned());
         }
     }
-    None
-}
-
-/// Extracts dependency crate names declared in `[dependencies]`, `[dev-dependencies]`,
-/// `[build-dependencies]`, and `[target.*.dependencies]` sections of a Cargo.toml file.
-fn strip_toml_line_comment(raw_line: &str) -> &str {
-    let bytes = raw_line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'#' if !in_double && !in_single => return &raw_line[..i],
-            _ => {}
-        }
-        i += 1;
-    }
-    raw_line
 }
 
 fn parse_cargo_toml_dep_names(content: &str) -> BTreeSet<String> {
+    let doc: toml::Table = content.parse().expect("valid Cargo.toml");
     let mut deps = BTreeSet::new();
-    let mut in_dep_section = false;
-    let mut in_dep_table = false;
-    for raw_line in content.lines() {
-        let line = strip_toml_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
+            collect_dep_table(tbl, &mut deps);
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = &line[1..line.len() - 1].trim();
-            in_dep_section = *header == "dependencies"
-                || *header == "dev-dependencies"
-                || *header == "build-dependencies"
-                || header.ends_with(".dependencies")
-                || header.ends_with(".dev-dependencies")
-                || header.ends_with(".build-dependencies");
-            in_dep_table = false;
-            // Also handle `[dependencies.foo]` / `[target.'...'.dependencies.foo]` table syntax.
-            for marker in [
-                ".dependencies.",
-                ".dev-dependencies.",
-                ".build-dependencies.",
-            ] {
-                if let Some((_, name)) = header.split_once(marker) {
-                    let clean = name.trim_matches(['"', '\'', ' ']);
-                    if !clean.is_empty() {
-                        deps.insert(clean.to_owned());
-                    }
-                    in_dep_section = false;
-                    in_dep_table = true;
-                }
-            }
-            for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
-                if let Some(name) = header.strip_prefix(prefix) {
-                    let clean = name.trim_matches(['"', '\'', ' ']);
-                    if !clean.is_empty() {
-                        deps.insert(clean.to_owned());
-                    }
-                    in_dep_section = false;
-                    in_dep_table = true;
-                }
-            }
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            let key = lhs.trim().trim_matches(['"', '\'']);
-            if in_dep_section {
-                if !key.is_empty() {
-                    deps.insert(key.to_owned());
-                }
-                // Catch dotted-key renames like `alias.package = "reach-core"`.
-                if let Some((_, last_seg)) = key.rsplit_once('.')
-                    && last_seg.trim().trim_matches(['"', '\'']) == "package"
-                {
-                    let pkg = rhs.trim().trim_matches(['"', '\'']).trim();
-                    if !pkg.is_empty() {
-                        deps.insert(pkg.to_owned());
-                    }
-                }
-                // Catch renamed packages in inline tables like `foo = { path = "../my-package", package = "reach-core" }`.
-                if let Some(pkg) = extract_inline_table_package(rhs) {
-                    deps.insert(pkg);
-                }
-            } else if in_dep_table && key == "package" {
-                let pkg = rhs.trim().trim_matches(['"', '\'']).trim();
-                if !pkg.is_empty() {
-                    deps.insert(pkg.to_owned());
+    }
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for target_cfg in targets.values().filter_map(toml::Value::as_table) {
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(tbl) = target_cfg.get(section).and_then(toml::Value::as_table) {
+                    collect_dep_table(tbl, &mut deps);
                 }
             }
         }

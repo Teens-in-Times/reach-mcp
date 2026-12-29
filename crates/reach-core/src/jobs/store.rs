@@ -12,7 +12,7 @@ use std::{
     fmt::Display,
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const RECOVERY_HINT: &str = "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.";
@@ -142,22 +142,16 @@ impl Jobs {
         let mut bytes = serde_json::to_vec(r)
             .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect task storage."))?;
         bytes.push(b'\n');
-        struct TempCleanup(Option<PathBuf>);
-        impl Drop for TempCleanup {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
         let (tmp, mut f) = changes::create_temp_file(&self.root)?;
-        let mut guard = TempCleanup(Some(tmp.clone()));
+        let guard = scopeguard::guard(tmp.clone(), |p| {
+            let _ = fs::remove_file(p);
+        });
         let write_res = f.write_all(&bytes);
         drop(f);
         write_res?;
         let target = self.root.join(format!("{}.json", r.task_id));
         fs::rename(&tmp, &target)?;
-        guard.0 = None;
+        scopeguard::ScopeGuard::into_inner(guard);
         Ok(())
     }
 

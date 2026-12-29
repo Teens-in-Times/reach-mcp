@@ -96,7 +96,7 @@ impl TransferTicketStore {
                 "Retry issuing the download ticket.",
             )
         })?;
-        let ticket = format!("rt_{}", hex_lower(&raw));
+        let ticket = format!("rt_{}", hex::encode(raw));
         let rec = TicketRecord {
             ticket: ticket.clone(),
             path,
@@ -141,16 +141,6 @@ impl TransferTicketStore {
         guard.retain(|_, rec| rec.credential_id.as_deref() != Some(credential_id));
         before.saturating_sub(guard.len())
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]
