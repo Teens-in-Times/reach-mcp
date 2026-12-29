@@ -16,9 +16,13 @@ impl Terminals {
             return self.handle_close_send(owner, &a).await;
         }
         let parsed_pred = parse_wait_for(a.wait_for.as_deref())?;
-        if a.wait_for.is_some() && a.wait_ms.is_none_or(|n| n.get() == 0) {
-            return Err(Failure::invalid("`wait_for` requires `wait_ms` > 0"));
-        }
+        let effective_wait_ms = match (a.wait_for.is_some(), a.wait_ms) {
+            (true, Some(n)) if n.get() == 0 => {
+                return Err(Failure::invalid("`wait_for` requires `wait_ms` > 0"));
+            }
+            (true, None) => crate::types::Number::new(5_000),
+            (_, other) => other,
+        };
         let s = self.get_live_or_expired(owner, &a.id)?;
         if !a.has_input() && a.resize.is_none() {
             return Err(Failure::invalid(
@@ -57,7 +61,8 @@ impl Terminals {
         let mut exit_code = None;
         let mut screen = None;
         let mut stream = None;
-        if let Some(wait) = a.wait_ms
+        let mut wait_for_matched = None;
+        if let Some(wait) = effective_wait_ms
             && send_error.is_none()
         {
             let read_args = ProcReadArgs {
@@ -102,6 +107,11 @@ impl Terminals {
                     exit_code = rr.exit_code;
                     screen = rr.screen;
                     stream = rr.stream;
+                    wait_for_matched = if a.wait_for.is_some() {
+                        Some(wait_for_hit)
+                    } else {
+                        None
+                    };
                 }
                 Err(err) => {
                     send_error = Some(err);
@@ -120,6 +130,7 @@ impl Terminals {
             exit_code,
             screen,
             stream,
+            wait_for_matched,
             conpty_newline_rewritten,
         })
     }
@@ -170,6 +181,7 @@ impl Terminals {
             exit_code: rec.exit_code,
             screen: None,
             stream: None,
+            wait_for_matched: None,
             conpty_newline_rewritten: false,
         })
     }

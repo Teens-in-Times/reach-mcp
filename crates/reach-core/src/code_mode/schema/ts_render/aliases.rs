@@ -227,7 +227,7 @@ impl AliasNeeds {
             out.push_str("type ProcStream={text?:string;next_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
         if self.proc_read && !skip.proc_read {
-            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;ok?:boolean;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
+            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;ok?:boolean;screen?:ProcScreen;stream?:ProcStream;wait_for_matched?:boolean;error?:Err};\n");
         }
         if self.proc_rec && !skip.proc_rec {
             out.push_str("type ProcRec=ProcReadRes&{cwd:string;program:string;pid?:number;rows?:number;cols?:number};\n");

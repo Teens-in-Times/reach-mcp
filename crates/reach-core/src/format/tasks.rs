@@ -28,7 +28,7 @@ pub(super) fn render_shell(r: &ShellReply) -> String {
         push_nonempty_block(&mut out, &r.stderr);
     }
     if let Some(ref key) = r.spill_key {
-        let _ = writeln!(out, "[full output saved in load(\"{key}\")]");
+        let _ = writeln!(out, "[shell spill: load(\"{key}\")]");
     }
     if let Some(h) = r.hint.as_deref() {
         let _ = writeln!(out, "hint: {h}");
@@ -221,7 +221,7 @@ mod tests {
         );
         assert!(!rendered.contains("spill=_out_1"), "{rendered}");
         assert!(
-            rendered.contains("[full output saved in load(\"_out_1\")]"),
+            rendered.contains("[shell spill: load(\"_out_1\")]"),
             "{rendered}"
         );
     }

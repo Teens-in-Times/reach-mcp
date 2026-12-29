@@ -20,6 +20,7 @@ pub(crate) struct SpillQueryOpts {
     pub(crate) context: usize,
     pub(crate) offset: usize,
     pub(crate) limit: Option<usize>,
+    pub(crate) tail: Option<usize>,
 }
 
 fn split_lines_lossless(s: &str) -> Vec<&str> {
@@ -131,11 +132,10 @@ pub(crate) fn query_stored_raw(raw_json: &str, opts: &SpillQueryOpts) -> Result<
     let owned_lines: Vec<String>;
     let line_refs: Vec<&str>;
 
+    let mut fell_back_literal = false;
     if let Some(ref pattern) = opts.grep {
         let (re, fell_back) = build_grep_regex(pattern, opts.fixed_strings, opts.case_insensitive)?;
-        if fell_back {
-            prefix.push_str("[load.grep: invalid regex syntax, auto-matched as literal]\n");
-        }
+        fell_back_literal = fell_back;
         let ctx = opts.context.min(MAX_SPILL_CONTEXT);
         let total_raw = raw_lines.len();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -152,34 +152,48 @@ pub(crate) fn query_stored_raw(raw_json: &str, opts: &SpillQueryOpts) -> Result<
                 }
             }
         }
-        owned_lines = ranges
-            .into_iter()
-            .flat_map(|(s, e)| {
-                (s..=e).map(|i| {
-                    let line_no = i + 1;
-                    format!("{line_no}: {}", raw_lines[i])
-                })
-            })
-            .collect();
+        let mut built: Vec<String> = Vec::new();
+        for (r_idx, (s, e)) in ranges.iter().copied().enumerate() {
+            if r_idx > 0 && ctx > 0 {
+                built.push("---".to_string());
+            }
+            for (i, line) in raw_lines.iter().enumerate().take(e + 1).skip(s) {
+                let line_no = i + 1;
+                built.push(format!("{line_no}: {line}"));
+            }
+        }
+        owned_lines = built;
         line_refs = owned_lines.iter().map(String::as_str).collect();
     } else {
         line_refs = raw_lines;
     }
 
     let total = line_refs.len();
-    let offset_1 = opts.offset.max(1);
-    let start_idx = offset_1 - 1;
-    if start_idx >= total || opts.limit == Some(0) {
+    if fell_back_literal {
+        prefix.push_str("[load.grep: invalid regex syntax, auto-matched as literal]\n");
+    }
+    let (start_idx, end_limit) = if let Some(tail_n) = opts.tail {
+        let start = total.saturating_sub(tail_n);
+        let end = match opts.limit {
+            Some(lim) => start.saturating_add(lim).min(total),
+            None => total,
+        };
+        (start, end)
+    } else {
+        let offset_1 = opts.offset.max(1);
+        let start = offset_1 - 1;
+        let end = match opts.limit {
+            Some(lim) => start.saturating_add(lim).min(total),
+            None => total,
+        };
+        (start, end)
+    };
+    if start_idx >= total || opts.limit == Some(0) || opts.tail == Some(0) {
         if prefix.ends_with('\n') {
             prefix.pop();
         }
         return Ok(prefix);
     }
-
-    let end_limit = match opts.limit {
-        Some(lim) => start_idx.saturating_add(lim).min(total),
-        None => total,
-    };
     let body_budget = MAX_SPILL_QUERY_BYTES
         .saturating_sub(prefix.len())
         .saturating_sub(FOOTER_RESERVE_BYTES);
@@ -363,5 +377,110 @@ mod tests {
         )
         .unwrap_err();
         assert!(conflict.contains("mutually exclusive"), "{conflict}");
+    }
+
+    #[test]
+    fn grep_with_context_inserts_separator_between_non_contiguous_hunks() {
+        let doc = (1..=10)
+            .map(|i| {
+                if i == 2 || i == 9 {
+                    format!("HIT {i}")
+                } else {
+                    format!("line {i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = to_raw_json(&doc);
+        let out = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                grep: Some("HIT".into()),
+                context: 1,
+                ..Default::default()
+            },
+        )
+        .expect("grep with context");
+        assert_eq!(
+            out,
+            "1: line 1\n2: HIT 2\n3: line 3\n---\n8: line 8\n9: HIT 9\n10: line 10"
+        );
+    }
+
+    #[test]
+    fn grep_zero_matches_returns_empty_string() {
+        let raw = to_raw_json("alpha\nbeta\ngamma");
+        let out = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                grep: Some("does_not_exist".into()),
+                ..Default::default()
+            },
+        )
+        .expect("zero match grep");
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn grep_invalid_regex_zero_matches_keeps_fallback_notice() {
+        let raw = to_raw_json("alpha\nbeta\ngamma");
+        let out = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                grep: Some("[unclosed".into()),
+                ..Default::default()
+            },
+        )
+        .expect("zero match invalid regex grep");
+        assert_eq!(
+            out,
+            "[load.grep: invalid regex syntax, auto-matched as literal]"
+        );
+    }
+
+    #[test]
+    fn tail_slices_last_n_lines_after_section_and_grep() {
+        let doc = (1..=10)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = to_raw_json(&doc);
+        let last_3 = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                tail: Some(3),
+                ..Default::default()
+            },
+        )
+        .expect("tail 3");
+        assert_eq!(last_3, "row 8\nrow 9\nrow 10");
+
+        let last_4_limit_2 = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                tail: Some(4),
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("tail 4 limit 2");
+        assert_eq!(
+            last_4_limit_2,
+            "row 7\nrow 8\n[truncated; shown L7-L8 of 10, next_offset=9]"
+        );
+
+        let sec_doc = "=== log ===\nERR 1\nok\nERR 2\nok\nERR 3\nok\nERR 4";
+        let sec_raw = to_raw_json(sec_doc);
+        let tail_grep = query_stored_raw(
+            &sec_raw,
+            &SpillQueryOpts {
+                section: Some("log".into()),
+                grep: Some("ERR".into()),
+                tail: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("section + grep + tail");
+        assert_eq!(tail_grep, "5: ERR 3\n7: ERR 4");
     }
 }

@@ -167,13 +167,13 @@ impl JsonSchema for InputsArg {
 pub struct ExecArgs {
     /// Async JS.
     pub code: String,
-    /// Frozen INPUTS (`[{key,value}]` or `{k:v}`).
+    /// Frozen INPUTS (`{k:v}`).
     #[serde(default)]
     pub inputs: InputsArg,
     /// Default existing dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Yield ms (15000, max 300000).
+    /// Yield ms (<=300000).
     #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
     pub yield_ms: Option<u64>,
     /// Max tokens.
@@ -184,10 +184,10 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// `c_*` or `p_*` ID; omit to list active.
+    /// `c_*`/`p_*` ID (omit to list).
     #[serde(default, alias = "cell_id")]
     pub id: Option<String>,
-    /// Wait ms (0..300000).
+    /// Wait ms (<=300000).
     #[serde(default, alias = "yield_time_ms")]
     pub wait_ms: Option<u64>,
     /// Max tokens.
@@ -201,16 +201,7 @@ pub struct WaitArgs {
     pub wait_for: Option<String>,
 }
 
-pub use crate::results::CellStatus;
-
-#[derive(Clone, Debug, Serialize)]
-pub struct CellSummary {
-    pub id: String,
-    pub status: CellStatus,
-    pub wall_time_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_summary: Option<String>,
-}
+pub use crate::results::{CellStatus, CellSummary};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CellOutput {

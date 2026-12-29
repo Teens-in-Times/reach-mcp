@@ -318,7 +318,7 @@ async fn pty_wait_for_unmatched_waits_until_deadline_and_validation_rejects_bad_
                 eof: false,
                 close: false,
                 resize: None,
-                wait_ms: None,
+                wait_ms: crate::types::Number::new(0),
                 view: None,
                 encoding: crate::types::OutputEncoding::Text,
                 input_id: None,

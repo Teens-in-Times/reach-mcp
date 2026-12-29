@@ -120,7 +120,7 @@ impl CodeMode {
                     Some(err_s) => {
                         format!("Output was already consumed or expired (last error: {err_s}).")
                     }
-                    None => "Output was already consumed or expired from the retention buffer."
+                    None => "Output was already consumed or expired from the retention buffer. If oversized output was spilled, read it via load(\"_out_N\")."
                         .to_string(),
                 };
                 CellOutput {

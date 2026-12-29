@@ -38,6 +38,7 @@
   const arrayIterator = Array.prototype[iteratorKey];
   const isArrayBufferView = NativeArrayBuffer.isView;
   const mathFloor = Math.floor;
+  const dateNow = Date.now;
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const getPrototypeOf = Object.getPrototypeOf;
   function getNativeGetter(proto, prop) {

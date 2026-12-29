@@ -348,6 +348,27 @@ impl Context<'_> {
         }
     }
 
+    fn check_port_in_use_hint(&self, streams: &FormattedStreams) -> Option<String> {
+        if !is_port_in_use_error(&streams.stdout, &streams.stderr) {
+            return None;
+        }
+        let active = self.hand.terminals.list_active_owned(&self.principal.id);
+        Some(if active.is_empty() {
+            "Port already in use (EADDRINUSE); check running servers or use another port."
+                .to_owned()
+        } else {
+            let procs: Vec<String> = active
+                .into_iter()
+                .take(4)
+                .map(|(pid, prog)| format!("{pid} ({prog})"))
+                .collect();
+            format!(
+                "Port already in use (EADDRINUSE). Active background processes you own: {}. Stop a conflicting one via tools.proc_send({{ id, close: true }}) or Cancel({{ id }}).",
+                procs.join(", ")
+            )
+        })
+    }
+
     async fn collect_failure_diagnostics(
         &self,
         outcome: &ShRunOutcome,
@@ -356,8 +377,15 @@ impl Context<'_> {
         cwd: &Path,
         streams: &FormattedStreams,
     ) -> (Option<String>, Vec<crate::context::ErrorSnippet>) {
-        if outcome.cancelled || outcome.timed_out {
+        if outcome.cancelled {
             return (None, Vec::new());
+        }
+        if outcome.timed_out {
+            let hint = self.check_port_in_use_hint(streams);
+            if hint.is_some() {
+                self.hand.audit.telemetry().record_shell_hint();
+            }
+            return (hint, Vec::new());
         }
         if outcome.exit_code == Some(0) {
             if let Some(tip) = shell_hints::maybe_replaceable_hint(cmd_text) {
@@ -385,22 +413,8 @@ impl Context<'_> {
                 &streams.stderr,
             )
         });
-        if hint.is_none() && is_port_in_use_error(&streams.stdout, &streams.stderr) {
-            let active = self.hand.terminals.list_active_owned(&self.principal.id);
-            hint = Some(if active.is_empty() {
-                "Port already in use (EADDRINUSE); check running servers or use another port."
-                    .to_owned()
-            } else {
-                let procs: Vec<String> = active
-                    .into_iter()
-                    .take(4)
-                    .map(|(pid, prog)| format!("{pid} ({prog})"))
-                    .collect();
-                format!(
-                    "Port already in use (EADDRINUSE). Active background processes you own: {}. Stop a conflicting one via tools.proc_send({{ id, close: true }}) or Cancel({{ id }}).",
-                    procs.join(", ")
-                )
-            });
+        if hint.is_none() {
+            hint = self.check_port_in_use_hint(streams);
         }
         if hint.is_some() {
             self.hand.audit.telemetry().record_shell_hint();
@@ -415,9 +429,9 @@ impl Context<'_> {
             let out_t = streams.stdout_tail.clone();
             let err_t = streams.stderr_tail.clone();
             let cwd_c = cwd.to_path_buf();
-            if let Ok((snippets, observed_hashes)) = blocking(move || {
+            if let Ok((snippets, observed_hashes, more_locations)) = blocking(move || {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                Ok(crate::context::extract_error_context_with_hashes(
+                Ok(crate::context::extract_error_context_full(
                     &cwd_c,
                     &policy,
                     &out_s,
@@ -436,6 +450,12 @@ impl Context<'_> {
                     );
                 }
                 error_context = snippets;
+                if let Some(more) = crate::context::format_more_locations(&more_locations) {
+                    hint = match hint {
+                        Some(existing) => Some(format!("{existing}\n{more}")),
+                        None => Some(more),
+                    };
+                }
             }
         }
         (hint, error_context)

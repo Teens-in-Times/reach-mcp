@@ -224,7 +224,7 @@ mod tests {
         match &restored[0] {
             common::OutputItem::Text { text } => {
                 assert_eq!(text, &payload);
-                assert!(!text.contains("saved in load(\"_out_"));
+                assert!(!text.contains("cell spill load(\"_out_"));
             }
             _ => panic!("expected text item"),
         }

@@ -13,7 +13,7 @@ pub(super) const MAX_SINGLE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const DEFAULT_OUTPUT_BUDGET: usize = 48_000;
 pub(super) const RAW_OUTPUT_BUDGET: usize = 512 * 1024;
 
-pub(super) const AUTO_FULL_MAX_LINES: usize = 400;
+pub(super) const AUTO_FULL_MAX_LINES: usize = 800;
 pub(super) const AUTO_FULL_MAX_BYTES: usize = 16_384;
 const MAX_MULTI_RANGE_SEGMENTS: usize = 64;
 const MAX_OUTLINE_REGEX_SIZE: usize = 2 * 1024 * 1024;

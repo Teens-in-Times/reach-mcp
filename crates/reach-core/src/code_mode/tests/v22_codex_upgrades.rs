@@ -119,7 +119,7 @@ fn rolling_head_tail_50mib_spam_keeps_head_tail_images_and_supports_spill_rollba
         .join("\n");
     assert!(rendered_text.contains("HEAD_SENTINEL_000"));
     assert!(rendered_text.contains("TAIL_SENTINEL_FINAL_ERROR: 42"));
-    assert!(rendered_text.contains("saved in load(\"_out_1\")"));
+    assert!(rendered_text.contains("cell spill load(\"_out_1\""));
     assert!(rendered_text.contains("Code Mode session output limit reached"));
 
     rollback_spill_commit(&stores, "cred-50m", pending);

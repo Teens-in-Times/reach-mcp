@@ -250,7 +250,53 @@
               return reflectGet(target, "shell", target);
             }
             if (typeof prop === "string") {
-              const aliasTargets = own(TOOL_ALIASES, apply(strToLowerCase, prop, []));
+              const lowerProp = apply(strToLowerCase, prop, []);
+              if (apply(setHas, DIR_LIST_ALIASES, [lowerProp]) && apply(hasOwn, target, ["read"])) {
+                const hasGlob = apply(hasOwn, target, ["glob"]);
+                return function (...args) {
+                  const first = args.length > 0 ? own(args, 0) : undefined;
+                  if (first === undefined || first === null) {
+                    const obj = setPrototypeOf({ path: "." }, null);
+                    return invokeTool("read", [obj]);
+                  }
+                  if (typeof first === "string") {
+                    if (
+                      hasGlob &&
+                      (apply(strIncludes, first, ["*"]) ||
+                        apply(strIncludes, first, ["?"]) ||
+                        apply(strIncludes, first, ["["]))
+                    ) {
+                      return invokeTool("glob", args);
+                    }
+                    return invokeTool("read", args);
+                  }
+                  if (isPlainOptsObject(first)) {
+                    if (hasGlob && typeof own(first, "pattern") === "string") {
+                      return invokeTool("glob", args);
+                    }
+                    const cloned = setPrototypeOf({}, null);
+                    const keys = objectKeys(first);
+                    for (let i = 0; i < keys.length; i++) {
+                      const k = own(keys, i);
+                      cloned[k] = own(first, k);
+                    }
+                    if (
+                      !apply(hasOwn, cloned, ["path"]) ||
+                      own(cloned, "path") === undefined ||
+                      own(cloned, "path") === null
+                    ) {
+                      cloned.path = ".";
+                    }
+                    const nextArgs = setPrototypeOf([cloned], null);
+                    for (let i = 1; i < args.length; i++) {
+                      pushNull(nextArgs, own(args, i));
+                    }
+                    return invokeTool("read", nextArgs);
+                  }
+                  return invokeTool("read", args);
+                };
+              }
+              const aliasTargets = own(TOOL_ALIASES, lowerProp);
               if (isArray(aliasTargets) && aliasTargets.length === 1) {
                 const mapped = own(aliasTargets, 0);
                 if (apply(hasOwn, target, [mapped])) {

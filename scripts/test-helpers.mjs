@@ -196,14 +196,8 @@ test("wrapTools uses injected mutatingOrExecTools, supports cd/cwd scoping witho
       !err.message.includes("read-only Explore cell"),
   );
 
-  // Alias suggestion for `ls` points to read & glob signatures
-  assert.throws(
-    () => vm.runInContext("tools.ls", context),
-    (err) =>
-      err.name === "TypeError" &&
-      err.message.includes("tools.read({ path, cwd? })") &&
-      err.message.includes("tools.glob({ pattern, cwd? })"),
-  );
+  // v0.4.6: `ls` transparently forwards to `read` / `glob` when `read` is available
+  assert.equal(typeof vm.runInContext("tools.ls", context), "function");
 
   // inDir is removed; cell-local cd() + per-call cwd handle scoping cleanly
   assert.equal(vm.runInContext("typeof inDir", context), "undefined");
@@ -677,7 +671,7 @@ test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint
   assert.equal(Object.getOwnPropertySymbols(sh).length, 0);
   assert.equal(
     lean(sh),
-    '[shell exit 0 truncated]\nhead\n\n[spill: load("_out_1")]',
+    '[shell exit 0 truncated]\nhead\n\n[shell spill: load("_out_1")]',
   );
 
   const gText = await context.tools.grep({ pattern: "x" });
@@ -2660,4 +2654,382 @@ test("S2 BUG-09/10/11/12: BufferProto + NativeWeakSet, init-captured atob/btoa, 
   assert.equal(linuxPosix.reqWin32, true);
   assert.equal(linuxPosix.reqNodeWin32, true);
   assert.equal(linuxPosix.baseBackslash, "a\\b.rs");
+});
+
+test("v0.4.6: ls/dir/list/readdir transparent forwarding and scope denial", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (arg) => {
+        calls.push(["read", JSON.parse(JSON.stringify(arg))]);
+        return { path: arg?.path || ".", entries: [] };
+      },
+      glob: async (arg) => {
+        calls.push(["glob", JSON.parse(JSON.stringify(arg))]);
+        return { matches: [] };
+      },
+    },
+    allTools: ["read", "glob"],
+  });
+  exports.wrapTools([]);
+
+  await context.tools.ls();
+  await context.tools.dir(null);
+  await context.tools.list("src");
+  await context.tools.readdir("src/**/*.rs");
+  await context.tools.ls("foo?.txt");
+  await context.tools.ls("file[1].txt");
+  await context.tools.ls({ pattern: "*.js" });
+  await context.tools.ls({});
+  await context.tools.ls({ path: "crates", depth: 2 });
+
+  assert.deepEqual(calls, [
+    ["read", { path: "." }],
+    ["read", { path: "." }],
+    ["read", { path: "src" }],
+    ["glob", { pattern: "src/**/*.rs" }],
+    ["glob", { pattern: "foo?.txt" }],
+    ["glob", { pattern: "file[1].txt" }],
+    ["glob", { pattern: "*.js" }],
+    ["read", { path: "." }],
+    ["read", { path: "crates", depth: 2 }],
+  ]);
+
+  // When read is unavailable, throws scope TypeError
+  const s2 = createSandbox({ tools: { glob: async () => ({ matches: [] }) }, allTools: ["glob"] });
+  s2.exports.wrapTools(["read"]);
+  assert.throws(() => vm.runInContext("tools.ls", s2.context), (err) => err.name === "TypeError");
+});
+
+test("v0.4.6: edit(path, spec) 2-arg overload and main-path field aliases", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      edit: async (arg) => {
+        calls.push(JSON.parse(JSON.stringify(arg)));
+        return { status: "completed", outcome: "modified" };
+      },
+    },
+    allTools: ["edit"],
+  });
+  exports.wrapTools([]);
+
+  await context.tools.edit("a.rs", { oldText: "a", newString: "b", startLine: 1, endLine: 2, replaceAll: true });
+  await context.tools.edit({ path: "b.rs", old_text: "x", new_text: "y" });
+  await context.tools.edit({
+    path: "c.rs",
+    edits: [{ oldString: "1", newText: "2", startLine: 3 }],
+  });
+  await context.tools.edit({
+    files: [
+      { path: "d.rs", edits: [{ old_text: "p", new_text: "q", endLine: 5, replaceAll: true }] },
+      { path: "e.rs", oldText: "m", newText: "n", replaceAll: false },
+    ],
+  });
+
+  assert.deepEqual(calls, [
+    { path: "a.rs", old_string: "a", new_string: "b", start_line: 1, end_line: 2, replace_all: true },
+    { path: "b.rs", old_string: "x", new_string: "y" },
+    { path: "c.rs", edits: [{ old_string: "1", new_string: "2", start_line: 3 }] },
+    {
+      files: [
+        { path: "d.rs", edits: [{ old_string: "p", new_string: "q", end_line: 5, replace_all: true }] },
+        { path: "e.rs", old_string: "m", new_string: "n", replace_all: false },
+      ],
+    },
+  ]);
+
+  assert.throws(() => context.tools.edit("a.rs", { files: [] }), (err) => err.name === "TypeError");
+  assert.throws(() => context.tools.edit("a.rs", { path: "other.rs", old_string: "a", new_string: "b" }), (err) => err.name === "TypeError");
+  assert.throws(() => context.tools.edit({ path: "a.rs", old_string: "a", old_text: "b", new_string: "c" }), (err) => err.name === "TypeError");
+  assert.throws(() => context.tools.edit({ path: "a.rs", oldText: "a", oldString: "b", new_string: "c" }), (err) => err.name === "TypeError");
+});
+
+test("v0.4.6: Promise.allSettled Lean formatting preserves plain arrays and [readRes, { a: 1 }]", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async (arg) => ({ path: arg.path, sha256: "abc", text: "1: hi\n", eof: true, total_lines: 1 }),
+    },
+    allTools: ["read"],
+  });
+  exports.wrapTools([]);
+  const readRes = await context.tools.read("a.txt");
+
+  const settledLean = formatLean(context, emittedText, [
+    { status: "fulfilled", value: readRes },
+    { status: "rejected", reason: new Error("missing file") },
+  ]);
+  assert.ok(settledLean.includes("a.txt (abc, eof, total_lines=1)\n1: hi\n"), settledLean);
+  assert.ok(settledLean.endsWith("\n\n[rejected] missing file"), settledLean);
+
+  // Scalar-only settled stays JSON
+  const scalarSettled = [
+    { status: "fulfilled", value: 1 },
+    { status: "rejected", reason: "oops" },
+  ];
+  assert.equal(formatLean(context, emittedText, scalarSettled), JSON.stringify(scalarSettled));
+
+  // Long multiline settled renders Lean
+  const longText = "line1\n" + "a".repeat(170);
+  assert.equal(
+    formatLean(context, emittedText, [
+      { status: "fulfilled", value: longText },
+      { status: "rejected", reason: "err" },
+    ]),
+    `${longText}\n\n[rejected] err`,
+  );
+
+  // Mixed non-settled [readRes, { a: 1 }] remains JSON
+  assert.equal(formatLean(context, emittedText, [readRes, { a: 1 }]), JSON.stringify([readRes, { a: 1 }]));
+});
+
+test("v0.4.6: conditional read/proc headers and adaptive glob timestamps", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sameYearSec = nowSec - 86400 * 2;
+  const nowYear = new Date(nowSec * 1000).getUTCFullYear();
+  const prevYearSec = Math.floor(Date.UTC(nowYear - 1, 5, 15, 12, 0, 0) / 1000);
+  const futureSec = nowSec + 3600;
+  const recentSec = nowSec - 180;
+
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async (arg) => arg,
+      proc_read: async (arg) => arg,
+      glob: async () => ({
+        matches: [
+          { path: "recent.rs", bytes: 10, mtime_unix: recentSec },
+          { path: "same_yr.rs", bytes: 20, mtime_unix: sameYearSec },
+          { path: "old_yr.rs", bytes: 30, mtime_unix: prevYearSec },
+          { path: "future.rs", bytes: 40, mtime_unix: futureSec },
+        ],
+      }),
+    },
+    allTools: ["read", "proc_read", "glob"],
+  });
+  exports.wrapTools([]);
+
+  const normalRead = formatLean(
+    context,
+    emittedText,
+    await context.tools.read({ path: "n.rs", sha256: "s", text: "1: a\n", eof: true, total_lines: 1, line_endings: "lf", encoding: "utf8", truncated: false }),
+  );
+  assert.equal(normalRead, "n.rs (s, eof, total_lines=1)\n1: a\n");
+
+  const specialRead = formatLean(
+    context,
+    emittedText,
+    await context.tools.read({ path: "w.rs", sha256: "s", text: "1: a\r\n", line_endings: "crlf", encoding: "utf8_bom", truncated: true }),
+  );
+  assert.equal(specialRead, "w.rs (s, utf8_bom, crlf, truncated)\n1: a\r\n");
+
+  const procAlt = formatLean(
+    context,
+    emittedText,
+    await context.tools.proc_read({
+      id: "p_1",
+      state: "running",
+      wait_for_matched: true,
+      conpty_newline_rewritten: true,
+      dropped_bytes: 128,
+      screen: { alternate_screen: true, next_row: 5, cursor: [2, 10], lines: ["hi"] },
+    }),
+  );
+  assert.equal(
+    procAlt,
+    "[p_1 running matched alt_screen nl->cr dropped=128 cur=2,10]\nhi\n[screen next_row=5]",
+  );
+
+  const procTimeout = formatLean(
+    context,
+    emittedText,
+    await context.tools.proc_read({ id: "p_2", state: "running", wait_for_matched: false }),
+  );
+  assert.equal(procTimeout, "[p_2 running wait_timeout]\n[unchanged]");
+
+  const globOut = formatLean(context, emittedText, await context.tools.glob("*.rs"));
+  assert.ok(globOut.includes("recent.rs  (10B, 3m ago)"), globOut);
+  assert.ok(!globOut.includes(" / 3m ago"), globOut);
+  if (new Date(sameYearSec * 1000).getUTCFullYear() === nowYear) {
+    assert.match(globOut, /same_yr\.rs  \(20B, \d{2}-\d{2} \d{2}:\d{2}Z\)/);
+  }
+  assert.ok(globOut.includes(`old_yr.rs  (30B, ${nowYear - 1}-06-15)`), globOut);
+  assert.match(globOut, /future\.rs  \(40B, \d{4}-\d{2}-\d{2}\)/);
+});
+
+test("v0.4.6: help() keywords, safer recover example, and path.relative", () => {
+  const { context, exports } = createSandbox({
+    tools: {},
+    allTools: [
+      { name: "recover", signature: "recover(arg)", description: "Restore file snapshot", params: [] },
+      { name: "transfer", signature: "transfer(arg)", description: "Move files", params: [] },
+      { name: "git", signature: "git(arg)", description: "Repository VCS", params: [] },
+      { name: "grep", signature: "grep(arg)", description: "Search regex patterns", params: [] },
+    ],
+  });
+  exports.wrapTools([]);
+
+  const undoHelp = context.help("undo");
+  assert.ok(undoHelp.includes("tools.recover"));
+  assert.ok(undoHelp.includes("inspect first; add restore: true to revert"));
+  assert.ok(context.help("rollback").includes("tools.recover"));
+  assert.ok(context.help("download").includes("tools.transfer"));
+  assert.ok(context.help("blame").includes("tools.git"));
+  assert.ok(context.help("regex").includes("tools.grep"));
+  assert.throws(() => vm.runInContext("tools.undo", context), (err) => err.name === "TypeError");
+
+  assert.equal(vm.runInContext('path.relative("/a/b/c", "/a/b/c")', context), "");
+  assert.equal(vm.runInContext('path.relative("/a/b/c", "/a/d/e")', context), "../../d/e");
+  assert.equal(vm.runInContext('path.win32.relative("C:\\\\src\\\\a", "c:\\\\src\\\\b")', context), "../b");
+  assert.equal(vm.runInContext('path.win32.relative("C:\\\\src", "D:\\\\out")', context), "D:/out");
+  assert.equal(vm.runInContext('path.relative("src/a", "src/b")', context), "../b");
+
+  const win = createSandbox({ platform: "win32" });
+  assert.equal(
+    vm.runInContext('path.relative("//srv/share/a/b", "//srv/share/a/c")', win.context),
+    "../c",
+  );
+  assert.equal(
+    vm.runInContext('path.relative("//srv1/share/a", "//srv2/share/b")', win.context),
+    "//srv2/share/b",
+  );
+  assert.equal(
+    win.context.path.relative("\\\\Server\\Share\\a", "\\\\server\\share\\b"),
+    "../b",
+  );
+});
+
+test("r1: cyclic and nested settled arrays do not stack overflow", () => {
+  const { context, emittedText } = createSandbox();
+
+  // Cyclic non-rich settled array must not throw RangeError
+  const nonRichCyclic = vm.runInContext(
+    `(() => {
+      const a = [];
+      a.push({ status: "fulfilled", value: a });
+      return a;
+    })()`,
+    context,
+  );
+  const out1 = formatLean(context, emittedText, nonRichCyclic);
+  assert.ok(out1.includes("[Circular]"), out1);
+
+  // Nested non-rich settled array stays JSON
+  const nestedNonRich = vm.runInContext(
+    `[{ status: "fulfilled", value: [{ status: "fulfilled", value: "ok" }] }]`,
+    context,
+  );
+  assert.equal(formatLean(context, emittedText, nestedNonRich), JSON.stringify(nestedNonRich));
+
+  // Cyclic rich settled array emits [Circular] for the self-reference
+  const richCyclic = vm.runInContext(
+    `(() => {
+      const longBody = "line1\\n" + "x".repeat(200);
+      const a = [];
+      a.push({ status: "fulfilled", value: longBody });
+      a.push({ status: "fulfilled", value: a });
+      return a;
+    })()`,
+    context,
+  );
+  const out2 = formatLean(context, emittedText, richCyclic);
+  assert.ok(out2.includes("line1"), out2);
+  assert.ok(out2.includes("[Circular]"), out2);
+});
+
+test("r1: tools.ls resolves cellCwd at call time, defaults { path: null }, and falls back without glob", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (arg) => {
+        calls.push(["read", { ...arg }]);
+        return { path: arg.path, entries: [] };
+      },
+    },
+    allTools: [{ name: "read", signature: "read(path, opts?)", description: "Read", params: [] }],
+  });
+  exports.wrapTools([]);
+
+  const ls = context.tools.ls;
+  context.cd("sub");
+  await ls();
+  assert.deepEqual(calls[calls.length - 1], ["read", { path: ".", cwd: "sub" }]);
+
+  await context.tools.ls({ path: null });
+  assert.deepEqual(calls[calls.length - 1], ["read", { path: ".", cwd: "sub" }]);
+
+  // When glob is unavailable, glob-like pattern falls back to read
+  await context.tools.ls("*.rs");
+  assert.deepEqual(calls[calls.length - 1], ["read", { path: "*.rs", cwd: "sub" }]);
+});
+
+test("r1: tools.edit alias conflicts for falsy values and rejects 3rd arg on 2-arg form", () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      edit: async (arg) => ({ ok: true, arg }),
+    },
+    allTools: [{ name: "edit", signature: "edit(path, spec)", description: "Edit", params: [] }],
+  });
+  exports.wrapTools([]);
+
+  assert.throws(
+    () => context.tools.edit("a.rs", { old_string: "a", new_string: "b" }, { preview: true }),
+    (err) => err.name === "TypeError" && /takes 2 arguments/i.test(err.message) && err.message.includes("preview"),
+  );
+
+  // Alias conflicts when one value is false / 0 / "" / undefined
+  assert.throws(
+    () => context.tools.edit({ path: "a.rs", replace_all: false, replaceAll: true }),
+    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
+  );
+  assert.throws(
+    () => context.tools.edit({ path: "a.rs", start_line: 0, startLine: 1 }),
+    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
+  );
+  assert.throws(
+    () => context.tools.edit({ path: "a.rs", old_string: "", old_text: "x", new_string: "y" }),
+    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
+  );
+  assert.throws(
+    () => context.tools.edit({ path: "a.rs", old_string: undefined, old_text: "x", new_string: "y" }),
+    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
+  );
+});
+
+test("r1: glob formatter UTC boundary dates (leap day, year rollover, diff 0/86399/86400)", async () => {
+  // 2026-01-01T00:00:00Z
+  const jan1_2026_sec = Math.floor(Date.UTC(2026, 0, 1, 0, 0, 0) / 1000);
+  const emittedText = [];
+  const context = vm.createContext({
+    text(v) {
+      emittedText.push(v);
+      return v;
+    },
+    image() {},
+    content() {},
+    tools: {
+      glob: async () => ({
+        matches: [
+          { path: "leap.txt", bytes: 1, mtime_unix: Math.floor(Date.UTC(2024, 1, 29, 12, 0, 0) / 1000) },
+          { path: "ny_eve.txt", bytes: 1, mtime_unix: Math.floor(Date.UTC(2025, 11, 31, 23, 59, 0) / 1000) },
+          { path: "now.txt", bytes: 1, mtime_unix: jan1_2026_sec },
+          { path: "diff_86399.txt", bytes: 1, mtime_unix: jan1_2026_sec - 86399 },
+          { path: "diff_86400.txt", bytes: 1, mtime_unix: jan1_2026_sec - 86400 },
+        ],
+      }),
+    },
+    ALL_TOOLS: [{ name: "glob", signature: "glob(pattern)", description: "Glob", params: [] }],
+    setTimeout,
+  });
+  // Pin VM realm Date.now before loading 01_guards.js so captured dateNow returns 2026-01-01T00:00:00Z
+  vm.runInContext(`Date.now = () => ${jan1_2026_sec * 1000};`, context);
+  const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+  exports.wrapTools([]);
+
+  const res = await context.tools.glob("*");
+  const out = formatLean(context, emittedText, res);
+  assert.ok(out.includes("leap.txt  (1B, 2024-02-29)"), out);
+  assert.ok(out.includes("ny_eve.txt  (1B, 1m ago)"), out);
+  assert.ok(out.includes("now.txt  (1B, 0s ago)"), out);
+  assert.ok(out.includes("diff_86399.txt  (1B, 23h ago)"), out);
+  assert.ok(out.includes("diff_86400.txt  (1B, 2025-12-31)"), out);
 });

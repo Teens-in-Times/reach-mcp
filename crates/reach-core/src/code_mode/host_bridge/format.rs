@@ -36,7 +36,7 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
         && (err.contains("Unexpected token ':'") || err.contains("after JSON at position 1"))
     {
         Some(
-            "\nTip: tools.read().text includes \"1: \" line numbers by default; pass { raw: true } or use entry.raw_text / entry.json().",
+            "\nTip: tools.read().text includes \"1: \" line numbers and truncates large files; call tools.read({ path, raw: true }) to read complete unnumbered JSON, or use entry.json() / entry.raw_text only when not truncated.",
         )
     } else if !err.contains("process.exit()")
         && !err.contains("call `exit()`")
@@ -46,7 +46,7 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
             || (err.contains("TypeError: process.") && err.contains("is not a function")))
     {
         Some(
-            "\nTip: Node process is unavailable in the sandbox; use tools.info() for cwd and tools.shell({ argv: [...] }) for env/commands.",
+            "\nTip: Only process.cwd() and process.platform are available in the sandbox; use tools.shell({ argv: [...] }) for env/commands.",
         )
     } else {
         None
@@ -61,7 +61,9 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
 
 pub(in crate::code_mode) fn has_sandbox_tip(error_text: &str) -> bool {
     error_text.contains("\nTip: tools.read().text includes ")
-        || error_text.contains("\nTip: Node process is unavailable in the sandbox;")
+        || error_text.contains(
+            "\nTip: Only process.cwd() and process.platform are available in the sandbox;",
+        )
         || error_text.contains("process.exit() is unavailable in the V8 sandbox")
         || error_text.contains("process.exit() is not available in the sandbox;")
         || error_text.contains("process.env is unavailable in the V8 sandbox")

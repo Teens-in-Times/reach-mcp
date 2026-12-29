@@ -276,7 +276,7 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
                 .tx
                 .send_error(
                     call.id.clone(),
-                    "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
+                    "Pending tool reply buffer is full; await calls in smaller batches without blocking the event loop.".to_string(),
                     Some("capacity_exceeded".to_string()),
                     None,
                 )

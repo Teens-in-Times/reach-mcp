@@ -122,7 +122,7 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         OperationKind::ProcOpen => "ProcRec",
         OperationKind::ProcRead => "ProcReadRes",
         OperationKind::ProcSend => {
-            "{id:string;ok?:boolean;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
+            "{id:string;ok?:boolean;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;wait_for_matched?:boolean;error?:Err}"
         }
         OperationKind::Write
         | OperationKind::Edit
