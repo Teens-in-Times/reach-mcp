@@ -589,6 +589,7 @@ fn wire_proc_rec_matches_ts_declaration() {
         idle_ms: 0,
         dropped_bytes: 0,
         end_cursor: 0,
+        wait_for_matched: Some(true),
     };
     assert_wire_matches_ts_allowing_cold(
         "ProcReadRes",
@@ -668,13 +669,14 @@ fn wire_proc_send_matches_ts_declaration() {
         exit_code: Some(0),
         screen: None,
         stream: None,
-        conpty_newline_rewritten: false,
+        conpty_newline_rewritten: true,
+        wait_for_matched: Some(true),
     };
     assert_wire_matches_ts_allowing_cold(
         "ProcSend",
         &serde_json::to_value(&receipt).unwrap(),
         &ts_fields,
-        &["resized", "eof_sent"],
+        &["resized", "eof_sent", "conpty_newline_rewritten"],
     );
 }
 
@@ -819,8 +821,8 @@ fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
 
     let desc = render_tool_description("Exec", &specs, false);
     assert!(
-        desc.contains("proc_send(wait_ms, wait_for?)"),
-        "SHELL_TIP must mention wait_for?: {desc}"
+        desc.contains("proc_send(wait_ms, wait_for?)") && desc.contains("(Wait/Cancel c_*/p_*)"),
+        "SHELL_TIP must stay concise and mention spill/Wait/Cancel: {desc}"
     );
     assert!(
         desc.contains("write auto-mkdir;"),

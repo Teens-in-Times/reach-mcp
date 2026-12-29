@@ -240,6 +240,11 @@ pub(crate) fn clean_piped_output(raw: &str) -> String {
     out
 }
 
+const MAX_OSC_BYTES: usize = 2048;
+
+/// Strip decorative ANSI SGR, safe CSI erase/private-mode, and bounded OSC sequences
+/// (`\x1b]...` terminated by BEL `\x07` or ST `\x1b\\`, hard-capped at 2,048 bytes).
+/// Replaces CSI cursor-forward (`\x1b[<n>C`) with a single space so columns do not merge.
 fn strip_ansi_sgr(s: &str) -> String {
     if !s.contains('\x1b') {
         return s.to_owned();
@@ -248,14 +253,71 @@ fn strip_ansi_sgr(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'm' {
-                i = j + 1;
-                continue;
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    let is_private = j < bytes.len() && bytes[j] == b'?';
+                    if is_private {
+                        j += 1;
+                    }
+                    let params_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        let term = bytes[j];
+                        if is_private {
+                            if matches!(term, b'h' | b'l') {
+                                i = j + 1;
+                                continue;
+                            }
+                        } else {
+                            match term {
+                                b'm' | b'K' | b'J' => {
+                                    i = j + 1;
+                                    continue;
+                                }
+                                b'C' if bytes[params_start..j]
+                                    .iter()
+                                    .all(|b| b.is_ascii_digit()) =>
+                                {
+                                    let param = &bytes[params_start..j];
+                                    if param.is_empty() || param.iter().any(|&b| b != b'0') {
+                                        out.push(b' ');
+                                    }
+                                    i = j + 1;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                b']' => {
+                    let osc_start = i + 2;
+                    let osc_limit = bytes.len().min(osc_start + MAX_OSC_BYTES);
+                    let mut j = osc_start;
+                    let mut end = None;
+                    while j < osc_limit {
+                        if bytes[j] == 0x07 {
+                            end = Some(j + 1);
+                            break;
+                        }
+                        if bytes[j] == 0x1b {
+                            if j + 1 < bytes.len() && bytes[j + 1] == b'\\' && j + 1 < osc_limit {
+                                end = Some(j + 2);
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(next_i) = end {
+                        i = next_i;
+                        continue;
+                    }
+                }
+                _ => {}
             }
         }
         out.push(bytes[i]);
@@ -495,5 +557,45 @@ mod tests {
         assert_eq!(strip_powershell_posix_env_prefix(cmd, &mut env), cmd);
         assert!(env.is_empty());
         assert!(has_unquoted_compound_sep("echo \"$(cmd1; cmd2)\""));
+    }
+
+    #[test]
+    fn strip_ansi_osc8_bel_and_st() {
+        let bel = "before \x1b]8;;https://example.com\x07link\x1b]8;;\x07 after";
+        assert_eq!(strip_ansi_sgr(bel), "before link after");
+
+        let st = "before \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ after";
+        assert_eq!(strip_ansi_sgr(st), "before link after");
+    }
+
+    #[test]
+    fn strip_ansi_csi_erase_and_private_mode() {
+        assert_eq!(strip_ansi_sgr("a\x1b[2Kb"), "ab");
+        assert_eq!(strip_ansi_sgr("\x1b[2Jclear"), "clear");
+        assert_eq!(strip_ansi_sgr("\x1b[?25lhidden\x1b[?25h"), "hidden");
+    }
+
+    #[test]
+    fn strip_ansi_cursor_forward_inserts_space() {
+        assert_eq!(strip_ansi_sgr("col1\x1b[2Ccol2"), "col1 col2");
+        assert_eq!(strip_ansi_sgr("col1\x1b[Ccol2"), "col1 col2");
+        assert_eq!(strip_ansi_sgr("col1\x1b[0Ccol2"), "col1col2");
+        assert_eq!(strip_ansi_sgr("col1\x1b[00Ccol2"), "col1col2");
+    }
+
+    #[test]
+    fn strip_ansi_unterminated_osc_preserves_bytes_safely() {
+        let short = "ok\x1b]8;;unterminated";
+        assert_eq!(strip_ansi_sgr(short), short);
+
+        let long_payload = "x".repeat(MAX_OSC_BYTES + 16);
+        let long = format!("head\x1b]8;;{long_payload}\x07tail");
+        assert_eq!(strip_ansi_sgr(&long), long);
+    }
+
+    #[test]
+    fn strip_ansi_preserves_multibyte_utf8() {
+        let s = "héllo \x1b[32m世界\x1b[0m \x1b]8;;https://ex.com/🚀\x07日本語\x1b]8;;\x07!";
+        assert_eq!(strip_ansi_sgr(s), "héllo 世界 日本語!");
     }
 }

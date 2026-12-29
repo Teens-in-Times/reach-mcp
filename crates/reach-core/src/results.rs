@@ -387,4 +387,6 @@ pub struct CellSummary {
     pub id: String,
     pub status: CellStatus,
     pub wall_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
 }

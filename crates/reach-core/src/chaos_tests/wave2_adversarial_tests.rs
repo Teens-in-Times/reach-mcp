@@ -268,10 +268,10 @@ fn wave2_05_render_truncation_marker_has_meta_and_spill_key() {
             panic!("expected text")
         }
     };
-    assert!(text.contains("tokens"), "missing tokens meta: {text}");
+    assert!(text.contains("tok"), "missing tokens meta: {text}");
     assert!(text.contains("lines"), "missing lines meta: {text}");
     assert!(
-        text.contains("saved in load(\"_out_1\")"),
+        text.contains("cell spill load(\"_out_1\""),
         "missing spill key marker: {text}"
     );
     assert!(
@@ -723,6 +723,7 @@ fn reply_proc_read_execution_failed_on_error_or_interrupted() {
         idle_ms: 0,
         dropped_bytes: 0,
         end_cursor: 0,
+        wait_for_matched: None,
         error,
         terminal: crate::terminal::Record {
             terminal_id: uuid::Uuid::nil(),

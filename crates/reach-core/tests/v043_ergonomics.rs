@@ -165,11 +165,11 @@ async fn v043_grep_seeds_occ_write_conflict_and_write_only_scrub() {
 #[tokio::test]
 async fn v043_auto_full_read_400_lines_and_aliases() {
     let content350: String = (1..=350).map(|i| format!("line {i}\n")).collect();
-    let content450: String = (1..=450).map(|i| format!("line {i}\n")).collect();
+    let content850: String = (1..=850).map(|i| format!("line {i}\n")).collect();
     let (fx, p, _) = setup_v043_fixture(
         TestWorkspaceBuilder::new()
             .file_utf8("medium.txt", &content350)
-            .file_utf8("large.txt", &content450)
+            .file_utf8("large.txt", &content850)
             .file_utf8("sub/a.rs", "fn needle(x) {}\n"),
     );
 
@@ -184,10 +184,10 @@ async fn v043_auto_full_read_400_lines_and_aliases() {
     );
     assert!(r350["text"].as_str().unwrap().contains("350: line 350"));
 
-    // > 400 lines paginates at default 200 lines
-    let r450 = fx.exec_ok(&p, "Read", json!({ "path": "large.txt" })).await;
-    assert_eq!(r450["total_lines"], 450);
-    assert_eq!(r450["next_offset"], 201);
+    // > 800 lines paginates at default 200 lines
+    let r850 = fx.exec_ok(&p, "Read", json!({ "path": "large.txt" })).await;
+    assert_eq!(r850["total_lines"], 850);
+    assert_eq!(r850["next_offset"], 201);
 
     // Aliases: Glob { path }, Grep { file_glob, literal }, Shell { timeout_ms, wait_seconds }
     let g = fx

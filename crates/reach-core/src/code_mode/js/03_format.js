@@ -103,10 +103,11 @@
     return apply(arrJoin, chunks, [""]);
   }
 
-  function formatSpillHint(r) {
+  function formatSpillHint(r, label) {
     const spillKey = own(r, "spill_key");
+    const tag = label || "spill";
     return typeof spillKey === "string" && spillKey.length > 0
-      ? `[spill: load(${jsonStringify(spillKey)})]`
+      ? `[${tag}: load(${jsonStringify(spillKey)})]`
       : undefined;
   }
 
@@ -140,7 +141,7 @@
       const err = own(r, "error");
       const errMsg = own(err, "message");
       if (typeof errMsg === "string" && errMsg.length > 0) out += `\n[error] ${errMsg}`;
-      const spillHint = formatSpillHint(r);
+      const spillHint = formatSpillHint(r, "shell spill");
       if (spillHint) out += `\n${spillHint}`;
       return out;
   }
@@ -161,6 +162,10 @@
         const nextOff = own(r, "next_offset");
         if (typeof nextOff === "number") pushNull(meta, `next_offset=${nextOff}`);
         if (own(r, "long_lines_truncated") === true) pushNull(meta, "long_lines_truncated");
+        if (own(r, "encoding") === "utf8_bom") pushNull(meta, "utf8_bom");
+        const le = own(r, "line_endings");
+        if (typeof le === "string" && le.length > 0 && le !== "lf") pushNull(meta, le);
+        if (own(r, "truncated") === true) pushNull(meta, "truncated");
         const hdr = `${rPath}${meta.length > 0 ? ` (${apply(arrJoin, meta, [", "])})` : ""}`;
         const nextSyms = own(r, "next_symbols");
         let body = isEof && rText.length === 0 ? hdr : `${hdr}\n${rText}`;

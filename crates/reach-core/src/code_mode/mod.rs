@@ -255,6 +255,7 @@ impl CodeMode {
                     id: id.clone(),
                     status: h.status(),
                     wall_time_ms: h.started_at.elapsed().as_millis() as u64,
+                    error_summary: None,
                 }
             })
             .collect();
@@ -267,6 +268,7 @@ impl CodeMode {
                         id: summary.id.clone(),
                         status: summary.status,
                         wall_time_ms: summary.wall_time_ms,
+                        error_summary: summary.error_summary.clone(),
                     });
                 }
             }

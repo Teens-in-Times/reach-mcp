@@ -161,8 +161,13 @@
   }
 
   function formatArg(v) {
+    return formatArgInner(v, null);
+  }
+
+  function formatArgInner(v, seen) {
     if (typeof v === "string") return v;
     if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
+    if (seen && apply(setHas, seen, [v])) return "[Circular]";
     if (isArrayBufferView(v) && !isNativeDataView(v)) {
       return formatTypedArraySummary(v);
     }
@@ -231,6 +236,120 @@
           }
         }
         if (allLeanOrStr && hasRich) return apply(arrJoin, parts, ["\n\n"]);
+        let allSettled = true;
+        let hasRichSettled = false;
+        const settledMeta = setPrototypeOf([], null);
+        for (let i = 0; i < len; i++) {
+          let hasIdx = false;
+          try {
+            hasIdx = apply(hasOwn, v, [i]);
+          } catch {
+            allSettled = false;
+            break;
+          }
+          if (!hasIdx) {
+            allSettled = false;
+            break;
+          }
+          let el;
+          try {
+            el = own(v, i);
+          } catch {
+            allSettled = false;
+            break;
+          }
+          if (!el || typeof el !== "object") {
+            allSettled = false;
+            break;
+          }
+          let status;
+          try {
+            status = own(el, "status");
+          } catch {
+            allSettled = false;
+            break;
+          }
+          if (status === "fulfilled") {
+            let hasVal = false;
+            let val;
+            try {
+              hasVal = apply(hasOwn, el, ["value"]);
+              if (hasVal) val = own(el, "value");
+            } catch {
+              allSettled = false;
+              break;
+            }
+            if (!hasVal) {
+              allSettled = false;
+              break;
+            }
+            if (!hasRichSettled) {
+              if (typeof val === "string") {
+                if (val.length > MULTILINE_SECTION_MIN_LEN && apply(strIncludes, val, ["\n"])) {
+                  hasRichSettled = true;
+                }
+              } else if (val && typeof val === "object") {
+                if (typeof apply(weakMapGet, leanFormatters, [val]) === "function") {
+                  hasRichSettled = true;
+                }
+              }
+            }
+            settledMeta[settledMeta.length] = setPrototypeOf({ status: "fulfilled", value: val }, null);
+          } else if (status === "rejected") {
+            let hasReason = false;
+            let reason;
+            try {
+              hasReason = apply(hasOwn, el, ["reason"]);
+              if (hasReason) reason = own(el, "reason");
+            } catch {
+              allSettled = false;
+              break;
+            }
+            if (!hasReason) {
+              allSettled = false;
+              break;
+            }
+            settledMeta[settledMeta.length] = setPrototypeOf({ status: "rejected", reason }, null);
+          } else {
+            allSettled = false;
+            break;
+          }
+        }
+        if (allSettled && hasRichSettled) {
+          const nextSeen = seen || new NativeSet();
+          apply(setAdd, nextSeen, [v]);
+          try {
+            const settledParts = setPrototypeOf([], null);
+            for (let i = 0; i < settledMeta.length; i++) {
+              const entry = own(settledMeta, i);
+              if (entry.status === "fulfilled") {
+                settledParts[settledParts.length] = formatArgInner(entry.value, nextSeen);
+              } else {
+                const reason = entry.reason;
+                let errMsg;
+                if (typeof reason === "string") {
+                  errMsg = reason;
+                } else if (reason && typeof reason === "object") {
+                  try {
+                    const msg = apply(hasOwn, reason, ["message"]) ? own(reason, "message") : undefined;
+                    errMsg =
+                      typeof msg === "string" && msg.length > 0
+                        ? msg
+                        : formatArgInner(reason, nextSeen);
+                  } catch {
+                    errMsg = formatArgInner(reason, nextSeen);
+                  }
+                } else {
+                  errMsg = formatArgInner(reason, nextSeen);
+                }
+                settledParts[settledParts.length] = `[rejected] ${errMsg}`;
+              }
+            }
+            return apply(arrJoin, settledParts, ["\n\n"]);
+          } finally {
+            apply(setDelete, nextSeen, [v]);
+          }
+        }
       }
     }
     try {

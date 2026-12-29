@@ -537,6 +537,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
                 screen: None,
                 stream: None,
                 conpty_newline_rewritten: false,
+                wait_for_matched: None,
             }
         )),
         (
@@ -557,6 +558,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
                 screen: None,
                 stream: None,
                 conpty_newline_rewritten: false,
+                wait_for_matched: None,
             }
         )),
         (Some("delivery_unknown".to_string()), None)

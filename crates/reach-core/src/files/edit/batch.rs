@@ -11,8 +11,23 @@ use crate::{
 };
 use std::path::Path;
 
-pub(super) const MAX_BATCH_EDIT_DIAGNOSTICS: usize = 8;
+pub(super) const MAX_BATCH_EDIT_DIAGNOSTICS: usize = 16;
+const FULL_BATCH_EDIT_DIAGNOSTICS: usize = 8;
+const MAX_COMPACT_DIAG_LINE_BYTES: usize = 120;
 const MAX_COMBINED_EDIT_ERR_BYTES: usize = 6000;
+
+fn compact_one_line(s: &str, max_bytes: usize) -> String {
+    let first = s.lines().next().unwrap_or(s).trim();
+    if first.len() <= max_bytes {
+        return first.to_owned();
+    }
+    let cap = max_bytes.saturating_sub(3);
+    let mut end = cap.min(first.len());
+    while end > 0 && !first.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &first[..end])
+}
 
 pub(super) fn tag_err(display_label: &str, mut err: Failure, idx: Option<usize>) -> Failure {
     let prefix = match idx {
@@ -36,7 +51,9 @@ pub(super) fn push_or_fail(diagnostics: &mut Vec<Failure>, err: Failure) -> Resu
     if !is_collectible_edit_error(&err) {
         return Err(err);
     }
-    if diagnostics.len() < MAX_BATCH_EDIT_DIAGNOSTICS {
+    // Keep one sentinel slot beyond MAX_BATCH_EDIT_DIAGNOSTICS so overflow is
+    // visible in combine_edit_diagnostics without changing caller signatures.
+    if diagnostics.len() <= MAX_BATCH_EDIT_DIAGNOSTICS {
         diagnostics.push(err);
     }
     Ok(())
@@ -46,25 +63,54 @@ pub(super) fn combine_edit_diagnostics(mut diags: Vec<Failure>) -> Failure {
     if diags.len() == 1 {
         return diags.remove(0);
     }
-    let primary_code = if diags.iter().any(|d| d.code == Code::Conflict) {
+    let overflowed = diags.len() > MAX_BATCH_EDIT_DIAGNOSTICS;
+    let shown = diags.len().min(MAX_BATCH_EDIT_DIAGNOSTICS);
+    let primary_code = if diags.iter().take(shown).any(|d| d.code == Code::Conflict) {
         Code::Conflict
-    } else if diags.iter().any(|d| d.code == Code::AmbiguousMatch) {
+    } else if diags
+        .iter()
+        .take(shown)
+        .any(|d| d.code == Code::AmbiguousMatch)
+    {
         Code::AmbiguousMatch
-    } else if diags.iter().any(|d| d.code == Code::NotFound) {
+    } else if diags.iter().take(shown).any(|d| d.code == Code::NotFound) {
         Code::NotFound
     } else {
         diags[0].code
     };
-    let total = diags.len();
-    let mut msg =
-        format!("{total} edit error(s) found during atomic precheck (no files were modified):");
+    let count_label = if overflowed {
+        format!("{MAX_BATCH_EDIT_DIAGNOSTICS}+")
+    } else {
+        shown.to_string()
+    };
+    let mut msg = format!(
+        "{count_label} edit error(s) found during atomic precheck (no files were modified):"
+    );
+    const TRUNC_SUFFIX: &str = "\n  ... (truncated; fix the errors above first)";
+    let mut byte_truncated = false;
     for (i, d) in diags.iter().take(MAX_BATCH_EDIT_DIAGNOSTICS).enumerate() {
-        let entry = format!("\n  {}. [{}] {}", i + 1, d.code.as_str(), d.message);
-        if msg.len() + entry.len() > MAX_COMBINED_EDIT_ERR_BYTES {
-            msg.push_str("\n  ... (truncated; fix the errors above first)");
+        let entry = if i < FULL_BATCH_EDIT_DIAGNOSTICS {
+            format!("\n  {}. [{}] {}", i + 1, d.code.as_str(), d.message)
+        } else {
+            format!(
+                "\n  {}. [{}] {}",
+                i + 1,
+                d.code.as_str(),
+                compact_one_line(&d.message, MAX_COMPACT_DIAG_LINE_BYTES)
+            )
+        };
+        if msg.len() + entry.len() + TRUNC_SUFFIX.len() > MAX_COMBINED_EDIT_ERR_BYTES {
+            msg.push_str(TRUNC_SUFFIX);
+            byte_truncated = true;
             break;
         }
         msg.push_str(&entry);
+    }
+    if overflowed
+        && !byte_truncated
+        && msg.len() + TRUNC_SUFFIX.len() <= MAX_COMBINED_EDIT_ERR_BYTES
+    {
+        msg.push_str(TRUNC_SUFFIX);
     }
     Failure::new(
         primary_code,
@@ -326,4 +372,52 @@ pub(super) fn apply_batch_mixed_edits(
         return Ok(None);
     }
     Ok(Some((current, matched_by)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_edit_diagnostics_keeps_16_with_compact_tail_and_cap() {
+        let mut exact = Vec::new();
+        for i in 0..16 {
+            let _ = push_or_fail(&mut exact, Failure::invalid(format!("file{i}.rs: err")));
+        }
+        assert_eq!(exact.len(), MAX_BATCH_EDIT_DIAGNOSTICS);
+        let exact_combined = combine_edit_diagnostics(exact);
+        assert!(exact_combined.message.starts_with("16 edit error(s)"));
+
+        let mut diags = Vec::new();
+        for i in 0..20 {
+            let msg = format!(
+                "file{i}.rs edits[{i}]: mismatch line 1\nsecond detail line {}",
+                "z".repeat(160)
+            );
+            let _ = push_or_fail(&mut diags, Failure::invalid(msg));
+        }
+        assert_eq!(diags.len(), MAX_BATCH_EDIT_DIAGNOSTICS + 1);
+        let combined = combine_edit_diagnostics(diags);
+        assert!(combined.message.starts_with("16+ edit error(s)"));
+        assert!(combined.message.contains("  8. [invalid_arguments]"));
+        assert!(combined.message.contains("  9. [invalid_arguments]"));
+        assert!(combined.message.contains(" 16. [invalid_arguments]"));
+        assert!(
+            combined
+                .message
+                .contains("truncated; fix the errors above first")
+        );
+        assert!(combined.message.len() <= MAX_COMBINED_EDIT_ERR_BYTES);
+        // Entry 9 must be compact single-line (no second detail line).
+        let entry9 = combined
+            .message
+            .split("  9. [invalid_arguments] ")
+            .nth(1)
+            .expect("entry 9 present")
+            .lines()
+            .next()
+            .expect("entry 9 line");
+        assert!(!entry9.contains("second detail line"));
+        assert!(entry9.len() <= MAX_COMPACT_DIAG_LINE_BYTES);
+    }
 }

@@ -547,7 +547,7 @@ async fn fuzz_output_buffer_head_tail_truncation_and_spill_hint() {
             .collect();
 
         // Extract the exact `load("_out_N")` hint and verify recovery from spill store.
-        let marker_prefix = "saved in load(\"";
+        let marker_prefix = "cell spill load(\"";
         let start = joined.find(marker_prefix).unwrap_or_else(|| {
             panic!(
                 "[seed=0x{seed:x}, iter={iter}] missing spill hint in truncated output: {joined:?}"
@@ -655,13 +655,13 @@ fn fuzz_output_buffer_direct_drain_with_and_without_spill_callback() {
             if max_bytes >= 160 {
                 if with_spill {
                     assert!(
-                        out.contains("saved in load(\"_out_7\")"),
+                        out.contains("cell spill load(\"_out_7\""),
                         "[seed=0x{seed:x}, iter={iter}] missing spill hint for max_bytes={max_bytes}: {out:?}"
                     );
                 } else {
                     assert!(
                         out.contains("bytes omitted to fit output token budget")
-                            && !out.contains("saved in load("),
+                            && !out.contains("cell spill load("),
                         "[seed=0x{seed:x}, iter={iter}] unexpected non-spill marker for max_bytes={max_bytes}: {out:?}"
                     );
                 }
@@ -714,14 +714,14 @@ fn fuzz_output_buffer_direct_drain_with_and_without_spill_callback() {
             for it in &items {
                 if let OutputItem::Text { text } = it {
                     assert!(
-                        !text.contains("saved in load(\"_out_"),
+                        !text.contains("cell spill load(\"_out_"),
                         "[seed=0x{seed:x}, iter={iter}] spill hint leaked when SpillCallback=None: {text:?}"
                     );
                 }
             }
         } else if truncated && max_bytes >= 160 {
             let has_hint = items.iter().any(|it| match it {
-                OutputItem::Text { text } => text.contains("saved in load(\"_out_1\")"),
+                OutputItem::Text { text } => text.contains("cell spill load(\"_out_1\""),
                 _ => false,
             });
             assert!(

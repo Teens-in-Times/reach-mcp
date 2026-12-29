@@ -354,8 +354,9 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
         assert_eq!(proc_res.status, CellStatus::Failed, "{engine:?}");
         let proc_err = proc_res.error.as_deref().unwrap_or("");
         assert!(
-            proc_err.contains("exit()") && !proc_err.contains("Node process is unavailable"),
-            "{engine:?}: expected exit() guidance without Node process tip, got: {proc_err}"
+            proc_err.contains("exit()")
+                && !proc_err.contains("Only process.cwd() and process.platform"),
+            "{engine:?}: expected exit() guidance without process tip, got: {proc_err}"
         );
     }
 }

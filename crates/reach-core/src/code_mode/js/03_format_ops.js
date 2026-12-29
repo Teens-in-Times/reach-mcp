@@ -6,8 +6,26 @@
     if (toolName === "glob" && isArray(gMatches)) {
       const lines = newArr();
       const showGlobMeta = gMatches.length <= 50;
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = mathFloor(dateNow() / 1000);
       const pad2 = (n) => (n < 10 ? `0${n}` : `${n}`);
+      const utcDateParts = (sec) => {
+        const days = mathFloor(sec / 86400);
+        const rem = sec - days * 86400;
+        const hh = mathFloor(rem / 3600);
+        const mm = mathFloor((rem - hh * 3600) / 60);
+        const z = days + 719468;
+        const era = mathFloor(z / 146097);
+        const doe = z - era * 146097;
+        const yoe = mathFloor((doe - mathFloor(doe / 1460) + mathFloor(doe / 36524) - mathFloor(doe / 146096)) / 365);
+        const y = yoe + era * 400;
+        const doy = doe - (365 * yoe + mathFloor(yoe / 4) - mathFloor(yoe / 100));
+        const mp = mathFloor((5 * doy + 2) / 153);
+        const d = doy - mathFloor((153 * mp + 2) / 5) + 1;
+        const mo = mp < 10 ? mp + 3 : mp - 9;
+        const yr = mo <= 2 ? y + 1 : y;
+        return { yr, mo, d, hh, mm };
+      };
+      const nowParts = utcDateParts(nowSec);
       for (let i = 0; i < gMatches.length; i++) {
         const m = own(gMatches, i);
         if (m && typeof m === "object") {
@@ -25,23 +43,18 @@
                 );
               }
               if (typeof mt === "number" && mt >= 0) {
-                const days = Math.floor(mt / 86400);
-                const rem = mt - days * 86400;
-                const hh = Math.floor(rem / 3600);
-                const mm = Math.floor((rem - hh * 3600) / 60);
-                const z = days + 719468;
-                const era = Math.floor(z / 146097);
-                const doe = z - era * 146097;
-                const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
-                const y = yoe + era * 400;
-                const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
-                const mp = Math.floor((5 * doy + 2) / 153);
-                const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
-                const mo = mp < 10 ? mp + 3 : mp - 9;
-                const yr = mo <= 2 ? y + 1 : y;
                 const diff = nowSec >= mt ? nowSec - mt : -1;
-                const rel = diff < 0 ? "future" : diff < 60 ? `${diff}s ago` : diff < 3600 ? `${Math.floor(diff / 60)}m ago` : diff < 86400 ? `${Math.floor(diff / 3600)}h ago` : `${Math.floor(diff / 86400)}d ago`;
-                pushNull(mParts, `${yr}-${pad2(mo)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)}Z / ${rel}`);
+                if (diff >= 0 && diff < 86400) {
+                  const rel = diff < 60 ? `${diff}s ago` : diff < 3600 ? `${mathFloor(diff / 60)}m ago` : `${mathFloor(diff / 3600)}h ago`;
+                  pushNull(mParts, rel);
+                } else {
+                  const pDate = utcDateParts(mt);
+                  if (diff >= 86400 && pDate.yr === nowParts.yr) {
+                    pushNull(mParts, `${pad2(pDate.mo)}-${pad2(pDate.d)} ${pad2(pDate.hh)}:${pad2(pDate.mm)}Z`);
+                  } else {
+                    pushNull(mParts, `${pDate.yr}-${pad2(pDate.mo)}-${pad2(pDate.d)}`);
+                  }
+                }
               }
               if (mParts.length > 0) line += `  (${apply(arrJoin, mParts, [", "])})`;
             }
@@ -293,6 +306,27 @@
       if (delivery && delivery !== state) pushNull(hdrTags, delivery);
       if (own(r, "resized") === true) pushNull(hdrTags, "resized");
       if (own(r, "eof_sent") === true) pushNull(hdrTags, "eof");
+      const wfm = own(r, "wait_for_matched");
+      if (wfm === true) pushNull(hdrTags, "matched");
+      else if (wfm === false) pushNull(hdrTags, "wait_timeout");
+      const screen = own(r, "screen");
+      const screenObj = screen && typeof screen === "object" ? screen : null;
+      const altScreen = screenObj !== null && own(screenObj, "alternate_screen") === true;
+      const screenNextRow = screenObj !== null ? own(screenObj, "next_row") : undefined;
+      if (altScreen) pushNull(hdrTags, "alt_screen");
+      if (own(r, "conpty_newline_rewritten") === true) pushNull(hdrTags, "nl->cr");
+      const droppedBytes = own(r, "dropped_bytes");
+      if (typeof droppedBytes === "number" && droppedBytes > 0) pushNull(hdrTags, `dropped=${droppedBytes}`);
+      if (altScreen || typeof screenNextRow === "number") {
+        const cur = own(screenObj, "cursor");
+        if (isArray(cur) && cur.length >= 2) {
+          const cr = own(cur, 0);
+          const cc = own(cur, 1);
+          if (typeof cr === "number" && typeof cc === "number") {
+            pushNull(hdrTags, `cur=${cr},${cc}`);
+          }
+        }
+      }
       const exitCode = own(r, "exit_code");
       if (exitCode !== undefined && exitCode !== null) pushNull(hdrTags, `exit=${exitCode}`);
       const stream = own(r, "stream");
@@ -306,15 +340,14 @@
       const parts = newArr();
       pushNull(parts, `[${apply(arrJoin, hdrTags, [" "])}]`);
       let hasBody = false;
-      const screen = own(r, "screen");
-      if (screen && typeof screen === "object") {
-        const sb = own(screen, "scrollback");
+      if (screenObj !== null) {
+        const sb = own(screenObj, "scrollback");
         if (isArray(sb) && sb.length > 0) {
           pushNull(parts, `--- scrollback (${sb.length} lines) ---`);
           pushNull(parts, apply(arrJoin, sb, ["\n"]));
           hasBody = true;
         }
-        const scLines = own(screen, "lines");
+        const scLines = own(screenObj, "lines");
         if (isArray(scLines)) {
           let lastNonEmpty = scLines.length;
           while (lastNonEmpty > 0 && typeof own(scLines, lastNonEmpty - 1) === "string" && apply(strTrim, own(scLines, lastNonEmpty - 1), []).length === 0) {
@@ -326,6 +359,10 @@
             pushNull(parts, apply(arrJoin, trimmedLines, ["\n"]));
             hasBody = true;
           }
+        }
+        if (typeof screenNextRow === "number") {
+          pushNull(parts, `[screen next_row=${screenNextRow}]`);
+          hasBody = true;
         }
       }
       if (stream && typeof stream === "object") {

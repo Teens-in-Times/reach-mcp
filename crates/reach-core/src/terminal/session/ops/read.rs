@@ -265,6 +265,11 @@ impl Terminals {
                         stream: sample.stream,
                         idle_ms,
                         dropped_bytes,
+                        wait_for_matched: if a.wait_for.is_some() {
+                            Some(wait_for_hit)
+                        } else {
+                            None
+                        },
                         terminal: r,
                         end_cursor: sample.cur_end,
                     },

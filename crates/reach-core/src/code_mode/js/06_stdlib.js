@@ -202,11 +202,47 @@
       return norm.length > root.length ? stripTrailingSlash(norm, root.length) : norm;
     }
 
+    function relativeImpl(from, to) {
+      if (typeof from !== "string" || typeof to !== "string") {
+        throw new NativeTypeError("path.relative arguments must be strings");
+      }
+      const absFrom = resolveImpl(from);
+      const absTo = resolveImpl(to);
+      const fromParts = splitRoot(absFrom);
+      const toParts = splitRoot(absTo);
+      const normRoot = (rt) => (winMode ? apply(strToLowerCase, rt, []) : rt);
+      if (normRoot(fromParts.root) !== normRoot(toParts.root)) {
+        return absTo;
+      }
+      const fromSegs = fromParts.rest.length > 0 ? splitLiteral(fromParts.rest, "/") : newArr();
+      const toSegs = toParts.rest.length > 0 ? splitLiteral(toParts.rest, "/") : newArr();
+      const minLen = fromSegs.length < toSegs.length ? fromSegs.length : toSegs.length;
+      let common = 0;
+      while (common < minLen) {
+        const a = own(fromSegs, common);
+        const b = own(toSegs, common);
+        const eq = winMode
+          ? apply(strToLowerCase, a, []) === apply(strToLowerCase, b, [])
+          : a === b;
+        if (!eq) break;
+        common++;
+      }
+      const out = newArr();
+      for (let i = common; i < fromSegs.length; i++) {
+        pushNull(out, "..");
+      }
+      for (let i = common; i < toSegs.length; i++) {
+        pushNull(out, own(toSegs, i));
+      }
+      return out.length === 0 ? "" : apply(arrJoin, out, ["/"]);
+    }
+
     return setPrototypeOf(
       {
         sep: "/",
         join: joinImpl,
         resolve: resolveImpl,
+        relative: relativeImpl,
         dirname: dirnameImpl,
         basename: basenameImpl,
         extname: extnameImpl,

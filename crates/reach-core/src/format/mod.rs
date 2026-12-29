@@ -83,12 +83,67 @@ pub fn reply(reply: &Reply) -> String {
     }
 }
 
+const MAX_WAIT_ERROR_SUMMARY_BYTES: usize = 120;
+
+fn format_error_summary_attr(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_WAIT_ERROR_SUMMARY_BYTES + 16));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let ch = if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        if ch == '"' || ch == '\\' {
+            cleaned.push('\\');
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_WAIT_ERROR_SUMMARY_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_WAIT_ERROR_SUMMARY_BYTES.saturating_sub(3);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Avoid leaving a dangling backslash right before the ellipsis.
+    let backslashes = trimmed[..end]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    if backslashes % 2 == 1 {
+        end = end.saturating_sub(1);
+    }
+    Some(format!("{}...", &trimmed[..end]))
+}
+
 /// Render unified `Wait({})` listing of active yielded cells (`c_*`) and persistent procs (`p_*`).
 pub fn wait_list(cells: &[CellSummary], procs: &[ProcRecord]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Cells ({})", cells.len());
     for c in cells {
-        let _ = writeln!(out, "{} {} {}ms", c.id, c.status.as_str(), c.wall_time_ms);
+        let _ = write!(out, "{} {} {}ms", c.id, c.status.as_str(), c.wall_time_ms);
+        if let Some(err) = c
+            .error_summary
+            .as_deref()
+            .and_then(format_error_summary_attr)
+        {
+            let _ = write!(out, " err=\"{err}\"");
+        }
+        out.push('\n');
     }
     let _ = writeln!(out, "# Procs ({})", procs.len());
     for p in procs {
@@ -502,5 +557,44 @@ mod tests {
             rendered.contains("src/lib.rs:25 [fn beta]:\n>25: let y = 2;"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn wait_list_renders_single_line_bounded_error_summary() {
+        use crate::results::CellStatus;
+
+        let cells = vec![
+            CellSummary {
+                id: "c_ok".into(),
+                status: CellStatus::Completed,
+                wall_time_ms: 42,
+                error_summary: None,
+            },
+            CellSummary {
+                id: "c_fail".into(),
+                status: CellStatus::Failed,
+                wall_time_ms: 120,
+                error_summary: Some("line1\r\nline2\t\"quoted\"\x07\n  end".into()),
+            },
+            CellSummary {
+                id: "c_long".into(),
+                status: CellStatus::Failed,
+                wall_time_ms: 9,
+                error_summary: Some("x".repeat(200)),
+            },
+        ];
+        let rendered = wait_list(&cells, &[]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[0], "# Cells (3)");
+        assert_eq!(lines[1], "c_ok completed 42ms");
+        assert_eq!(
+            lines[2],
+            "c_fail failed 120ms err=\"line1 line2 \\\"quoted\\\" end\""
+        );
+        let long_prefix = "c_long failed 9ms err=\"";
+        assert!(lines[3].starts_with(long_prefix), "{}", lines[3]);
+        let long_val = &lines[3][long_prefix.len()..lines[3].len() - 1];
+        assert!(long_val.len() <= 120, "len={}", long_val.len());
+        assert!(long_val.ends_with("..."), "{long_val}");
     }
 }

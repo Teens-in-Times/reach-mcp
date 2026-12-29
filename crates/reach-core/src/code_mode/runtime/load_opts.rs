@@ -60,11 +60,12 @@ fn validate_known_opt_keys<'s>(
                 | "context"
                 | "offset"
                 | "limit"
+                | "tail"
         ) {
             throw_type_error(
                 scope,
                 &format!(
-                    "load() unknown option `{key}`; expected {{ section, query, grep, fixed_strings, case_insensitive, context, offset, limit }}"
+                    "load() unknown option `{key}`; expected {{ section, query, grep, fixed_strings, case_insensitive, context, offset, limit, tail }}"
                 ),
             );
             return Err(());
@@ -199,6 +200,39 @@ fn as_plain_opts_object<'s>(val: v8::Local<'s, v8::Value>) -> Option<v8::Local<'
     as_plain_object(val)
 }
 
+const DEFAULT_TAIL_LINES: usize = 100;
+const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+
+fn parse_opt_tail<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+) -> Result<Option<usize>, ()> {
+    let Some(val) = get_prop(scope, obj, "tail")? else {
+        return Ok(None);
+    };
+    if val.is_boolean() {
+        return Ok(val.boolean_value(scope).then_some(DEFAULT_TAIL_LINES));
+    }
+    if val.is_number()
+        && let Some(n) = val.number_value(scope)
+        && n.is_finite()
+        && n.fract() == 0.0
+        && (1.0..=MAX_SAFE_INT).contains(&n)
+    {
+        let clamped = if n >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            n as usize
+        };
+        return Ok(Some(clamped));
+    }
+    throw_type_error(
+        scope,
+        "load() option `tail` must be a boolean or an integer >= 1",
+    );
+    Err(())
+}
+
 pub(super) fn parse_load_opts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: v8::Local<'s, v8::Value>,
@@ -235,8 +269,23 @@ pub(super) fn parse_load_opts<'s>(
     let case_insensitive =
         parse_opt_bool_aliased(scope, obj, "case_insensitive", "caseInsensitive")?;
     let context = parse_opt_nonneg_int(scope, obj, "context", 0)?.unwrap_or(0);
-    let offset = parse_opt_nonneg_int(scope, obj, "offset", 1)?.unwrap_or(1);
+    let explicit_offset = parse_opt_nonneg_int(scope, obj, "offset", 1)?;
     let limit = parse_opt_nonneg_int(scope, obj, "limit", 0)?;
+    let tail = parse_opt_tail(scope, obj)?;
+    if query.is_some() && tail.is_some() {
+        throw_type_error(
+            scope,
+            "load() option `tail` applies to raw/section/grep line slicing, not BM25 `query`",
+        );
+        return Err(());
+    }
+    if tail.is_some() && explicit_offset.is_some() {
+        throw_type_error(
+            scope,
+            "load() options `tail` and `offset` cannot be combined",
+        );
+        return Err(());
+    }
     Ok(SpillQueryOpts {
         section,
         query,
@@ -244,7 +293,8 @@ pub(super) fn parse_load_opts<'s>(
         fixed_strings,
         case_insensitive,
         context,
-        offset,
+        offset: explicit_offset.unwrap_or(1),
         limit,
+        tail,
     })
 }

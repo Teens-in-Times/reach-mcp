@@ -490,3 +490,17 @@ fn diagnose_shell_error_regression_multiline_pipes_and_false_positives() {
         "got: {h_mid_assign:?}"
     );
 }
+
+#[test]
+fn format_more_locations_caps_at_200_bytes_on_utf8_boundary() {
+    assert_eq!(format_more_locations(&[]), None);
+    let simple = vec!["a.rs:42".to_owned(), "b.rs:18".to_owned()];
+    assert_eq!(
+        format_more_locations(&simple).as_deref(),
+        Some("More locations: a.rs:42, b.rs:18")
+    );
+    let long_utf8 = vec![format!("{}:1", "日".repeat(90))];
+    let formatted = format_more_locations(&long_utf8).expect("non-empty");
+    assert!(formatted.len() <= MAX_MORE_LOCATIONS_BYTES);
+    assert!(formatted.starts_with("More locations: "));
+}

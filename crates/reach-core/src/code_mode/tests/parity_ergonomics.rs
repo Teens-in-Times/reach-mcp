@@ -265,8 +265,8 @@ async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
     let (_, body) = rendered.split_once("Output:\n").expect("Output section");
     let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
 
-    // v0.4.4: 1:1 unambiguous aliases transparently forward to their target tool.
-    for alias in ["cat", "rg", "bash", "rm", "mv"] {
+    // v0.4.4 / v0.4.6: 1:1 aliases and dir-list aliases transparently forward when target tool is available.
+    for alias in ["cat", "rg", "bash", "rm", "mv", "ls"] {
         assert_eq!(v[alias]["ok"], true, "{alias}: {}", v[alias]);
     }
     assert_eq!(
@@ -278,12 +278,6 @@ async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
     assert!(
         unk_msg.contains("Available tools:"),
         "tools.unknown_xyz expected hint `Available tools:`, got `{unk_msg}`"
-    );
-    let ls_msg = v["ls"]["message"].as_str().unwrap_or("");
-    assert_eq!(v["ls"]["isTypeError"], true);
-    assert!(
-        ls_msg.contains("tools.read") && ls_msg.contains("tools.glob"),
-        "tools.ls expected read + glob hints, got `{ls_msg}`"
     );
 }
 

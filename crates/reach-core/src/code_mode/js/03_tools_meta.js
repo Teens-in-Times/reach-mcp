@@ -95,7 +95,7 @@
       apply_patch: 'await tools.apply_patch(INPUTS.p) // or { patch: INPUTS.p, preview: true }',
       git: 'await tools.git("status") // or tools.git("diff", "src", { staged: true }) / { op: "log", limit: 10 }',
       transfer: 'await tools.transfer("download_ticket", "out.zip") // or tools.transfer("revoke", "rt_...") / { action: "upload_hint", path: "in.bin" }',
-      recover: 'await tools.recover({ last: true, restore: true }) // or tools.recover("id_prefix", { restore: true })',
+      recover: 'await tools.recover({ last: true }) // inspect first; add restore: true to revert, or tools.recover("id_prefix", { restore: true })',
       info: "await tools.info()",
     },
     null,
@@ -150,6 +150,96 @@
       }
       throw new NativeTypeError(`tools.${toolName}() expects ${expected}`);
     }
+
+  const EDIT_FIELD_ALIASES = setPrototypeOf(
+    {
+      old_string: setPrototypeOf(["old_text", "oldText", "oldString"], null),
+      new_string: setPrototypeOf(["new_text", "newText", "newString"], null),
+      start_line: setPrototypeOf(["startLine"], null),
+      end_line: setPrototypeOf(["endLine"], null),
+      replace_all: setPrototypeOf(["replaceAll"], null),
+    },
+    null,
+  );
+  const EDIT_CANONICAL_KEYS = setPrototypeOf(
+    ["old_string", "new_string", "start_line", "end_line", "replace_all"],
+    null,
+  );
+
+  function normalizeEditOpAliases(op, label) {
+    if (!isPlainOptsObject(op)) return op;
+    const out = setPrototypeOf({}, null);
+    const keys = objectKeys(op);
+    for (let i = 0; i < keys.length; i++) {
+      const k = own(keys, i);
+      out[k] = own(op, k);
+    }
+    for (let c = 0; c < EDIT_CANONICAL_KEYS.length; c++) {
+      const canonical = own(EDIT_CANONICAL_KEYS, c);
+      const aliases = own(EDIT_FIELD_ALIASES, canonical);
+      const hasCanonical = apply(hasOwn, out, [canonical]);
+      let foundAlias = null;
+      for (let a = 0; a < aliases.length; a++) {
+        const alias = own(aliases, a);
+        if (apply(hasOwn, out, [alias])) {
+          if (hasCanonical) {
+            throw new NativeTypeError(
+              `${label}: conflicting arguments: both '${canonical}' and '${alias}' were provided`,
+            );
+          }
+          if (foundAlias !== null) {
+            throw new NativeTypeError(
+              `${label}: conflicting arguments: both '${foundAlias}' and '${alias}' normalize to '${canonical}'`,
+            );
+          }
+          foundAlias = alias;
+        }
+      }
+      if (foundAlias !== null) {
+        out[canonical] = own(out, foundAlias);
+        delete out[foundAlias];
+      }
+    }
+    return out;
+  }
+
+  function normalizeEditPayload(payload) {
+    if (!isPlainOptsObject(payload)) return payload;
+    const norm = normalizeEditOpAliases(payload, "tools.edit()");
+    if (apply(hasOwn, norm, ["edits"]) && isArray(own(norm, "edits"))) {
+      const edits = own(norm, "edits");
+      const nextEdits = setPrototypeOf([], null);
+      for (let i = 0; i < edits.length; i++) {
+        const item = apply(hasOwn, edits, [i]) ? own(edits, i) : undefined;
+        nextEdits[i] = normalizeEditOpAliases(item, `tools.edit().edits[${i}]`);
+      }
+      norm.edits = nextEdits;
+    }
+    if (apply(hasOwn, norm, ["files"]) && isArray(own(norm, "files"))) {
+      const files = own(norm, "files");
+      const nextFiles = setPrototypeOf([], null);
+      for (let i = 0; i < files.length; i++) {
+        const f = apply(hasOwn, files, [i]) ? own(files, i) : undefined;
+        if (isPlainOptsObject(f)) {
+          const fCopy = normalizeEditOpAliases(f, `tools.edit().files[${i}]`);
+          if (apply(hasOwn, fCopy, ["edits"]) && isArray(own(fCopy, "edits"))) {
+            const fEdits = own(fCopy, "edits");
+            const nextFEdits = setPrototypeOf([], null);
+            for (let j = 0; j < fEdits.length; j++) {
+              const item = apply(hasOwn, fEdits, [j]) ? own(fEdits, j) : undefined;
+              nextFEdits[j] = normalizeEditOpAliases(item, `tools.edit().files[${i}].edits[${j}]`);
+            }
+            fCopy.edits = nextFEdits;
+          }
+          nextFiles[i] = fCopy;
+        } else {
+          nextFiles[i] = f;
+        }
+      }
+      norm.files = nextFiles;
+    }
+    return norm;
+  }
 
   function normalizeToolPayload(toolName, args) {
     let payload = args.length > 0 ? args[0] : undefined;
@@ -262,6 +352,24 @@
               args.length >= 3 ? args[2] : undefined,
               "edit",
             );
+          } else if (args.length >= 2 && isPlainOptsObject(args[1])) {
+            if (args.length > 2 && args[2] !== undefined) {
+              throw new NativeTypeError(
+                "tools.edit(path, spec) takes 2 arguments; put options like 'preview' inside spec",
+              );
+            }
+            const spec = args[1];
+            if (apply(hasOwn, spec, ["files"])) {
+              throw new NativeTypeError(
+                "tools.edit(path, spec) does not allow 'files' in spec; pass { files: [...] } instead",
+              );
+            }
+            if (apply(hasOwn, spec, ["path"]) && own(spec, "path") !== args[0]) {
+              throw new NativeTypeError(
+                "tools.edit(path, spec) received conflicting 'path' values",
+              );
+            }
+            payload = mergePositionalOpts({ path: args[0] }, spec, "edit");
           } else if (args.length >= 3 && typeof args[1] === "string" && typeof args[2] === "string") {
             payload = mergePositionalOpts(
               { path: args[0], old_string: args[1], new_string: args[2] },
@@ -270,11 +378,14 @@
             );
           } else {
             throw new NativeTypeError(
-              "tools.edit(path, old_string, new_string, opts?) or tools.edit(path, edits[], opts?) requires valid positional arguments",
+              "tools.edit(path, old_string, new_string, opts?) or tools.edit(path, edits[] | spec, opts?) requires valid positional arguments",
             );
           }
         } else {
           assertObjectOrNullish(payload, "edit", "positional string arguments or a plain object");
+        }
+        if (isPlainOptsObject(payload)) {
+          payload = normalizeEditPayload(payload);
         }
       } else if (toolName === "proc_open") {
         if (typeof payload === "string") {

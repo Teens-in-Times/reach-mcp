@@ -1612,3 +1612,216 @@ test("chaos: S2 BufferProto + NativeWeakSet, TextDecoder windows-1252, and path.
   assert.equal(decAndStdlib.urlPathname, "/a/c/", "URL pathname normalization must resist String.prototype[Symbol.split] poisoning");
   assert.equal(decAndStdlib.urlHref, "https://example.com/a/c/?x=1#frag");
 });
+
+test("chaos: v0.4.6 ls forwarding, edit aliases, settled Lean format, headers, help keywords, and path.relative resist prototype pollution", async () => {
+  const calls = [];
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async (arg) => {
+        calls.push(["read", JSON.parse(JSON.stringify(arg))]);
+        return { path: arg?.path || ".", text: "1: ok\n", sha256: "abc", eof: true, total_lines: 1 };
+      },
+      glob: async (arg) => {
+        calls.push(["glob", JSON.parse(JSON.stringify(arg))]);
+        return { matches: [] };
+      },
+      edit: async (arg) => {
+        calls.push(["edit", JSON.parse(JSON.stringify(arg))]);
+        return { status: "completed", outcome: "modified" };
+      },
+      proc_read: async () => ({ id: "p_1", state: "running" }),
+    },
+    allTools: [
+      { name: "read", signature: "read(arg)", description: "Read files", params: [] },
+      { name: "glob", signature: "glob(arg)", description: "Glob files", params: [] },
+      { name: "edit", signature: "edit(arg)", description: "Edit files", params: [] },
+      { name: "recover", signature: "recover(arg)", description: "Restore previous snapshot", params: [] },
+      { name: "transfer", signature: "transfer(arg)", description: "Copy files", params: [] },
+      { name: "git", signature: "git(arg)", description: "Git commands", params: [] },
+    ],
+  });
+  exports.wrapTools([]);
+
+  // Pollute prototypes aggressively
+  vm.runInContext(
+    `
+    Object.prototype.pattern = "POISONED_PATTERN";
+    Object.prototype.path = "POISONED_PATH";
+    Object.prototype.old_string = "POISONED_OLD";
+    Object.prototype.oldText = "POISONED_OLD_TEXT";
+    Object.prototype.new_string = "POISONED_NEW";
+    Object.prototype.files = ["POISONED_FILES"];
+    Object.prototype.status = "fulfilled";
+    Object.prototype.value = "POISONED_VALUE";
+    Object.prototype.encoding = "utf8_bom";
+    Object.prototype.line_endings = "crlf";
+    Object.prototype.truncated = true;
+    Object.prototype.wait_for_matched = false;
+    Object.prototype.conpty_newline_rewritten = true;
+    Object.prototype.dropped_bytes = 999;
+    Object.prototype.alternate_screen = true;
+    Object.prototype.next_row = 42;
+    Object.prototype.undo = "POISONED_UNDO";
+    Array.prototype[0] = "POISONED_ARR0";
+    `,
+    context,
+  );
+
+  // 1. ls({}) must NOT see polluted Object.prototype.pattern or Object.prototype.path
+  await context.tools.ls({});
+  assert.deepEqual(calls[calls.length - 1], ["read", { path: "." }]);
+
+  // 2. edit(path, spec) must NOT see polluted old_string/oldText/files
+  await context.tools.edit("a.rs", { old_text: "x", new_text: "y" });
+  assert.deepEqual(calls[calls.length - 1], ["edit", { path: "a.rs", old_string: "x", new_string: "y" }]);
+
+  const lean = (v) => {
+    emittedText.length = 0;
+    context.text(v);
+    return emittedText.join("");
+  };
+
+  // 3. Settled Lean formatting must NOT treat plain objects with polluted status/value as settled
+  const readRes = await context.tools.read("a.rs");
+  const plainMixed = lean([readRes, { a: 1 }]);
+  assert.equal(plainMixed, JSON.stringify([readRes, { a: 1 }]));
+
+  // 4. Read/proc headers must NOT pick up polluted flags
+  const readLean = lean(readRes);
+  assert.ok(!readLean.includes("utf8_bom"), readLean);
+  assert.ok(!readLean.includes("crlf"), readLean);
+  assert.ok(!readLean.includes("truncated"), readLean);
+  const procRes = await context.tools.proc_read({ id: "p_1" });
+  const procLean = lean(procRes);
+  assert.ok(!procLean.includes("wait_timeout"), procLean);
+  assert.ok(!procLean.includes("nl->cr"), procLean);
+  assert.ok(!procLean.includes("dropped="), procLean);
+  assert.ok(!procLean.includes("alt_screen"), procLean);
+  assert.ok(!procLean.includes("next_row"), procLean);
+
+  // 5. help("undo") finds recover, while tools.undo still throws (never auto-forwarded)
+  assert.ok(context.help("undo").includes("tools.recover"));
+  assert.throws(() => vm.runInContext("tools.undo", context), (err) => err.name === "TypeError");
+
+  // 6. path.relative resists Array.prototype/Object.prototype pollution
+  assert.equal(vm.runInContext('path.relative("/a/b", "/a/c")', context), "../c");
+  assert.equal(vm.runInContext('path.win32.relative("C:\\\\a\\\\b", "c:\\\\a\\\\d")', context), "../d");
+});
+
+test("r1 chaos: glob formatter survives Date.now and globalThis.Date overwrite", async () => {
+  const emittedText = [];
+  const context = vm.createContext({
+    text(v) {
+      emittedText.push(v);
+      return v;
+    },
+    image() {},
+    content() {},
+    tools: {
+      glob: async () => ({
+        matches: [{ path: "a.rs", bytes: 10, mtime_unix: Math.floor(Date.now() / 1000) - 5 }],
+      }),
+    },
+    ALL_TOOLS: [{ name: "glob", signature: "glob(pattern)", description: "Glob", params: [] }],
+    setTimeout,
+  });
+  const exports = vm.runInContext(HELPER_SOURCE, context, { filename: "helpers.js" });
+  exports.wrapTools([]);
+
+  vm.runInContext(
+    `Date.now = () => { throw new Error("polluted Date.now"); };
+     globalThis.Date = { now: () => { throw new Error("polluted Date"); } };`,
+    context,
+  );
+
+  const res = await context.tools.glob("*.rs");
+  emittedText.length = 0;
+  context.text(res);
+  const out = emittedText.join("");
+  assert.ok(out.includes("a.rs"), out);
+  assert.ok(out.includes("10B"), out);
+});
+
+test("r2 chaos: normalizeEditPayload and tools.ls resist throwing setters on Array.prototype[0] and [1]", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      edit: async (arg) => {
+        calls.push(["edit", JSON.parse(JSON.stringify(arg))]);
+        return { status: "completed", outcome: "modified" };
+      },
+      read: async (arg) => {
+        calls.push(["read", JSON.parse(JSON.stringify(arg))]);
+        return { path: arg?.path || ".", text: "1: ok\n", sha256: "abc", eof: true, total_lines: 1 };
+      },
+    },
+    allTools: [
+      { name: "edit", signature: "edit(arg)", description: "Edit files", params: [] },
+      { name: "read", signature: "read(arg)", description: "Read files", params: [] },
+    ],
+  });
+  exports.wrapTools([]);
+
+  vm.runInContext(
+    `
+    Object.defineProperty(Array.prototype, "0", {
+      configurable: true,
+      set() { throw new Error("POISONED_ARR0_SETTER"); },
+    });
+    Object.defineProperty(Array.prototype, "1", {
+      configurable: true,
+      set() { throw new Error("POISONED_ARR1_SETTER"); },
+    });
+    `,
+    context,
+  );
+
+  await vm.runInContext(
+    `
+    (async () => {
+      const e0 = { old_text: "a", new_text: "b" };
+      const e1 = { old_text: "c", new_text: "d" };
+      const edits = Object.setPrototypeOf([e0, e1], null);
+      await tools.edit({ path: "a.rs", edits });
+
+      const f0Edits = Object.setPrototypeOf([{ old_text: "x", new_text: "y" }, { old_text: "m", new_text: "n" }], null);
+      const files = Object.setPrototypeOf([
+        { path: "f0.rs", edits: f0Edits },
+        { path: "f1.rs", old_text: "p", new_text: "q" },
+      ], null);
+      await tools.edit({ files });
+
+      await tools.ls({ path: "src" }, { limit: 10 });
+    })();
+    `,
+    context,
+  );
+
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[0], [
+    "edit",
+    {
+      path: "a.rs",
+      edits: [
+        { old_string: "a", new_string: "b" },
+        { old_string: "c", new_string: "d" },
+      ],
+    },
+  ]);
+  assert.deepEqual(calls[1], [
+    "edit",
+    {
+      files: [
+        {
+          path: "f0.rs",
+          edits: [
+            { old_string: "x", new_string: "y" },
+            { old_string: "m", new_string: "n" },
+          ],
+        },
+        { path: "f1.rs", old_string: "p", new_string: "q" },
+      ],
+    },
+  ]);
+  assert.deepEqual(calls[2], ["read", { path: "src" }]);
+});

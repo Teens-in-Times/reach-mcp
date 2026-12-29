@@ -340,8 +340,49 @@
       else if (apply(strStartsWith, lowerName, [q])) pushNull(prefixed, t);
       else if (apply(strIncludes, lowerName, [q])) pushNull(substr, t);
     }
-    const matches =
+    const HELP_KEYWORD_MAP = setPrototypeOf(
+      {
+        undo: "recover",
+        revert: "recover",
+        rollback: "recover",
+        download: "transfer",
+        upload: "transfer",
+        status: "git",
+        diff: "git",
+        log: "git",
+        blame: "git",
+      },
+      null,
+    );
+    let matches =
       exact.length > 0 ? exact : prefixed.length > 0 ? prefixed : substr;
+    if (matches.length === 0) {
+      const kwTarget = own(HELP_KEYWORD_MAP, q);
+      if (typeof kwTarget === "string") {
+        const kwMatches = newArr();
+        for (let i = 0; i < list.length; i++) {
+          const t = own(list, i);
+          if (!t || typeof t !== "object") continue;
+          const rawName = own(t, "name");
+          if (rawName !== undefined && rawName !== null && apply(strToLowerCase, NativeString(rawName), []) === kwTarget) {
+            pushNull(kwMatches, t);
+          }
+        }
+        if (kwMatches.length > 0) matches = kwMatches;
+      }
+    }
+    if (matches.length === 0) {
+      const descMatches = newArr();
+      for (let i = 0; i < list.length; i++) {
+        const t = own(list, i);
+        if (!t || typeof t !== "object") continue;
+        const rawDesc = own(t, "description");
+        if (typeof rawDesc === "string" && apply(strIncludes, apply(strToLowerCase, rawDesc, []), [q])) {
+          pushNull(descMatches, t);
+        }
+      }
+      if (descMatches.length > 0) matches = descMatches;
+    }
     if (matches.length === 0) {
       const names = apply(arrJoin, allNames, [", "]);
       return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;

@@ -278,7 +278,11 @@ pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
         }
     }
     if out.len() > 8192 {
-        return Err(Failure::invalid("Process input exceeds 8 KiB"));
+        return Err(Failure::new(
+            crate::error::Code::InvalidArguments,
+            "Process input exceeds 8 KiB",
+            "Split into chunks <= 8 KiB or write a script via tools.write and execute it.",
+        ));
     }
     Ok(out)
 }

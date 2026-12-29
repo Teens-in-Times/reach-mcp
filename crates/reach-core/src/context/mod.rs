@@ -23,6 +23,8 @@ use std::{
 };
 
 const MAX_SNIPPETS: usize = 3;
+const MAX_EXTRA_LOCATIONS: usize = 7;
+const MAX_MORE_LOCATIONS_BYTES: usize = 200;
 const MAX_CANDIDATES: usize = 64;
 const CONTEXT_RADIUS: usize = 3;
 const MAX_TOTAL_BYTES: usize = 1_500;
@@ -400,6 +402,7 @@ pub fn extract_error_context(
 
 /// Same as `extract_error_context`, also returning `(canonical_path, full_sha256)` for each
 /// emitted snippet so callers can auto-seed `SnapshotCache` OCC without a follow-up `Read`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_error_context_with_hashes(
     cwd: &Path,
     policy: &Policy,
@@ -408,10 +411,26 @@ pub fn extract_error_context_with_hashes(
     stdout_tail: Option<&str>,
     stderr_tail: Option<&str>,
 ) -> (Vec<ErrorSnippet>, Vec<(PathBuf, String)>) {
+    let (out, observed, _) =
+        extract_error_context_full(cwd, policy, stdout, stderr, stdout_tail, stderr_tail);
+    (out, observed)
+}
+
+/// Same as `extract_error_context_with_hashes`, also returning up to 7 additional unique
+/// policy-checked `path:line` locations (positions 4..=10) beyond the top 3 full snippets.
+pub fn extract_error_context_full(
+    cwd: &Path,
+    policy: &Policy,
+    stdout: &str,
+    stderr: &str,
+    stdout_tail: Option<&str>,
+    stderr_tail: Option<&str>,
+) -> (Vec<ErrorSnippet>, Vec<(PathBuf, String)>, Vec<String>) {
     let locations = collect_candidate_locations(stdout, stderr, stdout_tail, stderr_tail);
 
     let mut out = Vec::new();
     let mut observed: Vec<(PathBuf, String)> = Vec::new();
+    let mut extra_locs: Vec<String> = Vec::new();
     let mut seen_observed: HashSet<PathBuf> = HashSet::new();
     let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
     let mut file_cache: HashMap<PathBuf, Option<(String, String, String)>> = HashMap::new();
@@ -419,7 +438,8 @@ pub fn extract_error_context_with_hashes(
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
     for (raw_path, line) in locations {
-        if out.len() >= MAX_SNIPPETS || used_bytes >= MAX_TOTAL_BYTES {
+        let collecting_extra = out.len() >= MAX_SNIPPETS || used_bytes >= MAX_TOTAL_BYTES;
+        if collecting_extra && extra_locs.len() >= MAX_EXTRA_LOCATIONS {
             break;
         }
         let candidate = files::resolve(cwd, &raw_path);
@@ -427,6 +447,13 @@ pub fn extract_error_context_with_hashes(
             continue;
         };
         if !seen_canon.insert((canon.clone(), line)) {
+            continue;
+        }
+        if collecting_extra {
+            if std::fs::symlink_metadata(&canon).is_ok_and(|m| m.file_type().is_file()) {
+                let path_wire = files::wire_path(&canon_cwd, &canon);
+                extra_locs.push(format!("{}:{line}", path_wire.to_string_lossy()));
+            }
             continue;
         }
         let cached = file_cache
@@ -447,6 +474,9 @@ pub fn extract_error_context_with_hashes(
         }
         let entry_cost = json_escaped_len(&snippet) + meta_overhead;
         if used_bytes + entry_cost > MAX_TOTAL_BYTES {
+            if extra_locs.len() < MAX_EXTRA_LOCATIONS {
+                extra_locs.push(format!("{}:{line}", path_wire.to_string_lossy()));
+            }
             continue;
         }
         used_bytes += entry_cost;
@@ -461,7 +491,39 @@ pub fn extract_error_context_with_hashes(
             snippet,
         });
     }
-    (out, observed)
+    (out, observed, extra_locs)
+}
+
+/// Format additional `path:line` locations into a single compact line strictly `<= 200` bytes
+/// (respecting UTF-8 char boundaries). Returns `None` when `extra` is empty.
+pub fn format_more_locations(extra: &[String]) -> Option<String> {
+    if extra.is_empty() {
+        return None;
+    }
+    const PREFIX: &str = "More locations: ";
+    let mut out = String::from(PREFIX);
+    let mut added = 0usize;
+    for loc in extra.iter().take(MAX_EXTRA_LOCATIONS) {
+        let sep = if added == 0 { "" } else { ", " };
+        let needed = sep.len() + loc.len();
+        if out.len() + needed <= MAX_MORE_LOCATIONS_BYTES {
+            out.push_str(sep);
+            out.push_str(loc);
+            added += 1;
+        } else if added == 0 {
+            let remain = MAX_MORE_LOCATIONS_BYTES.saturating_sub(out.len());
+            let mut end = remain.min(loc.len());
+            while end > 0 && !loc.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&loc[..end]);
+            added += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    (added > 0).then_some(out)
 }
 
 fn json_escaped_len(s: &str) -> usize {

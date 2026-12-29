@@ -258,7 +258,9 @@ pub struct SendReceipt {
     pub screen: Option<Screen>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<Stream>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) conpty_newline_rewritten: bool,
 }
 
@@ -282,6 +284,8 @@ pub struct ReadReceipt {
     /// Bytes dropped before the requested cursor due to ring-buffer wraparound (omitted when 0).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_matched: Option<bool>,
     #[serde(skip)]
     pub terminal: Record,
     #[serde(skip)]

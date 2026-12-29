@@ -188,25 +188,90 @@ fn enrich_conflict_for(
         }
         _ => {}
     }
+    const MAX_CONFLICT_FILES: usize = 3;
+    const MAX_CONFLICT_RECOVERY_BYTES: usize = 1_500;
+    const HEADER: &str = "Changes since your expected version (use current v= above to reconcile without re-reading):";
+    const MIXED_HEADER: &str = "Changes since your expected version (diffs shown for cached files; read uncached files to reconcile):";
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut has_diff = false;
+    let mut has_miss = false;
+    let mut used_bytes = HEADER.len().max(MIXED_HEADER.len()).max(err.recovery.len());
+
     for (path, expected) in candidates {
+        if sections.len() >= MAX_CONFLICT_FILES {
+            break;
+        }
         if !file_ops::SnapshotCache::is_valid_prefix(expected) {
             continue;
         }
         let resolved = file_ops::resolve(cwd, path);
-        if let Ok(canon) = policy.check_canonical_no_follow_leaf(&resolved)
-            && let Ok(meta) = std::fs::symlink_metadata(&canon)
-            && meta.file_type().is_file()
-            && meta.len() <= file_ops::SnapshotCache::MAX_SINGLE_FILE as u64
-            && let Ok(Some(current)) = changes::bytes_no_follow_leaf(&canon)
-            && !file_ops::hash(&current).starts_with(&expected.trim().to_ascii_lowercase())
-            && let Some(diff) = crate::context::conflict_diff_canonical(
-                snapshots, owner, &canon, expected, &current,
-            )
+        let Ok(canon) = policy.check_canonical_no_follow_leaf(&resolved) else {
+            continue;
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&canon) else {
+            continue;
+        };
+        if !meta.file_type().is_file()
+            || meta.len() > file_ops::SnapshotCache::MAX_SINGLE_FILE as u64
         {
-            err.recovery = format!(
-                "Changes since your expected version (use current v= above to reconcile without re-reading):\n{diff}"
-            );
+            continue;
+        }
+        let Ok(Some(current)) = changes::bytes_no_follow_leaf(&canon) else {
+            continue;
+        };
+        let current_sha = file_ops::hash(&current);
+        if current_sha.starts_with(&expected.trim().to_ascii_lowercase()) {
+            continue;
+        }
+        let section = match crate::context::conflict_diff_canonical(
+            snapshots, owner, &canon, expected, &current,
+        ) {
+            Some(diff) => {
+                has_diff = true;
+                format!("\n[{path}]\n{diff}")
+            }
+            None => {
+                has_miss = true;
+                let sha8 = changes::wire_hash(&current_sha);
+                format!("\n[{path}] Current version: v={sha8}. Read the file to reconcile.")
+            }
+        };
+        let remain = MAX_CONFLICT_RECOVERY_BYTES.saturating_sub(used_bytes);
+        if remain == 0 {
             break;
+        }
+        if section.len() <= remain {
+            used_bytes += section.len();
+            sections.push(section);
+        } else {
+            const TRUNC: &str = "\n... [diff truncated]";
+            if remain <= TRUNC.len() + 16 {
+                break;
+            }
+            let cap = remain - TRUNC.len();
+            let mut end = cap.min(section.len());
+            while end > 0 && !section.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                sections.push(format!("{}{TRUNC}", &section[..end]));
+            }
+            break;
+        }
+    }
+    if !sections.is_empty() {
+        if has_diff {
+            let header = if has_miss { MIXED_HEADER } else { HEADER };
+            err.recovery = format!("{header}{}", sections.join(""));
+        } else if err.recovery.is_empty() {
+            err.recovery = sections.join("").trim_start_matches('\n').to_string();
+        } else {
+            err.recovery.push_str(&sections.join(""));
         }
     }
     err
@@ -248,5 +313,104 @@ pub(super) fn sync_snapshots_after_commit(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        auth::Principal,
+        config::Config,
+        operation::{EditArgs, FileEditSpec},
+        types::PathMode,
+    };
+    use std::fs;
+
+    fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
+        let state = tempfile::tempdir().unwrap();
+        let auth = state.path().join("credentials.json");
+        fs::write(&auth, "{}").unwrap();
+        let cfg = Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            default_cwd: root.to_path_buf(),
+            shell: Default::default(),
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+            allowed_hosts: vec![],
+            protected_paths: vec![],
+            admin_listen: None,
+            advanced: crate::config::AdvancedConfig {
+                requests_per_minute: 240,
+                durability: Default::default(),
+                protect_sensitive_paths: true,
+                ..crate::config::AdvancedConfig::default()
+            },
+            home_dir: state.path().to_path_buf(),
+            config_file: Default::default(),
+            auth_file: auth,
+            state_dir: state.path().to_path_buf(),
+            tickets_file: state.path().join("login-tickets.json"),
+        };
+        let mut p = Principal::full("tester");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![root.to_path_buf()];
+        let policy = Policy::new(&cfg, &p).unwrap();
+        (state, policy)
+    }
+
+    #[test]
+    fn enrich_conflict_reports_up_to_three_files_and_cache_miss_sha8() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, policy) = test_policy(dir.path());
+        let cache = file_ops::SnapshotCache::default();
+        let owner = "tester";
+
+        let mut specs = Vec::new();
+        let mut current_hashes = Vec::new();
+        for idx in 0..4 {
+            let p = dir.path().join(format!("f{idx}.txt"));
+            let old = format!("old line {idx}\n");
+            let new = format!("new line {idx}\n");
+            fs::write(&p, &new).unwrap();
+            let old_sha = file_ops::hash(old.as_bytes());
+            let new_sha = file_ops::hash(new.as_bytes());
+            current_hashes.push(changes::wire_hash(&new_sha).to_owned());
+            if idx < 2 {
+                let canon = std::fs::canonicalize(&p).unwrap();
+                cache.record_written(owner, &canon, &old_sha, old.into_bytes());
+            }
+            specs.push(FileEditSpec {
+                path: p.to_string_lossy().into_owned(),
+                old_string: Some("old".to_owned()),
+                new_string: Some("x".to_owned()),
+                replace_all: false,
+                start_line: None,
+                end_line: None,
+                symbol: None,
+                edits: None,
+                expected_sha256: Some(changes::wire_hash(&old_sha).to_owned()),
+            });
+        }
+        let args: EditArgs = serde_json::from_value(serde_json::json!({
+            "files": specs,
+        }))
+        .unwrap();
+        let work = Work::Mutation(Mutation::Edit(args));
+        let err = Failure::new(Code::Conflict, "conflict", "orig");
+        let enriched = enrich_conflict_for(err, &work, dir.path(), &policy, owner, &cache);
+        assert!(enriched.recovery.len() <= 1_500);
+        assert!(enriched.recovery.starts_with(
+            "Changes since your expected version (diffs shown for cached files; read uncached files to reconcile):"
+        ));
+        assert!(enriched.recovery.contains("f0.txt"));
+        assert!(enriched.recovery.contains("f1.txt"));
+        assert!(enriched.recovery.contains(&format!(
+            "Current version: v={}. Read the file to reconcile.",
+            current_hashes[2]
+        )));
+        // Capped at 3 files.
+        assert!(!enriched.recovery.contains("f3.txt"));
     }
 }
