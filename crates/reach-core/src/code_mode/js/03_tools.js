@@ -156,13 +156,15 @@
     }
 
 
-    function invokeTool(toolName, args, scopedDir) {
+    let cellCwd = null;
+
+    function invokeTool(toolName, args) {
       let targetName = toolName;
       let payload = normalizeToolPayload(toolName, args);
 
-      if (scopedDir !== null && apply(setHas, CWD_TOOLS, [targetName])) {
+      if (cellCwd !== null && apply(setHas, CWD_TOOLS, [targetName])) {
         if (payload === undefined || payload === null) {
-          payload = { cwd: scopedDir };
+          payload = { cwd: cellCwd };
         } else if (typeof payload === "object" && !isArray(payload)) {
           const copy = setPrototypeOf({}, null);
           const keys = objectKeys(payload);
@@ -170,31 +172,12 @@
             const k = keys[i];
             copy[k] = payload[k];
           }
-          const resolveScopedCwd = (raw) => {
-            const trimmed = apply(strTrim, raw, []);
-            return trimmed === "" ? scopedDir : joinDir(scopedDir, trimmed);
-          };
           const existingCwd = copy.cwd;
-          const existingDir = copy.dir;
-          if (
-            (targetName === "glob" || targetName === "grep") &&
-            typeof existingDir === "string"
-          ) {
-            const cwdEmpty =
-              existingCwd === undefined ||
-              existingCwd === null ||
-              (typeof existingCwd === "string" && apply(strTrim, existingCwd, []) === "");
-            if (cwdEmpty) {
-              copy.cwd = resolveScopedCwd(existingDir);
-              delete copy.dir;
-            } else if (typeof existingCwd === "string") {
-              copy.cwd = resolveScopedCwd(existingCwd);
-              delete copy.dir;
-            }
-          } else if (existingCwd === undefined || existingCwd === null) {
-            copy.cwd = scopedDir;
+          if (existingCwd === undefined || existingCwd === null) {
+            copy.cwd = cellCwd;
           } else if (typeof existingCwd === "string") {
-            copy.cwd = resolveScopedCwd(existingCwd);
+            const trimmed = apply(strTrim, existingCwd, []);
+            copy.cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
           }
           payload = copy;
         }
@@ -243,94 +226,70 @@
       ]);
     }
 
-    let cellCwd = null;
+    const wrappedTarget = {};
+    for (const name of availNames) {
+      wrappedTarget[name] = function (...args) {
+        return invokeTool(name, args);
+      };
+    }
+    freeze(wrappedTarget);
 
-    function createToolsView(scopedDir) {
-      const wrappedTarget = {};
-      for (const name of availNames) {
-        wrappedTarget[name] = function (...args) {
-          return invokeTool(name, args, scopedDir !== null ? scopedDir : cellCwd);
-        };
-      }
-      freeze(wrappedTarget);
-
-      const nestedInDir =
-        scopedDir === null
-          ? undefined
-          : function inDir(sub) {
-              return createToolsView(joinDir(scopedDir, validateDirArg(sub)));
-            };
-
-      return new Proxy(
-        wrappedTarget,
-        setPrototypeOf(
-          {
-            get(target, prop) {
-              if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
-                return reflectGet(target, prop, target);
-              }
-              if (
-                typeof prop === "string" &&
-                apply(strToLowerCase, prop, []) === "sh" &&
-                apply(hasOwn, target, ["shell"])
-              ) {
-                return reflectGet(target, "shell", target);
-              }
-              if (typeof prop === "string") {
-                const aliasTargets = own(TOOL_ALIASES, apply(strToLowerCase, prop, []));
-                if (isArray(aliasTargets) && aliasTargets.length === 1) {
-                  const mapped = own(aliasTargets, 0);
-                  if (apply(hasOwn, target, [mapped])) {
-                    return reflectGet(target, mapped, target);
-                  }
+    const rootTools = new Proxy(
+      wrappedTarget,
+      setPrototypeOf(
+        {
+          get(target, prop) {
+            if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
+              return reflectGet(target, prop, target);
+            }
+            if (
+              typeof prop === "string" &&
+              apply(strToLowerCase, prop, []) === "sh" &&
+              apply(hasOwn, target, ["shell"])
+            ) {
+              return reflectGet(target, "shell", target);
+            }
+            if (typeof prop === "string") {
+              const aliasTargets = own(TOOL_ALIASES, apply(strToLowerCase, prop, []));
+              if (isArray(aliasTargets) && aliasTargets.length === 1) {
+                const mapped = own(aliasTargets, 0);
+                if (apply(hasOwn, target, [mapped])) {
+                  return reflectGet(target, mapped, target);
                 }
               }
-              if (prop === "help") {
-                return helpImpl;
-              }
-              if (scopedDir !== null && prop === "inDir") {
-                return nestedInDir;
-              }
-              if (
-                prop === "then" ||
-                prop === "toJSON" ||
-                prop === "inspect" ||
-                prop === "$$typeof"
-              ) {
-                return undefined;
-              }
-              if (prop === "valueOf" || prop === "toString" || prop === "constructor") {
-                return reflectGet(target, prop, target);
-              }
-              throw unknownToolError(prop);
-            },
-            set() {
-              return false;
-            },
-            defineProperty() {
-              return false;
-            },
-            deleteProperty() {
-              return false;
-            },
+            }
+            if (prop === "help") {
+              return helpImpl;
+            }
+            if (
+              prop === "then" ||
+              prop === "toJSON" ||
+              prop === "inspect" ||
+              prop === "$$typeof"
+            ) {
+              return undefined;
+            }
+            if (prop === "valueOf" || prop === "toString" || prop === "constructor") {
+              return reflectGet(target, prop, target);
+            }
+            throw unknownToolError(prop);
           },
-          null,
-        ),
-      );
-    }
+          set() {
+            return false;
+          },
+          defineProperty() {
+            return false;
+          },
+          deleteProperty() {
+            return false;
+          },
+        },
+        null,
+      ),
+    );
 
-    const rootTools = createToolsView(null);
     defineProperty(globalThis, "tools", {
       value: rootTools,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    });
-    defineProperty(globalThis, "inDir", {
-      value: function inDir(dir) {
-        const d = validateDirArg(dir);
-        return createToolsView(cellCwd !== null && !isAbsPath(d) ? joinDir(cellCwd, d) : d);
-      },
       writable: false,
       enumerable: true,
       configurable: false,

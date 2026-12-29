@@ -146,7 +146,7 @@ test("installInputs enforces strict INPUTS proxy and read-only semantics", () =>
   assert.equal(vm.runInContext("(() => { const inputs = 123; return inputs; })()", context), 123);
 });
 
-test("wrapTools uses injected mutatingOrExecTools, supports inDir, and suggests aliases", () => {
+test("wrapTools uses injected mutatingOrExecTools, supports cd/cwd scoping without inDir, and suggests aliases", () => {
   const calls = [];
   const rawTools = {
     read(payload) {
@@ -205,17 +205,18 @@ test("wrapTools uses injected mutatingOrExecTools, supports inDir, and suggests 
       err.message.includes("tools.glob({ pattern, cwd? })"),
   );
 
-  // inDir relative / nested / absolute path handling
-  vm.runInContext('inDir("/repo").read("src/main.rs")', context);
-  vm.runInContext('inDir("/repo").inDir("./sub/").glob("*.rs")', context);
-  vm.runInContext('inDir("/repo").grep({ pattern: "foo", cwd: "/abs/other" })', context);
-  vm.runInContext('inDir("/repo").grep({ pattern: "bar", dir: "nested" })', context);
+  // inDir is removed; cell-local cd() + per-call cwd handle scoping cleanly
+  assert.equal(vm.runInContext("typeof inDir", context), "undefined");
+  vm.runInContext('cd("/repo"); tools.read("src/main.rs")', context);
+  vm.runInContext('cd("./sub/"); tools.glob("*.rs")', context);
+  vm.runInContext('tools.grep({ pattern: "foo", cwd: "/abs/other" })', context);
+  vm.runInContext('tools.grep({ pattern: "bar", dir: "nested" })', context);
 
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["read", { path: "src/main.rs", cwd: "/repo" }],
     ["glob", { pattern: "*.rs", cwd: "/repo/sub/" }],
     ["grep", { pattern: "foo", cwd: "/abs/other" }],
-    ["grep", { pattern: "bar", cwd: "/repo/nested" }],
+    ["grep", { pattern: "bar", dir: "nested", cwd: "/repo/sub/" }],
   ]);
 });
 
@@ -768,7 +769,7 @@ test("tools.help transparently forwards to help() even under global tampering", 
 });
 
 
-test("inDir preserves explicit cwd when dir is also passed and shell defaults stdout/stderr", async () => {
+test("cd preserves explicit cwd and dir when passed together and shell defaults stdout/stderr", async () => {
   const calls = [];
   const { context, exports } = createSandbox({
     tools: {
@@ -784,9 +785,9 @@ test("inDir preserves explicit cwd when dir is also passed and shell defaults st
     ],
   });
   exports.wrapTools([], "unified");
-  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit", dir: "sub" })', context);
+  vm.runInContext('cd("/repo"); tools.grep({ pattern: "x", cwd: "/explicit", dir: "sub" })', context);
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
-    ["grep", { pattern: "x", cwd: "/explicit" }],
+    ["grep", { pattern: "x", cwd: "/explicit", dir: "sub" }],
   ]);
 
   // Verify prototype pollution on Object.prototype.stdout/stderr does not break shell defaults.

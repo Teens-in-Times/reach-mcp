@@ -1,4 +1,4 @@
-  // Deterministic `tools` Proxy (single-arg shortcuts, v2.0 migration hints, Lean Layer 2 formatter) and `inDir(dir)`.
+  // Deterministic `tools` Proxy (positional shortcuts, v2.0 migration hints, Lean Layer 2 formatter) and cell-local `cd(dir)`.
   const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
   const FILE_URI_RE = /^file:\/\//i;
   const MULTI_SLASH_RE = /\/{2,}/g;
@@ -143,14 +143,6 @@
     const sep = apply(strEndsWith, b, ["/"]) || apply(strEndsWith, b, ["\\"]) ? "" : "/";
     return `${b}${sep}${s}`;
   }
-
-  function validateDirArg(dir) {
-    if (typeof dir !== "string" || apply(strTrim, dir, []).length === 0) {
-      throw new NativeTypeError("inDir(dir) requires a non-empty string path");
-    }
-    return dir;
-  }
-
 
     function assertObjectOrNullish(payload, toolName, expected) {
       if (payload === undefined || payload === null || isPlainOptsObject(payload)) {
