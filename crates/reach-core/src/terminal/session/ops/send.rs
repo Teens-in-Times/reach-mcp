@@ -179,7 +179,11 @@ fn capture_pre_send_state(s: &Session) -> (u64, Option<String>, bool) {
     let pty = s.pty;
     let mut o = lock_or_recover(&s.output);
     let cur = o.as_ref().map(|out| out.end()).unwrap_or(0);
-    let scr = o.as_mut().map(|out| out.screen_version().to_owned());
+    let scr = if pty {
+        o.as_mut().map(|out| out.screen_version())
+    } else {
+        None
+    };
     (cur, scr, pty)
 }
 
@@ -217,9 +221,12 @@ async fn apply_resize(s: &Arc<Session>, rows: u16, cols: u16) -> Result<()> {
             })?;
             c.resize(rows, cols)?;
         }
-        if let Some(o) = lock_or_recover(&s_clone.output).as_mut() {
-            o.resize(rows, cols);
-            s_clone.sync_input_modes(o);
+        {
+            let mut out_guard = lock_or_recover(&s_clone.output);
+            if let Some(o) = out_guard.as_mut() {
+                o.resize(rows, cols);
+                s_clone.sync_input_modes(o);
+            }
         }
         s_clone.update(|r| {
             r.rows = rows;
@@ -285,4 +292,76 @@ async fn enqueue_and_await_input(
     let (d, err) = lock_or_recover(&sent.delivery).clone();
     let eof_sent = normalized.eof && matches!(d, Delivery::Written);
     Ok((Some(d), err, eof_sent, conpty_newline_rewritten))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_session(root: &std::path::Path, pty: bool) -> Arc<Session> {
+        let id = Uuid::new_v4();
+        let ts = now();
+        let record = Record {
+            terminal_id: id,
+            pty,
+            owner: "alice".into(),
+            cwd: root.to_path_buf(),
+            program: "test".into(),
+            pid: None,
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: ts,
+            last_client_ms: ts,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: format!("fp-{id}"),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        };
+        Session::new(root.to_path_buf(), record, Some(Output::new(24, 80, 4096)))
+    }
+
+    #[test]
+    fn capture_pre_send_state_skips_screen_version_for_non_pty_and_captures_for_pty() {
+        let d = tempfile::tempdir().unwrap();
+
+        let non_pty = make_test_session(d.path(), false);
+        lock_or_recover(&non_pty.output)
+            .as_mut()
+            .unwrap()
+            .push(b"piped log line\n");
+        let (cur_piped, scr_piped, is_pty_piped) = capture_pre_send_state(&non_pty);
+        assert!(!is_pty_piped);
+        assert_eq!(cur_piped, 15);
+        assert!(scr_piped.is_none());
+        assert!(
+            !lock_or_recover(&non_pty.output)
+                .as_ref()
+                .unwrap()
+                .has_cached_screen_version(),
+            "non-PTY proc_send must not compute vt100 screen_version SHA-256"
+        );
+
+        let pty = make_test_session(d.path(), true);
+        lock_or_recover(&pty.output)
+            .as_mut()
+            .unwrap()
+            .push(b"PS C:\\> ");
+        let (cur_pty, scr_pty, is_pty_flag) = capture_pre_send_state(&pty);
+        assert!(is_pty_flag);
+        assert_eq!(cur_pty, 8);
+        assert!(scr_pty.is_some());
+        assert!(
+            lock_or_recover(&pty.output)
+                .as_ref()
+                .unwrap()
+                .has_cached_screen_version()
+        );
+    }
 }
