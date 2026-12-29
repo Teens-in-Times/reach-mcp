@@ -1,7 +1,7 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::wait_pred::{
-    WaitPredicate, matches_literal_screen, matches_literal_stream, matches_regex_screen,
-    scan_output_regex,
+    RegexWindowMeta, WaitPredicate, eval_regex_window, matches_literal_screen,
+    matches_literal_stream, matches_regex_screen, prepare_regex_window,
 };
 use super::*;
 use crate::terminal_output::{Screen, Stream};
@@ -27,6 +27,7 @@ pub(super) struct WaitConfig<'a> {
     pub(super) screen_requested: bool,
     pub(super) scan_stream_only_for_wait: bool,
     pub(super) idle_s: u64,
+    pub(super) deadline: tokio::time::Instant,
 }
 
 impl<'a> WaitConfig<'a> {
@@ -107,6 +108,7 @@ impl<'a> WaitConfig<'a> {
             screen_requested: a.screen,
             scan_stream_only_for_wait,
             idle_s,
+            deadline,
         };
         (cfg, deadline)
     }
@@ -248,6 +250,7 @@ pub(super) struct WaitMatchState {
     min_cursor: u64,
     stream_scan_cursor: u64,
     regex_scan_anchor: u64,
+    regex_raw_buf: Vec<u8>,
     stream_wait_for_matched: bool,
     port_connected: bool,
 }
@@ -258,6 +261,7 @@ impl WaitMatchState {
             min_cursor,
             stream_scan_cursor: literal_scan_start,
             regex_scan_anchor: min_cursor,
+            regex_raw_buf: Vec::new(),
             stream_wait_for_matched: false,
             port_connected: false,
         }
@@ -267,14 +271,15 @@ impl WaitMatchState {
         self.port_connected = true;
     }
 
-    pub(super) fn scan_stream(
+    /// Perform only lightweight raw-byte work under `Session::output` lock:
+    /// SIMD `memmem` for literals, or raw ring-buffer slice copy into `self.regex_raw_buf` for regexes.
+    fn prepare_stream_scan(
         &mut self,
         o: &Output,
         pred: &WaitPredicate<'_>,
-        allow_defer_utf8_tail: bool,
-    ) {
+    ) -> Option<RegexWindowMeta> {
         if self.stream_wait_for_matched {
-            return;
+            return None;
         }
         match pred {
             WaitPredicate::Literal(needle) => {
@@ -284,19 +289,41 @@ impl WaitMatchState {
                 if hit {
                     self.stream_wait_for_matched = true;
                 }
+                None
             }
-            WaitPredicate::Regex(compiled) => {
-                if scan_output_regex(
-                    o,
-                    compiled,
-                    self.min_cursor,
-                    &mut self.regex_scan_anchor,
-                    allow_defer_utf8_tail,
-                ) {
-                    self.stream_wait_for_matched = true;
-                }
-            }
-            WaitPredicate::Exit | WaitPredicate::Port(_) => {}
+            WaitPredicate::Regex(compiled) => prepare_regex_window(
+                o,
+                compiled,
+                self.min_cursor,
+                self.regex_scan_anchor,
+                &mut self.regex_raw_buf,
+            ),
+            WaitPredicate::Exit | WaitPredicate::Port(_) => None,
+        }
+    }
+
+    /// Evaluate ANSI stripping, UTF-8 offset mapping, line alignment, and regex matching outside
+    /// the `Session::output` mutex.
+    fn finish_regex_scan(
+        &mut self,
+        pred: Option<&WaitPredicate<'_>>,
+        meta: Option<RegexWindowMeta>,
+        allow_defer_utf8_tail: bool,
+    ) {
+        if self.stream_wait_for_matched {
+            return;
+        }
+        if let (Some(WaitPredicate::Regex(compiled)), Some(m)) = (pred, meta)
+            && eval_regex_window(
+                &self.regex_raw_buf,
+                m,
+                compiled,
+                self.min_cursor,
+                &mut self.regex_scan_anchor,
+                allow_defer_utf8_tail,
+            )
+        {
+            self.stream_wait_for_matched = true;
         }
     }
 
@@ -334,6 +361,11 @@ pub(super) struct OutputSample {
     pub(super) cur_end: u64,
 }
 
+fn expired_output_failure(s: &Session, idle_s: u64) -> Failure {
+    let st = lock_or_recover(&s.record).state;
+    output_expired_err_for(st, idle_s)
+}
+
 pub(super) fn sample_output_once(
     s: &Session,
     cfg: &WaitConfig<'_>,
@@ -342,49 +374,135 @@ pub(super) fn sample_output_once(
     matcher: &mut WaitMatchState,
 ) -> Result<OutputSample> {
     let (want_screen, want_stream, view) = cfg.wants(pty);
-    let mut o = lock_or_recover(&s.output);
-    let o = o.as_mut().ok_or_else(|| {
-        let st = lock_or_recover(&s.record).state;
-        output_expired_err_for(st, cfg.idle_s)
-    })?;
-    if cfg.expected_screen.is_some_and(|v| v != o.screen_version()) {
-        return Err(Failure::conflict(
-            "Terminal screen changed during pagination; start again at row 0",
-        ));
-    }
-    let screen = if want_screen {
-        o.screen_with_options(
-            if cfg.start_row > 0 {
-                None
-            } else {
-                cfg.effective_since_screen.as_deref()
-            },
-            cfg.start_row,
-            cfg.max_rows,
-            cfg.scrollback,
-            cfg.trim_trailing_blank,
-        )?
-    } else {
-        None
-    };
-    let stream = if want_stream {
-        Some(o.stream_encoded_with_tail(
-            cfg.cursor,
-            cfg.limit,
-            cfg.encoding,
-            allow_defer_utf8_tail,
-        )?)
-    } else {
-        None
-    };
-    let cur_end = o.end();
+    let scan_raw_stream = cfg.wait_for.as_ref().is_some_and(|pred| {
+        want_stream || cfg.scan_stream_only_for_wait || matches!(pred, WaitPredicate::Regex(_))
+    });
+
+    let mut scanned_end = 0u64;
     if let Some(ref pred) = cfg.wait_for {
-        let scan_raw_stream =
-            want_stream || cfg.scan_stream_only_for_wait || matches!(pred, WaitPredicate::Regex(_));
-        if scan_raw_stream {
-            matcher.scan_stream(o, pred, allow_defer_utf8_tail);
+        // Phase 1: hold `s.output` only long enough to validate cursors and copy the raw scan window.
+        let regex_meta = {
+            let mut out_guard = lock_or_recover(&s.output);
+            let Some(o) = out_guard.as_mut() else {
+                drop(out_guard);
+                return Err(expired_output_failure(s, cfg.idle_s));
+            };
+            if cfg.expected_screen.is_some_and(|v| v != o.screen_version()) {
+                return Err(Failure::conflict(
+                    "Terminal screen changed during pagination; start again at row 0",
+                ));
+            }
+            scanned_end = o.end();
+            if want_stream && cfg.cursor > scanned_end {
+                return Err(Failure::new(
+                    Code::CursorInvalid,
+                    "Cursor is ahead of terminal output",
+                    "Use a cursor returned by this terminal, or 0 to read available history.",
+                ));
+            }
+            if scan_raw_stream {
+                matcher.prepare_stream_scan(o, pred)
+            } else {
+                None
+            }
+        };
+
+        // Evaluate ANSI stripping, UTF-8 mapping, and regex matching completely outside `s.output`.
+        matcher.finish_regex_scan(Some(pred), regex_meta, allow_defer_utf8_tail);
+
+        // Skip expensive `vt100` full-screen SHA-256 + 24 KiB scrollback and stream decoding on
+        // intermediate ticks when `wait_for` has not matched, screen is not needed for matching,
+        // and the active wait loop cannot return yet.
+        let wait_needs_screen = want_screen
+            && !cfg.scan_stream_only_for_wait
+            && match pred {
+                WaitPredicate::Literal(_) => !matcher.stream_wait_for_matched,
+                WaitPredicate::Regex(_) => {
+                    !matcher.stream_wait_for_matched && matcher.min_cursor == 0
+                }
+                WaitPredicate::Exit | WaitPredicate::Port(_) => false,
+            };
+        let non_screen_hit = match pred {
+            WaitPredicate::Literal(needle) => {
+                matcher.stream_wait_for_matched || needle.contains('\u{FFFD}')
+            }
+            WaitPredicate::Regex(_) => matcher.stream_wait_for_matched,
+            WaitPredicate::Port(_) => matcher.port_connected,
+            WaitPredicate::Exit => false,
+        };
+        let can_skip_payload_snapshot = allow_defer_utf8_tail
+            && (want_screen || want_stream)
+            && !wait_needs_screen
+            && !non_screen_hit
+            && tokio::time::Instant::now() < cfg.deadline
+            && {
+                let rec = lock_or_recover(&s.record);
+                rec.state.active() && !rec.output_closed
+            };
+        if can_skip_payload_snapshot {
+            return Ok(OutputSample {
+                screen: None,
+                stream: None,
+                changed: scanned_end > cfg.cursor,
+                cur_end: scanned_end,
+            });
         }
     }
+
+    // Phase 2: materialize `screen` and/or raw `stream` slice at a consistent `cur_end`,
+    // decoding `stream` and any tail regex delta outside `s.output`.
+    let mut stream_raw_buf = Vec::new();
+    let (screen, stream_meta, tail_regex_meta, cur_end) = {
+        let mut out_guard = lock_or_recover(&s.output);
+        let Some(o) = out_guard.as_mut() else {
+            drop(out_guard);
+            return Err(expired_output_failure(s, cfg.idle_s));
+        };
+        if cfg.expected_screen.is_some_and(|v| v != o.screen_version()) {
+            return Err(Failure::conflict(
+                "Terminal screen changed during pagination; start again at row 0",
+            ));
+        }
+        let tail_meta = if scan_raw_stream
+            && !matcher.stream_wait_for_matched
+            && o.end() > scanned_end
+            && let Some(ref pred) = cfg.wait_for
+        {
+            matcher.prepare_stream_scan(o, pred)
+        } else {
+            None
+        };
+        let screen = if want_screen {
+            o.screen_with_options(
+                if cfg.start_row > 0 {
+                    None
+                } else {
+                    cfg.effective_since_screen.as_deref()
+                },
+                cfg.start_row,
+                cfg.max_rows,
+                cfg.scrollback,
+                cfg.trim_trailing_blank,
+            )?
+        } else {
+            None
+        };
+        let stream_meta = if want_stream {
+            Some(o.copy_stream_raw(cfg.cursor, cfg.limit, &mut stream_raw_buf)?)
+        } else {
+            None
+        };
+        (screen, stream_meta, tail_meta, o.end())
+    };
+
+    matcher.finish_regex_scan(
+        cfg.wait_for.as_ref(),
+        tail_regex_meta,
+        allow_defer_utf8_tail,
+    );
+    let stream =
+        stream_meta.map(|m| m.decode(&stream_raw_buf, cfg.encoding, allow_defer_utf8_tail));
+
     let screen_changed =
         if cfg.track_empty_screen && cfg.effective_since_screen.is_none() && cur_end == 0 {
             false
@@ -1026,5 +1144,147 @@ mod tests {
             started.elapsed() >= Duration::from_millis(40),
             "short wait_for must not immediately false-match already-delivered 'OK'"
         );
+    }
+
+    #[test]
+    fn sample_output_once_skips_vt100_snapshot_until_wait_for_matches_and_decouples_expired_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let (id, s) = make_pty_session(d.path());
+        let proc_id = crate::types::format_proc_id(id);
+
+        // Seed baseline screen version so subsequent PTY `wait_for` uses `scan_stream_only_for_wait`.
+        let (v0, end0) = {
+            let mut guard = lock_or_recover(&s.output);
+            let o = guard.as_mut().unwrap();
+            o.push(b"PS C:\\> ");
+            let sc = o
+                .screen_with_options(None, 0, 120, 200, true)
+                .unwrap()
+                .unwrap();
+            (sc.version, o.end())
+        };
+        s.advance_last_wait_screen(end0, v0.clone());
+
+        let args = ProcReadArgs {
+            id: proc_id,
+            view: Some(View::Both),
+            cursor: Some(end0),
+            since_screen: Some(v0),
+            scrollback: crate::types::Number::new(200),
+            wait_ms: crate::types::Number::new(30_000),
+            wait_for: Some("/BUILD_OK_\\d+/".into()),
+            ..Default::default()
+        };
+        let pred = parse_wait_for(args.wait_for.as_deref()).unwrap();
+        let (cfg, _) = WaitConfig::from_args(&args, &s, pred, 60);
+        assert!(cfg.scan_stream_only_for_wait);
+        let mut matcher = WaitMatchState::new(cfg.cursor, cfg.cursor);
+
+        // Push 10 unmatched intermediate chunks: `sample_output_once` must NOT compute `screen_version`
+        // or extract 200 lines of scrollback (`version_cache` stays `None`).
+        for idx in 0..10 {
+            {
+                let mut guard = lock_or_recover(&s.output);
+                guard
+                    .as_mut()
+                    .unwrap()
+                    .push(format!("compiling crate {idx}...\r\n").as_bytes());
+                assert!(!guard.as_ref().unwrap().has_cached_screen_version());
+            }
+            let inter = sample_output_once(&s, &cfg, true, true, &mut matcher).unwrap();
+            assert!(inter.screen.is_none());
+            assert!(inter.stream.is_none());
+            assert!(
+                !lock_or_recover(&s.output)
+                    .as_ref()
+                    .unwrap()
+                    .has_cached_screen_version(),
+                "intermediate unmatched tick must skip vt100 screen_with_options"
+            );
+        }
+
+        // Now push the matching chunk: `sample_output_once` materializes both `screen` and `stream`!
+        {
+            let mut guard = lock_or_recover(&s.output);
+            guard.as_mut().unwrap().push(b"done: BUILD_OK_2026\r\n");
+        }
+        let hit_sample = sample_output_once(&s, &cfg, true, true, &mut matcher).unwrap();
+        assert!(hit_sample.screen.is_some());
+        assert!(
+            hit_sample
+                .stream
+                .as_ref()
+                .and_then(|st| st.text.as_deref())
+                .is_some_and(|t| t.contains("BUILD_OK_2026"))
+        );
+        assert!(
+            lock_or_recover(&s.output)
+                .as_ref()
+                .unwrap()
+                .has_cached_screen_version()
+        );
+
+        // Brand-new PTY (`cursor == 0`) with `since_screen: Some(v_blank)` (as used by `proc_send`
+        // before any output arrives) also sets `scan_stream_only_for_wait` and skips intermediate
+        // `screen_with_options` calls until `wait_for` matches.
+        let (fresh_id, fresh_s) = make_pty_session(d.path());
+        let fresh_blank_ver = lock_or_recover(&fresh_s.output)
+            .as_mut()
+            .unwrap()
+            .screen_version();
+        let fresh_args = ProcReadArgs {
+            id: crate::types::format_proc_id(fresh_id),
+            view: Some(View::Screen),
+            cursor: Some(0),
+            since_screen: Some(fresh_blank_ver),
+            wait_ms: crate::types::Number::new(30_000),
+            wait_for: Some("/READY_PROMPT/".into()),
+            ..Default::default()
+        };
+        let fresh_pred = parse_wait_for(fresh_args.wait_for.as_deref()).unwrap();
+        let (fresh_cfg, _) = WaitConfig::from_args(&fresh_args, &fresh_s, fresh_pred, 60);
+        assert!(fresh_cfg.scan_stream_only_for_wait);
+        let mut fresh_matcher = WaitMatchState::new(fresh_cfg.cursor, fresh_cfg.cursor);
+        lock_or_recover(&fresh_s.output)
+            .as_mut()
+            .unwrap()
+            .push(b"booting...\r\n");
+        let fresh_inter =
+            sample_output_once(&fresh_s, &fresh_cfg, true, true, &mut fresh_matcher).unwrap();
+        assert!(fresh_inter.screen.is_none());
+        assert!(
+            !lock_or_recover(&fresh_s.output)
+                .as_ref()
+                .unwrap()
+                .has_cached_screen_version()
+        );
+
+        // `expected_screen` conflict combined with `wait_for` is caught deterministically.
+        let conflict_args = ProcReadArgs {
+            id: crate::types::format_proc_id(fresh_id),
+            view: Some(View::Screen),
+            expected_screen: Some("stale-version".into()),
+            wait_ms: crate::types::Number::new(5_000),
+            wait_for: Some("/READY_PROMPT/".into()),
+            ..Default::default()
+        };
+        let conflict_pred = parse_wait_for(conflict_args.wait_for.as_deref()).unwrap();
+        let (conflict_cfg, _) = WaitConfig::from_args(&conflict_args, &fresh_s, conflict_pred, 60);
+        let mut conflict_matcher = WaitMatchState::new(conflict_cfg.cursor, conflict_cfg.cursor);
+        let conflict_err =
+            match sample_output_once(&fresh_s, &conflict_cfg, true, true, &mut conflict_matcher) {
+                Ok(_) => panic!("expected screen pagination conflict"),
+                Err(e) => e,
+            };
+        assert_eq!(conflict_err.code, Code::Conflict);
+
+        // Expired output (`None`) drops `s.output` cleanly before reading `s.record` and returns `OutputExpired`.
+        *lock_or_recover(&s.output) = None;
+        lock_or_recover(&s.record).state = State::IdleExpired;
+        let err = match sample_output_once(&s, &cfg, true, false, &mut matcher) {
+            Ok(_) => panic!("expected OutputExpired"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, Code::OutputExpired);
     }
 }

@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::terminal_output::{Output, Screen, Stream};
-use base64::Engine as _;
 use regex::{Regex, RegexBuilder};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -398,51 +397,67 @@ pub(in crate::terminal::session) fn regex_matches_with_min_pos(
     false
 }
 
-/// Extract an aligned lookback window `[window_start .. scan_end]` from `o` and test `compiled`
-/// while excluding matches that ended at or before `min_cursor`.
-pub(in crate::terminal::session) fn scan_output_regex(
+#[derive(Clone, Copy, Debug)]
+pub(in crate::terminal::session) struct RegexWindowMeta {
+    pub(in crate::terminal::session) anchor: u64,
+    pub(in crate::terminal::session) desired_from: u64,
+    pub(in crate::terminal::session) next_cursor: u64,
+}
+
+/// Copy only the raw lookback + delta byte window `[fetch_from .. cur_end]` from `o` into
+/// `raw_buf` while holding `Session::output`, doing zero Base64/UTF-8/ANSI/regex work under lock.
+pub(in crate::terminal::session) fn prepare_regex_window(
     o: &Output,
     compiled: &CompiledWaitRegex,
     min_cursor: u64,
-    scan_anchor: &mut u64,
-    allow_defer_utf8_tail: bool,
-) -> bool {
+    scan_anchor: u64,
+    raw_buf: &mut Vec<u8>,
+) -> Option<RegexWindowMeta> {
     let cur_end = o.end();
-    if cur_end == 0 {
-        return false;
+    if cur_end == 0 || cur_end <= min_cursor {
+        raw_buf.clear();
+        return None;
     }
     let overlap_cap = if compiled.multiline_window {
         REGEX_SCAN_MULTILINE_OVERLAP_BYTES
     } else {
         REGEX_SCAN_OVERLAP_BYTES
     };
-    let anchor = (*scan_anchor).max(min_cursor).min(cur_end);
+    let anchor = scan_anchor.max(min_cursor).min(cur_end);
     let desired_from = anchor.saturating_sub(overlap_cap as u64);
     let fetch_from = desired_from.saturating_sub(1);
     let fetch_limit = usize::try_from(cur_end.saturating_sub(fetch_from))
         .unwrap_or(usize::MAX)
         .max(1);
-    let Ok(st) = o.stream_encoded(
-        fetch_from,
-        fetch_limit,
-        crate::types::OutputEncoding::Base64,
-    ) else {
-        return false;
-    };
-    let Some(b64) = st.data_base64.as_deref() else {
-        return false;
-    };
-    let Ok(raw_fetched) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-        return false;
-    };
+    let next_cursor = o.copy_raw_range(fetch_from, fetch_limit, raw_buf);
+    if raw_buf.is_empty() {
+        return None;
+    }
+    Some(RegexWindowMeta {
+        anchor,
+        desired_from,
+        next_cursor,
+    })
+}
+
+/// Align, ANSI-strip, UTF-8-map, and evaluate `compiled` against `raw_fetched` completely outside
+/// the `Session::output` mutex while excluding matches that ended at or before `min_cursor`.
+pub(in crate::terminal::session) fn eval_regex_window(
+    raw_fetched: &[u8],
+    meta: RegexWindowMeta,
+    compiled: &CompiledWaitRegex,
+    min_cursor: u64,
+    scan_anchor: &mut u64,
+    allow_defer_utf8_tail: bool,
+) -> bool {
     if raw_fetched.is_empty() {
         return false;
     }
-    let fetched_abs_start = st.next_cursor.saturating_sub(raw_fetched.len() as u64);
+    let fetched_abs_start = meta.next_cursor.saturating_sub(raw_fetched.len() as u64);
     let valid_raw = if allow_defer_utf8_tail {
-        crate::util::trim_incomplete_utf8_tail(&raw_fetched)
+        crate::util::trim_incomplete_utf8_tail(raw_fetched)
     } else {
-        raw_fetched.as_slice()
+        raw_fetched
     };
     if valid_raw.is_empty() {
         return false;
@@ -454,10 +469,10 @@ pub(in crate::terminal::session) fn scan_output_regex(
     }
 
     // Separate optional 1-byte guard prefix fetched before `desired_from`.
-    let base_rel = usize::try_from(desired_from.saturating_sub(fetched_abs_start))
+    let base_rel = usize::try_from(meta.desired_from.saturating_sub(fetched_abs_start))
         .unwrap_or(0)
         .min(valid_raw.len());
-    let anchor_rel = usize::try_from(anchor.saturating_sub(fetched_abs_start))
+    let anchor_rel = usize::try_from(meta.anchor.saturating_sub(fetched_abs_start))
         .unwrap_or(0)
         .min(valid_raw.len());
 
@@ -519,6 +534,31 @@ pub(in crate::terminal::session) fn scan_output_regex(
         *scan_anchor = valid_abs_end;
     }
     matched
+}
+
+/// Extract an aligned lookback window `[window_start .. scan_end]` from `o` and test `compiled`
+/// while excluding matches that ended at or before `min_cursor`.
+#[cfg(test)]
+pub(in crate::terminal::session) fn scan_output_regex(
+    o: &Output,
+    compiled: &CompiledWaitRegex,
+    min_cursor: u64,
+    scan_anchor: &mut u64,
+    allow_defer_utf8_tail: bool,
+) -> bool {
+    let mut raw_buf = Vec::new();
+    let Some(meta) = prepare_regex_window(o, compiled, min_cursor, *scan_anchor, &mut raw_buf)
+    else {
+        return false;
+    };
+    eval_regex_window(
+        &raw_buf,
+        meta,
+        compiled,
+        min_cursor,
+        scan_anchor,
+        allow_defer_utf8_tail,
+    )
 }
 
 pub(in crate::terminal::session) fn matches_regex_screen(
@@ -800,5 +840,173 @@ mod tests {
             &mut scan_anchor,
             true
         ));
+    }
+
+    #[test]
+    fn regex_window_handles_ring_wraparound_eviction_and_split_utf8_deferral() {
+        // Small 48-byte ring buffer forces continuous eviction + wraparound across ANSI & 4-byte UTF-8.
+        let mut out = Output::new(24, 80, 48);
+        for i in 0..15 {
+            out.push(format!("\x1b[33mstep-{i:02}\x1b[0m\r\n").as_bytes());
+        }
+        let stale_min_cursor = 10u64; // evicted long ago (`out.end() > 200`, `start = end - 48`)
+        let mut anchor = stale_min_cursor;
+        let mut reused_buf = Vec::new();
+
+        let Some(WaitPredicate::Regex(emoji_re)) =
+            parse_wait_for(Some(r"/部署完成🚀:\d+/")).unwrap()
+        else {
+            panic!("expected regex");
+        };
+
+        // Push "部署完成" + first 2 bytes of 4-byte '🚀' ([0xF0, 0x9F, 0x9A, 0x80]).
+        out.push("部署完成".as_bytes());
+        out.push(&[0xF0, 0x9F]);
+        let meta1 =
+            prepare_regex_window(&out, &emoji_re, stale_min_cursor, anchor, &mut reused_buf)
+                .expect("window must be non-empty");
+        assert!(!eval_regex_window(
+            &reused_buf,
+            meta1,
+            &emoji_re,
+            stale_min_cursor,
+            &mut anchor,
+            true
+        ));
+        // Anchor must hold back the 2 incomplete UTF-8 lead/continuation bytes.
+        assert_eq!(anchor, out.end() - 2);
+
+        // Push remaining 2 bytes of '🚀' + ANSI color + ":42\r\n" -> must match cleanly without U+FFFD!
+        out.push(&[0x9A, 0x80]);
+        out.push(b"\x1b[32m:42\x1b[0m\r\n");
+        let meta2 =
+            prepare_regex_window(&out, &emoji_re, stale_min_cursor, anchor, &mut reused_buf)
+                .expect("window must be non-empty");
+        assert!(eval_regex_window(
+            &reused_buf,
+            meta2,
+            &emoji_re,
+            stale_min_cursor,
+            &mut anchor,
+            true
+        ));
+
+        // When `min_cursor` equals `out.end()`, `prepare_regex_window` fast-exits with `None`.
+        let at_end = out.end();
+        assert!(prepare_regex_window(&out, &emoji_re, at_end, at_end, &mut reused_buf).is_none());
+        assert!(reused_buf.is_empty());
+    }
+
+    #[test]
+    fn perf_scan_output_regex_zero_b64_benchmark() {
+        let chunk = b"\x1b[38;5;39m[2026-12-30T00:00:00Z]\x1b[0m INFO worker::pipeline step=compile status=running progress=42% \xe4\xb8\xad\xe6\x96\x87\r\n";
+        let Some(WaitPredicate::Regex(single_re)) =
+            parse_wait_for(Some(r"/__NEVER_MATCH_SENTINEL_\d+__/")).unwrap()
+        else {
+            panic!("regex");
+        };
+        let Some(WaitPredicate::Regex(multi_re)) =
+            parse_wait_for(Some(r"/^\[2026.*__NEVER_MATCH_SENTINEL__$/ms")).unwrap()
+        else {
+            panic!("multiline regex");
+        };
+        let mut reused_buf = Vec::with_capacity(64 * 1024);
+
+        // Benchmark A: 64 KiB ring prefilled + 500 incremental chunks with multiline regex (16 KiB lookback + chunk)
+        let mut out_inc_multi = Output::new(24, 80, 64 * 1024);
+        while out_inc_multi.end() < 64 * 1024 {
+            out_inc_multi.push(chunk);
+        }
+        let min_cur_a = out_inc_multi.end();
+        let mut anchor_a = min_cur_a;
+        let mut lock_copy_multi = Duration::ZERO;
+        let t_a = std::time::Instant::now();
+        for _ in 0..500 {
+            out_inc_multi.push(chunk);
+            let tc = std::time::Instant::now();
+            let meta = prepare_regex_window(
+                &out_inc_multi,
+                &multi_re,
+                min_cur_a,
+                anchor_a,
+                &mut reused_buf,
+            );
+            lock_copy_multi += tc.elapsed();
+            if let Some(m) = meta {
+                assert!(!eval_regex_window(
+                    &reused_buf,
+                    m,
+                    &multi_re,
+                    min_cur_a,
+                    &mut anchor_a,
+                    true
+                ));
+            }
+        }
+        let dur_inc_multi = t_a.elapsed();
+
+        // Benchmark B: 64 KiB ring prefilled + 500 incremental chunks with single-line regex (2 KiB lookback + chunk)
+        let mut out_inc_single = Output::new(24, 80, 64 * 1024);
+        while out_inc_single.end() < 64 * 1024 {
+            out_inc_single.push(chunk);
+        }
+        let min_cur_b = out_inc_single.end();
+        let mut anchor_b = min_cur_b;
+        let mut lock_copy_single = Duration::ZERO;
+        let t_b = std::time::Instant::now();
+        for _ in 0..500 {
+            out_inc_single.push(chunk);
+            let tc = std::time::Instant::now();
+            let meta = prepare_regex_window(
+                &out_inc_single,
+                &single_re,
+                min_cur_b,
+                anchor_b,
+                &mut reused_buf,
+            );
+            lock_copy_single += tc.elapsed();
+            if let Some(m) = meta {
+                assert!(!eval_regex_window(
+                    &reused_buf,
+                    m,
+                    &single_re,
+                    min_cur_b,
+                    &mut anchor_b,
+                    true
+                ));
+            }
+        }
+        let dur_inc_single = t_b.elapsed();
+
+        // Benchmark C: Full 64 KiB ring window x 500 regex scans
+        let mut out_full = Output::new(24, 80, 64 * 1024);
+        while out_full.end() < 64 * 1024 {
+            out_full.push(chunk);
+        }
+        let mut lock_copy_full = Duration::ZERO;
+        let t_c = std::time::Instant::now();
+        for _ in 0..500 {
+            let mut anchor_c = 0u64;
+            let tc = std::time::Instant::now();
+            let meta = prepare_regex_window(&out_full, &single_re, 0, anchor_c, &mut reused_buf);
+            lock_copy_full += tc.elapsed();
+            if let Some(m) = meta {
+                assert!(!eval_regex_window(
+                    &reused_buf,
+                    m,
+                    &single_re,
+                    0,
+                    &mut anchor_c,
+                    true
+                ));
+            }
+        }
+        let dur_full_64k = t_c.elapsed();
+
+        println!(
+            "AFTER_ZERO_B64: inc_multi_500={dur_inc_multi:?} (in_lock_copy={lock_copy_multi:?}) \
+             inc_single_500={dur_inc_single:?} (in_lock_copy={lock_copy_single:?}) \
+             full_64k_500={dur_full_64k:?} (in_lock_copy={lock_copy_full:?})"
+        );
     }
 }

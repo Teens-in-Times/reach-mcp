@@ -136,6 +136,29 @@ impl Output {
     pub fn end(&self) -> u64 {
         self.end
     }
+    #[cfg(test)]
+    pub(crate) fn has_cached_screen_version(&self) -> bool {
+        self.version_cache.is_some()
+    }
+    /// Copy up to `limit` raw buffered bytes starting at `from` (clamped to `self.start` when
+    /// older bytes have been evicted from the ring buffer) directly into caller-reused `out`
+    /// without Base64 or UTF-8 conversion, returning the exact `next_cursor`.
+    pub fn copy_raw_range(&self, from: u64, limit: usize, out: &mut Vec<u8>) -> u64 {
+        out.clear();
+        if from >= self.end {
+            return self.end;
+        }
+        let actual = from.max(self.start);
+        if limit == 0 {
+            return actual;
+        }
+        let skip = usize::try_from(actual - self.start).unwrap_or(self.bytes.len());
+        let avail = self.bytes.len().saturating_sub(skip);
+        let take = limit.min(avail);
+        out.reserve(take);
+        copy_deque_range(&self.bytes, skip, take, out);
+        actual.saturating_add(out.len() as u64)
+    }
     /// Incrementally scan raw buffered bytes starting from `from_cursor` up to `self.end`
     /// for `needle` (regardless of `stream` page `limit` or base64 output encoding).
     /// Returns `(matched, next_scan_cursor)` where `next_scan_cursor` keeps a `needle.len() - 1`
@@ -232,13 +255,13 @@ impl Output {
     ) -> Result<Stream> {
         self.stream_encoded_with_tail(cursor, limit, encoding, false)
     }
-    pub fn stream_encoded_with_tail(
+    pub(crate) fn copy_stream_raw(
         &self,
         cursor: u64,
         limit: usize,
-        encoding: crate::types::OutputEncoding,
-        allow_defer_utf8_tail: bool,
-    ) -> Result<Stream> {
+        out: &mut Vec<u8>,
+    ) -> Result<RawStreamMeta> {
+        out.clear();
         if cursor > self.end {
             return Err(Failure::new(
                 Code::CursorInvalid,
@@ -248,78 +271,42 @@ impl Output {
         }
         let actual = cursor.max(self.start);
         if limit == 0 {
-            return Ok(Stream {
-                text: matches!(encoding, crate::types::OutputEncoding::Text).then(String::new),
-                data_base64: matches!(encoding, crate::types::OutputEncoding::Base64)
-                    .then(String::new),
-                next_cursor: actual,
+            return Ok(RawStreamMeta {
+                cursor,
+                actual,
                 oldest_cursor: self.start,
                 end_cursor: self.end,
-                gap: (cursor < self.start).then_some(Gap {
-                    from: cursor,
-                    to: self.start,
-                }),
-                has_more: actual < self.end,
+                limit: 0,
+                take: 0,
             });
         }
-        let skip = (actual - self.start) as usize;
+        let skip = usize::try_from(actual - self.start).unwrap_or(self.bytes.len());
         let avail = self.bytes.len().saturating_sub(skip);
         let take = limit.min(avail);
-        let mut b = Vec::with_capacity(take);
-        copy_deque_range(&self.bytes, skip, take, &mut b);
-        let (text, data_base64, consumed) = match encoding {
-            crate::types::OutputEncoding::Text => {
-                let more_follows = actual + (b.len() as u64) < self.end;
-                let slice = if more_follows || allow_defer_utf8_tail {
-                    let trimmed_len = crate::jobs::trim_incomplete_utf8_tail(&b).len();
-                    if trimmed_len == 0 && more_follows {
-                        // Limit (< 4) split a multi-byte UTF-8 sequence that is already complete
-                        // in the ring; extend by up to 3 bytes so the cursor cannot stall.
-                        let extra = avail.saturating_sub(b.len()).min(3);
-                        if extra > 0 {
-                            copy_deque_range(&self.bytes, skip + b.len(), extra, &mut b);
-                        }
-                        let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
-                        if !ext_trimmed.is_empty() {
-                            let first_len = match std::str::from_utf8(ext_trimmed) {
-                                Ok(s) => s.chars().next().map_or(ext_trimmed.len(), char::len_utf8),
-                                Err(e) if e.valid_up_to() > 0 => e.valid_up_to(),
-                                Err(e) => e.error_len().unwrap_or(1),
-                            };
-                            &ext_trimmed[..first_len]
-                        } else if !allow_defer_utf8_tail {
-                            b.as_slice()
-                        } else {
-                            &b[..trimmed_len]
-                        }
-                    } else {
-                        &b[..trimmed_len]
-                    }
-                } else {
-                    b.as_slice()
-                };
-                let (decoded, used) = decode_text_bounded(slice, limit);
-                (Some(decoded), None, used)
-            }
-            crate::types::OutputEncoding::Base64 => (
-                None,
-                Some(base64::engine::general_purpose::STANDARD.encode(&b)),
-                b.len(),
-            ),
-        };
-        let next = actual + consumed as u64;
-        Ok(Stream {
-            text,
-            data_base64,
-            next_cursor: next,
+        // Copy up to 3 lookahead bytes beyond `take` when present in the ring so small `limit`
+        // (< 4) multi-byte UTF-8 scalar completion can run lock-free without stalling the cursor.
+        let copy_len = take.saturating_add(3).min(avail);
+        out.reserve(copy_len);
+        copy_deque_range(&self.bytes, skip, copy_len, out);
+        Ok(RawStreamMeta {
+            cursor,
+            actual,
             oldest_cursor: self.start,
             end_cursor: self.end,
-            gap: (cursor < self.start).then_some(Gap {
-                from: cursor,
-                to: self.start,
-            }),
-            has_more: next < self.end,
+            limit,
+            take,
         })
+    }
+    pub fn stream_encoded_with_tail(
+        &self,
+        cursor: u64,
+        limit: usize,
+        encoding: crate::types::OutputEncoding,
+        allow_defer_utf8_tail: bool,
+    ) -> Result<Stream> {
+        let mut b = Vec::new();
+        let meta = self.copy_stream_raw(cursor, limit, &mut b)?;
+        Ok(meta.decode(&b, encoding, allow_defer_utf8_tail))
     }
     fn collect_scrollback(&mut self, rows: u16, cols: u16, scrollback_lines: u16) -> Vec<String> {
         let mut scrollback = Vec::new();
@@ -441,6 +428,91 @@ impl Output {
             next_row,
             scrollback,
         }))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawStreamMeta {
+    cursor: u64,
+    actual: u64,
+    oldest_cursor: u64,
+    end_cursor: u64,
+    limit: usize,
+    take: usize,
+}
+
+impl RawStreamMeta {
+    pub(crate) fn decode(
+        self,
+        raw_with_lookahead: &[u8],
+        encoding: crate::types::OutputEncoding,
+        allow_defer_utf8_tail: bool,
+    ) -> Stream {
+        if self.limit == 0 {
+            return Stream {
+                text: matches!(encoding, crate::types::OutputEncoding::Text).then(String::new),
+                data_base64: matches!(encoding, crate::types::OutputEncoding::Base64)
+                    .then(String::new),
+                next_cursor: self.actual,
+                oldest_cursor: self.oldest_cursor,
+                end_cursor: self.end_cursor,
+                gap: (self.cursor < self.oldest_cursor).then_some(Gap {
+                    from: self.cursor,
+                    to: self.oldest_cursor,
+                }),
+                has_more: self.actual < self.end_cursor,
+            };
+        }
+        let take_len = self.take.min(raw_with_lookahead.len());
+        let b_take = &raw_with_lookahead[..take_len];
+        let (text, data_base64, consumed) = match encoding {
+            crate::types::OutputEncoding::Text => {
+                let more_follows = self.actual + (b_take.len() as u64) < self.end_cursor;
+                let slice = if more_follows || allow_defer_utf8_tail {
+                    let trimmed_len = crate::jobs::trim_incomplete_utf8_tail(b_take).len();
+                    if trimmed_len == 0 && more_follows {
+                        let ext_trimmed =
+                            crate::jobs::trim_incomplete_utf8_tail(raw_with_lookahead);
+                        if !ext_trimmed.is_empty() {
+                            let first_len = match std::str::from_utf8(ext_trimmed) {
+                                Ok(s) => s.chars().next().map_or(ext_trimmed.len(), char::len_utf8),
+                                Err(e) if e.valid_up_to() > 0 => e.valid_up_to(),
+                                Err(e) => e.error_len().unwrap_or(1),
+                            };
+                            &ext_trimmed[..first_len]
+                        } else if !allow_defer_utf8_tail {
+                            raw_with_lookahead
+                        } else {
+                            &b_take[..trimmed_len]
+                        }
+                    } else {
+                        &b_take[..trimmed_len]
+                    }
+                } else {
+                    b_take
+                };
+                let (decoded, used) = decode_text_bounded(slice, self.limit);
+                (Some(decoded), None, used)
+            }
+            crate::types::OutputEncoding::Base64 => (
+                None,
+                Some(base64::engine::general_purpose::STANDARD.encode(b_take)),
+                b_take.len(),
+            ),
+        };
+        let next = self.actual + consumed as u64;
+        Stream {
+            text,
+            data_base64,
+            next_cursor: next,
+            oldest_cursor: self.oldest_cursor,
+            end_cursor: self.end_cursor,
+            gap: (self.cursor < self.oldest_cursor).then_some(Gap {
+                from: self.cursor,
+                to: self.oldest_cursor,
+            }),
+            has_more: next < self.end_cursor,
+        }
     }
 }
 
@@ -694,5 +766,103 @@ mod tests {
             assert_eq!(page.text.as_deref(), Some("中"), "limit={limit}");
             assert_eq!(page.next_cursor, 3, "limit={limit}");
         }
+    }
+
+    #[test]
+    fn copy_raw_range_handles_wraparound_evicted_cursor_empty_and_split_utf8() {
+        let mut o = Output::new(24, 80, 16);
+        let mut buf = b"stale_bytes".to_vec();
+
+        // 1. Empty buffer & out-of-range `from` always clear `buf` and return `end` (0).
+        assert_eq!(o.copy_raw_range(0, 64, &mut buf), 0);
+        assert!(buf.is_empty());
+        buf.extend_from_slice(b"stale");
+        assert_eq!(o.copy_raw_range(99, 64, &mut buf), 0);
+        assert!(buf.is_empty());
+
+        // 2. Drive ring buffer through small odd chunks until `VecDeque::as_slices()` genuinely wraps.
+        let mut model = Vec::new();
+        for step in 0..20u8 {
+            let chunk = [
+                b'A' + (step % 26),
+                b'0' + (step % 10),
+                0xE4,
+                0xB8,
+                0xAD, // "中" (3-byte UTF-8)
+            ];
+            o.push(&chunk);
+            model.extend_from_slice(&chunk);
+        }
+        let (front, back) = o.bytes.as_slices();
+        assert!(
+            !front.is_empty() && !back.is_empty(),
+            "expected wrapped VecDeque slices, got front={}, back={}",
+            front.len(),
+            back.len()
+        );
+        let end = o.end();
+        let start = end - 16;
+        assert_eq!(end, 100);
+        assert_eq!(o.start, start);
+        let expected_ring = &model[model.len() - 16..];
+
+        // 3. Stale `from < start` truncates cleanly to `start` and preserves `next_cursor - buf.len() == start`.
+        let next_all = o.copy_raw_range(0, 64, &mut buf);
+        assert_eq!(next_all, end);
+        assert_eq!(buf.as_slice(), expected_ring);
+        assert_eq!(next_all - buf.len() as u64, start);
+
+        let next_stale_partial = o.copy_raw_range(12, 7, &mut buf);
+        assert_eq!(next_stale_partial, start + 7);
+        assert_eq!(buf.as_slice(), &expected_ring[..7]);
+
+        // `limit == 0` with stale `from` clamps `next_cursor` to `start` and clears `buf`.
+        assert_eq!(o.copy_raw_range(5, 0, &mut buf), start);
+        assert!(buf.is_empty());
+
+        // 4. Every sub-slice across front-only, wrap-boundary, and back-only matches `expected_ring`.
+        for off in 0..=16usize {
+            for lim in 0..=20usize {
+                buf.extend_from_slice(b"dirty");
+                let from = start + off as u64;
+                let next = o.copy_raw_range(from, lim, &mut buf);
+                let take = lim.min(16 - off);
+                assert_eq!(buf.as_slice(), &expected_ring[off..off + take]);
+                assert_eq!(next, from + take as u64);
+            }
+        }
+
+        // 5. `from >= end` clears `buf` and returns `end`.
+        buf.extend_from_slice(b"dirty");
+        assert_eq!(o.copy_raw_range(end + 50, 16, &mut buf), end);
+        assert!(buf.is_empty());
+
+        // 6. Multi-byte UTF-8 split mid-scalar (`limit` cuts inside 4-byte emoji `🚀` = F0 9F 9A 80)
+        // preserves exact raw bytes with zero U+FFFD substitution.
+        let mut utf8_out = Output::new(24, 80, 16);
+        let raw_emoji = "ok🚀!".as_bytes();
+        utf8_out.push(raw_emoji);
+        for split in 1..raw_emoji.len() {
+            let c1 = utf8_out.copy_raw_range(0, split, &mut buf);
+            assert_eq!(c1, split as u64);
+            assert_eq!(buf.as_slice(), &raw_emoji[..split]);
+            let mut rest = Vec::new();
+            let c2 = utf8_out.copy_raw_range(c1, 16, &mut rest);
+            assert_eq!(c2, raw_emoji.len() as u64);
+            buf.extend_from_slice(&rest);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), "ok🚀!");
+        }
+
+        // 7. `OutputEncoding::Base64` with small `limit` (< 4) never leaks lookahead bytes.
+        let b64_small = utf8_out
+            .stream_encoded(2, 2, crate::types::OutputEncoding::Base64)
+            .unwrap();
+        assert_eq!(b64_small.next_cursor, 4);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64_small.data_base64.unwrap())
+                .unwrap(),
+            &raw_emoji[2..4]
+        );
     }
 }
