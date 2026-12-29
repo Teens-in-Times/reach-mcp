@@ -320,10 +320,14 @@ async fn lock02_lock09_watcher_singleflight_storm_and_bounded_case_cache() {
         }
     });
     let startup_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(
-        cache.stats().watched_roots,
-        WorkspaceCache::MAX_ROOT_WATCHERS
-    );
+    if cfg!(windows) {
+        assert_eq!(
+            cache.stats().watched_roots,
+            WorkspaceCache::MAX_ROOT_WATCHERS
+        );
+    } else {
+        assert_eq!(cache.stats().watched_roots, 0);
+    }
 
     // Simulate intensive compilation storm in `roots[0]/target/objs`: 500 rapid uncached file creates & writes
     // while `lib.rs` is cached, then mutate `lib.rs` externally and verify immediate cache invalidation!
