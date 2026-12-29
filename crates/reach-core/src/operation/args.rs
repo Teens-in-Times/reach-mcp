@@ -120,7 +120,7 @@ args!(ReadArgs {
 args!(WriteArgs {
     /// Target file path (missing parent directories are created automatically).
     pub path: String,
-    /// Text content to write (preserves existing BOM/encoding when overwriting).
+    /// UTF-8 text content to write (up to 16 MiB, no NUL bytes; non-UTF-8/binary targets fail closed — use `edit` to preserve existing BOM/encoding).
     pub content: String,
     /// When true, append `content` to an existing file (or create if absent) instead of replacing.
     #[serde(default)]
@@ -159,7 +159,7 @@ args!(DeleteArgs {
 });
 
 args!(RenameArgs {
-    /// Existing source UTF-8 text file path (up to 16 MiB).
+    /// Existing source text file path (UTF-8 or lossless non-UTF-8, up to 16 MiB).
     pub from: String,
     /// Destination file path (must not already exist; missing parent directories are created automatically).
     pub to: String,
