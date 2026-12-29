@@ -7,10 +7,12 @@ use crate::files::search::{
     SearchMatch, VISIT_BATCH, posix_rel_path, prepare_file_entry,
 };
 use crate::files::wire_path_canonical_pre;
+use crate::outline::ParsedOutline;
 use crate::policy::Policy;
 use crate::util::encoding;
 use ignore::{DirEntry, WalkState};
 use std::{
+    collections::HashSet,
     io::Read,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -101,26 +103,14 @@ impl GrepThread<'_> {
         }
     }
 
-    pub(super) fn apply_kind_filter_on_body(
+    fn retain_allowed_matches(
         &mut self,
-        path: &Path,
-        body: &str,
+        allowed: Option<&HashSet<usize>>,
         local_start: usize,
     ) -> bool {
-        let hit_lines: Vec<usize> = self.local[local_start..]
-            .iter()
-            .filter_map(|m| m.line)
-            .collect();
-        let allowed = crate::outline::ast_kind::filter_lines_by_kind(
-            path,
-            body,
-            &hit_lines,
-            self.job.kind_mask,
-        );
         let mut write = local_start;
         for read in local_start..self.local.len() {
             let keep = allowed
-                .as_ref()
                 .is_some_and(|set| self.local[read].line.is_some_and(|ln| set.contains(&ln)));
             if keep {
                 if write != read {
@@ -153,32 +143,58 @@ impl GrepThread<'_> {
         false
     }
 
-    pub(super) fn attach_inline_symbols_on_body(
-        &mut self,
-        path: &Path,
-        body: &str,
-        local_start: usize,
-    ) -> bool {
-        let Ok(parsed) = crate::outline::extract(path, body) else {
-            return false;
-        };
+    fn attach_symbols_from_parsed(&mut self, parsed: &ParsedOutline, local_start: usize) -> bool {
         let mut extra_bytes = 0usize;
         for m in &mut self.local[local_start..] {
             if let Some(line) = m.line {
-                m.enclosing_symbol = crate::outline::enclosing_symbol_at_line(&parsed, line);
+                m.enclosing_symbol = crate::outline::enclosing_symbol_at_line(parsed, line);
                 if let Some(sym) = m.enclosing_symbol.as_deref() {
                     extra_bytes = extra_bytes.saturating_add(sym.len());
                 }
             }
         }
-        if extra_bytes > 0 {
-            self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
-            let prev = self
-                .job
-                .shared_bytes
-                .fetch_add(extra_bytes, Ordering::Relaxed);
-            return self.local_bytes >= self.job.thread_byte_budget
-                || prev.saturating_add(extra_bytes) >= self.job.global_byte_budget;
+        self.add_extra_bytes(extra_bytes)
+    }
+
+    /// Apply AST `kind_mask` filtering and optional inline `include_symbols` attachment on
+    /// `self.local[local_start..]`, sharing a single `tree-sitter` parse when both are enabled (`PERF-07`).
+    pub(super) fn apply_ast_filters_and_symbols(
+        &mut self,
+        path: &Path,
+        body: &str,
+        raw_len: usize,
+        local_start: usize,
+    ) -> bool {
+        let job = self.job;
+        let want_symbols = job.include_symbols && raw_len <= MAX_SYMBOL_FILE_BYTES;
+        if job.kind_mask != 0 && self.local.len() > local_start {
+            let hit_lines: Vec<usize> = self.local[local_start..]
+                .iter()
+                .filter_map(|m| m.line)
+                .collect();
+            let (allowed, shared_outline) =
+                crate::outline::ast_kind::filter_lines_and_extract_outline(
+                    path,
+                    body,
+                    &hit_lines,
+                    job.kind_mask,
+                    want_symbols,
+                );
+            let mut stopped = self.retain_allowed_matches(allowed.as_ref(), local_start);
+            if want_symbols && self.local.len() > local_start {
+                if let Some(ref parsed) = shared_outline {
+                    stopped |= self.attach_symbols_from_parsed(parsed, local_start);
+                } else if let Ok(parsed) = crate::outline::extract(path, body) {
+                    stopped |= self.attach_symbols_from_parsed(&parsed, local_start);
+                }
+            }
+            return stopped;
+        }
+        if want_symbols
+            && self.local.len() > local_start
+            && let Ok(parsed) = crate::outline::extract(path, body)
+        {
+            return self.attach_symbols_from_parsed(&parsed, local_start);
         }
         false
     }
@@ -221,12 +237,8 @@ impl GrepThread<'_> {
         } else {
             self.scan_line_by_line(body, &rel_path)
         };
-        if job.kind_mask != 0 && self.local.len() > local_start {
-            stopped |= self.apply_kind_filter_on_body(path, body, local_start);
-        }
-        if job.include_symbols && self.local.len() > local_start && raw_len <= MAX_SYMBOL_FILE_BYTES
-        {
-            stopped |= self.attach_inline_symbols_on_body(path, body, local_start);
+        if (job.kind_mask != 0 || job.include_symbols) && self.local.len() > local_start {
+            stopped |= self.apply_ast_filters_and_symbols(path, body, raw_len, local_start);
         }
         if stopped {
             job.stop()
@@ -235,35 +247,33 @@ impl GrepThread<'_> {
         }
     }
 
-    fn scan_cached_utf8_bytes(&mut self, path: &Path, raw: &[u8]) -> WalkState {
+    /// Zero-validation scan over already-validated UTF-8 `&str` (`PERF-07`, zero `unsafe`).
+    fn scan_validated_utf8_str(&mut self, path: &Path, text: &str) -> WalkState {
         let job = self.job;
-        let body_bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
-        if body_bytes.is_empty() {
+        let raw_len = text.len();
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        if body.is_empty() {
             return WalkState::Continue;
         }
         let first_start = if job.skip_prefilter {
             0
         } else {
-            let Some(pos) = self.find_first(body_bytes) else {
+            let Some(pos) = self.find_first(body.as_bytes()) else {
                 return WalkState::Continue;
             };
             pos
         };
-        match std::str::from_utf8(raw) {
-            Ok(text) => {
-                let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-                self.scan_utf8_file(path, body, raw.len(), first_start)
-            }
-            Err(_) => self.scan_non_utf8_file(path, raw),
-        }
+        self.scan_utf8_file(path, body, raw_len, first_start)
     }
 
     fn scan_uncached_bytes(&mut self, path: &Path, raw: &[u8]) -> WalkState {
         if raw.is_empty() {
             return WalkState::Continue;
         }
-        if memchr::memchr(0, raw).is_none() && std::str::from_utf8(raw).is_ok() {
-            self.scan_cached_utf8_bytes(path, raw)
+        if memchr::memchr(0, raw).is_none()
+            && let Ok(text) = std::str::from_utf8(raw)
+        {
+            self.scan_validated_utf8_str(path, text)
         } else {
             self.scan_non_utf8_file(path, raw)
         }
@@ -282,7 +292,7 @@ impl GrepThread<'_> {
             BINARY_PROBE_BYTES,
             &self.job.search_trust,
         ) {
-            SearchReadResult::Text(shared) => self.scan_cached_utf8_bytes(path, &shared),
+            SearchReadResult::Text(shared) => self.scan_validated_utf8_str(path, &shared),
             SearchReadResult::Uncached(raw) => self.scan_uncached_bytes(path, &raw),
             SearchReadResult::SkipBinary | SearchReadResult::SkipUnreadable => {
                 self.job.common.skipped.fetch_add(1, Ordering::Relaxed);
@@ -345,7 +355,14 @@ impl GrepThread<'_> {
             PreparedEntry::LimitHit => return job.stop(),
         };
         if let Some(ref ws) = job.workspace_cache {
-            let hint_len = e.metadata().ok().map(|m| m.len());
+            // `PERF-07`: skip redundant `e.metadata()` stat syscall when `verified_watcher` is
+            // active — `read_for_search` hits `ContentShard::get_watched` in 0 syscalls, and on a
+            // cold miss obtains exact `stamp.size` from the open handle via `stamp_and_links_from_file`.
+            let hint_len = if job.search_trust.verified_watcher.is_some() {
+                None
+            } else {
+                e.metadata().ok().map(|m| m.len())
+            };
             return self.load_and_scan_with_cache(ws, e.path(), hint_len);
         }
         match self.read_file_into_scratch(&e) {
@@ -361,7 +378,10 @@ impl GrepThread<'_> {
             }
             ScratchRead::Utf8 => {
                 let scratch = std::mem::take(&mut self.scratch);
-                let state = self.scan_cached_utf8_bytes(e.path(), &scratch);
+                let state = match std::str::from_utf8(&scratch) {
+                    Ok(text) => self.scan_validated_utf8_str(e.path(), text),
+                    Err(_) => self.scan_non_utf8_file(e.path(), &scratch),
+                };
                 self.scratch = scratch;
                 state
             }

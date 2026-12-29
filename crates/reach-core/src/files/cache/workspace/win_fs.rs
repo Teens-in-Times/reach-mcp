@@ -9,7 +9,6 @@ use super::{
 };
 use crate::util::{rwlock_read_or_recover, rwlock_write_or_recover};
 use std::{
-    collections::HashMap,
     fs::File,
     io, mem,
     os::windows::{
@@ -33,7 +32,7 @@ use windows_sys::Win32::{
 };
 
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
-const MAX_CS_ANCESTORS: usize = 4_096;
+pub(super) const MAX_CS_ANCESTORS: usize = 4_096;
 /// 100-nanosecond intervals between Windows `FILETIME` epoch (1601-01-01) and Unix epoch (1970-01-01).
 pub(super) const FILETIME_UNIX_DIFF_100NS: u128 = 116_444_736_000_000_000;
 
@@ -204,42 +203,66 @@ fn probe_dir_case_sensitive_once(dir: &Path) -> bool {
 }
 
 /// Returns `true` if `dir` or any of its ancestors has NTFS per-directory case sensitivity enabled.
-/// Caches transitive results per directory so repeated lookups under an insensitive directory take
-/// one read-lock lookup and zero Win32 syscalls.
+///
+/// Lock-lean protocol (`LOCK-09`):
+/// 1. Single shared read lock walks `dir.ancestors()` bottom-up, returning immediately on direct
+///    hit or collecting uncached prefixes down to the deepest cached ancestor.
+/// 2. Win32 `FileCaseSensitiveInfo` probes run strictly outside any `RwLock`, propagating `true`
+///    transitively downward from the first case-sensitive ancestor.
+/// 3. Single write lock batch-inserts resolved prefixes with FIFO oldest-entry eviction bounded at
+///    `MAX_CS_ANCESTORS` (`4,096`) instead of thundering-herd full-table `clear()`.
 pub(crate) fn has_case_sensitive_ancestor(
     dir: &Path,
-    cs_ancestors: &RwLock<HashMap<PathBuf, bool>>,
+    cs_ancestors: &RwLock<hashlink::LinkedHashMap<PathBuf, bool>>,
 ) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
-    if let Some(&cached) = rwlock_read_or_recover(cs_ancestors).get(dir) {
-        return cached;
-    }
-    let mut chain: Vec<&Path> = Vec::new();
-    let mut result = false;
-    for anc in dir.ancestors() {
-        if anc.as_os_str().is_empty() {
-            break;
+    let mut uncached: Vec<&Path> = Vec::new();
+    let mut base_result = false;
+    {
+        let map = rwlock_read_or_recover(cs_ancestors);
+        if let Some(&cached) = map.get(dir) {
+            return cached;
         }
-        if let Some(&cached) = rwlock_read_or_recover(cs_ancestors).get(anc) {
-            result = cached;
-            break;
+        for anc in dir.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(&cached) = map.get(anc) {
+                base_result = cached;
+                break;
+            }
+            uncached.push(anc);
         }
-        chain.push(anc);
-        if probe_dir_case_sensitive_once(anc) {
-            result = true;
-            break;
+    }
+
+    // `uncached` is ordered deepest-first (`[dir, parent, ..., top_uncached]`).
+    // If `base_result` is already `true` from a cached ancestor, every child below it is `true`
+    // with zero Win32 syscalls! Otherwise probe top-down so a `true` hit short-circuits children.
+    let mut resolved: Vec<(&Path, bool)> = Vec::with_capacity(uncached.len());
+    let mut running = base_result;
+    for &anc in uncached.iter().rev() {
+        if !running && probe_dir_case_sensitive_once(anc) {
+            running = true;
+        }
+        resolved.push((anc, running));
+    }
+
+    if !resolved.is_empty() {
+        let mut map = rwlock_write_or_recover(cs_ancestors);
+        for (anc, val) in resolved {
+            if !map.contains_key(anc) {
+                while map.len() >= MAX_CS_ANCESTORS {
+                    if map.pop_front().is_none() {
+                        break;
+                    }
+                }
+                map.insert(anc.to_path_buf(), val);
+            }
         }
     }
-    let mut map = rwlock_write_or_recover(cs_ancestors);
-    if map.len() >= MAX_CS_ANCESTORS {
-        map.clear();
-    }
-    for anc in chain {
-        map.insert(anc.to_path_buf(), result);
-    }
-    result
+    running
 }
 
 pub(super) fn is_benign_ntfs_dir_mtime_flush(abs_path: &Path) -> bool {

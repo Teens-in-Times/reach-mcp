@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -56,11 +56,11 @@ pub struct FileMetaStamp {
 /// Outcome of loading a candidate file for workspace search (`grep`).
 #[derive(Debug)]
 pub enum SearchReadResult {
-    /// Cached or newly cached UTF-8/text bytes (`<= 512 KiB`), zero-copy shared via `Arc`.
-    Text(Arc<Vec<u8>>),
+    /// Cached or newly cached validated UTF-8 text (`<= 512 KiB`), zero-copy shared via `Arc<str>`.
+    Text(Arc<str>),
     /// Binary file (NUL byte detected in probe, excluding UTF-16 BOM); skip without scanning.
     SkipBinary,
-    /// Uncached text bytes (`> 512 KiB` up to `MAX_GREP_FILE_BYTES`, hard-linked, or cache disabled).
+    /// Uncached text bytes (`> 512 KiB` up to `MAX_GREP_FILE_BYTES`, non-UTF-8, hard-linked, or cache disabled).
     Uncached(Vec<u8>),
     /// Unreadable, oversized, or non-regular file.
     SkipUnreadable,
@@ -76,7 +76,7 @@ pub struct FileContentEntry {
     pub gen_num: u64,
     pub is_binary: bool,
     pub ref_count: AtomicU8,
-    pub bytes: Arc<Vec<u8>>,
+    pub text: Arc<str>,
     pub cached_at_ns: u128,
 }
 
@@ -86,19 +86,19 @@ impl FileContentEntry {
         if self.is_binary {
             BINARY_SENTINEL_COST_BYTES
         } else {
-            self.bytes.len()
+            self.text.len()
         }
     }
 
     #[inline]
     fn body_bytes(&self) -> usize {
-        if self.is_binary { 0 } else { self.bytes.len() }
+        if self.is_binary { 0 } else { self.text.len() }
     }
 }
 
-fn empty_bytes() -> Arc<Vec<u8>> {
-    static EMPTY: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+fn empty_text() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
 }
 
 #[inline]
@@ -334,6 +334,7 @@ pub(crate) struct ContentLru {
     total_budget_bytes: usize,
     total_body_bytes: usize,
     binary_count: usize,
+    tracked_file_ids: usize,
     next_gen: u64,
     max_bytes: usize,
 }
@@ -350,7 +351,7 @@ pub(crate) struct UpsertSpec<'a> {
     pub watcher_id: u64,
     pub content_epoch: u64,
     pub is_binary: bool,
-    pub bytes: Option<Arc<Vec<u8>>>,
+    pub text: Option<Arc<str>>,
 }
 
 impl ContentLru {
@@ -361,9 +362,15 @@ impl ContentLru {
             total_budget_bytes: 0,
             total_body_bytes: 0,
             binary_count: 0,
+            tracked_file_ids: 0,
             next_gen: 1,
             max_bytes,
         }
+    }
+
+    #[inline]
+    pub(crate) fn tracked_file_id_count(&self) -> usize {
+        self.tracked_file_ids
     }
 
     fn alloc_gen(&mut self) -> u64 {
@@ -454,6 +461,9 @@ impl ContentLru {
         if entry.is_binary {
             self.binary_count = self.binary_count.saturating_sub(1);
         }
+        if !entry.file_id.is_none() {
+            self.tracked_file_ids = self.tracked_file_ids.saturating_sub(1);
+        }
     }
 
     fn add_entry_accounting(&mut self, entry: &FileContentEntry) {
@@ -462,14 +472,17 @@ impl ContentLru {
         if entry.is_binary {
             self.binary_count = self.binary_count.saturating_add(1);
         }
+        if !entry.file_id.is_none() {
+            self.tracked_file_ids = self.tracked_file_ids.saturating_add(1);
+        }
     }
 
     pub(crate) fn upsert(&mut self, spec: UpsertSpec<'_>) {
         let payload = if spec.is_binary {
-            empty_bytes()
+            empty_text()
         } else {
-            match spec.bytes {
-                Some(b) if b.len() <= MAX_SINGLE_CACHED_FILE_BYTES => b,
+            match spec.text {
+                Some(t) if t.len() <= MAX_SINGLE_CACHED_FILE_BYTES => t,
                 _ => {
                     // Single file > 512 KiB: never cache body, and evict any stale prior version.
                     self.remove_key(spec.key);
@@ -501,13 +514,15 @@ impl ContentLru {
             {
                 let old_body = entry.body_bytes();
                 let was_binary = entry.is_binary;
+                let had_fid = !entry.file_id.is_none();
+                let has_fid = !spec.stamp.file_id.is_none();
                 entry.size = spec.stamp.size;
                 entry.mtime_ns = spec.stamp.mtime_ns;
                 entry.file_id = spec.stamp.file_id;
                 entry.watcher_id = spec.watcher_id;
                 entry.content_epoch = spec.content_epoch;
                 entry.is_binary = spec.is_binary;
-                entry.bytes = payload;
+                entry.text = payload;
                 entry.cached_at_ns = now_ns;
                 touch_entry(entry);
                 let new_body = entry.body_bytes();
@@ -519,6 +534,15 @@ impl ContentLru {
                 match (was_binary, spec.is_binary) {
                     (false, true) => self.binary_count = self.binary_count.saturating_add(1),
                     (true, false) => self.binary_count = self.binary_count.saturating_sub(1),
+                    _ => {}
+                }
+                match (had_fid, has_fid) {
+                    (false, true) => {
+                        self.tracked_file_ids = self.tracked_file_ids.saturating_add(1);
+                    }
+                    (true, false) => {
+                        self.tracked_file_ids = self.tracked_file_ids.saturating_sub(1);
+                    }
                     _ => {}
                 }
                 return;
@@ -538,7 +562,7 @@ impl ContentLru {
             gen_num,
             is_binary: spec.is_binary,
             ref_count: AtomicU8::new(0),
-            bytes: payload,
+            text: payload,
             cached_at_ns: now_ns,
         };
         self.add_entry_accounting(&entry);
@@ -562,6 +586,7 @@ impl ContentLru {
         let mut freed_budget = 0usize;
         let mut freed_body = 0usize;
         let mut freed_bin = 0usize;
+        let mut freed_fid = 0usize;
         self.map.retain(|k, entry| {
             if key_matches_or_inside(k, prefix) {
                 removed_count += 1;
@@ -569,6 +594,9 @@ impl ContentLru {
                 freed_body = freed_body.saturating_add(entry.body_bytes());
                 if entry.is_binary {
                     freed_bin += 1;
+                }
+                if !entry.file_id.is_none() {
+                    freed_fid += 1;
                 }
                 false
             } else {
@@ -579,6 +607,7 @@ impl ContentLru {
             self.total_budget_bytes = self.total_budget_bytes.saturating_sub(freed_budget);
             self.total_body_bytes = self.total_body_bytes.saturating_sub(freed_body);
             self.binary_count = self.binary_count.saturating_sub(freed_bin);
+            self.tracked_file_ids = self.tracked_file_ids.saturating_sub(freed_fid);
             self.compact_if_needed();
         }
         removed_count
@@ -592,6 +621,7 @@ impl ContentLru {
         let mut freed_budget = 0usize;
         let mut freed_body = 0usize;
         let mut freed_bin = 0usize;
+        let mut freed_fid = 0usize;
         self.map.retain(|_, entry| {
             if entry.file_id == file_id {
                 removed_count += 1;
@@ -599,6 +629,9 @@ impl ContentLru {
                 freed_body = freed_body.saturating_add(entry.body_bytes());
                 if entry.is_binary {
                     freed_bin += 1;
+                }
+                if !entry.file_id.is_none() {
+                    freed_fid += 1;
                 }
                 false
             } else {
@@ -609,6 +642,7 @@ impl ContentLru {
             self.total_budget_bytes = self.total_budget_bytes.saturating_sub(freed_budget);
             self.total_body_bytes = self.total_body_bytes.saturating_sub(freed_body);
             self.binary_count = self.binary_count.saturating_sub(freed_bin);
+            self.tracked_file_ids = self.tracked_file_ids.saturating_sub(freed_fid);
             self.compact_if_needed();
         }
         removed_count
@@ -620,6 +654,7 @@ impl ContentLru {
         self.total_budget_bytes = 0;
         self.total_body_bytes = 0;
         self.binary_count = 0;
+        self.tracked_file_ids = 0;
     }
 }
 
@@ -630,6 +665,7 @@ pub(crate) struct ContentShard {
     pub(crate) hits: AtomicU64,
     pub(crate) misses: AtomicU64,
     invalidation_seq: AtomicU64,
+    tracked_file_ids: AtomicUsize,
 }
 
 impl Default for ContentShard {
@@ -643,7 +679,7 @@ enum UnwatchedCandidate {
     VerifiedHit(SearchReadResult),
     NeedsDiskCheck {
         is_binary: bool,
-        bytes: Arc<Vec<u8>>,
+        text: Arc<str>,
         gen_num: u64,
     },
     Miss,
@@ -656,12 +692,25 @@ impl ContentShard {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidation_seq: AtomicU64::new(0),
+            tracked_file_ids: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub(crate) fn observe_invalidation_seq(&self) -> u64 {
         self.invalidation_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn tracked_file_id_count(&self) -> usize {
+        self.tracked_file_ids.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn sync_tracked_count(&self, guard: &ContentLru) {
+        self.tracked_file_ids
+            .store(guard.tracked_file_id_count(), Ordering::SeqCst);
     }
 
     /// Zero-syscall lookup for a file covered by an active, barrier-verified `DirWatcher`.
@@ -688,7 +737,7 @@ impl ContentShard {
         if entry.is_binary {
             Some(SearchReadResult::SkipBinary)
         } else {
-            Some(SearchReadResult::Text(Arc::clone(&entry.bytes)))
+            Some(SearchReadResult::Text(Arc::clone(&entry.text)))
         }
     }
 
@@ -718,13 +767,13 @@ impl ContentShard {
                             UnwatchedCandidate::VerifiedHit(SearchReadResult::SkipBinary)
                         } else {
                             UnwatchedCandidate::VerifiedHit(SearchReadResult::Text(Arc::clone(
-                                &entry.bytes,
+                                &entry.text,
                             )))
                         }
                     } else {
                         UnwatchedCandidate::NeedsDiskCheck {
                             is_binary: entry.is_binary,
-                            bytes: Arc::clone(&entry.bytes),
+                            text: Arc::clone(&entry.text),
                             gen_num: entry.gen_num,
                         }
                     }
@@ -740,13 +789,13 @@ impl ContentShard {
             }
             UnwatchedCandidate::NeedsDiskCheck {
                 is_binary,
-                bytes,
+                text,
                 gen_num,
             } => {
                 let matches = if is_binary {
                     disk_still_binary(path, binary_revalidation_probe_cap(stamp.size))
                 } else {
-                    disk_matches(path, &bytes)
+                    disk_matches(path, text.as_bytes())
                 };
                 if matches {
                     let guard = rwlock_read_or_recover(&self.lru);
@@ -759,7 +808,7 @@ impl ContentShard {
                     if is_binary {
                         Some(SearchReadResult::SkipBinary)
                     } else {
-                        Some(SearchReadResult::Text(bytes))
+                        Some(SearchReadResult::Text(text))
                     }
                 } else {
                     self.invalidate_key(key);
@@ -777,6 +826,7 @@ impl ContentShard {
             return false;
         }
         guard.upsert(spec);
+        self.sync_tracked_count(&guard);
         true
     }
 
@@ -787,13 +837,17 @@ impl ContentShard {
     pub(crate) fn invalidate_key(&self, key: &str) {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
         let mut guard = rwlock_write_or_recover(&self.lru);
-        guard.remove_key(key);
+        if guard.remove_key(key) {
+            self.sync_tracked_count(&guard);
+        }
     }
 
     pub(crate) fn invalidate_prefix(&self, prefix: &str) {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
         let mut guard = rwlock_write_or_recover(&self.lru);
-        guard.remove_prefix(prefix);
+        if guard.remove_prefix(prefix) > 0 {
+            self.sync_tracked_count(&guard);
+        }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -802,14 +856,27 @@ impl ContentShard {
             return;
         }
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
+        if self.tracked_file_ids.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let has_match = rwlock_read_or_recover(&self.lru)
+            .map
+            .values()
+            .any(|e| e.file_id == file_id);
+        if !has_match {
+            return;
+        }
         let mut guard = rwlock_write_or_recover(&self.lru);
-        guard.remove_file_id(file_id);
+        if guard.remove_file_id(file_id) > 0 {
+            self.sync_tracked_count(&guard);
+        }
     }
 
     pub(crate) fn clear(&self) {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
         let mut guard = rwlock_write_or_recover(&self.lru);
         guard.clear();
+        self.sync_tracked_count(&guard);
     }
 
     pub(crate) fn shard_metrics(&self) -> (usize, usize, usize, usize, u64, u64) {
@@ -824,7 +891,7 @@ impl ContentShard {
         )
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         rwlock_read_or_recover(&self.lru).map.contains_key(key)
     }
@@ -851,6 +918,11 @@ mod tests {
         FileUniqueId::new(1, id)
     }
 
+    fn arc_ascii(byte: u8, len: usize) -> Arc<str> {
+        let s = String::from_utf8(vec![byte; len]).expect("ascii");
+        Arc::from(s)
+    }
+
     #[test]
     fn content_shard_is_64_byte_aligned() {
         assert_eq!(std::mem::align_of::<ContentShard>(), 64);
@@ -873,7 +945,7 @@ mod tests {
                     watcher_id: 7,
                     content_epoch: 1,
                     is_binary: false,
-                    bytes: Some(Arc::new(vec![b'x'; 1024])),
+                    text: Some(arc_ascii(b'x', 1024)),
                 }
             ));
             for _ in 0..touches {
@@ -936,11 +1008,12 @@ mod tests {
                 watcher_id: 3,
                 content_epoch: 1,
                 is_binary: false,
-                bytes: Some(Arc::new(vec![b'a'; 600])),
+                text: Some(arc_ascii(b'a', 600)),
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
         assert_eq!((body, budget, entries, bins), (600, 600, 1, 0));
+        assert_eq!(shard.tracked_file_id_count(), 1);
 
         shard.upsert_guarded(
             s0,
@@ -954,7 +1027,7 @@ mod tests {
                 watcher_id: 3,
                 content_epoch: 1,
                 is_binary: true,
-                bytes: None,
+                text: None,
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
@@ -979,7 +1052,7 @@ mod tests {
                 watcher_id: 3,
                 content_epoch: 1,
                 is_binary: false,
-                bytes: Some(Arc::new(vec![b'z'; 400])),
+                text: Some(arc_ascii(b'z', 400)),
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
@@ -997,12 +1070,14 @@ mod tests {
                 watcher_id: 3,
                 content_epoch: 1,
                 is_binary: true,
-                bytes: None,
+                text: None,
             },
         );
+        assert_eq!(shard.tracked_file_id_count(), 2);
         shard.invalidate_prefix("/ws");
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
         assert_eq!((body, budget, entries, bins), (0, 0, 0, 0));
+        assert_eq!(shard.tracked_file_id_count(), 0);
     }
 
     #[test]
@@ -1029,7 +1104,7 @@ mod tests {
                 watcher_id: 0,
                 content_epoch: 0,
                 is_binary: false,
-                bytes: Some(Arc::new(b"hello_v1".to_vec())),
+                text: Some(Arc::from("hello_v1")),
             },
         );
 
@@ -1090,7 +1165,7 @@ mod tests {
                 watcher_id: 0,
                 content_epoch: 0,
                 is_binary: false,
-                bytes: Some(Arc::new(b"hello_v1".to_vec())),
+                text: Some(Arc::from("hello_v1")),
             },
         );
         assert!(
@@ -1120,7 +1195,7 @@ mod tests {
                 watcher_id: 0,
                 content_epoch: 0,
                 is_binary: true,
-                bytes: None,
+                text: None,
             },
         );
         assert!(matches!(
@@ -1153,7 +1228,7 @@ mod tests {
                     watcher_id: 1,
                     content_epoch: 1,
                     is_binary: false,
-                    bytes: Some(Arc::new(b"data".to_vec())),
+                    text: Some(Arc::from("data")),
                 },
             );
             shard.invalidate_key("/ws/churn.rs");
@@ -1181,7 +1256,7 @@ mod tests {
                 watcher_id: 0,
                 content_epoch: 0,
                 is_binary: false,
-                bytes: Some(Arc::new(b"test".to_vec())),
+                text: Some(Arc::from("test")),
             },
         );
         assert!(shard.get_watched("/ws/unwatched.rs", 0, 0).is_none());
@@ -1254,7 +1329,7 @@ mod tests {
                 watcher_id: 0,
                 content_epoch: 0,
                 is_binary: true,
-                bytes: None,
+                text: None,
             },
         );
         assert!(matches!(

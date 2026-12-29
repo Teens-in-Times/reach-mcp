@@ -172,15 +172,13 @@ pub(super) fn clean_sig(raw: &str) -> String {
     out
 }
 
-pub(super) fn outline_ts(
-    language_name: &'static str,
-    ts_lang: tree_sitter::Language,
+pub(super) fn parse_tree_with_timeout(
+    ts_lang: &tree_sitter::Language,
     source: &str,
-    lang: Lang,
-) -> Result<ParsedOutline> {
-    let tree = TS_PARSER.with(|cell| {
+) -> Result<tree_sitter::Tree> {
+    TS_PARSER.with(|cell| {
         let mut parser = cell.borrow_mut();
-        parser.set_language(&ts_lang).map_err(|e| {
+        parser.set_language(ts_lang).map_err(|e| {
             Failure::new(
                 Code::Internal,
                 format!("AST parser init failed: {e}"),
@@ -220,16 +218,39 @@ pub(super) fn outline_ts(
                 ))
             }
         }
-    })?;
+    })
+}
+
+pub(super) fn extract_outline_from_tree(
+    language_name: &'static str,
+    tree: &tree_sitter::Tree,
+    source: &str,
+    lang: Lang,
+) -> ParsedOutline {
     let mut ctx = WalkCtx::new(source.as_bytes(), lang);
     walk_node(tree.root_node(), None, 0, &mut ctx);
-    Ok(ParsedOutline {
+    ParsedOutline {
         language: language_name,
         symbols: ctx.symbols,
         qualified: ctx.qualified,
         def_lines: ctx.def_lines,
         truncated: ctx.truncated,
-    })
+    }
+}
+
+pub(super) fn outline_ts(
+    language_name: &'static str,
+    ts_lang: tree_sitter::Language,
+    source: &str,
+    lang: Lang,
+) -> Result<ParsedOutline> {
+    let tree = parse_tree_with_timeout(&ts_lang, source)?;
+    Ok(extract_outline_from_tree(
+        language_name,
+        &tree,
+        source,
+        lang,
+    ))
 }
 
 fn node_text<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {

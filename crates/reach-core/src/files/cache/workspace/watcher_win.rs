@@ -11,6 +11,7 @@ pub(crate) use super::win_fs::{
 use super::{
     MAX_WATCHED_ROOTS, WATCHER_BUF_U32_LEN, WATCHER_PING_TIMEOUT_MS, WorkspaceInner,
     normalize_path_key,
+    tree::InFlightSignal,
     watcher_win_parse::{handle_overflow, parse_and_apply_notifications},
     win_fs::{directory_id_from_handle, has_case_sensitive_ancestor, open_dir_no_follow},
 };
@@ -50,6 +51,7 @@ use windows_sys::Win32::{
 
 const STOP_JOIN_FAST_MS: u32 = 50;
 const STOP_JOIN_DROP_MS: u32 = 500;
+const WATCHER_START_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_DIR_NAME
     | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -565,20 +567,42 @@ impl Drop for DirWatcher {
     }
 }
 
+/// Panic-safe RAII Singleflight guard for per-`root_key` watcher startup (`LOCK-02`).
+struct WatcherStartGuard<'a> {
+    registry: &'a WatcherRegistry,
+    root_key: String,
+    signal: Arc<InFlightSignal>,
+}
+
+impl Drop for WatcherStartGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut inflight = lock_or_recover(&self.registry.starting);
+            if inflight
+                .get(&self.root_key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.signal))
+            {
+                inflight.remove(&self.root_key);
+            }
+        }
+        self.signal.complete();
+    }
+}
+
 pub(crate) struct WatcherRegistry {
     next_id: AtomicU64,
-    start_lock: Mutex<()>,
+    starting: Mutex<HashMap<String, Arc<InFlightSignal>>>,
     watchers: Mutex<VecDeque<Arc<DirWatcher>>>,
-    cs_ancestors: RwLock<HashMap<PathBuf, bool>>,
+    pub(crate) cs_ancestors: RwLock<hashlink::LinkedHashMap<PathBuf, bool>>,
 }
 
 impl Default for WatcherRegistry {
     fn default() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            start_lock: Mutex::new(()),
+            starting: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
-            cs_ancestors: RwLock::new(HashMap::new()),
+            cs_ancestors: RwLock::new(hashlink::LinkedHashMap::new()),
         }
     }
 }
@@ -599,12 +623,12 @@ impl WatcherRegistry {
         has_case_sensitive_ancestor(dir, &self.cs_ancestors)
     }
 
-    /// Synchronously bump `mutation_seq` (and `tree_epoch` on structural changes) for any active
-    /// watcher overlapping `path_key` so callers snapshotting epochs observe T3 mutations immediately.
     pub(crate) fn clear_case_cache(&self) {
         rwlock_write_or_recover(&self.cs_ancestors).clear();
     }
 
+    /// Synchronously bump `mutation_seq` (and `tree_epoch` on structural changes) for any active
+    /// watcher overlapping `path_key` so callers snapshotting epochs observe T3 mutations immediately.
     pub(crate) fn bump_covering_epochs(&self, path_key: &str, structural: bool) {
         if structural {
             self.clear_case_cache();
@@ -642,8 +666,9 @@ impl WatcherRegistry {
             .cloned()
     }
 
-    /// Ensure an active `DirWatcher` watches `canon_root` (or an ancestor of it), spawning a new
-    /// watcher with FIFO eviction at `MAX_WATCHED_ROOTS` (`8`) when needed.
+    /// Ensure an active `DirWatcher` watches `canon_root` (or an ancestor of it), coordinating
+    /// per-`root_key` Singleflight cold startup (`LOCK-02`, zero blocking across distinct roots)
+    /// and FIFO eviction at `MAX_WATCHED_ROOTS` (`8`).
     pub(crate) fn ensure_watched(
         &self,
         canon_root: &Path,
@@ -651,57 +676,89 @@ impl WatcherRegistry {
         cache: &Arc<WorkspaceInner>,
     ) -> Option<Arc<DirWatcher>> {
         let root_key = normalize_path_key(canon_root, case_sensitive);
-        if let Some(existing) = self.find_covering(&root_key)
-            && existing.matches_root(&existing.shared.root)
-        {
-            return Some(existing);
-        }
-
-        // Serialize cold watcher startup so concurrent callers on the same root coalesce into
-        // one OS watcher thread instead of spawning and discarding N duplicate threads.
-        let _start_guard = lock_or_recover(&self.start_lock);
-        if let Some(existing) = self.find_covering(&root_key)
-            && existing.matches_root(&existing.shared.root)
-        {
-            return Some(existing);
-        }
-
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let started = DirWatcher::start(
-            id,
-            canon_root.to_path_buf(),
-            root_key.clone(),
-            case_sensitive,
-            Arc::downgrade(cache),
-        )?;
-
-        let mut evicted: Vec<Arc<DirWatcher>> = Vec::new();
-        let chosen = {
-            let mut guard = lock_or_recover(&self.watchers);
-            guard.retain(|dw| dw.is_active());
-            if let Some(existing) = guard
-                .iter()
-                .find(|dw| super::key_matches_or_inside(&root_key, &dw.shared.root_key))
-                .cloned()
+        for _round in 0..2 {
+            if let Some(existing) = self.find_covering(&root_key)
+                && existing.matches_root(&existing.shared.root)
             {
-                evicted.push(started);
-                existing
-            } else {
-                while guard.len() >= MAX_WATCHED_ROOTS {
-                    if let Some(old) = guard.pop_front() {
-                        evicted.push(old);
-                    }
-                }
-                started.shared.published.store(true, Ordering::Release);
-                guard.push_back(Arc::clone(&started));
-                started
+                return Some(existing);
             }
-        };
-        drop(_start_guard);
-        for old in evicted {
-            old.stop_and_join(STOP_JOIN_FAST_MS);
+
+            let wait_or_lead = {
+                let mut starting = lock_or_recover(&self.starting);
+                if let Some(sig) = starting.get(&root_key).cloned() {
+                    Err(sig)
+                } else {
+                    let sig = Arc::new(InFlightSignal::new());
+                    starting.insert(root_key.clone(), Arc::clone(&sig));
+                    Ok(WatcherStartGuard {
+                        registry: self,
+                        root_key: root_key.clone(),
+                        signal: sig,
+                    })
+                }
+            };
+
+            match wait_or_lead {
+                Err(sig) => {
+                    sig.wait_timeout(WATCHER_START_WAIT_TIMEOUT);
+                }
+                Ok(_leader_guard) => {
+                    if let Some(existing) = self.find_covering(&root_key)
+                        && existing.matches_root(&existing.shared.root)
+                    {
+                        return Some(existing);
+                    }
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let started = DirWatcher::start(
+                        id,
+                        canon_root.to_path_buf(),
+                        root_key.clone(),
+                        case_sensitive,
+                        Arc::downgrade(cache),
+                    )?;
+
+                    let mut evicted: Vec<Arc<DirWatcher>> = Vec::new();
+                    let chosen = {
+                        let mut guard = lock_or_recover(&self.watchers);
+                        guard.retain(|dw| dw.is_active());
+                        if let Some(existing) = guard
+                            .iter()
+                            .find(|dw| super::key_matches_or_inside(&root_key, &dw.shared.root_key))
+                            .cloned()
+                        {
+                            evicted.push(started);
+                            existing
+                        } else {
+                            // Consolidate any narrower child watchers strictly inside `root_key`
+                            // so the broader parent watcher supersedes them cleanly in 1 slot.
+                            guard.retain(|dw| {
+                                if super::key_matches_or_inside(&dw.shared.root_key, &root_key) {
+                                    evicted.push(Arc::clone(dw));
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            while guard.len() >= MAX_WATCHED_ROOTS {
+                                if let Some(old) = guard.pop_front() {
+                                    evicted.push(old);
+                                }
+                            }
+                            started.shared.published.store(true, Ordering::Release);
+                            guard.push_back(Arc::clone(&started));
+                            started
+                        }
+                    };
+                    drop(_leader_guard);
+                    for old in evicted {
+                        old.stop_and_join(STOP_JOIN_FAST_MS);
+                    }
+                    return Some(chosen);
+                }
+            }
         }
-        Some(chosen)
+        self.find_covering(&root_key)
+            .filter(|dw| dw.matches_root(&dw.shared.root))
     }
 
     pub(crate) fn watched_count(&self) -> usize {

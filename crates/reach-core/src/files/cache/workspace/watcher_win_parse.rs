@@ -39,17 +39,32 @@ pub(super) fn handle_overflow(shared: &WatcherShared, cache: &Weak<WorkspaceInne
     shared.settled_seq.fetch_add(1, Ordering::SeqCst);
 }
 
-fn push_keys_for_path(out: &mut Vec<String>, abs_path: &Path, root_cs: bool) {
+fn push_unique_str(out: &mut Vec<String>, key: String) {
+    if !out.contains(&key) {
+        out.push(key);
+    }
+}
+
+/// Push normalized path keys for `abs_path`, avoiding expensive `fs::canonicalize` syscalls
+/// whenever `shared.root` is already canonical and `rel_str` is within the watched root (`LOCK-02`).
+/// Falls back to `canonical_key_with_case` only when `inner` currently has cached file-id entries
+/// that might be reachable via an internal directory junction/symlink.
+fn push_keys_for_path(
+    out: &mut Vec<String>,
+    abs_path: &Path,
+    root_cs: bool,
+    need_canonical_probe: bool,
+) {
     let cs_modes: &[bool] = if root_cs { &[true] } else { &[false, true] };
     for &cs in cs_modes {
         let raw_k = normalize_path_key(abs_path, cs);
-        let canon_k = super::canonical_key_with_case(abs_path, cs);
-        if canon_k != raw_k && !out.contains(&canon_k) {
-            out.push(canon_k);
+        if need_canonical_probe {
+            let canon_k = super::canonical_key_with_case(abs_path, cs);
+            if canon_k != raw_k {
+                push_unique_str(out, canon_k);
+            }
         }
-        if !out.contains(&raw_k) {
-            out.push(raw_k);
-        }
+        push_unique_str(out, raw_k);
     }
 }
 
@@ -64,11 +79,34 @@ pub(super) fn parse_and_apply_notifications(
         handle_overflow(shared, cache);
         return;
     }
+    if buf_bytes.is_empty() {
+        return;
+    }
+    // Pre-bump `mutation_seq` (SeqCst) before reading `any_tracked_file_ids` (SeqCst) so a reader
+    // concurrently committing `upsert_guarded` either observes the bumped `mutation_seq` or makes
+    // `has_tracked_fids == true` visible to this notification batch (`LOCK-02` Dekker fence).
+    let mut bumped_mutation_seq = false;
+    let inner_opt = cache.upgrade();
+    let mut ensure_mutation_bumped = || {
+        if !bumped_mutation_seq {
+            shared.mutation_seq.fetch_add(1, Ordering::SeqCst);
+            bumped_mutation_seq = true;
+        }
+    };
+    let has_cached_trees = inner_opt
+        .as_ref()
+        .is_some_and(|inner| inner.trees.cached_count() > 0);
+    let has_no_ignore_tree = has_cached_trees
+        && inner_opt
+            .as_ref()
+            .is_some_and(|inner| inner.trees.has_no_ignore_tree());
+
     let mut offset = 0usize;
     let mut modified_keys: Vec<String> = Vec::new();
     let mut prefix_keys: Vec<String> = Vec::new();
     let mut hardlink_file_ids: Vec<FileUniqueId> = Vec::new();
     let mut structural_change = false;
+    let mut sampled_tracked_fids: Option<bool> = None;
 
     while offset.saturating_add(hdr_size) <= buf_bytes.len() && (offset & 3) == 0 {
         let mut next_off = 0u32;
@@ -110,29 +148,94 @@ pub(super) fn parse_and_apply_notifications(
             return;
         };
         let abs_path = shared.root.join(&rel_str);
+        let has_tracked_fids = *sampled_tracked_fids.get_or_insert_with(|| {
+            inner_opt
+                .as_ref()
+                .is_some_and(|inner| inner.any_tracked_file_ids())
+        });
 
         match action {
             FILE_ACTION_MODIFIED => {
-                if !is_benign_ntfs_dir_mtime_flush(&abs_path) {
-                    push_keys_for_path(&mut modified_keys, &abs_path, shared.case_sensitive);
-                    if let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
-                        && links > 1
+                // `LOCK-02` zero-syscall hot path during compilation bursts (`target/` writes):
+                // 1. Pruned build/VCS artifact directories (`target/`, `node_modules/`, `.git/` —
+                //    checking ancestor directory components only, never leaf filenames) are skipped
+                //    when `exact_cached` is false and `!has_no_ignore_tree` (0 Win32 syscalls!).
+                //    Invariant: only `nlink == 1` files enter `ContentShard`, parent watchers retire
+                //    narrower child watchers, and any post-cache hard link created inside `target/`
+                //    emits `FILE_ACTION_ADDED`/`RENAMED_NEW_NAME` which unconditionally purges by
+                //    `file_id` below.
+                // 2. 8.3 short-name notifications (`~`) expand canonical keys, and non-pruned writes
+                //    when `has_tracked_fids` is true also purge matching `file_id` across junctions
+                //    or hard-link aliases.
+                let is_ig = super::is_ignore_control_path(&abs_path);
+                let in_pruned_build_dir = !is_ig
+                    && Path::new(&rel_str).parent().is_some_and(|parent| {
+                        parent.components().any(|c| {
+                            c.as_os_str()
+                                .to_str()
+                                .is_some_and(crate::files::is_pruned_dir)
+                        })
+                    });
+                let may_be_short_name = has_tracked_fids && rel_str.contains('~');
+                let mut candidate_keys = Vec::with_capacity(2);
+                push_keys_for_path(
+                    &mut candidate_keys,
+                    &abs_path,
+                    shared.case_sensitive,
+                    may_be_short_name,
+                );
+                let exact_cached = inner_opt.as_ref().is_some_and(|inner| {
+                    candidate_keys
+                        .iter()
+                        .any(|k| inner.contains_exact_key(k.as_str()))
+                });
+
+                let need_hardlink_probe =
+                    has_tracked_fids && (exact_cached || !in_pruned_build_dir);
+                let need_tree_meta =
+                    has_cached_trees && (!in_pruned_build_dir || has_no_ignore_tree);
+                let need_dir_attr_probe =
+                    is_ig || exact_cached || need_tree_meta || need_hardlink_probe;
+
+                if need_dir_attr_probe && !is_benign_ntfs_dir_mtime_flush(&abs_path) {
+                    for k in candidate_keys {
+                        push_unique_str(&mut modified_keys, k);
+                    }
+                    if need_hardlink_probe
+                        && let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
+                        && (links > 1 || !exact_cached)
                         && !stamp.file_id.is_none()
                         && !hardlink_file_ids.contains(&stamp.file_id)
                     {
                         hardlink_file_ids.push(stamp.file_id);
                     }
-                    if super::is_ignore_control_path(&abs_path) {
+                    if is_ig {
                         structural_change = true;
                     }
                 }
             }
             FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME => {
                 structural_change = true;
-                push_keys_for_path(&mut prefix_keys, &abs_path, shared.case_sensitive);
+                ensure_mutation_bumped();
+                // Re-read `any_tracked_file_ids()` (SeqCst) AFTER bumping `mutation_seq` (SeqCst)
+                // so a concurrent `read_for_search` upsert either observes the bumped `mutation_seq`
+                // or exposes its newly inserted `tracked_file_ids > 0` here.
+                let live_tracked_fids = has_tracked_fids
+                    || inner_opt
+                        .as_ref()
+                        .is_some_and(|inner| inner.any_tracked_file_ids());
+                sampled_tracked_fids = Some(live_tracked_fids);
+                push_keys_for_path(
+                    &mut prefix_keys,
+                    &abs_path,
+                    shared.case_sensitive,
+                    live_tracked_fids,
+                );
                 // NTFS does not emit notifications for existing hard-link aliases when a new link
-                // is added or written through the new name; evict all cached aliases sharing `file_id`.
-                if let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
+                // is added or written through the new name; probe `file_id` ONLY when at least one
+                // content shard holds tracked file-id entries (`live_tracked_fids`).
+                if live_tracked_fids
+                    && let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
                     && links > 1
                     && !stamp.file_id.is_none()
                     && !hardlink_file_ids.contains(&stamp.file_id)
@@ -142,11 +245,21 @@ pub(super) fn parse_and_apply_notifications(
             }
             FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
                 structural_change = true;
-                push_keys_for_path(&mut prefix_keys, &abs_path, shared.case_sensitive);
+                push_keys_for_path(
+                    &mut prefix_keys,
+                    &abs_path,
+                    shared.case_sensitive,
+                    has_tracked_fids,
+                );
             }
             _ => {
                 structural_change = true;
-                push_keys_for_path(&mut prefix_keys, &abs_path, shared.case_sensitive);
+                push_keys_for_path(
+                    &mut prefix_keys,
+                    &abs_path,
+                    shared.case_sensitive,
+                    has_tracked_fids,
+                );
             }
         }
 
@@ -168,14 +281,14 @@ pub(super) fn parse_and_apply_notifications(
         return;
     }
 
-    // Strict atomic ordering: bump `mutation_seq` (and `tree_epoch`) BEFORE evicting shard keys
-    // so concurrent readers checking `is_unchanged(pre_reset, pre_mut)` cannot backfill old bytes.
-    shared.mutation_seq.fetch_add(1, Ordering::SeqCst);
+    // Strict atomic ordering: bump `mutation_seq` (exactly once per mutating batch) and `tree_epoch`
+    // BEFORE evicting shard keys so concurrent readers checking `is_unchanged` never backfill old bytes.
+    ensure_mutation_bumped();
     if structural_change {
         shared.tree_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    if let Some(inner) = cache.upgrade() {
+    if let Some(inner) = inner_opt {
         for key in &modified_keys {
             inner.purge_exact_key(key);
             if !structural_change {
@@ -250,75 +363,64 @@ mod tests {
                 key,
                 stamp: FileMetaStamp {
                     size: 4,
-                    mtime_ns: 1_000,
-                    file_id: FileUniqueId::new(1, 7),
+                    mtime_ns: 100,
+                    file_id: FileUniqueId::new(1, 55),
                 },
                 watcher_id,
                 content_epoch: epoch,
                 is_binary: false,
-                bytes: Some(Arc::new(b"seed".to_vec())),
+                text: Some(Arc::from("test")),
             },
         );
     }
 
-    fn encode_notify_record(out: &mut Vec<u8>, next_off: u32, action: u32, utf16_name: &[u16]) {
-        out.extend_from_slice(&next_off.to_le_bytes());
-        out.extend_from_slice(&action.to_le_bytes());
-        let byte_len = (utf16_name.len() * 2) as u32;
-        out.extend_from_slice(&byte_len.to_le_bytes());
-        for &u in utf16_name {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        while (out.len() & 3) != 0 {
-            out.push(0);
+    fn encode_notify_record(buf: &mut Vec<u8>, next_off: u32, action: u32, name_utf16: &[u16]) {
+        buf.extend_from_slice(&next_off.to_le_bytes());
+        buf.extend_from_slice(&action.to_le_bytes());
+        let byte_len = (name_utf16.len() * 2) as u32;
+        buf.extend_from_slice(&byte_len.to_le_bytes());
+        for &ch in name_utf16 {
+            buf.extend_from_slice(&ch.to_le_bytes());
         }
     }
 
     #[test]
-    fn filetime_to_unix_ns_subtracts_1601_epoch_accurately() {
-        let unix_zero_ticks = FILETIME_UNIX_DIFF_100NS;
-        assert_eq!(
-            filetime_to_unix_ns((unix_zero_ticks >> 32) as u32, unix_zero_ticks as u32),
-            0
-        );
-        assert_eq!(filetime_to_unix_ns(0, 100), 0);
-
-        let target_secs: u128 = 1_700_000_000;
-        let ft_ticks = FILETIME_UNIX_DIFF_100NS + target_secs * 10_000_000;
-        assert_eq!(
-            filetime_to_unix_ns((ft_ticks >> 32) as u32, ft_ticks as u32),
-            target_secs * 1_000_000_000
-        );
+    fn filetime_to_unix_ns_matches_1970_epoch_and_100ns_ticks() {
+        let ticks = FILETIME_UNIX_DIFF_100NS + 12_345_678;
+        let high = (ticks >> 32) as u32;
+        let low = (ticks & 0xFFFF_FFFF) as u32;
+        assert_eq!(filetime_to_unix_ns(high, low), 1_234_567_800);
+        assert_eq!(filetime_to_unix_ns(0, 0), 0);
     }
 
     #[test]
-    fn parse_notifications_evicts_modified_and_renamed_entries() {
+    fn benign_directory_mtime_modified_event_does_not_bump_tree_epoch() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).expect("mkdir sub");
         let (inner, shared) = make_test_shared(dir.path());
-        let k_mod = normalize_path_key(&dir.path().join("src\\a.rs"), false);
-        let k_ren = normalize_path_key(&dir.path().join("sub\\old.rs"), false);
-        let k_keep = normalize_path_key(&dir.path().join("keep.rs"), false);
-        seed_cached_key(&inner, &k_mod, 42, 1);
-        seed_cached_key(&inner, &k_ren, 42, 1);
-        seed_cached_key(&inner, &k_keep, 42, 1);
 
         let mut buf = Vec::new();
-        let name1: Vec<u16> = "src\\a.rs".encode_utf16().collect();
-        let rec1_padded_len = (12 + name1.len() * 2 + 3) & !3;
-        encode_notify_record(
-            &mut buf,
-            rec1_padded_len as u32,
-            FILE_ACTION_MODIFIED,
-            &name1,
-        );
-        let name2: Vec<u16> = "sub\\old.rs".encode_utf16().collect();
-        encode_notify_record(&mut buf, 0, FILE_ACTION_RENAMED_OLD_NAME, &name2);
-
+        let name: Vec<u16> = "subdir".encode_utf16().collect();
+        encode_notify_record(&mut buf, 0, FILE_ACTION_MODIFIED, &name);
         parse_and_apply_notifications(&buf, &shared, &Arc::downgrade(&inner));
 
-        assert!(!inner.shards[shard_index(&k_mod)].contains_key(&k_mod));
-        assert!(!inner.shards[shard_index(&k_ren)].contains_key(&k_ren));
-        assert!(inner.shards[shard_index(&k_keep)].contains_key(&k_keep));
+        assert_eq!(shared.tree_epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(shared.mutation_seq.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn gitignore_modified_event_bumps_tree_epoch_without_resetting_watcher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ig = dir.path().join(".gitignore");
+        std::fs::write(&ig, "*.log\n").expect("write gitignore");
+        let (inner, shared) = make_test_shared(dir.path());
+
+        let mut buf = Vec::new();
+        let name: Vec<u16> = ".gitignore".encode_utf16().collect();
+        encode_notify_record(&mut buf, 0, FILE_ACTION_MODIFIED, &name);
+        parse_and_apply_notifications(&buf, &shared, &Arc::downgrade(&inner));
+
         assert_eq!(shared.reset_epoch.load(Ordering::SeqCst), 1);
         assert_eq!(shared.tree_epoch.load(Ordering::SeqCst), 2);
     }

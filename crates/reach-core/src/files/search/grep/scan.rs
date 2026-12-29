@@ -1,6 +1,6 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::engine::{GrepThread, HitAction};
-use crate::files::search::{MAX_SYMBOL_FILE_BYTES, SearchMatch, posix_rel_path};
+use crate::files::search::{SearchMatch, posix_rel_path};
 use crate::files::wire_path_canonical_pre;
 use crate::util::{encoding, truncate_chars_cow};
 use ignore::WalkState;
@@ -14,6 +14,11 @@ use std::{
 /// lossy `U+FFFD` replacement during fallback `grep` decoding.
 pub(crate) const LOSSY_DECODE_WARNING: &str = "lossy decode";
 
+#[inline]
+fn decimal_width(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
 struct PendingContextMatch<'a> {
     line_no: usize,
     shown: String,
@@ -26,8 +31,20 @@ struct PendingContextMatch<'a> {
 impl PendingContextMatch<'_> {
     fn format_snippet(&self) -> String {
         let max_ln = self.after.last().map_or(self.line_no, |(ln, _)| *ln);
-        let width = max_ln.to_string().len();
-        let mut snippet = String::new();
+        let width = decimal_width(max_ln);
+        let line_overhead = width + 4; // ` ` or `\n` + `>`/` ` + digits + `: `
+        let prev_bytes: usize = self
+            .prev
+            .iter()
+            .map(|(_, l)| line_overhead + l.len().min(500))
+            .sum();
+        let after_bytes: usize = self
+            .after
+            .iter()
+            .map(|(_, l)| line_overhead + l.len().min(500))
+            .sum();
+        let cap = prev_bytes + (width + 3 + self.shown.len()) + after_bytes;
+        let mut snippet = String::with_capacity(cap);
         for &(ln, raw_l) in &self.prev {
             let (l, _) = truncate_chars_cow(raw_l, 500);
             let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" {ln:>width$}: {l}\n"));
@@ -275,14 +292,9 @@ impl GrepThread<'_> {
             } else {
                 self.scan_line_by_line(body, &rel_path)
             };
-            if job.kind_mask != 0 && self.local.len() > local_start {
-                stopped |= self.apply_kind_filter_on_body(path, body, local_start);
-            }
-            if job.include_symbols
-                && self.local.len() > local_start
-                && raw_bytes.len() <= MAX_SYMBOL_FILE_BYTES
-            {
-                stopped |= self.attach_inline_symbols_on_body(path, body, local_start);
+            if (job.kind_mask != 0 || job.include_symbols) && self.local.len() > local_start {
+                stopped |=
+                    self.apply_ast_filters_and_symbols(path, body, raw_bytes.len(), local_start);
             }
             if stopped {
                 job.stop()
@@ -306,10 +318,7 @@ impl GrepThread<'_> {
                     }
                 }
             }
-            if extra_bytes > 0 {
-                self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
-                job.shared_bytes.fetch_add(extra_bytes, Ordering::Relaxed);
-            }
+            let _ = self.add_extra_bytes(extra_bytes);
         }
         state
     }

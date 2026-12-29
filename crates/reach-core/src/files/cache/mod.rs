@@ -7,7 +7,7 @@
 //! - `lru.rs`: `FileStamp`, generic `BoundedLru`, and cross-platform path normalization helpers.
 //! - `sharded.rs`: `ShardedSnapshotStore` (16 hash-sharded LRU buckets with independent mutexes).
 //! - `latest.rs`: `LatestStore` (`RwLock` + atomic sequence per-owner OCC baseline map).
-//! - `persist.rs`: `PersistCoordinator` (atomic dirty batching + lock-free temp+rename flush).
+//! - `persist.rs`: `PersistCoordinator` (coalesced background dirty flush + synchronous drain).
 //! - `workspace/`: 64 MiB 16-shard Saturating-CLOCK workspace content/tree cache & dir watcher.
 
 mod api;
@@ -24,42 +24,66 @@ pub mod workspace;
 use crate::outline::ParsedOutline;
 use digest::DigestKey;
 use latest::LatestStore;
-use lru::BoundedLru;
 pub use lru::FileStamp;
 use persist::PersistCoordinator;
 use sharded::ShardedSnapshotStore;
 pub use snapshot::CachedSnapshot;
 use std::{
-    ops::{Deref, DerefMut},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 pub use workspace::WorkspaceCache;
 
-type InnerOutlineLru = BoundedLru<
-    (PathBuf, DigestKey, String),
-    Arc<ParsedOutline>,
-    { SnapshotCache::MAX_OUTLINES },
-    { SnapshotCache::MAX_OUTLINE_BYTES },
->;
+type OutlineKey = (PathBuf, DigestKey, String);
 
-#[derive(Default)]
 struct OutlineLru {
-    inner: InnerOutlineLru,
+    map: hashlink::LruCache<OutlineKey, (Arc<ParsedOutline>, usize)>,
+    total_bytes: usize,
     workspace: Option<Arc<WorkspaceCache>>,
 }
 
-impl Deref for OutlineLru {
-    type Target = InnerOutlineLru;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+impl Default for OutlineLru {
+    fn default() -> Self {
+        Self {
+            map: hashlink::LruCache::new(SnapshotCache::MAX_OUTLINES),
+            total_bytes: 0,
+            workspace: None,
+        }
     }
 }
 
-impl DerefMut for OutlineLru {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+impl OutlineLru {
+    #[cfg(test)]
+    fn reset_entries(&mut self) {
+        self.map.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, key: &OutlineKey) -> Option<Arc<ParsedOutline>> {
+        self.map.get(key).map(|(o, _)| Arc::clone(o))
+    }
+
+    fn upsert(&mut self, key: OutlineKey, outline: Arc<ParsedOutline>, cost: usize) {
+        if cost > SnapshotCache::MAX_OUTLINE_SINGLE_BYTES
+            || cost > SnapshotCache::MAX_OUTLINE_BYTES
+            || SnapshotCache::MAX_OUTLINES == 0
+        {
+            return;
+        }
+        if let Some((_, old_cost)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= SnapshotCache::MAX_OUTLINES
+                || self.total_bytes.saturating_add(cost) > SnapshotCache::MAX_OUTLINE_BYTES)
+        {
+            let Some((_, (_, evicted_cost))) = self.map.remove_lru() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_cost);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(cost);
+        self.map.insert(key, (outline, cost));
     }
 }
 
@@ -67,7 +91,7 @@ impl DerefMut for OutlineLru {
 #[derive(Default)]
 pub struct SnapshotCache {
     entries: ShardedSnapshotStore,
-    latest: LatestStore,
+    latest: Arc<LatestStore>,
     outlines: Mutex<OutlineLru>,
     persist: PersistCoordinator,
     #[cfg(test)]
