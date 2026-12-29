@@ -28,7 +28,7 @@ fn omission_marker(
         let approx_tokens = omitted_bytes.div_ceil(BYTES_PER_TOKEN);
         match spill_key {
             Some(k) => format!(
-                "\n... [{omitted_bytes} B (~{approx_tokens} tok, {omitted_lines} lines) omitted -> cell spill load(\"{k}\", {{section?, grep?, tail?}})] ...\n"
+                "\n... [{omitted_bytes} B (~{approx_tokens} tok, {omitted_lines} lines) omitted -> cell spill load(\"{k}\", {{query?, section?, grep?, tail?}})] ...\n"
             ),
             None => format!(
                 "\n... [{omitted_bytes} bytes omitted to fit output token budget (~{approx_tokens} tokens, {omitted_lines} lines)] ...\n"
@@ -37,7 +37,7 @@ fn omission_marker(
     } else {
         match spill_key {
             Some(k) => format!(
-                "\n... [{omitted_bytes} B omitted -> cell spill load(\"{k}\", {{section?, grep?, tail?}})] ...\n"
+                "\n... [{omitted_bytes} B omitted -> cell spill load(\"{k}\", {{query?, section?, grep?, tail?}})] ...\n"
             ),
             None => {
                 format!("\n... [{omitted_bytes} bytes omitted to fit output token budget] ...\n")

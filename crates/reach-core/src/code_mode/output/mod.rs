@@ -281,7 +281,7 @@ mod drain_tests {
         assert!(text.contains("HEAD_MARKER_START"), "{text}");
         assert!(text.contains("TAIL_SUMMARY_ERROR: 2 failed"), "{text}");
         assert!(
-            text.contains("cell spill load(\"_out_1\", {section?, grep?, tail?})"),
+            text.contains("cell spill load(\"_out_1\", {query?, section?, grep?, tail?})"),
             "{text}"
         );
 
