@@ -23,7 +23,7 @@ use std::path::Path;
 
 use exact::{replace_exact, try_crlf_replace, try_line_number_stripped_edit};
 use fuzzy::{try_dedent_unique_edit_with_spans, try_trimmed_line_edit_with_spans};
-use recovery::{find_closest_segment, push_utf8_bounded};
+use recovery::{find_closest_segment_with_spans, push_utf8_bounded};
 use spans::split_line_spans;
 
 #[cfg(test)]
@@ -64,15 +64,21 @@ pub(super) fn apply_single_edit(
     }
 
     let line_spans = split_line_spans(text);
-    if let Some(res) =
-        try_trimmed_line_edit_with_spans(text, &line_spans, old_string, new_string, replace_all)
-    {
+    if let Some(res) = try_trimmed_line_edit_with_spans(
+        text,
+        &line_spans,
+        file_crlf,
+        old_string,
+        new_string,
+        replace_all,
+    ) {
         return res.map(|s| (s, None));
     }
     if let Some(res) = try_dedent_unique_edit_with_spans(
         path,
         text,
         &line_spans,
+        file_crlf,
         old_string,
         new_string,
         replace_all,
@@ -89,7 +95,7 @@ pub(super) fn apply_single_edit(
     let full_sha = crate::util::hash(before_bytes);
     let wire_sha = changes::wire_hash(&full_sha);
     let snippet_budget = MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(96);
-    let closest = find_closest_segment(text, old_string, snippet_budget);
+    let closest = find_closest_segment_with_spans(text, &line_spans, old_string, snippet_budget);
     let message = if text.is_empty() {
         "old_string was not found (file is empty)".to_owned()
     } else if let Some(ref seg) = closest {

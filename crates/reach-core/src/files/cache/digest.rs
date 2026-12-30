@@ -58,6 +58,7 @@ impl DigestKey {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn matches_str(&self, s: &str) -> bool {
         match self {
             Self::Sha256(b) => Sha256Bytes::from_hex(s) == Some(*b),

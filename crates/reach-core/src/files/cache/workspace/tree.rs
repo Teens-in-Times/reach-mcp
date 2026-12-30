@@ -88,10 +88,34 @@ pub(crate) struct InFlightSignal {
 }
 
 impl InFlightSignal {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             done: Mutex::new(false),
             cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn complete(&self) {
+        let mut done = lock_or_recover(&self.done);
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn wait_timeout(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut done = lock_or_recover(&self.done);
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let (next, _) = match self.cv.wait_timeout(done, rem) {
+                Ok(pair) => pair,
+                Err(p) => p.into_inner(),
+            };
+            done = next;
         }
     }
 }
@@ -115,9 +139,7 @@ impl Drop for TreeBuildGuard<'_> {
                 inflight.remove(&self.key);
             }
         }
-        let mut done = lock_or_recover(&self.signal.done);
-        *done = true;
-        self.signal.cv.notify_all();
+        self.signal.complete();
     }
 }
 
@@ -367,6 +389,14 @@ impl TreeStore {
 
     pub(crate) fn cached_count(&self) -> usize {
         rwlock_read_or_recover(&self.map).records.len()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn has_no_ignore_tree(&self) -> bool {
+        rwlock_read_or_recover(&self.map)
+            .records
+            .keys()
+            .any(|k| k.no_ignore)
     }
 }
 

@@ -1,6 +1,7 @@
 //! AST-aware line-kind classification for `grep({ kind })` (uses `tree-sitter` when `ast` is on).
 //!
 //! Supported kinds: `definition`, `call`, `import`, `comment`, `string`.
+use super::ParsedOutline;
 use crate::error::{Failure, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -41,56 +42,62 @@ pub fn parse_kind_mask(raw: &str) -> Result<u8> {
     Ok(mask)
 }
 
-/// Returns the subset of 1-based `target_lines` in `source` whose AST nodes match `kind_mask`.
-/// Returns `None` if the file extension is not a supported AST language or parsing fails.
 #[cfg(feature = "ast")]
-pub fn filter_lines_by_kind(
+fn resolve_ast_spec(
     path: &Path,
-    source: &str,
-    target_lines: &[usize],
-    kind_mask: u8,
-) -> Option<HashSet<usize>> {
-    use std::cell::RefCell;
-
-    if target_lines.is_empty() || kind_mask == 0 {
-        return Some(HashSet::new());
-    }
-
+) -> Option<(
+    AstLang,
+    &'static str,
+    super::ast::Lang,
+    tree_sitter::Language,
+)> {
+    use super::ast::Lang;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
-
-    let (lang, ts_lang): (AstLang, tree_sitter::Language) = match ext.as_str() {
-        "rs" => (AstLang::Rust, tree_sitter_rust::LANGUAGE.into()),
-        "py" | "pyi" => (AstLang::Python, tree_sitter_python::LANGUAGE.into()),
-        "ts" | "mts" | "cts" => (
+    match ext.as_str() {
+        "rs" => Some((
+            AstLang::Rust,
+            "rust",
+            Lang::Rust,
+            tree_sitter_rust::LANGUAGE.into(),
+        )),
+        "py" | "pyi" => Some((
+            AstLang::Python,
+            "python",
+            Lang::Python,
+            tree_sitter_python::LANGUAGE.into(),
+        )),
+        "ts" | "mts" | "cts" => Some((
             AstLang::TsJs,
+            "typescript",
+            Lang::TsJs,
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        ),
-        "tsx" => (AstLang::TsJs, tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "js" | "jsx" | "mjs" | "cjs" => (AstLang::TsJs, tree_sitter_javascript::LANGUAGE.into()),
-        _ => return None,
-    };
-
-    thread_local! {
-        static KIND_PARSER: RefCell<tree_sitter::Parser> = RefCell::new(tree_sitter::Parser::new());
+        )),
+        "tsx" => Some((
+            AstLang::TsJs,
+            "tsx",
+            Lang::TsJs,
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+        )),
+        "js" | "jsx" | "mjs" | "cjs" => Some((
+            AstLang::TsJs,
+            "javascript",
+            Lang::TsJs,
+            tree_sitter_javascript::LANGUAGE.into(),
+        )),
+        _ => None,
     }
+}
 
-    let tree = KIND_PARSER.with(|cell| {
-        let mut parser = cell.borrow_mut();
-        parser.set_language(&ts_lang).ok()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-        let mut cb = |_: &tree_sitter::ParseState| std::time::Instant::now() >= deadline;
-        let opts = tree_sitter::ParseOptions::new().progress_callback(&mut cb);
-        let src_bytes = source.as_bytes();
-        parser.parse_with_options(
-            &mut |byte, _| src_bytes.get(byte..).unwrap_or(&[]),
-            None,
-            Some(opts),
-        )
-    })?;
-
+#[cfg(feature = "ast")]
+fn collect_matching_lines(
+    tree: &tree_sitter::Tree,
+    lang: AstLang,
+    target_lines: &[usize],
+    kind_mask: u8,
+) -> HashSet<usize> {
     let mut sorted_targets: Vec<usize> = target_lines.to_vec();
     sorted_targets.sort_unstable();
     sorted_targets.dedup();
@@ -109,11 +116,11 @@ pub fn filter_lines_by_kind(
 
         let node_mask = classify_node(lang, node.kind());
         if (node_mask & kind_mask) != 0 {
-            if (node_mask & KIND_DEFINITION) != 0 && (kind_mask & KIND_DEFINITION) != 0 {
-                // For definitions, match the header/start line rather than the entire body.
-                if sorted_targets.binary_search(&start_line).is_ok() {
-                    matched.insert(start_line);
-                }
+            if (node_mask & KIND_DEFINITION) != 0
+                && (kind_mask & KIND_DEFINITION) != 0
+                && sorted_targets.binary_search(&start_line).is_ok()
+            {
+                matched.insert(start_line);
             }
             if (node_mask & !KIND_DEFINITION & kind_mask) != 0 {
                 for &t in &sorted_targets[idx..] {
@@ -135,8 +142,60 @@ pub fn filter_lines_by_kind(
             }
         }
     }
+    matched
+}
 
-    Some(matched)
+/// Returns the subset of 1-based `target_lines` in `source` whose AST nodes match `kind_mask`.
+/// Returns `None` if the file extension is not a supported AST language or parsing fails.
+#[cfg(feature = "ast")]
+pub fn filter_lines_by_kind(
+    path: &Path,
+    source: &str,
+    target_lines: &[usize],
+    kind_mask: u8,
+) -> Option<HashSet<usize>> {
+    if target_lines.is_empty() || kind_mask == 0 {
+        return Some(HashSet::new());
+    }
+    let (lang, _, _, ts_lang) = resolve_ast_spec(path)?;
+    let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let tree = super::ast::parse_tree_with_timeout(&ts_lang, clean_source).ok()?;
+    Some(collect_matching_lines(&tree, lang, target_lines, kind_mask))
+}
+
+/// Single-parse combined AST kind filter + optional `ParsedOutline` extraction (`PERF-07`).
+/// When `want_outline` is `true` and at least one line survives `kind_mask`, reuses the exact
+/// `tree_sitter::Tree` already built for kind filtering — eliminating the second full AST parse!
+#[cfg(feature = "ast")]
+pub fn filter_lines_and_extract_outline(
+    path: &Path,
+    source: &str,
+    target_lines: &[usize],
+    kind_mask: u8,
+    want_outline: bool,
+) -> (Option<HashSet<usize>>, Option<ParsedOutline>) {
+    if target_lines.is_empty() || kind_mask == 0 {
+        return (Some(HashSet::new()), None);
+    }
+    let Some((ast_lang, lang_name, walk_lang, ts_lang)) = resolve_ast_spec(path) else {
+        return (None, None);
+    };
+    let clean_source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let Ok(tree) = super::ast::parse_tree_with_timeout(&ts_lang, clean_source) else {
+        return (None, None);
+    };
+    let matched = collect_matching_lines(&tree, ast_lang, target_lines, kind_mask);
+    let outline = if want_outline && !matched.is_empty() {
+        Some(super::ast::extract_outline_from_tree(
+            lang_name,
+            &tree,
+            clean_source,
+            walk_lang,
+        ))
+    } else {
+        None
+    };
+    (Some(matched), outline)
 }
 
 #[cfg(not(feature = "ast"))]
@@ -147,6 +206,17 @@ pub fn filter_lines_by_kind(
     _kind_mask: u8,
 ) -> Option<HashSet<usize>> {
     None
+}
+
+#[cfg(not(feature = "ast"))]
+pub fn filter_lines_and_extract_outline(
+    _path: &Path,
+    _source: &str,
+    _target_lines: &[usize],
+    _kind_mask: u8,
+    _want_outline: bool,
+) -> (Option<HashSet<usize>>, Option<ParsedOutline>) {
+    (None, None)
 }
 
 #[cfg(feature = "ast")]
@@ -218,16 +288,25 @@ fn foo() {
 }
 ";
         let path = Path::new("sample.rs");
-        let lines = vec![1, 2, 3, 4];
-        let defs = filter_lines_by_kind(path, src, &lines, KIND_DEFINITION).expect("ast");
-        assert_eq!(defs, HashSet::from([3]));
-        let calls = filter_lines_by_kind(path, src, &lines, KIND_CALL).expect("ast");
-        assert_eq!(calls, HashSet::from([4]));
-        let imports = filter_lines_by_kind(path, src, &lines, KIND_IMPORT).expect("ast");
-        assert_eq!(imports, HashSet::from([1]));
-        let comments = filter_lines_by_kind(path, src, &lines, KIND_COMMENT).expect("ast");
-        assert_eq!(comments, HashSet::from([2]));
-        let strings = filter_lines_by_kind(path, src, &lines, KIND_STRING).expect("ast");
-        assert_eq!(strings, HashSet::from([4]));
+        assert_eq!(
+            filter_lines_by_kind(path, src, &[1, 2, 3, 4], KIND_IMPORT),
+            Some(HashSet::from([1]))
+        );
+        assert_eq!(
+            filter_lines_by_kind(path, src, &[1, 2, 3, 4], KIND_COMMENT),
+            Some(HashSet::from([2]))
+        );
+        assert_eq!(
+            filter_lines_by_kind(path, src, &[1, 2, 3, 4], KIND_DEFINITION),
+            Some(HashSet::from([3]))
+        );
+        assert_eq!(
+            filter_lines_by_kind(path, src, &[1, 2, 3, 4], KIND_CALL),
+            Some(HashSet::from([4]))
+        );
+        assert_eq!(
+            filter_lines_by_kind(path, src, &[1, 2, 3, 4], KIND_STRING),
+            Some(HashSet::from([4]))
+        );
     }
 }

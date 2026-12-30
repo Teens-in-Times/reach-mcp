@@ -122,6 +122,20 @@ impl WorkspaceInner {
         self.shards[shard_index(key)].invalidate_key(key);
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[inline]
+    pub(crate) fn contains_exact_key(&self, key: &str) -> bool {
+        self.shards[shard_index(key)].contains_key(key)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[inline]
+    pub(crate) fn any_tracked_file_ids(&self) -> bool {
+        self.shards
+            .iter()
+            .any(|shard| shard.tracked_file_id_count() > 0)
+    }
+
     pub(crate) fn purge_prefix_key(&self, prefix: &str) {
         for shard in self.shards.iter() {
             shard.invalidate_prefix(prefix);
@@ -599,44 +613,55 @@ impl WorkspaceCache {
             return SearchReadResult::SkipUnreadable;
         };
 
-        let resolve_watch_tag = || -> Option<(u64, u64)> {
-            match pre_dw {
-                Some((wid, (pre_reset, pre_mut))) => {
-                    let dw = trust.verified_watcher.as_ref()?;
-                    (dw.id() == wid && dw.is_unchanged(pre_reset, pre_mut))
-                        .then_some((wid, pre_reset))
-                }
+        let upsert_watched_verified = |is_binary: bool, text: Option<Arc<str>>| {
+            let tag = match pre_dw {
+                Some((wid, (pre_reset, pre_mut))) => trust
+                    .verified_watcher
+                    .as_ref()
+                    .filter(|dw| dw.id() == wid && dw.is_unchanged(pre_reset, pre_mut))
+                    .map(|_| (wid, pre_reset)),
                 None => Some((0, 0)),
+            };
+            let Some((wid, c_epoch)) = tag else {
+                return;
+            };
+            if shard.upsert_guarded(
+                pre_inv_seq,
+                UpsertSpec {
+                    key: &key,
+                    stamp,
+                    watcher_id: wid,
+                    content_epoch: c_epoch,
+                    is_binary,
+                    text,
+                },
+            ) && let Some((wid_chk, (pre_reset, pre_mut))) = pre_dw
+                && trust
+                    .verified_watcher
+                    .as_ref()
+                    .is_none_or(|dw| dw.id() != wid_chk || !dw.is_unchanged(pre_reset, pre_mut))
+            {
+                // Dekker SeqCst fence: if a watcher mutation (e.g. hard-link creation) committed
+                // concurrently with `upsert_guarded`, evict immediately so no stale body survives.
+                shard.invalidate_key(&key);
             }
         };
 
-        let probe_utf8 = if hit_eof {
-            &buf[..]
+        let probe_utf8_len = if hit_eof {
+            buf.len()
         } else {
-            crate::util::trim_incomplete_utf8_tail(&buf)
+            crate::util::trim_incomplete_utf8_tail(&buf).len()
         };
-        let probe_is_utf8 =
-            memchr::memchr(0, &buf).is_none() && std::str::from_utf8(probe_utf8).is_ok();
+        let probe_is_utf8 = memchr::memchr(0, &buf).is_none()
+            && std::str::from_utf8(&buf[..probe_utf8_len]).is_ok();
 
         if !probe_is_utf8 {
             if !crate::util::encoding::is_non_utf8_search_candidate(&buf) {
                 if memchr::memchr(0, &buf).is_some()
                     || crate::util::encoding::has_forbidden_binary_control(&buf)
                 {
-                    if links == 1
-                        && let Some((wid, c_epoch)) = resolve_watch_tag()
-                    {
-                        shard.upsert_guarded(
-                            pre_inv_seq,
-                            UpsertSpec {
-                                key: &key,
-                                stamp,
-                                watcher_id: wid,
-                                content_epoch: c_epoch,
-                                is_binary: true,
-                                bytes: None,
-                            },
-                        );
+                    if links == 1 {
+                        upsert_watched_verified(true, None);
                     }
                     return SearchReadResult::SkipBinary;
                 }
@@ -686,42 +711,18 @@ impl WorkspaceCache {
                 return SearchReadResult::SkipUnreadable;
             }
             if memchr::memchr(0, &buf[probe_len..]).is_some() {
-                if links == 1
-                    && let Some((wid, c_epoch)) = resolve_watch_tag()
-                {
-                    shard.upsert_guarded(
-                        pre_inv_seq,
-                        UpsertSpec {
-                            key: &key,
-                            stamp,
-                            watcher_id: wid,
-                            content_epoch: c_epoch,
-                            is_binary: true,
-                            bytes: None,
-                        },
-                    );
+                if links == 1 {
+                    upsert_watched_verified(true, None);
                 }
                 return SearchReadResult::SkipBinary;
             }
-            if std::str::from_utf8(&buf).is_err() {
+            if std::str::from_utf8(&buf[probe_utf8_len..]).is_err() {
                 if crate::util::encoding::is_non_utf8_search_candidate(&buf) {
                     return SearchReadResult::Uncached(buf);
                 }
                 if crate::util::encoding::has_forbidden_binary_control(&buf) {
-                    if links == 1
-                        && let Some((wid, c_epoch)) = resolve_watch_tag()
-                    {
-                        shard.upsert_guarded(
-                            pre_inv_seq,
-                            UpsertSpec {
-                                key: &key,
-                                stamp,
-                                watcher_id: wid,
-                                content_epoch: c_epoch,
-                                is_binary: true,
-                                bytes: None,
-                            },
-                        );
+                    if links == 1 {
+                        upsert_watched_verified(true, None);
                     }
                     return SearchReadResult::SkipBinary;
                 }
@@ -733,20 +734,11 @@ impl WorkspaceCache {
         }
 
         if links == 1 && buf.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-            let shared = Arc::new(buf);
-            if let Some((wid, c_epoch)) = resolve_watch_tag() {
-                shard.upsert_guarded(
-                    pre_inv_seq,
-                    UpsertSpec {
-                        key: &key,
-                        stamp,
-                        watcher_id: wid,
-                        content_epoch: c_epoch,
-                        is_binary: false,
-                        bytes: Some(Arc::clone(&shared)),
-                    },
-                );
-            }
+            let Ok(text_str) = String::from_utf8(buf) else {
+                return SearchReadResult::SkipUnreadable;
+            };
+            let shared: Arc<str> = Arc::from(text_str);
+            upsert_watched_verified(false, Some(Arc::clone(&shared)));
             SearchReadResult::Text(shared)
         } else {
             shard.invalidate_key(&key);
@@ -764,7 +756,7 @@ impl WorkspaceCache {
     ) -> std::io::Result<Option<Arc<Vec<u8>>>> {
         let trust = self.prepare_search_root(root);
         match self.read_for_search(file, None, 4 * 1024 * 1024, 8 * 1024, &trust) {
-            SearchReadResult::Text(b) => Ok(Some(b)),
+            SearchReadResult::Text(s) => Ok(Some(Arc::new(s.as_bytes().to_vec()))),
             SearchReadResult::Uncached(b) => Ok(Some(Arc::new(b))),
             SearchReadResult::SkipBinary => Ok(None),
             SearchReadResult::SkipUnreadable => Err(std::io::Error::new(

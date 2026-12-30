@@ -1,7 +1,5 @@
 //! Public `SnapshotCache` API methods delegating to encapsulated stores.
 
-#[cfg(test)]
-use super::OutlineLru;
 use super::SnapshotCache;
 use super::digest::DigestKey;
 use super::lru::{FileStamp, normalize_cache_path};
@@ -23,7 +21,7 @@ impl SnapshotCache {
     #[cfg(test)]
     pub(in crate::files) const MAX_LATEST_PER_OWNER: usize = super::latest::MAX_LATEST_PER_OWNER;
     pub(super) const MAX_OUTLINES: usize = 64;
-    const MAX_OUTLINE_SINGLE_BYTES: usize = 512 * 1024;
+    pub(super) const MAX_OUTLINE_SINGLE_BYTES: usize = 512 * 1024;
     pub(super) const MAX_OUTLINE_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const MAX_SINGLE_FILE: usize = 1024 * 1024;
     const RACY_MTIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
@@ -199,14 +197,13 @@ impl SnapshotCache {
         lang_key: &str,
     ) -> Option<Arc<ParsedOutline>> {
         self.check_test_poison();
-        let key_path = normalize_cache_path(canon_path);
-        let outlines = crate::util::lock_reset_on_poison(&self.outlines);
-        outlines
-            .items
-            .iter()
-            .rev()
-            .find(|((p, h, l), _)| p == &key_path && h.matches_str(sha256) && l == lang_key)
-            .map(|(_, o)| Arc::clone(o))
+        let key = (
+            normalize_cache_path(canon_path),
+            DigestKey::from_digest_str(sha256),
+            lang_key.to_owned(),
+        );
+        let mut outlines = crate::util::lock_reset_on_poison(&self.outlines);
+        outlines.get(&key)
     }
 
     pub fn insert_outline(
@@ -217,18 +214,17 @@ impl SnapshotCache {
         outline: Arc<ParsedOutline>,
     ) {
         self.check_test_poison();
-        if outline.mem_bytes() > Self::MAX_OUTLINE_SINGLE_BYTES {
+        let cost = outline.mem_bytes();
+        if cost > Self::MAX_OUTLINE_SINGLE_BYTES {
             return;
         }
-        let key_path = normalize_cache_path(canon_path);
-        let sha_key = DigestKey::from_digest_str(sha256);
-        let mut outlines = crate::util::lock_reset_on_poison(&self.outlines);
-        outlines.upsert(
-            |(p, h, l)| p == &key_path && h == &sha_key && l == lang_key,
-            || (key_path.clone(), sha_key.clone(), lang_key.to_owned()),
-            outline,
-            |o| o.mem_bytes(),
+        let key = (
+            normalize_cache_path(canon_path),
+            DigestKey::from_digest_str(sha256),
+            lang_key.to_owned(),
         );
+        let mut outlines = crate::util::lock_reset_on_poison(&self.outlines);
+        outlines.upsert(key, outline, cost);
     }
 
     #[cfg(test)]
@@ -304,7 +300,7 @@ impl SnapshotCache {
             self.inner.clear_poison();
             self.entries.reset_all();
             self.latest.reset_all();
-            *crate::util::lock_reset_on_poison(&self.outlines) = OutlineLru::default();
+            crate::util::lock_reset_on_poison(&self.outlines).reset_entries();
             self.persist.reset_dirty();
         }
     }

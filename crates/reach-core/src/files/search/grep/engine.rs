@@ -25,6 +25,8 @@ use std::{
 };
 
 const CACHED_TREE_CHUNK: usize = 32;
+const LOCAL_FLUSH_BYTES: usize = 4 * 1024;
+const LOCAL_FLUSH_MATCHES: usize = 16;
 
 pub(super) struct GrepJob {
     pub(super) common: WalkCommon,
@@ -64,6 +66,10 @@ pub(super) struct GrepThread<'job> {
     pub(super) job: &'job GrepJob,
     pub(super) local: Vec<SearchMatch>,
     pub(super) local_bytes: usize,
+    /// Thread-local accumulated byte delta not yet flushed to `job.shared_bytes` (`PERF-07`).
+    unflushed_bytes: usize,
+    /// Thread-local accumulated match delta not yet flushed to `job.shared_matches` (`PERF-07`).
+    unflushed_matches: usize,
     pub(super) scratch: Vec<u8>,
     pub(super) local_visited: usize,
 }
@@ -74,6 +80,8 @@ impl<'job> GrepThread<'job> {
             job,
             local: Vec::new(),
             local_bytes: 0,
+            unflushed_bytes: 0,
+            unflushed_matches: 0,
             scratch: Vec::with_capacity(64 * 1024),
             local_visited: 0,
         }
@@ -113,11 +121,67 @@ impl<'job> GrepThread<'job> {
                 || Instant::now() > self.job.common.deadline)
     }
 
+    /// Publish already-accepted thread-local byte/match deltas to global atomics unconditionally
+    /// so `shared_bytes` / `shared_matches` always stay in exact lockstep with `self.local`.
+    fn flush_local_counters(&mut self) {
+        let bytes = self.unflushed_bytes;
+        let matches = self.unflushed_matches;
+        self.unflushed_bytes = 0;
+        self.unflushed_matches = 0;
+        if bytes > 0 {
+            self.job.shared_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if matches > 0 {
+            self.job
+                .shared_matches
+                .fetch_add(matches, Ordering::Relaxed);
+        }
+    }
+
+    /// Account for extra post-match bytes (e.g. inline `enclosing_symbol` or `[lossy decode]`).
+    /// Returns `true` if the thread or global byte budget has been exhausted.
+    pub(super) fn add_extra_bytes(&mut self, extra_bytes: usize) -> bool {
+        if extra_bytes == 0 {
+            return false;
+        }
+        self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
+        self.unflushed_bytes = self.unflushed_bytes.saturating_add(extra_bytes);
+        if self.unflushed_bytes >= LOCAL_FLUSH_BYTES {
+            let b = self.unflushed_bytes;
+            let m = self.unflushed_matches;
+            self.unflushed_bytes = 0;
+            self.unflushed_matches = 0;
+            let prev = self.job.shared_bytes.fetch_add(b, Ordering::Relaxed);
+            if m > 0 {
+                self.job.shared_matches.fetch_add(m, Ordering::Relaxed);
+            }
+            return self.local_bytes >= self.job.thread_byte_budget
+                || prev.saturating_add(b) >= self.job.global_byte_budget;
+        }
+        self.local_bytes >= self.job.thread_byte_budget
+            || self
+                .job
+                .shared_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(self.unflushed_bytes)
+                >= self.job.global_byte_budget
+    }
+
     pub(super) fn unrecord_match(&mut self, removed: SearchMatch) {
         let cost = match_byte_cost(&removed);
         self.local_bytes = self.local_bytes.saturating_sub(cost);
-        self.job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
-        self.job.shared_matches.fetch_sub(1, Ordering::Relaxed);
+        if self.unflushed_bytes >= cost {
+            self.unflushed_bytes -= cost;
+        } else {
+            let rem = cost - self.unflushed_bytes;
+            self.unflushed_bytes = 0;
+            self.job.shared_bytes.fetch_sub(rem, Ordering::Relaxed);
+        }
+        if self.unflushed_matches >= 1 {
+            self.unflushed_matches -= 1;
+        } else {
+            self.job.shared_matches.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn record_match(&mut self, m: SearchMatch) -> bool {
@@ -128,16 +192,56 @@ impl<'job> GrepThread<'job> {
             if self.local_bytes.saturating_add(cost) > job.thread_byte_budget {
                 return false;
             }
-            let prev = job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
-            if prev.saturating_add(cost) > job.global_byte_budget {
-                job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
-                return false;
+            let projected_unflushed = self.unflushed_bytes.saturating_add(cost);
+            let approx_global = job
+                .shared_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(projected_unflushed);
+            if approx_global > job.global_byte_budget {
+                // Publish already-accepted matches in `self.local` before testing `cost` precisely.
+                self.flush_local_counters();
+                let prev = job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
+                if prev.saturating_add(cost) > job.global_byte_budget {
+                    job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                    return false;
+                }
+                self.local_bytes = self.local_bytes.saturating_add(cost);
+                job.shared_matches.fetch_add(1, Ordering::Relaxed);
+                self.local.push(m);
+                return true;
             }
         } else {
+            // Publish the first global match immediately so other workers see `shared_matches > 0`.
             job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
+            job.shared_matches.fetch_add(1, Ordering::Relaxed);
+            self.local_bytes = self.local_bytes.saturating_add(cost);
+            self.local.push(m);
+            return true;
         }
+
         self.local_bytes = self.local_bytes.saturating_add(cost);
-        job.shared_matches.fetch_add(1, Ordering::Relaxed);
+        self.unflushed_bytes = self.unflushed_bytes.saturating_add(cost);
+        self.unflushed_matches += 1;
+        if self.unflushed_bytes >= LOCAL_FLUSH_BYTES
+            || self.unflushed_matches >= LOCAL_FLUSH_MATCHES
+        {
+            let b = self.unflushed_bytes;
+            let mc = self.unflushed_matches;
+            self.unflushed_bytes = 0;
+            self.unflushed_matches = 0;
+            let prev = job.shared_bytes.fetch_add(b, Ordering::Relaxed);
+            if prev.saturating_add(b) > job.global_byte_budget {
+                // Keep previously accepted matches in `self.local`, roll back only `cost` of `m`.
+                let prior_m = mc - 1;
+                job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                if prior_m > 0 {
+                    job.shared_matches.fetch_add(prior_m, Ordering::Relaxed);
+                }
+                self.local_bytes = self.local_bytes.saturating_sub(cost);
+                return false;
+            }
+            job.shared_matches.fetch_add(mc, Ordering::Relaxed);
+        }
         self.local.push(m);
         true
     }
@@ -179,6 +283,25 @@ impl<'job> GrepThread<'job> {
 
 impl Drop for GrepThread<'_> {
     fn drop(&mut self) {
+        if self.unflushed_bytes > 0 {
+            self.job
+                .shared_bytes
+                .fetch_add(self.unflushed_bytes, Ordering::Relaxed);
+            self.unflushed_bytes = 0;
+        }
+        if self.unflushed_matches > 0 {
+            self.job
+                .shared_matches
+                .fetch_add(self.unflushed_matches, Ordering::Relaxed);
+            self.unflushed_matches = 0;
+        }
+        if self.local_visited > 0 {
+            self.job
+                .common
+                .visited
+                .fetch_add(self.local_visited, Ordering::Relaxed);
+            self.local_visited = 0;
+        }
         if !self.local.is_empty()
             && let Ok(mut guard) = self.job.common.matches.lock()
         {
