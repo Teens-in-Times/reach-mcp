@@ -526,6 +526,16 @@ fn run_keygen(action: KeygenCommand) -> Result<()> {
     Ok(())
 }
 
+fn endpoint_cfg_name(ep: &EndpointConfig) -> &str {
+    match ep {
+        EndpointConfig::Ssh(c) => &c.name,
+        EndpointConfig::Tls(c) => &c.name,
+        EndpointConfig::Relay(c) => &c.name,
+        EndpointConfig::Proxy(c) => &c.name,
+        EndpointConfig::Gateway(c) => &c.name,
+    }
+}
+
 fn ensure_join_target_writable(path: &Path, force: bool) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         ensure!(
@@ -578,13 +588,21 @@ async fn run_join(
 
     // Validate existing config & endpoint name collision BEFORE generating keys or consuming the invite.
     let mut cfg = load_raw_connect_config_or_empty(config_path)?;
-    let existing_slot = cfg.endpoints.iter().position(|ep| match ep {
-        EndpointConfig::Ssh(c) => c.name == ep_name,
-        EndpointConfig::Tls(c) => c.name == ep_name,
-        EndpointConfig::Relay(c) => c.name == ep_name,
-        EndpointConfig::Proxy(c) => c.name == ep_name,
-        EndpointConfig::Gateway(c) => c.name == ep_name,
-    });
+    if let Some(colliding) = cfg
+        .endpoints
+        .iter()
+        .map(endpoint_cfg_name)
+        .find(|existing| existing.eq_ignore_ascii_case(&ep_name) && *existing != ep_name)
+    {
+        bail!(
+            "endpoint name '{ep_name}' collides case-insensitively with existing endpoint '{colliding}' in {} (would clobber credential files on case-insensitive filesystems)",
+            config_path.display()
+        );
+    }
+    let existing_slot = cfg
+        .endpoints
+        .iter()
+        .position(|ep| endpoint_cfg_name(ep) == ep_name);
     if existing_slot.is_some() && !force {
         bail!(
             "endpoint '{ep_name}' already exists in {} (pass --force to overwrite)",
@@ -781,11 +799,43 @@ fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result
             };
 
             let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+            if let Some(colliding_ep) = cfg
+                .endpoints
+                .iter()
+                .map(endpoint_cfg_name)
+                .find(|existing| existing.eq_ignore_ascii_case(&gateway) && *existing != gateway)
+            {
+                bail!(
+                    "gateway name '{gateway}' collides case-insensitively with existing endpoint '{colliding_ep}' in {}",
+                    config_path.display()
+                );
+            }
+            if let Some(existing_ep) = cfg
+                .endpoints
+                .iter()
+                .find(|ep| endpoint_cfg_name(ep) == gateway)
+                && !matches!(existing_ep, EndpointConfig::Gateway(_))
+            {
+                bail!(
+                    "endpoint '{gateway}' in {} is not a gateway endpoint",
+                    config_path.display()
+                );
+            }
             let gw_listen = if let Some(EndpointConfig::Gateway(gw)) = cfg
                 .endpoints
                 .iter_mut()
                 .find(|ep| matches!(ep, EndpointConfig::Gateway(g) if g.name == gateway))
             {
+                if let Some(colliding_peer) = gw
+                    .peers
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(&peer_name) && p.name != peer_name)
+                {
+                    bail!(
+                        "peer name '{peer_name}' collides case-insensitively with existing peer '{}' in gateway '{gateway}'",
+                        colliding_peer.name
+                    );
+                }
                 if let Some(existing) = gw.peers.iter_mut().find(|p| p.name == peer_name) {
                     *existing = new_peer;
                 } else {
@@ -1151,6 +1201,24 @@ mod tests {
             other => panic!("expected gateway, got {other:?}"),
         }
 
+        // Case-insensitive peer collision (`ALICE` vs existing `alice`) must fail closed.
+        let collide_err = run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Add {
+                ticket: ticket.encode_uri().unwrap(),
+                name: Some("ALICE".to_owned()),
+                gateway: "gateway".to_owned(),
+                listen: "127.0.0.1:42400".parse().unwrap(),
+                proxy: None,
+            },
+        )
+        .expect_err("case-insensitive peer name collision must be rejected");
+        assert!(
+            format!("{collide_err:#}").contains("collides case-insensitively"),
+            "unexpected error: {collide_err:#}"
+        );
+
         run_peer(&home, &cfg_path, PeerCommand::List).unwrap();
         run_peer(
             &home,
@@ -1300,6 +1368,36 @@ mod tests {
                 "leftover staged cert file: {name}"
             );
         }
+
+        // 3. Case-insensitive endpoint collision (`Alice` already configured vs `alice` join --force)
+        // must fail closed BEFORE touching Alice's live credentials on case-insensitive filesystems!
+        let existing_cfg = ConnectConfig {
+            target: DEFAULT_TARGET,
+            endpoints: vec![EndpointConfig::Ssh(SshEndpointConfig {
+                name: "Alice".to_owned(),
+                host: "vps".to_owned(),
+                hostname: "203.0.113.1".to_owned(),
+                host_key_alias: "vps-key".to_owned(),
+                remote_port: 18080,
+                target: None,
+                proxy: None,
+                port: None,
+                user: None,
+                identity_file: None,
+                remote_bind_addr: None,
+                server_alive_interval: None,
+                server_alive_count_max: None,
+            })],
+        };
+        save_connect_config_atomic(&home, &cfg_path, &existing_cfg).unwrap();
+        let collide_err = run_join(&home, &cfg_path, &uri, None, None, None, true)
+            .await
+            .expect_err("case-insensitive join --force collision must fail closed");
+        assert!(
+            format!("{collide_err:#}").contains("collides case-insensitively"),
+            "unexpected error: {collide_err:#}"
+        );
+        assert_eq!(std::fs::read(&live_key).unwrap(), b"OLD_AUTH_KEY");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

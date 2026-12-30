@@ -136,10 +136,53 @@ pub fn validate_invite_node_id(node_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-struct InviteFileHint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetadataStamp {
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FileMetadataStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InviteFileHint {
+    stamp: FileMetadataStamp,
     max_active_expires_at_unix: Option<u64>,
 }
 
@@ -189,12 +232,10 @@ impl InviteStore {
             *lock_or_recover(&self.hint) = None;
             return false;
         };
-        let modified = meta.modified().ok();
-        let len = meta.len();
+        let stamp = FileMetadataStamp::from_metadata(&meta);
         let guard = lock_or_recover(&self.hint);
         if let Some(cached) = *guard
-            && cached.modified == modified
-            && cached.len == len
+            && cached.stamp == stamp
         {
             return cached
                 .max_active_expires_at_unix
@@ -212,8 +253,7 @@ impl InviteStore {
             .max();
         if let Ok(meta) = fs::symlink_metadata(&self.invites_path) {
             *lock_or_recover(&self.hint) = Some(InviteFileHint {
-                modified: meta.modified().ok(),
-                len: meta.len(),
+                stamp: FileMetadataStamp::from_metadata(&meta),
                 max_active_expires_at_unix,
             });
         } else {
@@ -598,6 +638,14 @@ mod tests {
             store.consume_and_enroll(&bob_frame).is_err(),
             "revoked pending invite token must be rejected"
         );
+        assert!(!store.may_have_active_invites());
+
+        // Cross-process InviteStore writing a new invite invalidates the server store's cached negative hint.
+        let cli_store = InviteStore::new(&invites_path, &nodes_path);
+        let _ = cli_store
+            .create_invite("carol", "carol.reach.internal", 3600)
+            .unwrap();
+        assert!(store.may_have_active_invites());
 
         let _ = fs::remove_dir_all(&dir);
     }

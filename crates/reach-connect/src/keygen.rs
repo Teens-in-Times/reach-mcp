@@ -331,6 +331,7 @@ pub fn sign_leaf_cert(
         std::str::from_utf8(&ca_key_bytes).context("CA private key is not UTF-8 PEM")?;
     let ca_key_pair =
         KeyPair::from_pem(ca_key_str).context("failed to parse CA private key PEM")?;
+    let has_ca_ski = ca_ski.is_some();
     let mut ca_params = CertificateParams::default();
     ca_params.distinguished_name = ca_dn;
     if let Some(ski) = ca_ski {
@@ -345,7 +346,7 @@ pub fn sign_leaf_cert(
     let primary_cn = normalized[0].clone();
 
     let mut params = CertificateParams::default();
-    params.use_authority_key_identifier_extension = true;
+    params.use_authority_key_identifier_extension = has_ca_ski;
     params.subject_alt_names = san_types;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, primary_cn.clone());
@@ -1129,6 +1130,151 @@ mod tests {
         assert_eq!(&r, b"ok");
         s_task.await.unwrap();
 
+        // External minimal v3 CA without SubjectKeyIdentifier must NOT get a mismatched synthesized AKI on signed leaves!
+        let noski_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut noski_ca_params = CertificateParams::default();
+        noski_ca_params.use_authority_key_identifier_extension = false;
+        let mut noski_dn = DistinguishedName::new();
+        noski_dn.push(DnType::CommonName, "Minimal No-SKI External CA");
+        noski_ca_params.distinguished_name = noski_dn;
+        noski_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        noski_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let raw_ca_der = noski_ca_params
+            .self_signed(&noski_ca_key)
+            .unwrap()
+            .der()
+            .to_vec();
+        // Verify helper test builder: strip SKI by building a v3 CA without SKI if rcgen emitted one,
+        // or check `verify_cert_is_ca_and_extract_ski` when SKI is absent.
+        let noski_der = strip_ski_extension_for_test(&raw_ca_der, &noski_ca_key);
+        assert_eq!(
+            verify_cert_is_ca_and_extract_ski(&noski_der).unwrap(),
+            None,
+            "test CA must have BasicConstraints(cA=true) and no SKI"
+        );
+        let noski_ca_pem = pem_encode_cert_for_test(&noski_der);
+        let noski_ca_cert_path = dir.join("noski-ca.crt");
+        let noski_ca_key_path = dir.join("noski-ca.key");
+        fs::write(&noski_ca_cert_path, noski_ca_pem).unwrap();
+        fs::write(&noski_ca_key_path, noski_ca_key.serialize_pem()).unwrap();
+
+        let noski_leaf_cert = dir.join("noski-leaf.crt");
+        let noski_leaf_key = dir.join("noski-leaf.key");
+        sign_leaf_cert(
+            &noski_ca_cert_path,
+            &noski_ca_key_path,
+            &["noski.reach.internal".to_owned()],
+            &noski_leaf_cert,
+            &noski_leaf_key,
+            30,
+            KeyAlgorithm::Ed25519,
+            false,
+            true,
+        )
+        .unwrap();
+        let (noski_leaf_ders, _) = load_certs_and_key(&noski_leaf_cert, &noski_leaf_key).unwrap();
+        // OID 2.5.29.35 (AuthorityKeyIdentifier) = 06 03 55 1d 23 must be absent when CA had no SKI!
+        assert!(
+            !noski_leaf_ders[0]
+                .as_ref()
+                .windows(5)
+                .any(|w| w == [0x06, 0x03, 0x55, 0x1D, 0x23]),
+            "leaf signed by SKI-less CA must omit AKI extension rather than synthesizing a mismatched AKI"
+        );
+        let noski_cli_cfg =
+            build_tls13_client_config(None, Some(&noski_ca_cert_path), None, vec![]).unwrap();
+        let noski_acc =
+            TlsStreamAcceptor::new(TlsServerConfig::new(&noski_leaf_cert, &noski_leaf_key))
+                .unwrap();
+        let (ns_io, nc_io) = tokio::io::duplex(64 * 1024);
+        let ns_task = tokio::spawn(async move {
+            let (mut s, _) = noski_acc.accept(box_stream(ns_io)).await.unwrap();
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let mut nc_tls = TlsConnector::from(noski_cli_cfg)
+            .connect(ServerName::try_from("noski.reach.internal").unwrap(), nc_io)
+            .await
+            .unwrap();
+        nc_tls.write_all(b"hi").await.unwrap();
+        let mut nr = [0u8; 2];
+        nc_tls.read_exact(&mut nr).await.unwrap();
+        assert_eq!(&nr, b"hi");
+        ns_task.await.unwrap();
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, (len & 0xFF) as u8]);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn strip_ski_extension_for_test(ca_der: &[u8], ca_key: &KeyPair) -> Vec<u8> {
+        use ring::{
+            rand::SystemRandom, signature::ECDSA_P256_SHA256_ASN1_SIGNING, signature::EcdsaKeyPair,
+        };
+        let (_, cert_body, _) = read_der_tlv(ca_der).unwrap();
+        let (_, tbs_body, after_tbs) = read_der_tlv(cert_body).unwrap();
+        let (alg_tag, alg_body, _) = read_der_tlv(after_tbs).unwrap();
+        let alg_tlv = der_wrap(alg_tag, alg_body);
+
+        let mut rest = tbs_body;
+        let mut new_tbs_fields = Vec::new();
+        while !rest.is_empty() {
+            let (ftag, fbody, after) = read_der_tlv(rest).unwrap();
+            rest = after;
+            if ftag == 0xA3 {
+                let (_, mut exts_seq, _) = read_der_tlv(fbody).unwrap();
+                let mut kept_exts = Vec::new();
+                while !exts_seq.is_empty() {
+                    let (etag, ebody, eafter) = read_der_tlv(exts_seq).unwrap();
+                    exts_seq = eafter;
+                    let (_, oid, _) = read_der_tlv(ebody).unwrap();
+                    if oid != [0x55, 0x1D, 0x0E] {
+                        kept_exts.extend_from_slice(&der_wrap(etag, ebody));
+                    }
+                }
+                let seq = der_wrap(0x30, &kept_exts);
+                new_tbs_fields.extend_from_slice(&der_wrap(0xA3, &seq));
+            } else {
+                new_tbs_fields.extend_from_slice(&der_wrap(ftag, fbody));
+            }
+        }
+        let new_tbs = der_wrap(0x30, &new_tbs_fields);
+        let pkcs8 = ca_key.serialize_der();
+        let rng = SystemRandom::new();
+        let ring_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng).unwrap();
+        let sig = ring_kp.sign(&rng, &new_tbs).unwrap();
+        let mut bit_str = vec![0x00];
+        bit_str.extend_from_slice(sig.as_ref());
+        let sig_tlv = der_wrap(0x03, &bit_str);
+        let mut full_cert = new_tbs;
+        full_cert.extend_from_slice(&alg_tlv);
+        full_cert.extend_from_slice(&sig_tlv);
+        der_wrap(0x30, &full_cert)
+    }
+
+    fn pem_encode_cert_for_test(der: &[u8]) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+        out
     }
 }

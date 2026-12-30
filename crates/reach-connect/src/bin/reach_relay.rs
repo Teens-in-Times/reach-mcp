@@ -252,7 +252,6 @@ struct Args {
 
 #[derive(Debug)]
 struct EffectiveRelayArgs {
-    config_path: Option<PathBuf>,
     listen: SocketAddr,
     control_sni: String,
     cert: PathBuf,
@@ -408,7 +407,6 @@ fn resolve_effective_args(args: Args) -> Result<EffectiveRelayArgs> {
     );
 
     Ok(EffectiveRelayArgs {
-        config_path: args.config,
         listen,
         control_sni,
         cert,
@@ -558,7 +556,7 @@ fn run_invite(
     Ok(())
 }
 
-fn resolve_revoke_paths(args: &Args) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+fn resolve_revoke_paths(args: &Args) -> Result<(PathBuf, PathBuf)> {
     let file_cfg = match &args.config {
         Some(cfg_path) => Some(load_relay_file_config(cfg_path)?),
         None => None,
@@ -573,24 +571,16 @@ fn resolve_revoke_paths(args: &Args) -> Result<(PathBuf, PathBuf, Option<PathBuf
         .clone()
         .or_else(|| file_cfg.as_ref().and_then(|f| f.invites.clone()))
         .unwrap_or_else(|| InviteStore::default_path_for_nodes(&nodes));
-    Ok((nodes, invites, args.config.clone()))
+    Ok((nodes, invites))
 }
 
-fn resolve_relay_reload_req_path(
-    _config_path: Option<&Path>,
-    nodes_path: &Path,
-) -> Option<PathBuf> {
+fn resolve_relay_reload_req_path(nodes_path: &Path) -> Option<PathBuf> {
     ReachHome::resolve(None, Some(nodes_path))
         .ok()
         .map(|(h, _)| h.relay_reload_req_file())
 }
 
-fn run_revoke(
-    nodes_path: &Path,
-    invites_path: &Path,
-    config_path: Option<&Path>,
-    node_id: &str,
-) -> Result<()> {
+fn run_revoke(nodes_path: &Path, invites_path: &Path, node_id: &str) -> Result<()> {
     let store = InviteStore::new(invites_path, nodes_path);
     let (removed_node, removed_invite) = store.revoke_node_or_invite(node_id)?;
     ensure!(
@@ -600,27 +590,13 @@ fn run_revoke(
         invites_path.display()
     );
     let mut reload_triggered = false;
-    if removed_node && let Some(req) = resolve_relay_reload_req_path(config_path, nodes_path) {
+    if removed_node && let Some(req) = resolve_relay_reload_req_path(nodes_path) {
         match write_file_atomic(&req, b"1\n", true) {
             Ok(()) => reload_triggered = true,
             Err(err) => eprintln!(
                 "warning: failed to write reload marker {}: {err}",
                 req.display()
             ),
-        }
-        if let Some(cfg) = config_path
-            && let Ok((cfg_home, _)) = ReachHome::resolve(None, Some(cfg))
-        {
-            let alt_req = cfg_home.relay_reload_req_file();
-            if alt_req != req {
-                match write_file_atomic(&alt_req, b"1\n", true) {
-                    Ok(()) => reload_triggered = true,
-                    Err(err) => eprintln!(
-                        "warning: failed to write reload marker {}: {err}",
-                        alt_req.display()
-                    ),
-                }
-            }
         }
     }
     let reload_note = if reload_triggered {
@@ -691,7 +667,7 @@ async fn run_serve(eff: EffectiveRelayArgs) -> Result<()> {
     let registry = Arc::new(ReloadableRegistry::load_file(&eff.nodes)?);
     let limits =
         RelayLimits::new(eff.limits).with_max_preauth_handshakes(eff.max_preauth_handshakes);
-    let reload_req_file = resolve_relay_reload_req_path(eff.config_path.as_deref(), &eff.nodes);
+    let reload_req_file = resolve_relay_reload_req_path(&eff.nodes);
 
     let params = HotReloadRelayParams {
         control_sni: eff.control_sni,
@@ -765,8 +741,8 @@ fn main() -> Result<()> {
             run_invite(&eff, &node_id, sni, relay_host, relay_port, ttl_secs)
         }
         Some(RelayCommand::Revoke { node_id }) => {
-            let (nodes_path, invites_path, config_path) = resolve_revoke_paths(&args)?;
-            run_revoke(&nodes_path, &invites_path, config_path.as_deref(), &node_id)
+            let (nodes_path, invites_path) = resolve_revoke_paths(&args)?;
+            run_revoke(&nodes_path, &invites_path, &node_id)
         }
         Some(RelayCommand::Status { admin_addr }) => {
             let addr = if let Some(a) = admin_addr.or(args.admin_listen) {
@@ -895,12 +871,12 @@ mod tests {
             "alice",
         ])
         .unwrap();
-        let (rev_nodes, rev_invites, rev_cfg) = resolve_revoke_paths(&rev_args).unwrap();
+        let (rev_nodes, rev_invites) = resolve_revoke_paths(&rev_args).unwrap();
         assert_eq!(rev_nodes, dir.join("nodes.json"));
         assert_eq!(rev_invites, dir.join("invites.json"));
-        run_revoke(&rev_nodes, &rev_invites, rev_cfg.as_deref(), "alice").unwrap();
+        run_revoke(&rev_nodes, &rev_invites, "alice").unwrap();
         assert!(
-            run_revoke(&rev_nodes, &rev_invites, rev_cfg.as_deref(), "alice").is_err(),
+            run_revoke(&rev_nodes, &rev_invites, "alice").is_err(),
             "second revoke after invite removal must return not-found error"
         );
 

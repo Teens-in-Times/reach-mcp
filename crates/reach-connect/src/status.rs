@@ -206,6 +206,7 @@ impl ConnectStatus {
                 }
             } else {
                 s.connected_since_unix = None;
+                self.clear_rtt();
             }
             if let Some(raw) = last_error {
                 s.last_error_kind = Some(classify_tunnel_error(&raw));
@@ -321,8 +322,10 @@ mod tests {
         assert_eq!(snap.last_error_kind, None);
         assert_eq!(snap.last_error, None);
 
+        assert_eq!(snap.rtt_ms, Some(42));
         status.set("stopped", None, false);
         let snap = status.snapshot();
         assert_eq!(snap.connected_since_unix, None);
+        assert_eq!(snap.rtt_ms, None);
     }
 }

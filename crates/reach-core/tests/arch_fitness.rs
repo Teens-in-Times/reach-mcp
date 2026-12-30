@@ -868,6 +868,7 @@ fn arch_workspace_crates_decoupled() {
     let forbidden_connect_deps = [
         "reach-core",
         "reach-mcp",
+        "axum",
         "v8",
         "tree-sitter",
         "tree-sitter-rust",
@@ -881,6 +882,10 @@ fn arch_workspace_crates_decoupled() {
         "aws-lc-sys",
         "native-tls",
         "rustls-pemfile",
+        "ed25519-dalek",
+        "hmac",
+        "sha2",
+        "sha1",
     ];
     for forbidden in forbidden_connect_deps {
         assert!(

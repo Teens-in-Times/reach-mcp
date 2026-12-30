@@ -1125,3 +1125,207 @@ async fn in_flight_auth_handshake_revoked_before_auth_frame_is_rejected() {
     let _ = relay_task.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn relay_host_with_epoch_store_recovers_automatically_after_relay_server_restart() {
+    use reach_connect::{
+        relay::{
+            epoch_store::EpochStore,
+            host::{RelayHostConfig, run_relay_host_with_epoch_store},
+            proxy::{ProxyClientConfig, run_proxy_client_on_listener},
+        },
+        status::ConnectStatus,
+    };
+
+    let dir = temp_dir("relay-restart-epoch-resync");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let host_cert = dir.join("host.crt");
+    let host_key = dir.join("host.key");
+    let node_key = dir.join("alice.key");
+    let node_pub = dir.join("alice.pub");
+    let nodes_file = dir.join("nodes.json");
+    let epoch_file = dir.join("relay-epochs.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.restart.test", &relay_cert, &relay_key, 30, true).unwrap();
+    let host_cert_res =
+        generate_self_signed_cert("alice.restart.internal", &host_cert, &host_key, 30, true)
+            .unwrap();
+    generate_ed25519_keypair(&node_key, Some(&node_pub), true).unwrap();
+    fs::write(
+        &nodes_file,
+        serde_json::to_vec(&serde_json::json!({
+            "nodes": [{
+                "node_id": "alice",
+                "sni_label": "alice.restart.internal",
+                "auth": "ed25519",
+                "key_file": node_pub
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Local echo backend behind host.
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_stop = CancellationToken::new();
+    let bstop = backend_stop.clone();
+    let backend_task = tokio::spawn(async move {
+        loop {
+            let (mut s, _) = tokio::select! {
+                _ = bstop.cancelled() => break,
+                res = backend_listener.accept() => res.unwrap(),
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // Pre-seed EpochStore to epoch 5 (simulating a long-running host that previously reached epoch 5),
+    // then start a brand-new reach-relay server whose fresh RelayRouter starts at current_epoch == 0!
+    let epoch_store = Arc::new(EpochStore::open(&epoch_file));
+    epoch_store
+        .record("ctrl.restart.test", "alice", "alice.restart.internal", 5)
+        .unwrap();
+    assert_eq!(
+        epoch_store.get("ctrl.restart.test", "alice", "alice.restart.internal"),
+        5
+    );
+
+    let spawn_fresh_relay = |addr: std::net::SocketAddr| {
+        let relay_cert = relay_cert.clone();
+        let relay_key = relay_key.clone();
+        let nodes_file = nodes_file.clone();
+        async move {
+            let listener = TcpListener::bind(addr).await.unwrap();
+            let bound_addr = listener.local_addr().unwrap();
+            let mut tls_cfg = TlsServerConfig::new(&relay_cert, &relay_key);
+            tls_cfg.alpn_protocols = vec![RELAY_ALPN.to_vec(), b"http/1.1".to_vec()];
+            let tls_acceptor = Arc::new(TlsStreamAcceptor::new(tls_cfg).unwrap());
+            let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+                listener,
+                HotReloadRelayParams {
+                    control_sni: "ctrl.restart.test".to_owned(),
+                    tls_acceptor,
+                    registry,
+                    transport: RelayTransport::TlsAlpn,
+                    ws_path: DEFAULT_WS_PATH.to_owned(),
+                    max_streams_per_node: 16,
+                    yamux_window_bytes: None,
+                    limits: RelayLimits::new(RelayLimitsConfig::default()),
+                    reload_poll_interval: Duration::from_secs(60),
+                    reload_req_file: None,
+                },
+                RelayServerExtras {
+                    proxy_protocol: false,
+                    trusted_proxies: Vec::new(),
+                    invites: None,
+                    metrics: None,
+                    admin_listen: None,
+                },
+                stop.clone(),
+            ));
+            (bound_addr, stop, task)
+        }
+    };
+
+    let (relay_addr, relay_stop1, relay_task1) =
+        spawn_fresh_relay("127.0.0.1:0".parse().unwrap()).await;
+
+    let relay_pin = decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap();
+    let host_pin = decode_sha256_hex(&host_cert_res.spki_sha256_hex).unwrap();
+    let host_acceptor =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&host_cert, &host_key)).unwrap());
+    let host_status = ConnectStatus::new("alice-relay", true);
+    let host_stop = CancellationToken::new();
+    let host_cfg = RelayHostConfig {
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port: relay_addr.port(),
+        control_sni: "ctrl.restart.test".to_owned(),
+        node_id: "alice".to_owned(),
+        sni_label: "alice.restart.internal".to_owned(),
+        auth_alg: AuthAlgorithm::Ed25519,
+        key_file: node_key,
+        transport: RelayTransport::TlsAlpn,
+        ws_path: DEFAULT_WS_PATH.to_owned(),
+        relay_spki_sha256: vec![relay_pin],
+        relay_ca_cert: None,
+        proxy: None,
+        target: backend_addr,
+        max_streams: 16,
+        yamux_window_bytes: None,
+    };
+    let host_task = tokio::spawn(run_relay_host_with_epoch_store(
+        host_cfg,
+        host_acceptor,
+        Some(Arc::clone(&epoch_store)),
+        host_stop.clone(),
+        host_status.clone(),
+    ));
+
+    // Host started with EpochStore=5 against a fresh RelayRouter(current_epoch=0); it MUST
+    // resync 5 -> 0 on the authenticated 409 and fast-retry 0 -> 1 without deadlocking!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = host_status.snapshot();
+        if snap.state == "connected" && snap.current_epoch == Some(1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "host failed to self-heal after relay restart; snapshot={snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        EpochStore::open(&epoch_file).get("ctrl.restart.test", "alice", "alice.restart.internal"),
+        1,
+        "persisted EpochStore must reflect resynced epoch 1 after relay restart"
+    );
+
+    // Verify end-to-end traffic works immediately through Mode B proxy!
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_stop = CancellationToken::new();
+    let proxy_task = tokio::spawn(run_proxy_client_on_listener(
+        proxy_listener,
+        ProxyClientConfig {
+            listen: proxy_addr,
+            relay_host: "127.0.0.1".to_owned(),
+            relay_port: relay_addr.port(),
+            sni: "alice.restart.internal".to_owned(),
+            pinned_spki_sha256: vec![host_pin],
+            proxy: None,
+            client_cert: None,
+            client_key: None,
+        },
+        proxy_stop.clone(),
+    ));
+
+    let mut cli = TcpStream::connect(proxy_addr).await.unwrap();
+    cli.write_all(b"self-healed").await.unwrap();
+    let mut echoed = [0u8; 11];
+    cli.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"self-healed");
+    drop(cli);
+
+    proxy_stop.cancel();
+    host_stop.cancel();
+    relay_stop1.cancel();
+    backend_stop.cancel();
+    let _ = proxy_task.await;
+    let _ = host_task.await;
+    let _ = relay_task1.await;
+    let _ = backend_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}

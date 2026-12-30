@@ -182,7 +182,7 @@ impl CachedHostAuthKey {
 #[derive(Debug)]
 struct EpochConflictError {
     message: String,
-    advanced: bool,
+    resynced: bool,
 }
 
 impl std::fmt::Display for EpochConflictError {
@@ -193,15 +193,16 @@ impl std::fmt::Display for EpochConflictError {
 
 impl std::error::Error for EpochConflictError {}
 
-fn epoch_conflict_advanced(err: &anyhow::Error) -> Option<bool> {
-    err.downcast_ref::<EpochConflictError>().map(|e| e.advanced)
+fn epoch_conflict_resynced(err: &anyhow::Error) -> Option<bool> {
+    err.downcast_ref::<EpochConflictError>().map(|e| e.resynced)
 }
 
 /// Decides whether a `409` epoch conflict qualifies for an immediate fast retry (up to 3 times)
-/// without exponential backoff. Only strictly advancing server epochs (`advanced == true`) earn
-/// a fast retry; stalled/regressing conflicts fall back immediately to normal backoff.
-pub(crate) fn should_fast_retry_epoch_conflict(advanced: bool, fast_retries_used: &mut u8) -> bool {
-    if advanced && *fast_retries_used < MAX_EPOCH_FAST_RETRIES {
+/// without exponential backoff. Only conflicts that moved the client's epoch cursor to a
+/// different authenticated server epoch (`resynced == true`, e.g. catch-up or post-relay-restart
+/// `0` reset) earn a fast retry; stalled conflicts fall back immediately to normal backoff.
+pub(crate) fn should_fast_retry_epoch_conflict(resynced: bool, fast_retries_used: &mut u8) -> bool {
+    if resynced && *fast_retries_used < MAX_EPOCH_FAST_RETRIES {
         *fast_retries_used += 1;
         true
     } else {
@@ -317,8 +318,8 @@ pub async fn run_relay_host_with_epoch_store<A: StreamAcceptor>(
                     &format!("relay/{}", cfg.node_id),
                     &format!("session ended: {err}"),
                 );
-                if let Some(advanced) = epoch_conflict_advanced(&err)
-                    && should_fast_retry_epoch_conflict(advanced, &mut fast_retries_used)
+                if let Some(resynced) = epoch_conflict_resynced(&err)
+                    && should_fast_retry_epoch_conflict(resynced, &mut fast_retries_used)
                 {
                     status.set("reconnecting", Some(err.to_string()), false);
                     continue;
@@ -430,7 +431,7 @@ async fn run_single_session_internal<A: StreamAcceptor>(
             .context("WebSocket upgrade timed out")??;
             let (accepted, _caps) = tokio::time::timeout(
                 SESSION_HANDSHAKE_TIMEOUT,
-                perform_control_auth(&mut ws, cfg, auth_key, epoch_hint, &[]),
+                perform_control_auth(&mut ws, cfg, auth_key, epoch_hint, epoch_store, status, &[]),
             )
             .await
             .context("control auth timed out")??;
@@ -470,7 +471,15 @@ async fn run_single_session_internal<A: StreamAcceptor>(
             let advertised_caps = [CAP_KEEPALIVE_V1];
             let (accepted, negotiated_caps) = tokio::time::timeout(
                 SESSION_HANDSHAKE_TIMEOUT,
-                perform_control_auth(&mut tls, cfg, auth_key, epoch_hint, &advertised_caps),
+                perform_control_auth(
+                    &mut tls,
+                    cfg,
+                    auth_key,
+                    epoch_hint,
+                    epoch_store,
+                    status,
+                    &advertised_caps,
+                ),
             )
             .await
             .context("control auth timed out")??;
@@ -569,11 +578,14 @@ async fn drain_forwards(active_forwards: &mut JoinSet<()>) {
     while active_forwards.join_next().await.is_some() {}
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn perform_control_auth<S>(
     stream: &mut S,
     cfg: &RelayHostConfig,
     auth_key: &HostAuthKey,
     epoch_hint: &AtomicU64,
+    epoch_store: Option<&EpochStore>,
+    status: &ConnectStatus,
     advertised_caps: &[&str],
 ) -> Result<(u64, Vec<String>)>
 where
@@ -612,11 +624,27 @@ where
             current_epoch,
         } => {
             if let Some(current) = extract_conflict_epoch(code, current_epoch, &message) {
-                let prev = epoch_hint.fetch_max(current, Ordering::AcqRel);
-                let advanced = current > prev.max(base_epoch);
+                let resynced = current != base_epoch;
+                if resynced || current != prev_hint {
+                    epoch_hint.store(current, Ordering::Release);
+                    status.set_epoch(current);
+                    if let Some(store) = epoch_store
+                        && let Err(err) = store.sync_server_epoch(
+                            &cfg.control_sni,
+                            &cfg.node_id,
+                            &cfg.sni_label,
+                            current,
+                        )
+                    {
+                        log_util::log_warn(
+                            &format!("relay/{}", cfg.node_id),
+                            &format!("failed to resync server epoch {current}: {err}"),
+                        );
+                    }
+                }
                 return Err(anyhow::Error::new(EpochConflictError {
                     message: format!("relay authentication rejected ({code}): {message}"),
-                    advanced,
+                    resynced,
                 }));
             }
             bail!("relay authentication rejected ({code}): {message}")

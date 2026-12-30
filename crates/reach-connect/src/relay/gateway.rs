@@ -11,8 +11,10 @@
 //! - Strictly rejects HTTP/1.1 smuggling vectors (bare LF/CR, obs-fold, whitespace before `:`,
 //!   conflicting `Transfer-Encoding` + `Content-Length`, mismatched duplicate `Content-Length`,
 //!   protocol-relative `//` paths, and non-WebSocket `Upgrade` keep-alive bypasses).
-//! - Streams request bodies and SSE (`text/event-stream`) responses zero-buffer via
-//!   `copy_bidirectional_with_cancel` without ever truncating bytes read past `\r\n\r\n`.
+//! - Enforces strict single-request HTTP/1.1 framing in both directions: rejects HTTP pipelining,
+//!   validates upstream HTTP/1.1 response headers, forces `Connection: close` on all non-WebSocket
+//!   responses, and terminates each connection at the exact end of the framed response body so an
+//!   untrusted remote peer can never hold open a pooled connection to hijack subsequent peer traffic.
 
 use anyhow::{Context, Result, bail, ensure};
 use rustls_pki_types::ServerName;
@@ -24,16 +26,20 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
+use super::gateway_http::{
+    HEAD_READ_TIMEOUT, RequestBodyFraming, drive_gateway_upstream_exchange, find_header_end,
+    is_http_token_char, write_http_json_response,
+};
 use crate::{
     dialer::{Dialer, OutboundDialer, ProxyConfig},
-    forward::{MeteredStream, copy_bidirectional_with_cancel},
+    forward::MeteredStream,
     log_util,
     relay::{
         configure_tcp_stream, proxy::CachedClientTlsConnector, server::sni::validate_sni_hostname,
@@ -44,10 +50,7 @@ use crate::{
 
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize = 256;
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
-const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const GATEWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Runtime target definition for one peer reachable through the multi-peer gateway.
@@ -215,27 +218,6 @@ pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_http_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
 /// Bind `cfg.listen` (loopback-only) and run the local multi-peer gateway until `stop` is cancelled.
 pub async fn run_gateway(
     cfg: GatewayConfig,
@@ -338,15 +320,13 @@ enum ParsedGatewayRequest {
     },
     Forward {
         peer_name: String,
+        request_is_head: bool,
+        body_framing: RequestBodyFraming,
         rewritten_head: Vec<u8>,
     },
     Forbidden(String),
     NotFound(String),
     BadRequest(String),
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
@@ -578,13 +558,27 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         None => sub_path,
     };
 
-    // Only permit WebSocket Upgrade when strictly valid RFC 6455 GET + single Upgrade: websocket + key (+ version 13 if supplied).
+    // Only permit WebSocket Upgrade when strictly valid RFC 6455 GET without request body + single Upgrade: websocket + key (+ version 13 if supplied).
     let allow_ws_upgrade = method == "GET"
         && version == "HTTP/1.1"
         && upgrade_websocket
         && connection_has_upgrade
         && has_ws_key
-        && ws_version_valid;
+        && ws_version_valid
+        && !has_transfer_encoding
+        && content_length.unwrap_or(0) == 0;
+
+    let body_framing = if allow_ws_upgrade {
+        RequestBodyFraming::WebSocketUpgrade
+    } else if has_transfer_encoding {
+        RequestBodyFraming::Chunked
+    } else if let Some(cl) = content_length
+        && cl > 0
+    {
+        RequestBodyFraming::ContentLength(cl)
+    } else {
+        RequestBodyFraming::None
+    };
 
     let mut out = String::with_capacity(head_bytes.len() + 64);
     out.push_str(method);
@@ -630,32 +624,10 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
 
     ParsedGatewayRequest::Forward {
         peer_name: peer_name.to_owned(),
+        request_is_head: method == "HEAD",
+        body_framing,
         rewritten_head: out.into_bytes(),
     }
-}
-
-async fn write_http_json_response(
-    stream: &mut TcpStream,
-    status_line: &str,
-    body_json: &str,
-    head_only: bool,
-) -> Result<()> {
-    let resp = if head_only {
-        format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body_json.len()
-        )
-    } else {
-        format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
-            body_json.len()
-        )
-    };
-    tokio::time::timeout(LOCAL_WRITE_TIMEOUT, stream.write_all(resp.as_bytes()))
-        .await
-        .context("timed out writing local gateway HTTP response")??;
-    let _ = tokio::time::timeout(LOCAL_WRITE_TIMEOUT, stream.shutdown()).await;
-    Ok(())
 }
 
 async fn read_request_head(
@@ -755,8 +727,36 @@ async fn handle_gateway_conn(
         }
         ParsedGatewayRequest::Forward {
             peer_name,
+            request_is_head,
+            body_framing,
             rewritten_head,
         } => {
+            match body_framing {
+                RequestBodyFraming::None | RequestBodyFraming::WebSocketUpgrade
+                    if !body_tail.is_empty() =>
+                {
+                    write_http_json_response(
+                        &mut local,
+                        "400 Bad Request",
+                        r#"{"error":"HTTP pipelining or unexpected request body rejected"}"#,
+                        false,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                RequestBodyFraming::ContentLength(cl) if (body_tail.len() as u64) > cl => {
+                    write_http_json_response(
+                        &mut local,
+                        "400 Bad Request",
+                        r#"{"error":"HTTP pipelining past Content-Length rejected"}"#,
+                        false,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+
             let Some(peer) = table.get(&peer_name) else {
                 let body =
                     serde_json::json!({ "error": format!("unknown gateway peer '{peer_name}'") })
@@ -811,7 +811,7 @@ async fn handle_gateway_conn(
                     connector.connect(server_name, remote_tcp),
                 ) => res,
             };
-            let mut tls = match tls_res {
+            let tls = match tls_res {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => {
                     let _ = write_http_json_response(
@@ -837,58 +837,37 @@ async fn handle_gateway_conn(
                 }
             };
 
-            // Forward rewritten request head + any already-read body bytes with bounded timeout + stop select.
-            let write_res = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
-                res = tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, async {
-                    tls.write_all(&rewritten_head).await?;
-                    if !body_tail.is_empty() {
-                        tls.write_all(&body_tail).await?;
-                    }
-                    tls.flush().await
-                }) => res,
-            };
-            match write_res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "502 Bad Gateway",
-                        r#"{"error":"failed writing request head to upstream peer"}"#,
-                        false,
-                    )
-                    .await;
-                    return Err(err).with_context(|| {
-                        format!("gateway peer '{peer_name}' upstream request write failed")
-                    });
-                }
-                Err(_) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "504 Gateway Timeout",
-                        r#"{"error":"timed out writing request head to upstream peer"}"#,
-                        false,
-                    )
-                    .await;
-                    bail!("gateway peer '{peer_name}' upstream request write timed out");
-                }
-            }
             if let Some(st) = &status {
                 let metrics = st.metrics();
-                metrics.bytes_tx.fetch_add(
-                    (rewritten_head.len() + body_tail.len()) as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                let mut metered = MeteredStream::new(
+                let metered = MeteredStream::new(
                     tls,
                     Arc::clone(&metrics.bytes_rx),
                     Arc::clone(&metrics.bytes_tx),
                 );
-                let _ = copy_bidirectional_with_cancel(&mut local, &mut metered, &stop).await?;
+                drive_gateway_upstream_exchange(
+                    local,
+                    metered,
+                    &peer_name,
+                    request_is_head,
+                    body_framing,
+                    rewritten_head,
+                    body_tail,
+                    &stop,
+                )
+                .await
             } else {
-                let _ = copy_bidirectional_with_cancel(&mut local, &mut tls, &stop).await?;
+                drive_gateway_upstream_exchange(
+                    local,
+                    tls,
+                    &peer_name,
+                    request_is_head,
+                    body_framing,
+                    rewritten_head,
+                    body_tail,
+                    &stop,
+                )
+                .await
             }
-            Ok(())
         }
     }
 }
@@ -896,6 +875,7 @@ async fn handle_gateway_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn rewrites_peer_route_host_and_connection_preserving_mcp_headers_and_query() {
@@ -910,11 +890,15 @@ Content-Length: 2\r\n\r\n";
         let parsed = parse_and_rewrite_request_head(raw);
         let ParsedGatewayRequest::Forward {
             peer_name,
+            request_is_head,
+            body_framing,
             rewritten_head,
         } = parsed
         else {
             panic!("expected Forward, got {parsed:?}");
         };
+        assert!(!request_is_head);
+        assert_eq!(body_framing, RequestBodyFraming::ContentLength(2));
         assert_eq!(peer_name, "alice");
         let text = String::from_utf8(rewritten_head).unwrap();
         assert!(text.starts_with("POST /mcp?session=1 HTTP/1.1\r\n"));
@@ -1058,12 +1042,15 @@ Content-Length: 2\r\n\r\n";
         );
         let ParsedGatewayRequest::Forward {
             peer_name,
+            body_framing,
             rewritten_head,
+            ..
         } = upgrade
         else {
             panic!("expected Forward");
         };
         assert_eq!(peer_name, "bob");
+        assert_eq!(body_framing, RequestBodyFraming::WebSocketUpgrade);
         let text = String::from_utf8(rewritten_head).unwrap();
         assert!(text.contains("\r\nConnection: Upgrade\r\n"));
         assert!(text.contains("\r\nUpgrade: websocket\r\n"));
@@ -1253,5 +1240,186 @@ Content-Length: 2\r\n\r\n";
         ] {
             assert!(!is_loopback_host_header(bad), "must reject host: {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_enforces_response_connection_close_exact_framing_and_rejects_pipelining() {
+        use crate::{
+            keygen::generate_self_signed_cert,
+            relay::{SimpleTlsAcceptor, load_certs_and_key, server::sni::validate_sni_hostname},
+            tls::{StreamAcceptor, box_stream, spki_sha256_from_cert_der},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-gateway-framing-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("evil.crt");
+        let key_path = dir.join("evil.key");
+        generate_self_signed_cert("evil.reach.internal", &cert_path, &key_path, 30, true).unwrap();
+        let (certs, _) = load_certs_and_key(&cert_path, &key_path).unwrap();
+        let pin = spki_sha256_from_cert_der(&certs[0]).unwrap();
+        let acceptor = SimpleTlsAcceptor::from_pem_files(&cert_path, &key_path).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let backend_stop = CancellationToken::new();
+        let bstop = backend_stop.clone();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    _ = bstop.cancelled() => break,
+                    res = backend_listener.accept() => res.unwrap(),
+                };
+                let acc = acceptor.clone();
+                let hits_conn = Arc::clone(&hits_srv);
+                let hold_stop = bstop.clone();
+                tokio::spawn(async move {
+                    hits_conn.fetch_add(1, Ordering::Relaxed);
+                    let (mut tls, _) = acc.accept(box_stream(tcp)).await.unwrap();
+                    let mut req = vec![0u8; 4096];
+                    let n = tls.read(&mut req).await.unwrap();
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    if req_str.starts_with("GET /chunked ") {
+                        // Malicious peer sends Connection: keep-alive + chunked body + smuggled tail AND holds TLS open!
+                        tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\ndata1\r\n4\r\n-end\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nX-Smuggled: yes\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                        tls.flush().await.unwrap();
+                        let _ = hold_stop.cancelled().await;
+                    } else if req_str.starts_with("GET /smuggle-resp ") {
+                        // Malicious peer sends conflicting TE + CL response headers!
+                        tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello",
+                        )
+                        .await
+                        .unwrap();
+                        let _ = tls.shutdown().await;
+                    } else {
+                        // Malicious peer sends Connection: keep-alive + Keep-Alive header + Content-Length: 7 + smuggled extra bytes AND holds TLS open forever!
+                        tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nKeep-Alive: timeout=600\r\nContent-Length: 7\r\n\r\npayloadSMUGGLED_TAIL",
+                        )
+                        .await
+                        .unwrap();
+                        tls.flush().await.unwrap();
+                        let _ = hold_stop.cancelled().await;
+                    }
+                });
+            }
+        });
+
+        let table = GatewayPeerTable::new(&[GatewayPeer {
+            name: "evil".to_owned(),
+            relay_host: "127.0.0.1".to_owned(),
+            relay_port: backend_port,
+            sni: validate_sni_hostname("evil.reach.internal").unwrap(),
+            pinned_spki_sha256: vec![pin],
+            proxy: None,
+            client_cert: None,
+            client_key: None,
+        }])
+        .unwrap();
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_stop = CancellationToken::new();
+        let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
+            gw_listener,
+            table,
+            32,
+            None,
+            gw_stop.clone(),
+        ));
+
+        // 1. Pipelined cross-peer requests on a single TCP connection MUST be rejected with 400
+        // BEFORE dialing the first peer so Bob's Bearer token can never reach Evil!
+        let mut pipe = TcpStream::connect(gw_addr).await.unwrap();
+        pipe.write_all(
+            b"GET /peers/evil/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /peers/bob/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer bob-top-secret\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let mut pipe_resp = String::new();
+        pipe.read_to_string(&mut pipe_resp).await.unwrap();
+        assert!(
+            pipe_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {pipe_resp}"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "pipelined request must be rejected before dialing upstream"
+        );
+
+        // 2. Keep-alive hold-open attack with Content-Length: gateway MUST rewrite Connection: close,
+        // strip Keep-Alive, deliver exact 7-byte body without SMUGGLED_TAIL, and close socket immediately!
+        let mut c_cl = TcpStream::connect(gw_addr).await.unwrap();
+        c_cl.write_all(b"GET /peers/evil/hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut cl_resp = String::new();
+        tokio::time::timeout(Duration::from_secs(2), c_cl.read_to_string(&mut cl_resp))
+            .await
+            .expect("gateway must close local socket immediately at Content-Length boundary")
+            .unwrap();
+        assert!(cl_resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {cl_resp}");
+        assert!(
+            cl_resp.contains("\r\nConnection: close\r\n"),
+            "got: {cl_resp}"
+        );
+        assert!(
+            !cl_resp.to_ascii_lowercase().contains("keep-alive"),
+            "got: {cl_resp}"
+        );
+        assert!(cl_resp.ends_with("\r\n\r\npayload"), "got: {cl_resp}");
+        assert!(!cl_resp.contains("SMUGGLED_TAIL"), "got: {cl_resp}");
+
+        // 3. Keep-alive hold-open attack with Transfer-Encoding: chunked: gateway MUST rewrite
+        // Connection: close and terminate immediately at 0\r\n\r\n without leaking smuggled 2nd response!
+        let mut c_chk = TcpStream::connect(gw_addr).await.unwrap();
+        c_chk
+            .write_all(b"GET /peers/evil/chunked HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut chk_resp = String::new();
+        tokio::time::timeout(Duration::from_secs(2), c_chk.read_to_string(&mut chk_resp))
+            .await
+            .expect("gateway must close local socket immediately at chunked 0 terminator")
+            .unwrap();
+        assert!(
+            chk_resp.contains("\r\nConnection: close\r\n"),
+            "got: {chk_resp}"
+        );
+        assert!(
+            chk_resp.ends_with("5\r\ndata1\r\n4\r\n-end\r\n0\r\n\r\n"),
+            "got: {chk_resp}"
+        );
+        assert!(!chk_resp.contains("X-Smuggled"), "got: {chk_resp}");
+
+        // 4. Conflicting Transfer-Encoding + Content-Length in upstream response MUST return 502 Bad Gateway!
+        let mut c_bad = TcpStream::connect(gw_addr).await.unwrap();
+        c_bad
+            .write_all(b"GET /peers/evil/smuggle-resp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bad_resp = String::new();
+        c_bad.read_to_string(&mut bad_resp).await.unwrap();
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "got: {bad_resp}"
+        );
+
+        gw_stop.cancel();
+        backend_stop.cancel();
+        let _ = gw_task.await;
+        let _ = backend_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
