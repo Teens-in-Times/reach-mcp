@@ -232,13 +232,11 @@ impl<'job> GrepThread<'job> {
             let prev = job.shared_bytes.fetch_add(b, Ordering::Relaxed);
             if prev.saturating_add(b) > job.global_byte_budget {
                 // Keep previously accepted matches in `self.local`, roll back only `cost` of `m`.
-                let prior_b = b - cost;
                 let prior_m = mc - 1;
                 job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
                 if prior_m > 0 {
                     job.shared_matches.fetch_add(prior_m, Ordering::Relaxed);
                 }
-                let _ = prior_b;
                 self.local_bytes = self.local_bytes.saturating_sub(cost);
                 return false;
             }

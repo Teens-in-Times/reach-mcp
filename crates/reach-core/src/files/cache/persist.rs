@@ -129,6 +129,7 @@ fn run_persist_worker(shared: Arc<PersistShared>, latest: Arc<LatestStore>) {
 #[derive(Default)]
 pub(super) struct PersistCoordinator {
     shared: Option<Arc<PersistShared>>,
+    has_worker: bool,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -170,8 +171,10 @@ impl PersistCoordinator {
             .name("reach-read-cache-flush".into())
             .spawn(move || run_persist_worker(worker_shared, worker_latest))
             .ok();
+        let has_worker = jh.is_some();
         let coord = Self {
             shared: Some(shared),
+            has_worker,
             worker: Mutex::new(jh),
         };
         (latest, coord)
@@ -184,10 +187,7 @@ impl PersistCoordinator {
         };
         {
             let mut st = lock_or_recover(&shared.state);
-            while st.in_flight || st.completed_gen < st.requested_gen {
-                if lock_or_recover(&self.worker).is_none() {
-                    break;
-                }
+            while self.has_worker && (st.in_flight || st.completed_gen < st.requested_gen) {
                 st = match shared.done_cv.wait(st) {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
@@ -206,16 +206,15 @@ impl PersistCoordinator {
             return;
         };
         let dirty = shared.dirty_count.fetch_add(1, Ordering::AcqRel) + 1;
-        let has_worker = lock_or_recover(&self.worker).is_some();
         {
             let mut st = lock_or_recover(&shared.state);
             let should_wake = dirty >= PERSIST_DIRTY_BATCH
-                || st.last_failed
                 || st.last_flush.elapsed().as_secs() >= PERSIST_DEBOUNCE_SECS;
             if !should_wake {
                 return;
             }
-            if has_worker && !st.stop && !st.last_failed && (st.in_flight || st.has_persisted) {
+            if self.has_worker && !st.stop && !st.last_failed && (st.in_flight || st.has_persisted)
+            {
                 st.requested_gen = st.requested_gen.wrapping_add(1);
                 shared.wake_cv.notify_one();
                 return;
@@ -230,8 +229,7 @@ impl PersistCoordinator {
         let Some(ref shared) = self.shared else {
             return;
         };
-        let has_worker = lock_or_recover(&self.worker).is_some();
-        if has_worker {
+        if self.has_worker {
             let mut st = lock_or_recover(&shared.state);
             let has_dirty = shared.dirty_count.load(Ordering::Acquire) > 0;
             if !has_dirty && !st.in_flight && st.completed_gen >= st.requested_gen {

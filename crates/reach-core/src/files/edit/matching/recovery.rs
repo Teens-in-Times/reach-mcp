@@ -232,7 +232,7 @@ fn emit_span_tokens<'a>(
 /// 2. Across each candidate interval `[start, end)` (or `[0, N)` when anchors do not narrow the
 ///    file), precomputes each line's base line-match score (`+4` exact / `+2` first-line substr),
 ///    start-anchor bonus, and `u32` token-presence bitmask once across `[start, min(N, end + W - 1))`,
-///    then maintains a sliding window of length `W` with per-token counts `[u16; 32]` in strict O(N).
+///    then maintains a sliding window of length `W` with per-token counts `[u32; 32]` in strict O(N).
 struct AnchorWindowScanner<'a> {
     text: &'a str,
     needle_lines: Vec<&'a str>,
