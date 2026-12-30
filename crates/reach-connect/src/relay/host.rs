@@ -461,7 +461,7 @@ fn spawn_inbound_forward<A: StreamAcceptor>(
     let Ok(permit) = stream_sem.try_acquire_owned() else {
         return;
     };
-    let allowed = accept_rl.lock().unwrap_or_else(|p| p.into_inner()).allow();
+    let allowed = crate::sync_util::lock_or_recover(&accept_rl).allow();
     if !allowed {
         return;
     }

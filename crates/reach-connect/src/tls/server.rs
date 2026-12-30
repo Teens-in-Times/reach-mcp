@@ -1,6 +1,7 @@
 //! `TlsStreamAcceptor` implementing the frozen `StreamAcceptor` contract with
 //! TLS 1.3-by-default, explicitly disabled 0-RTT, and atomic hot reload.
 
+use crate::sync_util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover};
 use crate::tls::{
     AcceptedPeerInfo, BoxStream, StreamAcceptor, accept_tls_stream,
     cert::{
@@ -173,10 +174,7 @@ impl TlsStreamAcceptor {
 
     /// Return a snapshot of the currently active `Arc<TlsAcceptor>`.
     pub fn current_acceptor(&self) -> Arc<TlsAcceptor> {
-        self.acceptor
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        rwlock_read_or_recover(&self.acceptor).clone()
     }
 
     /// Return a reference to the underlying `CertStore`.
@@ -186,52 +184,65 @@ impl TlsStreamAcceptor {
 
     /// Check server cert/key and optional client CA file for canonical-path or SHA-256 changes.
     ///
-    /// Serialized across concurrent callers and reads each file at most once per reload.
-    /// Returns `Ok(true)` if an updated `TlsAcceptor` was atomically installed, `Ok(false)` if
-    /// all watched files are unchanged, or `Err` if reload validation failed (preserving the
-    /// previously active `TlsAcceptor` and fingerprints intact).
+    /// Executes disk reads, SHA-256 hashing, PEM parsing, and `rustls::ServerConfig` construction
+    /// completely outside locks, acquiring brief locks only to compare baseline fingerprints and
+    /// atomically swap `Arc<TlsAcceptor>`.
     pub fn reload_if_changed(&self) -> Result<bool> {
-        let mut state_guard = self.reload_state.lock().unwrap_or_else(|e| e.into_inner());
-        let staged_cert = self.cert_store.stage_reload_if_changed()?;
-        let preloaded_ca = match &self.cfg.mtls.client_ca_path {
-            Some(ca_path) if self.cfg.mtls.mode != MtlsMode::Off => {
-                Some(read_canonical_file(ca_path)?)
-            }
-            _ => None,
-        };
-        let ca_changed = match &preloaded_ca {
-            Some((_bytes, next_ca_fp)) => state_guard.ca_fp.as_ref() != Some(next_ca_fp),
-            None => false,
-        };
+        for _ in 0..2 {
+            let (prev_cert_fp, prev_ca_fp) = {
+                let guard = lock_or_recover(&self.reload_state);
+                (guard.cert_fp.clone(), guard.ca_fp.clone())
+            };
 
-        let (next_key, target_cert_fp) = match &staged_cert {
-            Some(staged) => (Arc::clone(staged.key()), staged.next_fingerprint().clone()),
-            None => {
-                let (store_key, store_fp) = self.cert_store.current_snapshot();
-                if store_fp == state_guard.cert_fp && !ca_changed {
+            let staged_cert = self.cert_store.stage_reload_if_changed()?;
+            let preloaded_ca = match &self.cfg.mtls.client_ca_path {
+                Some(ca_path) if self.cfg.mtls.mode != MtlsMode::Off => {
+                    Some(read_canonical_file(ca_path)?)
+                }
+                _ => None,
+            };
+            let ca_changed = match &preloaded_ca {
+                Some((_bytes, next_ca_fp)) => prev_ca_fp.as_ref() != Some(next_ca_fp),
+                None => false,
+            };
+
+            let (next_key, target_cert_fp) = match &staged_cert {
+                Some(staged) => (Arc::clone(staged.key()), staged.next_fingerprint().clone()),
+                None => {
+                    let (store_key, store_fp) = self.cert_store.current_snapshot();
+                    if store_fp == prev_cert_fp && !ca_changed {
+                        return Ok(false);
+                    }
+                    (store_key, store_fp)
+                }
+            };
+
+            let (server_config, next_ca_fp) =
+                build_rustls_server_config_with_ca(&self.cfg, next_key, preloaded_ca)?;
+            let next_acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
+
+            let mut state_guard = lock_or_recover(&self.reload_state);
+            if state_guard.cert_fp != prev_cert_fp || state_guard.ca_fp != prev_ca_fp {
+                if state_guard.cert_fp == target_cert_fp && state_guard.ca_fp == next_ca_fp {
                     return Ok(false);
                 }
-                (store_key, store_fp)
+                continue;
             }
-        };
-
-        let (server_config, next_ca_fp) =
-            build_rustls_server_config_with_ca(&self.cfg, next_key, preloaded_ca)?;
-        let next_acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
-
-        if let Some(staged) = staged_cert {
-            if !self.cert_store.commit_staged(staged) {
-                // CertStore advanced concurrently; leave acceptor and cached fingerprints
-                // untouched so TlsStreamAcceptor never diverges with a stale certificate.
-                return Ok(false);
+            if let Some(staged) = staged_cert {
+                if !self.cert_store.commit_staged(staged) {
+                    drop(state_guard);
+                    continue;
+                }
+            } else if self.cert_store.current_fingerprint() != target_cert_fp {
+                drop(state_guard);
+                continue;
             }
-        } else if self.cert_store.current_fingerprint() != target_cert_fp {
-            return Ok(false);
+            state_guard.cert_fp = target_cert_fp;
+            state_guard.ca_fp = next_ca_fp;
+            *rwlock_write_or_recover(&self.acceptor) = next_acceptor;
+            return Ok(true);
         }
-        state_guard.cert_fp = target_cert_fp;
-        state_guard.ca_fp = next_ca_fp;
-        *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = next_acceptor;
-        Ok(true)
+        Ok(false)
     }
 
     /// Spawn a background hot-reload watcher using periodic polling (`reload_poll_secs`),

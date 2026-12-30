@@ -49,6 +49,8 @@ pub fn hardened_yamux_config(max_streams: usize) -> yamux::Config {
     hardened_yamux_config_with_window(max_streams, DEFAULT_YAMUX_WINDOW_PER_STREAM)
 }
 
+const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
+
 /// Copy bytes bidirectionally between `a` and `b` until EOF, I/O error, or cancellation.
 /// Returns `(a_to_b_bytes, b_to_a_bytes)`.
 pub async fn copy_bidirectional_with_cancel<A, B>(
@@ -61,7 +63,12 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::select! {
-        res = tokio::io::copy_bidirectional(a, b) => Ok(res?),
+        res = tokio::io::copy_bidirectional_with_sizes(
+            a,
+            b,
+            FORWARD_COPY_BUF_BYTES,
+            FORWARD_COPY_BUF_BYTES,
+        ) => Ok(res?),
         _ = stop.cancelled() => {
             const CANCEL_SHUTDOWN_TIMEOUT: std::time::Duration =
                 std::time::Duration::from_millis(750);

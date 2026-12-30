@@ -1,10 +1,11 @@
-//! RFC 6455 frame codec, cursor-indexed ringless buffer, and SIMD-friendly XOR masking.
+//! RFC 6455 frame codec, direct-tail cursor buffer (`PERF-09`), batched CSPRNG client mask pool,
+//! and SIMD-friendly XOR masking.
 
 use std::io;
 use tokio::io::ReadBuf;
 
 use super::MAX_WS_FRAME_PAYLOAD;
-use crate::crypto::random_bytes;
+use crate::crypto::{fill_random, random_bytes};
 
 pub(super) const OP_CONT: u8 = 0x0;
 pub(super) const OP_BINARY: u8 = 0x2;
@@ -14,6 +15,9 @@ pub(super) const OP_PONG: u8 = 0xA;
 
 pub(super) const COMPACT_THRESHOLD: usize = 64 * 1024;
 pub(super) const SHRINK_IDLE_TO: usize = 64 * 1024;
+pub(super) const READ_CHUNK_LEN: usize = 16 * 1024;
+pub(super) const MAX_WS_RD_RAW: usize = MAX_WS_FRAME_PAYLOAD + 64 * 1024;
+const CLIENT_MASK_POOL_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
@@ -21,72 +25,168 @@ pub(super) enum Role {
     Server,
 }
 
-/// Cursor-indexed linear buffer avoiding per-frame `Vec::drain` `memmove`s.
+/// Per-connection `1 KiB` batched CSPRNG mask pool for client WebSocket frames (`PERF-09`).
+/// Calls the OS CSPRNG once per 256 frames, slicing a fresh 4-byte mask per frame and zeroing
+/// consumed bytes immediately so no 4-byte mask is ever reused or retained in memory.
+pub(super) struct ClientMaskPool {
+    buf: [u8; CLIENT_MASK_POOL_BYTES],
+    offset: usize,
+}
+
+impl ClientMaskPool {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [0u8; CLIENT_MASK_POOL_BYTES],
+            offset: CLIENT_MASK_POOL_BYTES,
+        }
+    }
+
+    #[inline]
+    pub(super) fn next_mask(&mut self) -> io::Result<[u8; 4]> {
+        if self.offset + 4 > self.buf.len() {
+            fill_random(&mut self.buf).map_err(io::Error::other)?;
+            self.offset = 0;
+        }
+        let mask = [
+            self.buf[self.offset],
+            self.buf[self.offset + 1],
+            self.buf[self.offset + 2],
+            self.buf[self.offset + 3],
+        ];
+        self.buf[self.offset..self.offset + 4].fill(0);
+        self.offset += 4;
+        Ok(mask)
+    }
+}
+
+/// Cursor-indexed linear buffer avoiding per-frame `Vec::drain` `memmove`s and intermediate
+/// stack-buffer copies on `poll_read` (`0 <= pos <= end <= buf.len()`).
 pub(super) struct CursorBuf {
     buf: Vec<u8>,
     pos: usize,
+    end: usize,
 }
 
 impl CursorBuf {
     pub(super) fn from_vec(buf: Vec<u8>) -> Self {
-        Self { buf, pos: 0 }
+        let end = buf.len();
+        Self { buf, pos: 0, end }
     }
 
     pub(super) fn new() -> Self {
         Self {
             buf: Vec::new(),
             pos: 0,
+            end: 0,
         }
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.pos >= self.buf.len()
+        self.pos >= self.end
     }
 
     #[inline]
     pub(super) fn as_slice(&self) -> &[u8] {
-        &self.buf[self.pos..]
+        &self.buf[self.pos..self.end]
     }
 
     #[inline]
     pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf[self.pos..]
+        &mut self.buf[self.pos..self.end]
     }
 
     #[inline]
     pub(super) fn extend_from_slice(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
+        if data.is_empty() {
+            return;
+        }
+        if let Some(next_end) = self.end.checked_add(data.len())
+            && next_end <= self.buf.len()
+        {
+            self.buf[self.end..next_end].copy_from_slice(data);
+            self.end = next_end;
+        } else {
+            self.buf.truncate(self.end);
+            self.buf.extend_from_slice(data);
+            self.end = self.buf.len();
+        }
     }
 
     #[inline]
-    pub(super) fn as_vec_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.buf
+    pub(super) fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        if self.pos > 0 {
+            let unread = self.end.saturating_sub(self.pos);
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.pos = 0;
+            self.end = unread;
+        }
+        self.buf.truncate(self.end);
+        let out = f(&mut self.buf);
+        self.end = self.buf.len();
+        out
+    }
+
+    /// Expose a contiguous initialized writable tail slice for direct transport `poll_read`,
+    /// bounded strictly by `max_unread` unread bytes (`100%` safe Rust, zero stack staging buffer).
+    #[inline]
+    pub(super) fn prepare_read_tail(
+        &mut self,
+        min_chunk: usize,
+        max_unread: usize,
+    ) -> io::Result<&mut [u8]> {
+        let unread = self.end - self.pos;
+        if unread >= max_unread {
+            return Err(invalid_data("WebSocket raw read buffer exceeded cap"));
+        }
+        let max_add = max_unread - unread;
+        let want = min_chunk.min(max_add);
+        if self.buf.len().saturating_sub(self.end) < want && self.pos > 0 {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.pos = 0;
+            self.end = unread;
+        }
+        if self.buf.len().saturating_sub(self.end) < want {
+            let target_len = (self.end + want)
+                .max(READ_CHUNK_LEN)
+                .min(self.pos + max_unread);
+            if self.buf.len() < target_len {
+                self.buf.resize(target_len, 0);
+            }
+        }
+        let avail = (self.buf.len() - self.end).min(max_add);
+        Ok(&mut self.buf[self.end..self.end + avail])
+    }
+
+    #[inline]
+    pub(super) fn commit_read(&mut self, n: usize) {
+        self.end += n;
     }
 
     /// Advance the read cursor in `O(1)`, compacting only when the consumed prefix
-    /// is at least 64 KiB and at least half of the backing vector.
+    /// is at least 64 KiB and at least half of the live region.
     #[inline]
     pub(super) fn advance(&mut self, n: usize) {
         self.pos += n;
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
+        if self.pos >= self.end {
             self.pos = 0;
+            self.end = 0;
             if self.buf.capacity() > SHRINK_IDLE_TO * 2 {
+                self.buf.truncate(SHRINK_IDLE_TO);
                 self.buf.shrink_to(SHRINK_IDLE_TO);
             }
-        } else if self.pos >= COMPACT_THRESHOLD && self.pos >= self.buf.len() / 2 {
-            let rem = self.buf.len() - self.pos;
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
+        } else if self.pos >= COMPACT_THRESHOLD && self.pos >= self.end / 2 {
+            let rem = self.end - self.pos;
+            self.buf.copy_within(self.pos..self.end, 0);
             self.pos = 0;
+            self.end = rem;
         }
     }
 
     /// Copy as many contiguous bytes as fit into `dst` in a single `memcpy`.
     #[inline]
     pub(super) fn drain_into(&mut self, dst: &mut ReadBuf<'_>) -> usize {
-        let avail = &self.buf[self.pos..];
+        let avail = &self.buf[self.pos..self.end];
         let n = avail.len().min(dst.remaining());
         if n > 0 {
             dst.put_slice(&avail[..n]);
@@ -234,6 +334,7 @@ pub(crate) fn xor_mask_in_place_offset(data: &mut [u8], mut mask: [u8; 4], offse
     }
 }
 
+#[cfg(test)]
 pub(super) fn encode_frame(
     role: Role,
     opcode: u8,
@@ -243,6 +344,7 @@ pub(super) fn encode_frame(
     encode_frame_with_fin(role, true, opcode, payload, out)
 }
 
+#[cfg(test)]
 pub(super) fn encode_frame_with_fin(
     role: Role,
     fin: bool,
@@ -250,6 +352,27 @@ pub(super) fn encode_frame_with_fin(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
+    encode_frame_with_pool(role, fin, opcode, payload, None, out)
+}
+
+pub(super) fn encode_frame_with_pool(
+    role: Role,
+    fin: bool,
+    opcode: u8,
+    payload: &[u8],
+    mask_pool: Option<&mut ClientMaskPool>,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let ext_len = if payload.len() <= 125 {
+        0
+    } else if payload.len() <= u16::MAX as usize {
+        2
+    } else {
+        8
+    };
+    let mask_len = if role == Role::Client { 4 } else { 0 };
+    out.reserve((2usize + ext_len + mask_len).saturating_add(payload.len()));
+
     let fin_bit = if fin { 0x80 } else { 0x00 };
     out.push(fin_bit | opcode);
     let mask_bit = if role == Role::Client { 0x80 } else { 0x00 };
@@ -263,7 +386,10 @@ pub(super) fn encode_frame_with_fin(
         out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
     }
     if role == Role::Client {
-        let mask = random_bytes::<4>().map_err(io::Error::other)?;
+        let mask = match mask_pool {
+            Some(pool) => pool.next_mask()?,
+            None => random_bytes::<4>().map_err(io::Error::other)?,
+        };
         out.extend_from_slice(&mask);
         let start = out.len();
         out.extend_from_slice(payload);

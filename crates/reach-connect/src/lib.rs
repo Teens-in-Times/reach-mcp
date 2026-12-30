@@ -14,6 +14,7 @@ pub mod sanitize;
 pub mod ssh;
 pub mod status;
 pub mod status_file;
+pub mod sync_util;
 pub mod tls;
 
 #[cfg(test)]

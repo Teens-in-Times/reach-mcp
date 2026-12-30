@@ -2,12 +2,14 @@
 
 use super::{DIAL_TIMEOUT, OutboundDialer, ProxyConfig, format_host_port, validate_target};
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
 const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+const PEEK_CHUNK_BYTES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct HttpConnectDialer {
@@ -34,26 +36,14 @@ impl HttpConnectDialer {
                     && !auth.password.contains(['\r', '\n', '\0']),
                 "HTTP proxy credentials contain forbidden characters"
             );
-            let encoded = encode_base64(format!("{}:{}", auth.username, auth.password).as_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", auth.username, auth.password).as_bytes());
             req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await?;
 
-        // Read strictly one byte at a time until `\r\n\r\n` so we never over-read past the
-        // HTTP response headers into the tunnelled protocol payload (e.g. SSH banner).
-        let mut header_buf = Vec::with_capacity(256);
-        while !header_buf.ends_with(b"\r\n\r\n") {
-            ensure!(
-                header_buf.len() < MAX_RESPONSE_HEADER_BYTES,
-                "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
-            );
-            let byte = stream
-                .read_u8()
-                .await
-                .context("HTTP CONNECT proxy closed before completing response headers")?;
-            header_buf.push(byte);
-        }
+        let header_buf = read_connect_response(stream).await?;
         let header_text = std::str::from_utf8(&header_buf)
             .context("HTTP CONNECT proxy returned non-UTF-8 headers")?;
         let status_line = header_text
@@ -62,6 +52,92 @@ impl HttpConnectDialer {
             .context("HTTP CONNECT proxy returned empty response")?;
         validate_connect_status_line(status_line)?;
         Ok(())
+    }
+}
+
+/// Return the byte offset immediately after the first `\r\n\r\n` terminator in `buf`.
+#[inline]
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 4 <= buf.len() {
+        let rel = buf[i..buf.len() - 3].iter().position(|&b| b == b'\r')?;
+        let pos = i + rel;
+        if &buf[pos..pos + 4] == b"\r\n\r\n" {
+            return Some(pos + 4);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+/// Drain the HTTP CONNECT response headers up to and including `\r\n\r\n` using `TcpStream::peek`
+/// and exact consumption (`PERF-03`), avoiding 1-byte `read_u8` syscall overhead while
+/// guaranteeing zero tunnel payload over-read past `\r\n\r\n`.
+async fn read_connect_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut header_buf = Vec::with_capacity(512);
+    let mut peek_buf = [0u8; PEEK_CHUNK_BYTES];
+
+    loop {
+        ensure!(
+            header_buf.len() < MAX_RESPONSE_HEADER_BYTES,
+            "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
+        );
+        let remaining_budget = MAX_RESPONSE_HEADER_BYTES - header_buf.len();
+        let max_peek = remaining_budget.min(peek_buf.len());
+        let n = stream
+            .peek(&mut peek_buf[..max_peek])
+            .await
+            .context("HTTP CONNECT proxy closed before completing response headers")?;
+        if n == 0 {
+            bail!("HTTP CONNECT proxy closed before completing response headers");
+        }
+
+        let tail_start = header_buf.len().saturating_sub(3);
+        let prefix = &header_buf[tail_start..];
+        let prefix_len = prefix.len();
+        let boundary_end = if prefix_len > 0 {
+            let head_take = n.min(3);
+            let mut boundary = [0u8; 6];
+            boundary[..prefix_len].copy_from_slice(prefix);
+            boundary[prefix_len..prefix_len + head_take].copy_from_slice(&peek_buf[..head_take]);
+            find_header_end(&boundary[..prefix_len + head_take]).map(|end| end - prefix_len)
+        } else {
+            None
+        };
+
+        if let Some(consume) = boundary_end.or_else(|| find_header_end(&peek_buf[..n])) {
+            ensure!(
+                header_buf.len() + consume <= MAX_RESPONSE_HEADER_BYTES,
+                "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
+            );
+            let old_len = header_buf.len();
+            header_buf.resize(old_len + consume, 0);
+            stream
+                .read_exact(&mut header_buf[old_len..])
+                .await
+                .context("HTTP CONNECT proxy closed before completing response headers")?;
+            return Ok(header_buf);
+        }
+
+        if header_buf.len() + n >= MAX_RESPONSE_HEADER_BYTES {
+            bail!("HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes");
+        }
+
+        let consume = if n > 3 { n - 3 } else { 1 };
+        ensure!(
+            header_buf.len() + consume < MAX_RESPONSE_HEADER_BYTES,
+            "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
+        );
+        let old_len = header_buf.len();
+        header_buf.resize(old_len + consume, 0);
+        stream
+            .read_exact(&mut header_buf[old_len..])
+            .await
+            .context("HTTP CONNECT proxy closed before completing response headers")?;
+        ensure!(
+            header_buf.len() < MAX_RESPONSE_HEADER_BYTES,
+            "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
+        );
     }
 }
 
@@ -95,31 +171,6 @@ pub(super) fn validate_connect_status_line(status_line: &str) -> Result<()> {
         bail!("HTTP CONNECT proxy rejected tunnel with status {code}");
     }
     Ok(())
-}
-
-/// Pure-Rust RFC 4648 standard Base64 encoder (avoids adding an extra crate dependency).
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 impl OutboundDialer for HttpConnectDialer {

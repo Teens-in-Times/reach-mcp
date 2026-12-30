@@ -70,18 +70,12 @@ impl ConnectStatus {
     }
 
     pub fn snapshot(&self) -> EndpointSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        crate::sync_util::lock_or_recover(&self.inner).clone()
     }
 
     pub fn set(&self, state: &'static str, last_error: Option<String>, bump_attempt: bool) {
         {
-            let mut s = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut s = crate::sync_util::lock_or_recover(&self.inner);
             let now_s = now_unix();
             s.state = state;
             if bump_attempt {

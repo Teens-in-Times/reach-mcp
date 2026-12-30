@@ -1,13 +1,21 @@
 //! CAS-protected two-step routing table mapping `sni_label` -> active node tunnel handle.
-//! Uses `RwLock` so hot-path blind L4 SNI lookups execute concurrently with shared read locks.
+//!
+//! Partitioned into 16 cache-line-aligned `RwLock` shards (`LOCK-04`) routed by 64-bit FNV-1a of
+//! `sni_label` so hot-path L4 SNI lookups and control-plane epoch updates/reconciliations never
+//! contend on a single global router lock.
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, RwLock},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::relay::mux::MuxHandle;
+use crate::{
+    relay::mux::MuxHandle,
+    sync_util::{rwlock_read_or_recover, rwlock_write_or_recover},
+};
+
+const NUM_ROUTER_SHARDS: usize = 16;
 
 #[derive(Clone)]
 pub struct ActiveTunnel {
@@ -26,9 +34,31 @@ pub enum RouteConflict {
     EpochMismatch { current_epoch: u64 },
 }
 
-#[derive(Clone, Default)]
+#[repr(align(64))]
+#[derive(Default)]
+struct RouterShard(RwLock<HashMap<String, RouteSlot>>);
+
+#[inline]
+fn sni_shard_index(sni_label: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in sni_label.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (NUM_ROUTER_SHARDS - 1)
+}
+
+#[derive(Clone)]
 pub struct RelayRouter {
-    slots: Arc<RwLock<HashMap<String, RouteSlot>>>,
+    shards: Arc<[RouterShard; NUM_ROUTER_SHARDS]>,
+}
+
+impl Default for RelayRouter {
+    fn default() -> Self {
+        Self {
+            shards: Arc::new(std::array::from_fn(|_| RouterShard::default())),
+        }
+    }
 }
 
 impl RelayRouter {
@@ -36,28 +66,25 @@ impl RelayRouter {
         Self::default()
     }
 
-    fn read_slots(&self) -> RwLockReadGuard<'_, HashMap<String, RouteSlot>> {
-        self.slots
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn write_slots(&self) -> RwLockWriteGuard<'_, HashMap<String, RouteSlot>> {
-        self.slots
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    #[inline]
+    fn shard_for(&self, sni_label: &str) -> &RwLock<HashMap<String, RouteSlot>> {
+        &self.shards[sni_shard_index(sni_label)].0
     }
 
     /// Read the current monotonic epoch for `sni_label` (0 if never registered).
     pub fn current_epoch(&self, sni_label: &str) -> u64 {
-        self.read_slots()
+        rwlock_read_or_recover(self.shard_for(sni_label))
             .get(sni_label)
             .map_or(0, |slot| slot.epoch)
     }
 
-    /// Return the total number of tracked `sni_label` route slots (active or historical).
+    /// Return the total number of tracked `sni_label` route slots across all shards
+    /// (acquiring at most one shard read lock at a time).
     pub fn slot_count(&self) -> usize {
-        self.read_slots().len()
+        self.shards
+            .iter()
+            .map(|shard| rwlock_read_or_recover(&shard.0).len())
+            .sum()
     }
 
     /// Step 1 of atomic CAS registration: reserve `next_epoch` iff
@@ -73,7 +100,7 @@ impl RelayRouter {
         next_epoch: u64,
         stop: CancellationToken,
     ) -> Result<(), RouteConflict> {
-        let mut guard = self.write_slots();
+        let mut guard = rwlock_write_or_recover(self.shard_for(sni_label));
         let Some(slot) = guard.get_mut(sni_label) else {
             if expected_current_epoch != 0 || next_epoch != 1 {
                 return Err(RouteConflict::EpochMismatch { current_epoch: 0 });
@@ -119,15 +146,21 @@ impl RelayRouter {
         mux: MuxHandle,
         stop: CancellationToken,
     ) -> bool {
-        let mut guard = self.write_slots();
-        if let Some(slot) = guard.get_mut(sni_label)
-            && slot.epoch == epoch
-        {
-            slot.pending_stop = None;
-            slot.active = Some(ActiveTunnel { mux, stop });
-            return true;
-        }
-        false
+        let (attached, prev_pending, prev_active) = {
+            let mut guard = rwlock_write_or_recover(self.shard_for(sni_label));
+            if let Some(slot) = guard.get_mut(sni_label)
+                && slot.epoch == epoch
+            {
+                let prev_pending = slot.pending_stop.take();
+                let prev_active = slot.active.replace(ActiveTunnel { mux, stop });
+                (true, prev_pending, prev_active)
+            } else {
+                (false, None, None)
+            }
+        };
+        drop(prev_pending);
+        drop(prev_active);
+        attached
     }
 
     /// Convenience single-step registration helper (atomic reserve + attach).
@@ -147,34 +180,51 @@ impl RelayRouter {
     /// Remove the active or pending tunnel only if it still corresponds to `epoch`,
     /// preserving the slot's monotonic `epoch` counter to prevent replay hijacking.
     pub fn remove_if_current(&self, sni_label: &str, epoch: u64) {
-        let mut guard = self.write_slots();
-        if let Some(slot) = guard.get_mut(sni_label)
-            && slot.epoch == epoch
-        {
-            slot.active = None;
-            slot.pending_stop = None;
-        }
+        let (prev_active, prev_pending) = {
+            let mut guard = rwlock_write_or_recover(self.shard_for(sni_label));
+            if let Some(slot) = guard.get_mut(sni_label)
+                && slot.epoch == epoch
+            {
+                (slot.active.take(), slot.pending_stop.take())
+            } else {
+                (None, None)
+            }
+        };
+        drop(prev_active);
+        drop(prev_pending);
     }
 
-    /// Reconcile route slots after a `nodes.json` hot-reload:
-    /// prunes ONLY historical idle slots (`active.is_none() && pending_stop.is_none()`) whose
-    /// `sni_label` is NO LONGER present in `registered_snis`.
+    /// Reconcile route slots after a `nodes.json` hot-reload (`LOCK-04`):
+    /// acquires each shard write lock briefly one shard at a time (never locking the entire router
+    /// globally) and prunes ONLY historical idle slots (`active.is_none() && pending_stop.is_none()`)
+    /// whose `sni_label` is NO LONGER present in `registered_snis`.
     ///
     /// CRITICAL INVARIANT: Never removes slots for nodes that remain registered in `nodes.json`
     /// (even when temporarily disconnected/idle), preserving their strictly monotonic `epoch`
     /// across reconnects to prevent replay hijacking.
     pub fn prune_unregistered_idle(&self, registered_snis: &HashSet<String>) -> usize {
-        let mut guard = self.write_slots();
-        let before = guard.len();
-        guard.retain(|sni, slot| {
-            registered_snis.contains(sni) || slot.active.is_some() || slot.pending_stop.is_some()
-        });
-        before.saturating_sub(guard.len())
+        let mut pruned = 0usize;
+        for shard in self.shards.iter() {
+            let mut guard = rwlock_write_or_recover(&shard.0);
+            let before = guard.len();
+            guard.retain(|sni, slot| {
+                registered_snis.contains(sni)
+                    || slot.active.is_some()
+                    || slot.pending_stop.is_some()
+            });
+            pruned = pruned.saturating_add(before.saturating_sub(guard.len()));
+        }
+        pruned
     }
 
-    /// Lookup the active tunnel handle for a business SNI using a shared read lock.
+    /// Alias for [`Self::prune_unregistered_idle`] reconciling per-shard registered node slots.
+    pub fn reconcile_registered_nodes(&self, registered_snis: &HashSet<String>) -> usize {
+        self.prune_unregistered_idle(registered_snis)
+    }
+
+    /// Lookup the active tunnel handle for a business SNI using a shared per-shard read lock.
     pub fn lookup(&self, sni_label: &str) -> Option<ActiveTunnel> {
-        self.read_slots()
+        rwlock_read_or_recover(self.shard_for(sni_label))
             .get(sni_label)
             .and_then(|slot| slot.active.as_ref().filter(|t| !t.mux.is_closed()).cloned())
     }
