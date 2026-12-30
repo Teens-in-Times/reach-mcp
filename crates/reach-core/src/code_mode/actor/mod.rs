@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -99,7 +99,7 @@ pub(super) struct CellActorArgs {
     pub(super) recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     pub(super) cell_status: Arc<AtomicU8>,
     pub(super) started_at: tokio::time::Instant,
-    pub(super) stores: Arc<Mutex<StoreRegistry>>,
+    pub(super) stores: Arc<RwLock<StoreRegistry>>,
     pub(super) global_tool_slots: Arc<Semaphore>,
 }
 
@@ -119,7 +119,7 @@ struct CellActor {
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     cell_status: Arc<AtomicU8>,
     started_at: tokio::time::Instant,
-    stores: Arc<Mutex<StoreRegistry>>,
+    stores: Arc<RwLock<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
     active_tasks: Arc<Mutex<TaskTracker>>,
     tools_cancelled: Arc<AtomicBool>,

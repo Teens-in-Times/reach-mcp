@@ -9,6 +9,9 @@ pub(in crate::code_mode) struct CellHostState {
     pub(in crate::code_mode) timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
     pub(in crate::code_mode) initial_store_keys: HashSet<String>,
     pub(in crate::code_mode) stored_values: HashMap<String, (SharedRawJson, usize)>,
+    pub(in crate::code_mode) decoded_caches: std::cell::RefCell<
+        HashMap<String, (usize, Arc<crate::code_mode::output::SpillDecodedCache>)>,
+    >,
     pub(in crate::code_mode) stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
     pub(in crate::code_mode) stored_write_seq: u64,
     pub(in crate::code_mode) stored_total_bytes: usize,
@@ -35,6 +38,7 @@ impl CellHostState {
     pub(in crate::code_mode) fn new(
         enabled_tools: Arc<Vec<ToolSpecEntry>>,
         stored_values: HashMap<String, (SharedRawJson, usize)>,
+        spill_caches: HashMap<String, Arc<crate::code_mode::output::SpillDecodedCache>>,
         event_sink: EventSink,
         terminated_flag: Arc<AtomicBool>,
         yield_queued: Option<Arc<AtomicBool>>,
@@ -49,11 +53,18 @@ impl CellHostState {
             .filter(|(k, _)| !crate::code_mode::store::is_spill_key(k))
             .map(|(k, (_, b))| k.len() + *b)
             .sum();
+        let mut seeded_caches = HashMap::with_capacity(spill_caches.len());
+        for (k, cache) in spill_caches {
+            if let Some((raw, _)) = stored_values.get(&k) {
+                seeded_caches.insert(k, (Arc::as_ptr(raw) as usize, cache));
+            }
+        }
         Self {
             event_sink,
             timer_heap: BinaryHeap::new(),
             initial_store_keys,
             stored_values,
+            decoded_caches: std::cell::RefCell::new(seeded_caches),
             stored_writes: HashMap::new(),
             stored_write_seq: 0,
             stored_total_bytes,
@@ -165,6 +176,7 @@ impl CellHostState {
         if crate::code_mode::store::is_spill_key(&key) {
             return;
         }
+        self.decoded_caches.borrow_mut().remove(&key);
         if let Some((_, prev_b)) = self.stored_values.remove(&key) {
             self.stored_total_bytes = self.stored_total_bytes.saturating_sub(key.len() + prev_b);
         }
@@ -210,6 +222,7 @@ impl CellHostState {
         self.stored_total_bytes = next_bytes;
         self.stored_write_seq += 1;
         let seq = self.stored_write_seq;
+        self.decoded_caches.borrow_mut().remove(&key);
         let val = Arc::new(val);
         self.stored_values
             .insert(key.clone(), (Arc::clone(&val), val_bytes));
@@ -229,6 +242,14 @@ impl CellHostState {
         if !crate::code_mode::store::is_spill_key(&key) {
             return;
         }
+        let ptr_tag = Arc::as_ptr(&value) as usize;
+        self.decoded_caches.borrow_mut().insert(
+            key.clone(),
+            (
+                ptr_tag,
+                Arc::new(crate::code_mode::output::SpillDecodedCache::default()),
+            ),
+        );
         self.stored_values.insert(key, (value, bytes));
         let spill_keys: Vec<(u64, String)> = self
             .stored_values
@@ -247,8 +268,10 @@ impl CellHostState {
             let mut sorted = spill_keys;
             sorted.sort_by_key(|(n, _)| *n);
             let drop_count = sorted.len() - crate::code_mode::store::MAX_SPILL_SLOTS;
+            let mut caches = self.decoded_caches.borrow_mut();
             for (_, old_key) in sorted.into_iter().take(drop_count) {
                 self.stored_values.remove(&old_key);
+                caches.remove(&old_key);
             }
         }
     }
@@ -261,6 +284,31 @@ impl CellHostState {
                 .set(self.spill_reads.get().saturating_add(1));
         }
         hit
+    }
+
+    pub(in crate::code_mode) fn load_stored_with_cache(
+        &self,
+        key: &str,
+    ) -> Option<(
+        SharedRawJson,
+        Arc<crate::code_mode::output::SpillDecodedCache>,
+    )> {
+        let (v, _) = self.stored_values.get(key)?;
+        if crate::code_mode::store::is_spill_key(key) {
+            self.spill_reads
+                .set(self.spill_reads.get().saturating_add(1));
+        }
+        let raw = Arc::clone(v);
+        let ptr_tag = Arc::as_ptr(&raw) as usize;
+        let mut caches = self.decoded_caches.borrow_mut();
+        if let Some((saved_tag, cache)) = caches.get(key)
+            && *saved_tag == ptr_tag
+        {
+            return Some((raw, Arc::clone(cache)));
+        }
+        let fresh = Arc::new(crate::code_mode::output::SpillDecodedCache::default());
+        caches.insert(key.to_owned(), (ptr_tag, Arc::clone(&fresh)));
+        Some((raw, fresh))
     }
 
     pub(in crate::code_mode) fn sorted_store_keys(&self) -> Vec<String> {
@@ -415,6 +463,7 @@ mod streaming_budget_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut host = CellHostState::new(
             Arc::new(Vec::new()),
+            HashMap::new(),
             HashMap::new(),
             EventSink::Channel(tx),
             Arc::new(AtomicBool::new(false)),

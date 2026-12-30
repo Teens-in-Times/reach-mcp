@@ -21,7 +21,9 @@ pub(crate) use render::drain_budgeted;
 pub(crate) use render::{render_collected, truncate_head_tail};
 #[cfg(test)]
 pub(crate) use sections::{budget_sections, section_has_error_signal};
-pub(crate) use spill_query::{SpillQueryOpts, query_stored_raw};
+#[cfg(test)]
+pub(crate) use spill_query::query_stored_raw;
+pub(crate) use spill_query::{SpillDecodedCache, SpillQueryOpts, query_stored_cached};
 #[cfg(test)]
 pub(crate) use wire_fence::{
     ANTIGRAVITY_CONSERVATIVE_RAW_BYTES, ANTIGRAVITY_MAX_WIRE_BYTES, FenceTracker,
@@ -245,7 +247,6 @@ mod drain_tests {
         CodeMode, nested_call::track_durable_task, store::merge_store, types::BYTES_PER_TOKEN,
         types::TaskTracker,
     };
-    use crate::util::lock_or_recover;
     use serde_json::value::RawValue;
     use std::sync::{Arc, Mutex};
 
@@ -324,8 +325,8 @@ mod drain_tests {
 
         let stores_ref = Arc::clone(&cm.stores);
         let _ = std::thread::spawn(move || {
-            let _guard = stores_ref.lock().unwrap();
-            panic!("intentional poison for stores mutex");
+            let _guard = stores_ref.write().unwrap();
+            panic!("intentional poison for stores rwlock");
         })
         .join();
         assert!(cm.stores.is_poisoned());
@@ -337,7 +338,7 @@ mod drain_tests {
         );
         assert!(!cm.stores.is_poisoned());
         assert!(
-            lock_or_recover(&cm.stores)
+            crate::util::rwlock_read_or_recover(&cm.stores)
                 .buckets
                 .get("cred-1")
                 .is_some_and(|b| b.entries.contains_key("k"))

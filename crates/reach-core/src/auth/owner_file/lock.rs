@@ -1,9 +1,12 @@
-//! Advisory exclusive file lock acquisition with bounded exponential backoff.
+//! Advisory exclusive file lock acquisition with bounded exponential backoff
+//! and in-process async mutex serialization (`LOCK-08`).
 
 use anyhow::Context;
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -13,6 +16,53 @@ pub fn lock_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
+}
+
+fn normalized_gate_key(path: &Path) -> PathBuf {
+    let lock_path = lock_path_for(path);
+    let abs = std::path::absolute(&lock_path).unwrap_or(lock_path);
+    if cfg!(windows) {
+        let raw = abs.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.to_lowercase())
+    } else {
+        abs
+    }
+}
+
+/// Acquire an in-process async serialization gate for `lock_path_for(path)` BEFORE entering
+/// `tokio::task::spawn_blocking` (`LOCK-08`), preventing concurrent in-process admin mutations
+/// from parking multiple Tokio blocking threads in `std::thread::sleep` polling `fs2`.
+pub async fn acquire_in_process_lock_gate(
+    path: &Path,
+    timeout: Duration,
+    busy_context: &'static str,
+) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map_mu = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = normalized_gate_key(path);
+    let gate = {
+        let mut map = crate::util::lock_or_recover(map_mu);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            if map.len() >= 64 {
+                map.retain(|_, w| w.strong_count() > 0);
+            }
+            let created = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(key, Arc::downgrade(&created));
+            created
+        }
+    };
+    tokio::time::timeout(timeout, gate.lock_owned())
+        .await
+        .map_err(|_| {
+            anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                busy_context,
+            ))
+            .context(busy_context)
+        })
 }
 
 fn open_private_lock_file(lock_path: &Path, deadline: Instant) -> std::io::Result<fs::File> {

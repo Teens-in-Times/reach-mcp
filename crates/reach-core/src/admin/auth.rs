@@ -221,16 +221,43 @@ fn authenticate_api_request(
         .collect();
     let now = core_auth::now();
     let mut sessions = crate::util::lock_or_recover(&admin.sessions);
-    prune_sessions(&mut sessions, now);
+    const SESSION_PRUNE_INTERVAL_SECS: u64 = 10;
+    let last_prune = admin
+        .last_session_prune
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last_prune) >= SESSION_PRUNE_INTERVAL_SECS
+        && admin
+            .last_session_prune
+            .compare_exchange(
+                last_prune,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        prune_sessions(&mut sessions, now);
+    }
 
     let mut matched_key: Option<String> = None;
+    let mut hit_expired = false;
     for key in candidate_keys {
         if let Some(s) = sessions.get(&key)
             && bool::from(session_digest.as_bytes().ct_eq(s.session_sha256.as_bytes()))
         {
-            matched_key = Some(key);
+            if s.expires > now && s.last.saturating_add(1800) > now {
+                matched_key = Some(key);
+            } else {
+                hit_expired = true;
+            }
             break;
         }
+    }
+    if hit_expired {
+        admin
+            .last_session_prune
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        prune_sessions(&mut sessions, now);
     }
     let Some(matched_key) = matched_key else {
         return Err(fail(
@@ -238,9 +265,12 @@ fn authenticate_api_request(
             "Run reach ui on this machine to sign in",
         ));
     };
-    let session = sessions
-        .get_mut(&matched_key)
-        .expect("matched session present");
+    let Some(session) = sessions.get_mut(&matched_key) else {
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            "Run reach ui on this machine to sign in",
+        ));
+    };
     if write {
         let csrf_ok = request
             .headers()
@@ -354,6 +384,13 @@ pub(super) async fn login(
         ensure_session_capacity(&mut sessions, core_auth::now())?;
     }
     let tickets_file = admin.hand.config.tickets_file.clone();
+    let _tickets_gate = core_auth::acquire_in_process_lock_gate(
+        &tickets_file,
+        std::time::Duration::from_secs(2),
+        "Login ticket store is busy",
+    )
+    .await
+    .map_err(internal)?;
     let ticket = input.ticket;
     let valid = tokio::task::spawn_blocking(move || consume_login_ticket(&tickets_file, &ticket))
         .await

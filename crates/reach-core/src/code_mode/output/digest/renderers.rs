@@ -26,10 +26,23 @@ fn spill_footer(total_bytes: usize, total_lines: usize, kind: DocKind, key: &str
 /// Entry point called by `render_collected` when non-sectioned output exceeds budget.
 /// Preserves exact `truncate_head_tail` behavior when `spill_key` is `None`, budget is tiny,
 /// or document is `DocKind::Flat` (preserving `starts_with(HEAD)` and `ends_with(TAIL)` invariants).
+#[cfg(test)]
 pub(crate) fn render_spilled_with_digest(
     text: &str,
     max_bytes: usize,
     spill_key: Option<&str>,
+) -> String {
+    let mut cached_profile = None;
+    render_spilled_with_profile(text, max_bytes, spill_key, &mut cached_profile)
+}
+
+/// Entry point called by `render_collected` that reuses a pre-analyzed `DocProfile` across
+/// wire-cap convergence iterations so `DocProfile::analyze` executes at most once per cell drain.
+pub(crate) fn render_spilled_with_profile(
+    text: &str,
+    max_bytes: usize,
+    spill_key: Option<&str>,
+    cached_profile: &mut Option<DocProfile>,
 ) -> String {
     if max_bytes == 0 {
         return String::new();
@@ -44,7 +57,7 @@ pub(crate) fn render_spilled_with_digest(
         return truncate_head_tail(text, max_bytes, Some(key));
     }
 
-    let profile = DocProfile::analyze(text, None, true);
+    let profile = cached_profile.get_or_insert_with(|| DocProfile::analyze(text, None, true));
     if profile.kind == DocKind::Flat {
         return truncate_head_tail(text, max_bytes, Some(key));
     }
@@ -56,11 +69,11 @@ pub(crate) fn render_spilled_with_digest(
     let body_budget = max_bytes - footer.len();
 
     let body = match profile.kind {
-        DocKind::Json => render_json_digest(text, &profile, body_budget),
-        DocKind::Table => render_table_digest(text, &profile, body_budget),
-        DocKind::BuildLog => render_build_log_digest(text, &profile, body_budget),
+        DocKind::Json => render_json_digest(text, profile, body_budget),
+        DocKind::Table => render_table_digest(text, profile, body_budget),
+        DocKind::BuildLog => render_build_log_digest(text, profile, body_budget),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
-            render_chunk_map_digest(text, &profile, body_budget)
+            render_chunk_map_digest(text, profile, body_budget)
         }
         DocKind::Flat => None,
     };

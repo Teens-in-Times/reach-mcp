@@ -411,7 +411,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
 
 #[test]
 fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let val = || -> common::SharedRawJson {
         Arc::from(serde_json::value::RawValue::from_string("1".to_string()).unwrap())
     };
@@ -425,14 +425,14 @@ fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
         );
     }
     assert_eq!(
-        stores.lock().unwrap().buckets.len(),
+        stores.read().unwrap().buckets.len(),
         MAX_STORE_BUCKETS_GLOBAL
     );
 
     // Pure delete on a non-existent bucket must neither create a bucket nor evict b0.
     merge_store(&stores, "ghost", vec![("missing".to_string(), None)]);
     {
-        let reg = stores.lock().unwrap();
+        let reg = stores.read().unwrap();
         assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
         assert!(!reg.buckets.contains_key("ghost"));
         assert!(reg.buckets.contains_key("b0"));
@@ -442,7 +442,7 @@ fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
     let huge_key = "x".repeat(common::MAX_STORE_KEY_BYTES + 1);
     merge_store(&stores, "ghost2", vec![(huge_key, Some((val(), 1)))]);
     {
-        let reg = stores.lock().unwrap();
+        let reg = stores.read().unwrap();
         assert!(!reg.buckets.contains_key("ghost2"));
         assert!(reg.buckets.contains_key("b0"));
     }
@@ -450,7 +450,7 @@ fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
     // Valid delete on an existing bucket removes the entry without evicting other buckets.
     merge_store(&stores, "b0", vec![("k".to_string(), None)]);
     {
-        let reg = stores.lock().unwrap();
+        let reg = stores.read().unwrap();
         assert!(reg.buckets.get("b0").unwrap().entries.is_empty());
         assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
     }
@@ -462,7 +462,7 @@ fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
         vec![("k".to_string(), Some((val(), 1)))],
     );
     {
-        let reg = stores.lock().unwrap();
+        let reg = stores.read().unwrap();
         assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
         assert!(reg.buckets.contains_key("new_bucket"));
         assert!(!reg.buckets.contains_key("b1"));
@@ -579,7 +579,7 @@ fn rollback_spill_commit_after_intervening_spill_preserves_fifo_order() {
     use crate::code_mode::store::{
         StoreRegistry, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
     };
-    let stores = Arc::new(std::sync::Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let key = "cred-fifo";
     for i in 1..=4 {
         let (k, _, _) = spill_text_entry(&stores, key, &format!("v{i}")).unwrap();
@@ -596,7 +596,7 @@ fn rollback_spill_commit_after_intervening_spill_preserves_fifo_order() {
     // Rolling back _out_5 must NOT resurrect older _out_1 ahead of _out_3.
     rollback_spill_commit(&stores, key, commit5);
     let keys: Vec<String> = {
-        let reg = stores.lock().unwrap();
+        let reg = stores.read().unwrap();
         reg.buckets[key]
             .spills
             .iter()
@@ -636,7 +636,7 @@ fn sharded_store_concurrent_multi_principal_isolation_and_global_bytes() {
     use crate::code_mode::store::{get_spill, spill_text_entry};
     use std::thread;
 
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let mut handles = Vec::new();
     for p in 0..8usize {
         let stores = Arc::clone(&stores);
@@ -667,7 +667,7 @@ fn sharded_store_concurrent_multi_principal_isolation_and_global_bytes() {
         h.join().unwrap();
     }
 
-    let reg = lock_or_recover(&stores);
+    let reg = crate::util::rwlock_read_or_recover(&stores);
     assert_eq!(reg.shard_count(), 8);
     let expected_bytes = reg.sum_live_bytes();
     assert_eq!(reg.global_bytes(), expected_bytes);
@@ -676,7 +676,7 @@ fn sharded_store_concurrent_multi_principal_isolation_and_global_bytes() {
 
 #[test]
 fn sharded_store_global_bytes_tracks_insert_overwrite_delete_and_lru_eviction() {
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let mk_raw = |s: &str| -> common::SharedRawJson {
         Arc::new(serde_json::value::RawValue::from_string(s.to_owned()).unwrap())
     };
@@ -685,15 +685,24 @@ fn sharded_store_global_bytes_tracks_insert_overwrite_delete_and_lru_eviction() 
     let v1 = mk_raw("\"abc\"");
     let v1_len = v1.get().len();
     merge_store(&stores, "c0", vec![("a".into(), Some((v1, v1_len)))]);
-    assert_eq!(lock_or_recover(&stores).global_bytes(), 1 + v1_len);
+    assert_eq!(
+        crate::util::rwlock_read_or_recover(&stores).global_bytes(),
+        1 + v1_len
+    );
 
     let v2 = mk_raw("\"abcdef\"");
     let v2_len = v2.get().len();
     merge_store(&stores, "c0", vec![("a".into(), Some((v2, v2_len)))]);
-    assert_eq!(lock_or_recover(&stores).global_bytes(), 1 + v2_len);
+    assert_eq!(
+        crate::util::rwlock_read_or_recover(&stores).global_bytes(),
+        1 + v2_len
+    );
 
     merge_store(&stores, "c0", vec![("a".into(), None)]);
-    assert_eq!(lock_or_recover(&stores).global_bytes(), 0);
+    assert_eq!(
+        crate::util::rwlock_read_or_recover(&stores).global_bytes(),
+        0
+    );
 
     // Fill to MAX_STORE_BUCKETS_GLOBAL + 2 and verify global_bytes matches sum of live shards.
     for i in 0..(MAX_STORE_BUCKETS_GLOBAL + 2) {
@@ -705,7 +714,7 @@ fn sharded_store_global_bytes_tracks_insert_overwrite_delete_and_lru_eviction() 
             vec![("k".into(), Some((raw, len)))],
         );
     }
-    let reg = lock_or_recover(&stores);
+    let reg = crate::util::rwlock_read_or_recover(&stores);
     assert_eq!(reg.shard_count(), MAX_STORE_BUCKETS_GLOBAL);
     assert!(!reg.contains_shard("ev-0"));
     assert!(!reg.contains_shard("ev-1"));
@@ -719,23 +728,29 @@ fn sharded_store_spill_rollback_restores_evicted_slot_and_global_bytes() {
         get_spill, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
     };
 
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let cred = "cred-rb-bytes";
     for i in 1..=4 {
         spill_text_entry(&stores, cred, &format!("slot-{i}")).unwrap();
     }
-    let bytes_before = lock_or_recover(&stores).global_bytes();
+    let bytes_before = crate::util::rwlock_read_or_recover(&stores).global_bytes();
     assert!(bytes_before > 0);
 
     let commit = spill_text_entry_reversible(&stores, cred, "slot-5-longer-payload").unwrap();
     assert_eq!(commit.key, "_out_5");
     assert!(get_spill(&stores, cred, "_out_1").is_none());
-    assert_ne!(lock_or_recover(&stores).global_bytes(), bytes_before);
+    assert_ne!(
+        crate::util::rwlock_read_or_recover(&stores).global_bytes(),
+        bytes_before
+    );
 
     rollback_spill_commit(&stores, cred, commit);
     assert!(get_spill(&stores, cred, "_out_5").is_none());
     assert!(get_spill(&stores, cred, "_out_1").is_some());
-    assert_eq!(lock_or_recover(&stores).global_bytes(), bytes_before);
+    assert_eq!(
+        crate::util::rwlock_read_or_recover(&stores).global_bytes(),
+        bytes_before
+    );
 }
 
 #[tokio::test]

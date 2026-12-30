@@ -12,7 +12,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use profile::DocProfile;
-pub(crate) use renderers::render_spilled_with_digest;
+pub(crate) use renderers::render_spilled_with_profile;
 
 pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
 
@@ -128,7 +128,7 @@ pub(crate) fn approx_lines(s: &str) -> usize {
     if s.is_empty() {
         0
     } else {
-        s.bytes().filter(|&b| b == b'\n').count() + usize::from(!s.ends_with('\n'))
+        memchr::memchr_iter(b'\n', s.as_bytes()).count() + usize::from(!s.ends_with('\n'))
     }
 }
 

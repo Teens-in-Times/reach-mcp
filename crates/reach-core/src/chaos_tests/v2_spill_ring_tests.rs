@@ -20,7 +20,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 fn issue_principals(dir: &Path, users: &[(&str, &str)]) -> Vec<Principal> {
@@ -73,7 +73,7 @@ fn fuzz_spill_ring_fifo_cap_utf8_boundary_and_credential_isolation() {
     let seed = 0x5911_0001_0002_0001_u64;
     let mut rng = Rng::new(seed);
 
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let creds = ["cred-alpha", "cred-beta", "cred-gamma"];
     let mut expected_rings: HashMap<&str, VecDeque<(String, String)>> = HashMap::new();
     let mut seq_by_cred: HashMap<&str, u64> = HashMap::new();

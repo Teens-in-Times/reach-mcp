@@ -545,6 +545,15 @@ fn make_worker_event_sink(
     }))
 }
 
+type WorkerSpillCacheMap = HashMap<
+    String,
+    (
+        SharedRawJson,
+        Arc<crate::code_mode::output::SpillDecodedCache>,
+    ),
+>;
+
+#[allow(clippy::too_many_arguments)]
 fn await_cell_init(
     ctrl: &Mutex<ActiveCellCtrl>,
     term_for_cell: Arc<AtomicBool>,
@@ -552,6 +561,7 @@ fn await_cell_init(
     isolate_handle: v8::IsolateHandle,
     init_rx: &std_mpsc::Receiver<ParentMsg>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
+    spill_cache_bank: &Mutex<WorkerSpillCacheMap>,
 ) -> std::result::Result<Option<RuntimeSpec>, String> {
     {
         let mut c = lock_or_recover(ctrl);
@@ -636,10 +646,32 @@ fn await_cell_init(
         .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
         .collect();
 
+    let spill_caches = {
+        let mut bank = lock_or_recover(spill_cache_bank);
+        bank.retain(|k, _| stored_map.contains_key(k));
+        let mut out = HashMap::new();
+        for (k, (raw, _)) in &stored_map {
+            if crate::code_mode::store::is_spill_key(k) {
+                let cache = match bank.get(k) {
+                    Some((prev_raw, c)) if prev_raw.get() == raw.get() => Arc::clone(c),
+                    _ => {
+                        let fresh =
+                            Arc::new(crate::code_mode::output::SpillDecodedCache::default());
+                        bank.insert(k.clone(), (Arc::clone(raw), Arc::clone(&fresh)));
+                        fresh
+                    }
+                };
+                out.insert(k.clone(), cache);
+            }
+        }
+        out
+    };
+
     Ok(Some(RuntimeSpec {
         source,
         enabled_tools: Arc::new(enabled_tools),
         stored_values: stored_map,
+        spill_caches,
         inputs,
         tool_surface,
     }))
@@ -655,6 +687,7 @@ pub fn run_worker() -> Result<()> {
 
     let mut out_sink = io::stdout();
     let mut out_buf = Vec::with_capacity(4096);
+    let spill_cache_bank = Arc::new(Mutex::new(WorkerSpillCacheMap::new()));
 
     for cell_idx in 0..MAX_WORKER_REUSE_CELLS {
         let terminated_flag = Arc::new(AtomicBool::new(false));
@@ -664,6 +697,7 @@ pub fn run_worker() -> Result<()> {
 
         let ctrl_for_cell = Arc::clone(&ctrl);
         let term_for_cell = Arc::clone(&terminated_flag);
+        let bank_for_cell = Arc::clone(&spill_cache_bank);
         let init_rx_ref = &init_rx;
 
         let run_res = catch_unwind(AssertUnwindSafe(move || {
@@ -679,6 +713,7 @@ pub fn run_worker() -> Result<()> {
                         isolate_handle,
                         init_rx_ref,
                         command_tx,
+                        &bank_for_cell,
                     )
                 },
                 event_sink,

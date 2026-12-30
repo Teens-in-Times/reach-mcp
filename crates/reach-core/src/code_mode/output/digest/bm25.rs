@@ -4,7 +4,7 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 
 use super::super::{ceil_char_boundary, floor_char_boundary, wire_fence::FenceTracker};
-use super::profile::{DocProfile, LineSpan};
+use super::profile::{DocFenceSpan, DocProfile, LineSpan};
 use super::renderers::render_structure_map_only;
 use super::{Chunk, close_and_trim_fence_bounded};
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,59 @@ fn is_stopword(tok: &str) -> bool {
 /// - Emits full lowercased compound token (`len >= 2`), `_`-separated segments (`len >= 2`),
 ///   camelCase / acronym boundaries (`HTTPServer -> http + server`), and `>= 2`-char
 ///   alpha<->digit sub-parts while keeping 2-char version tokens like `v2` intact.
+fn emit_seg_subparts<F: FnMut(&str)>(seg: &str, trimmed: &str, seg_low: &str, emit: &mut F) {
+    if seg != trimmed && seg_low.len() >= 2 && seg_low.len() <= 64 {
+        emit(seg_low);
+    }
+
+    // Split `seg` across camelCase, acronym (`HTTPServer`), and alpha<->digit boundaries,
+    // while keeping single-letter + digit tokens like `V2` / `v2` together as `"v2"` too.
+    let bytes = seg.as_bytes();
+    let mut camel_start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let cur = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let lower_to_upper = prev.is_ascii_lowercase() && cur.is_ascii_uppercase();
+        let digit_to_upper = prev.is_ascii_digit() && cur.is_ascii_uppercase();
+        let acronym_to_word = prev.is_ascii_uppercase()
+            && cur.is_ascii_uppercase()
+            && next.is_some_and(|n| n.is_ascii_lowercase());
+        if lower_to_upper || digit_to_upper || acronym_to_word {
+            let part = &seg_low[camel_start..i];
+            if part.len() >= 2 && part != seg_low {
+                emit(part);
+            }
+            camel_start = i;
+        }
+    }
+    if camel_start > 0 {
+        let tail = &seg_low[camel_start..];
+        if tail.len() >= 2 && tail != seg_low {
+            emit(tail);
+        }
+    }
+
+    // Also split strict alpha <-> digit transitions (emitting sub-parts with len >= 2,
+    // e.g. `sha256 -> sha + 256`, `handler12 -> handler + 12`).
+    let mut ad_start = 0usize;
+    for i in 1..bytes.len() {
+        if bytes[i - 1].is_ascii_alphabetic() != bytes[i].is_ascii_alphabetic() {
+            let part = &seg_low[ad_start..i];
+            if part.len() >= 2 && part != seg_low {
+                emit(part);
+            }
+            ad_start = i;
+        }
+    }
+    if ad_start > 0 {
+        let tail = &seg_low[ad_start..];
+        if tail.len() >= 2 && tail != seg_low {
+            emit(tail);
+        }
+    }
+}
+
 pub(crate) fn for_each_ident_part<F: FnMut(&str)>(raw_ident: &str, mut emit: F) {
     let trimmed = raw_ident.trim_matches('_');
     if trimmed.len() < 2 {
@@ -64,63 +117,44 @@ pub(crate) fn for_each_ident_part<F: FnMut(&str)>(raw_ident: &str, mut emit: F) 
         return;
     }
 
-    let lower_full = trimmed.to_ascii_lowercase();
-    if lower_full.len() >= 2 && lower_full.len() <= 64 {
-        emit(&lower_full);
+    // Zero-allocation stack path for <= 64-byte ASCII identifiers (99.99% of code tokens).
+    if trimmed.len() <= 64 && trimmed.is_ascii() {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower_full) = std::str::from_utf8(&buf[..trimmed.len()]) {
+            emit(lower_full);
+            let base = trimmed.as_ptr() as usize;
+            for seg in trimmed.split('_').filter(|s| s.len() >= 2) {
+                let off = (seg.as_ptr() as usize).saturating_sub(base);
+                let seg_low = &lower_full[off..off + seg.len()];
+                emit_seg_subparts(seg, trimmed, seg_low, &mut emit);
+            }
+            return;
+        }
+    }
+
+    if !trimmed.is_ascii() {
+        let lower_full = trimmed.to_ascii_lowercase();
+        if (2..=64).contains(&lower_full.len()) {
+            emit(&lower_full);
+        }
     }
 
     for seg in trimmed.split('_').filter(|s| s.len() >= 2) {
+        if seg.len() <= 64 && seg.is_ascii() {
+            let mut seg_buf = [0u8; 64];
+            for (dst, &src) in seg_buf[..seg.len()].iter_mut().zip(seg.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(seg_low) = std::str::from_utf8(&seg_buf[..seg.len()]) {
+                emit_seg_subparts(seg, trimmed, seg_low, &mut emit);
+                continue;
+            }
+        }
         let seg_low = seg.to_ascii_lowercase();
-        if seg != trimmed && seg_low.len() >= 2 && seg_low.len() <= 64 {
-            emit(&seg_low);
-        }
-
-        // Split `seg` across camelCase, acronym (`HTTPServer`), and alpha<->digit boundaries,
-        // while keeping single-letter + digit tokens like `V2` / `v2` together as `"v2"` too.
-        let bytes = seg.as_bytes();
-        let mut camel_start = 0usize;
-        for i in 1..bytes.len() {
-            let prev = bytes[i - 1];
-            let cur = bytes[i];
-            let next = bytes.get(i + 1).copied();
-            let lower_to_upper = prev.is_ascii_lowercase() && cur.is_ascii_uppercase();
-            let digit_to_upper = prev.is_ascii_digit() && cur.is_ascii_uppercase();
-            let acronym_to_word = prev.is_ascii_uppercase()
-                && cur.is_ascii_uppercase()
-                && next.is_some_and(|n| n.is_ascii_lowercase());
-            if lower_to_upper || digit_to_upper || acronym_to_word {
-                let part = &seg_low[camel_start..i];
-                if part.len() >= 2 && part != seg_low {
-                    emit(part);
-                }
-                camel_start = i;
-            }
-        }
-        if camel_start > 0 {
-            let tail = &seg_low[camel_start..];
-            if tail.len() >= 2 && tail != seg_low {
-                emit(tail);
-            }
-        }
-
-        // Also split strict alpha <-> digit transitions (emitting sub-parts with len >= 2,
-        // e.g. `sha256 -> sha + 256`, `handler12 -> handler + 12`).
-        let mut ad_start = 0usize;
-        for i in 1..bytes.len() {
-            if bytes[i - 1].is_ascii_alphabetic() != bytes[i].is_ascii_alphabetic() {
-                let part = &seg_low[ad_start..i];
-                if part.len() >= 2 && part != seg_low {
-                    emit(part);
-                }
-                ad_start = i;
-            }
-        }
-        if ad_start > 0 {
-            let tail = &seg_low[ad_start..];
-            if tail.len() >= 2 && tail != seg_low {
-                emit(tail);
-            }
-        }
+        emit_seg_subparts(seg, trimmed, &seg_low, &mut emit);
     }
 }
 
@@ -149,6 +183,24 @@ pub(crate) fn for_each_cjk_ngram<'a, F: FnMut(&'a str)>(run: &'a str, mut emit: 
 
 /// Stream every token in `text` to `emit` without allocating per-document HashMaps.
 pub(crate) fn for_each_token<F: FnMut(&str)>(text: &str, mut emit: F) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                for_each_ident_part(&text[start..i], &mut emit);
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
         None,
@@ -217,6 +269,40 @@ pub(crate) fn extract_query_terms(query: &str) -> Vec<String> {
     }
 }
 
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let b0_lo = needle_lower[0].to_ascii_lowercase();
+    let b0_hi = needle_lower[0].to_ascii_uppercase();
+    let rest = &needle_lower[1..];
+    let last_start = haystack.len() - nlen;
+    let mut pos = 0usize;
+    while pos <= last_start {
+        let rel = if b0_lo == b0_hi {
+            memchr::memchr(b0_lo, &haystack[pos..=last_start])?
+        } else {
+            memchr::memchr2(b0_lo, b0_hi, &haystack[pos..=last_start])?
+        };
+        let idx = pos + rel;
+        if haystack[idx + 1..idx + nlen].eq_ignore_ascii_case(rest) {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+#[inline]
+fn is_caseless_cjk_needle(s: &str) -> bool {
+    s.chars().all(|c| is_cjk_char(c) || c.is_ascii_digit())
+}
+
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -225,9 +311,9 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
         return false;
     }
     if needle_lower.is_ascii() {
-        let hb = haystack.as_bytes();
-        let nb = needle_lower.as_bytes();
-        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+        find_ascii_ci(haystack.as_bytes(), needle_lower.as_bytes()).is_some()
+    } else if is_caseless_cjk_needle(needle_lower) {
+        haystack.contains(needle_lower)
     } else {
         haystack.to_lowercase().contains(needle_lower)
     }
@@ -250,9 +336,53 @@ fn line_span_bytes(lines: &[LineSpan], lo: usize, hi: usize) -> usize {
 ///    otherwise retracts `hi = open_i - 1` when `open_i > anchor_line` (dropping a trailing
 ///    unrelated code block), or caller synthesizes balanced opening/closing fence wrappers when
 ///    `anchor_line` itself lies inside an oversized code block.
+#[inline]
+fn fence_open_entering(fences: &[DocFenceSpan], line_idx: usize) -> Option<&DocFenceSpan> {
+    let k = fences.partition_point(|f| f.open_line < line_idx);
+    if k == 0 {
+        return None;
+    }
+    let f = &fences[k - 1];
+    f.close_line.is_none_or(|cl| cl >= line_idx).then_some(f)
+}
+
+#[inline]
+fn fence_open_after(fences: &[DocFenceSpan], line_idx: usize) -> Option<&DocFenceSpan> {
+    let k = fences.partition_point(|f| f.open_line <= line_idx);
+    if k == 0 {
+        return None;
+    }
+    let f = &fences[k - 1];
+    f.close_line.is_none_or(|cl| cl > line_idx).then_some(f)
+}
+
+#[cfg(test)]
 pub(crate) fn settle_fence_bounds(
     text: &str,
     lines: &[LineSpan],
+    lo: usize,
+    hi: usize,
+    anchor_line: usize,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> (usize, usize) {
+    settle_fence_bounds_indexed(
+        text,
+        lines,
+        None,
+        lo,
+        hi,
+        anchor_line,
+        target_bytes,
+        hard_cap_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_fence_bounds_indexed(
+    text: &str,
+    lines: &[LineSpan],
+    fences: Option<&[DocFenceSpan]>,
     mut lo: usize,
     mut hi: usize,
     anchor_line: usize,
@@ -260,6 +390,31 @@ pub(crate) fn settle_fence_bounds(
     hard_cap_bytes: usize,
 ) -> (usize, usize) {
     if lines.is_empty() || lo > hi || hi >= lines.len() {
+        return (lo, hi);
+    }
+
+    let max_close_bytes = target_bytes
+        .saturating_add(FENCE_CLOSE_SLACK)
+        .min(hard_cap_bytes);
+
+    if let Some(fences) = fences {
+        let open_at_before_lo = fence_open_entering(fences, lo).map(|f| f.open_line);
+        let open_after_hi = fence_open_after(fences, hi);
+
+        if let Some(open_lo) = open_at_before_lo
+            && line_span_bytes(lines, open_lo, hi) <= max_close_bytes
+        {
+            lo = open_lo;
+        }
+        if let Some(f) = open_after_hi {
+            if let Some(cl) = f.close_line
+                && line_span_bytes(lines, lo, cl) <= max_close_bytes
+            {
+                hi = cl;
+            } else if f.open_line > lo && f.open_line > anchor_line {
+                hi = f.open_line - 1;
+            }
+        }
         return (lo, hi);
     }
 
@@ -271,19 +426,15 @@ pub(crate) fn settle_fence_bounds(
         if idx == lo {
             open_at_before_lo = open_at;
         }
-        let was_open = tracker.closing_line().is_some();
+        let was_open = tracker.is_open();
         tracker.feed_line(sp.as_str(text));
-        let now_open = tracker.closing_line().is_some();
+        let now_open = tracker.is_open();
         if !was_open && now_open {
             open_at = Some(idx);
         } else if was_open && !now_open {
             open_at = None;
         }
     }
-
-    let max_close_bytes = target_bytes
-        .saturating_add(FENCE_CLOSE_SLACK)
-        .min(hard_cap_bytes);
 
     if let Some(open_lo) = open_at_before_lo
         && line_span_bytes(lines, open_lo, hi) <= max_close_bytes
@@ -297,7 +448,7 @@ pub(crate) fn settle_fence_bounds(
         let mut close_at: Option<usize> = None;
         for (idx, sp) in lines.iter().enumerate().skip(hi + 1) {
             lookahead.feed_line(sp.as_str(text));
-            if lookahead.closing_line().is_none() {
+            if !lookahead.is_open() {
                 close_at = Some(idx);
                 break;
             }
@@ -329,6 +480,7 @@ pub(crate) struct SnippetQueryOpts<'a> {
 pub(crate) fn centered_snippet_with_bounds(
     text: &str,
     lines: &[LineSpan],
+    fences: Option<&[DocFenceSpan]>,
     chunk: &Chunk,
     opts: &SnippetQueryOpts<'_>,
 ) -> (usize, usize, String) {
@@ -363,8 +515,14 @@ pub(crate) fn centered_snippet_with_bounds(
             (ws, we)
         };
         let mut pre_tracker = FenceTracker::new();
-        for sp in &lines[..chunk_lo] {
-            pre_tracker.feed_line(sp.as_str(text));
+        if let Some(fences) = fences {
+            if let Some(f) = fence_open_entering(fences, chunk_lo) {
+                pre_tracker.feed_line(&f.opening_text);
+            }
+        } else {
+            for sp in &lines[..chunk_lo] {
+                pre_tracker.feed_line(sp.as_str(text));
+            }
         }
         let synth_open = pre_tracker.opening_line();
 
@@ -491,10 +649,19 @@ pub(crate) fn centered_snippet_with_bounds(
         }
     }
 
-    let (settled_lo, settled_hi) =
-        settle_fence_bounds(text, lines, lo, hi, best, target_bytes, hard_cap_bytes);
+    let (settled_lo, settled_hi) = settle_fence_bounds_indexed(
+        text,
+        lines,
+        fences,
+        lo,
+        hi,
+        best,
+        target_bytes,
+        hard_cap_bytes,
+    );
 
-    let body = render_fence_balanced_span(text, lines, settled_lo, settled_hi, hard_cap_bytes);
+    let body =
+        render_fence_balanced_span(text, lines, fences, settled_lo, settled_hi, hard_cap_bytes);
     (settled_lo + 1, settled_hi + 1, body)
 }
 
@@ -503,11 +670,10 @@ fn find_unicode_ci_byte_offset(haystack: &str, needle_lower: &str) -> Option<usi
         return Some(0);
     }
     if needle_lower.is_ascii() {
-        let nb = needle_lower.as_bytes();
-        return haystack
-            .as_bytes()
-            .windows(nb.len())
-            .position(|w| w.eq_ignore_ascii_case(nb));
+        return find_ascii_ci(haystack.as_bytes(), needle_lower.as_bytes());
+    }
+    if is_caseless_cjk_needle(needle_lower) {
+        return haystack.find(needle_lower);
     }
     let needle_chars: Vec<char> = needle_lower.chars().collect();
     if needle_chars.is_empty() {
@@ -548,21 +714,28 @@ fn safe_trim_fence_bounded(s: &str, cap: usize) -> String {
 fn render_fence_balanced_span(
     text: &str,
     lines: &[LineSpan],
+    fences: Option<&[DocFenceSpan]>,
     lo: usize,
     hi: usize,
     hard_cap_bytes: usize,
 ) -> String {
-    let mut pre_tracker = FenceTracker::new();
-    for sp in &lines[..lo] {
-        pre_tracker.feed_line(sp.as_str(text));
-    }
-    let synth_open = pre_tracker.opening_line();
-
-    let mut span_tracker = pre_tracker;
-    for sp in &lines[lo..=hi] {
-        span_tracker.feed_line(sp.as_str(text));
-    }
-    let synth_close = span_tracker.closing_line();
+    let (synth_open, synth_close) = if let Some(fences) = fences {
+        (
+            fence_open_entering(fences, lo).map(|f| f.opening_text.clone()),
+            fence_open_after(fences, hi).map(|f| f.closing_text.clone()),
+        )
+    } else {
+        let mut pre_tracker = FenceTracker::new();
+        for sp in &lines[..lo] {
+            pre_tracker.feed_line(sp.as_str(text));
+        }
+        let open_line = pre_tracker.opening_line();
+        let mut span_tracker = pre_tracker;
+        for sp in &lines[lo..=hi] {
+            span_tracker.feed_line(sp.as_str(text));
+        }
+        (open_line, span_tracker.closing_line())
+    };
 
     let mut out = String::new();
     if let Some(open_line) = synth_open {
@@ -610,9 +783,26 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
     if text.trim().is_empty() || effective_budget == 0 {
         return Ok(String::new());
     }
-
     let profile = DocProfile::analyze(text, None, true);
-    if profile.sub_chunks.is_empty() {
+    bm25_query_with_profile(text, &profile, params)
+}
+
+pub(crate) fn bm25_query_with_profile(
+    text: &str,
+    profile: &DocProfile,
+    params: &Bm25QueryParams<'_>,
+) -> Result<String, String> {
+    let q_trimmed = params.query.trim();
+    if q_trimmed.is_empty() {
+        return Err("load() option `query` must be a non-empty string".to_owned());
+    }
+    if params.limit == Some(0) {
+        return Ok(String::new());
+    }
+    let effective_budget = params
+        .max_bytes
+        .min(super::super::spill_query::MAX_SPILL_QUERY_BYTES);
+    if text.trim().is_empty() || effective_budget == 0 || profile.sub_chunks.is_empty() {
         return Ok(String::new());
     }
 
@@ -728,7 +918,7 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
             let cut = floor_char_boundary(&prefix, map_budget);
             return Ok(prefix[..cut].to_owned());
         }
-        let map = render_structure_map_only(&profile, map_budget - prefix.len());
+        let map = render_structure_map_only(profile, map_budget - prefix.len());
         return Ok(format!("{prefix}{map}"));
     }
 
@@ -779,6 +969,7 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
         let (s_ln, e_ln, snippet) = centered_snippet_with_bounds(
             text,
             &profile.lines,
+            profile.fences.as_deref(),
             chunk,
             &SnippetQueryOpts {
                 terms: &terms,

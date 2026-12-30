@@ -6,15 +6,30 @@ use super::floor_char_boundary;
 pub(crate) const ANTIGRAVITY_CONSERVATIVE_RAW_BYTES: usize = 8_800;
 pub(crate) const ANTIGRAVITY_MAX_WIRE_BYTES: usize = 9_200;
 
+/// Precomputed per-byte JSON string escape cost (`serde_json::to_string` byte contribution).
+/// Non-ASCII UTF-8 bytes (`0x80..=0xFF`) pass through verbatim in `serde_json` (`1` byte each).
+const ESCAPE_COST: [u8; 256] = {
+    let mut table = [1u8; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        table[b] = 6;
+        b += 1;
+    }
+    table[0x08] = 2;
+    table[b'\t' as usize] = 2;
+    table[b'\n' as usize] = 2;
+    table[0x0c] = 2;
+    table[b'\r' as usize] = 2;
+    table[b'"' as usize] = 2;
+    table[b'\\' as usize] = 2;
+    table
+};
+
 /// Exact escaped length matching `serde_json::to_string(s).len() - 2`.
 pub(crate) fn json_escaped_len(s: &str) -> usize {
     let mut len = 0usize;
-    for b in s.bytes() {
-        len = len.saturating_add(match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0x00..=0x1f => 6,
-            _ => 1,
-        });
+    for &b in s.as_bytes() {
+        len = len.saturating_add(ESCAPE_COST[b as usize] as usize);
     }
     len
 }
@@ -112,54 +127,198 @@ impl FenceTracker {
 }
 
 #[derive(Clone, Debug)]
-enum ToggleKind {
-    Open { close_line: String },
-    Close,
+struct FenceBlock {
+    open_line_start: usize,
+    open_after_nl: usize,
+    open_fence: OpenFence,
+    close_line: String,
+    close: Option<(usize, usize)>,
 }
 
-#[derive(Clone, Debug)]
-struct FenceToggle {
-    line_start: usize,
-    after_nl: usize,
-    kind: ToggleKind,
+/// Pre-indexed CommonMark fenced code blocks over a document enabling `O(log F)` boundary
+/// queries across `truncate_head_tail` convergence iterations and dual-budget trimming.
+pub(super) struct FenceIndex {
+    blocks: Vec<FenceBlock>,
 }
 
-/// Single-pass CommonMark scan recording the exact byte interval `[line_start .. after_nl]`
-/// of every fence-opening and fence-closing line in `s`.
-fn scan_fence_toggles(s: &str) -> Vec<FenceToggle> {
-    let bytes = s.as_bytes();
-    let mut toggles = Vec::new();
-    let mut tracker = FenceTracker::new();
-    let mut line_start = 0usize;
-    while line_start <= bytes.len() {
-        let (line_end, after_nl) = match memchr::memchr(b'\n', &bytes[line_start..]) {
-            Some(rel) => (line_start + rel, line_start + rel + 1),
-            None => (bytes.len(), bytes.len()),
-        };
-        let was_open = tracker.is_open();
-        tracker.feed_line(&s[line_start..line_end]);
-        let now_open = tracker.is_open();
-        if !was_open && now_open {
-            if let Some(close_line) = tracker.closing_line() {
-                toggles.push(FenceToggle {
-                    line_start,
-                    after_nl,
-                    kind: ToggleKind::Open { close_line },
-                });
+impl FenceIndex {
+    pub(super) fn build(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let mut blocks: Vec<FenceBlock> = Vec::new();
+        let mut tracker = FenceTracker::new();
+        let mut line_start = 0usize;
+        while line_start <= bytes.len() {
+            let (line_end, after_nl) = match memchr::memchr(b'\n', &bytes[line_start..]) {
+                Some(rel) => (line_start + rel, line_start + rel + 1),
+                None => (bytes.len(), bytes.len()),
+            };
+            let was_open = tracker.is_open();
+            tracker.feed_line(&s[line_start..line_end]);
+            let now_open = tracker.is_open();
+            if !was_open && now_open {
+                if let (Some(open_fence), Some(close_line)) =
+                    (tracker.open.clone(), tracker.closing_line())
+                {
+                    blocks.push(FenceBlock {
+                        open_line_start: line_start,
+                        open_after_nl: after_nl,
+                        open_fence,
+                        close_line,
+                        close: None,
+                    });
+                }
+            } else if was_open
+                && !now_open
+                && let Some(last) = blocks.last_mut()
+            {
+                last.close = Some((line_start, after_nl));
             }
-        } else if was_open && !now_open {
-            toggles.push(FenceToggle {
-                line_start,
-                after_nl,
-                kind: ToggleKind::Close,
-            });
+            if line_end == bytes.len() {
+                break;
+            }
+            line_start = after_nl;
         }
-        if line_end == bytes.len() {
-            break;
-        }
-        line_start = after_nl;
+        Self { blocks }
     }
-    toggles
+
+    #[inline]
+    fn active_at_boundary(&self, pos: usize) -> Option<&FenceBlock> {
+        let k = self.blocks.partition_point(|b| b.open_after_nl <= pos);
+        if k == 0 {
+            return None;
+        }
+        let b = &self.blocks[k - 1];
+        b.close
+            .is_none_or(|(_, close_after_nl)| pos < close_after_nl)
+            .then_some(b)
+    }
+
+    fn resolve_at_prefix_end<'a>(
+        &'a self,
+        s: &str,
+        end: usize,
+    ) -> (usize, Option<(usize, usize, &'a str)>, bool) {
+        let k = self.blocks.partition_point(|b| b.open_line_start < end);
+        if k == 0 {
+            return (end, None, false);
+        }
+        let b = &self.blocks[k - 1];
+        if end < b.open_after_nl {
+            return (b.open_line_start, None, false);
+        }
+        match b.close {
+            Some((close_start, close_after_nl)) => {
+                if end >= close_after_nl {
+                    (end, None, false)
+                } else if end <= close_start {
+                    (
+                        end,
+                        Some((b.open_line_start, b.open_after_nl, b.close_line.as_str())),
+                        false,
+                    )
+                } else {
+                    let mut probe = FenceTracker {
+                        open: Some(b.open_fence.clone()),
+                    };
+                    probe.feed_line(&s[close_start..end]);
+                    if !probe.is_open() {
+                        (end, None, true)
+                    } else {
+                        (
+                            close_start,
+                            Some((b.open_line_start, b.open_after_nl, b.close_line.as_str())),
+                            false,
+                        )
+                    }
+                }
+            }
+            None => (
+                end,
+                Some((b.open_line_start, b.open_after_nl, b.close_line.as_str())),
+                false,
+            ),
+        }
+    }
+
+    pub(super) fn wrappers_for_split(
+        &self,
+        s: &str,
+        head_end: usize,
+        tail_start: usize,
+    ) -> (String, String, String) {
+        let head = &s[..head_end];
+        let head_boundary = if head_end == 0 || head.ends_with('\n') {
+            head_end
+        } else {
+            head.rfind('\n').map_or(0, |nl| nl + 1)
+        };
+        let mut head_tracker = FenceTracker {
+            open: self
+                .active_at_boundary(head_boundary)
+                .map(|b| b.open_fence.clone()),
+        };
+        if head_boundary < head_end {
+            head_tracker.feed_line(&s[head_boundary..head_end]);
+        }
+        let head_close = match head_tracker.closing_line() {
+            Some(close) if head.ends_with('\n') => close,
+            Some(close) => format!("\n{close}"),
+            None => String::new(),
+        };
+
+        if tail_start >= s.len() {
+            return (head_close, String::new(), String::new());
+        }
+
+        let pre_tail_end = if tail_start > 0 && !s[..tail_start].ends_with('\n') {
+            s[..tail_start].rfind('\n').map_or(0, |nl| nl + 1)
+        } else {
+            tail_start
+        };
+        let pre_tail_block = self.active_at_boundary(pre_tail_end);
+        let tail_open = match pre_tail_block {
+            Some(b) => format!("{}\n", b.open_fence.opening_line),
+            None => String::new(),
+        };
+
+        let tail = &s[tail_start..];
+        let raw_close = if tail_start == pre_tail_end {
+            self.active_at_boundary(s.len())
+                .map(|b| b.close_line.clone())
+        } else {
+            let mut probe = FenceTracker {
+                open: pre_tail_block.map(|b| b.open_fence.clone()),
+            };
+            match memchr::memchr(b'\n', tail.as_bytes()) {
+                None => {
+                    probe.feed_line(tail);
+                    probe.closing_line()
+                }
+                Some(rel) => {
+                    probe.feed_line(&tail[..rel]);
+                    let next_boundary = tail_start + rel + 1;
+                    let probe_spec = probe.open.as_ref().map(|f| (f.ch, f.len));
+                    let idx_spec = self
+                        .active_at_boundary(next_boundary)
+                        .map(|b| (b.open_fence.ch, b.open_fence.len));
+                    if probe_spec == idx_spec {
+                        self.active_at_boundary(s.len())
+                            .map(|b| b.close_line.clone())
+                    } else {
+                        probe.feed_str(&s[next_boundary..]);
+                        probe.closing_line()
+                    }
+                }
+            }
+        };
+        let tail_close = match raw_close {
+            Some(close) if tail.ends_with('\n') => close,
+            Some(close) => format!("\n{close}"),
+            None => String::new(),
+        };
+
+        (head_close, tail_open, tail_close)
+    }
 }
 
 /// Longest UTF-8 char-aligned prefix `<= cap_end` satisfying both `end <= max_bytes`
@@ -175,18 +334,16 @@ fn dual_prefix_end_up_to(
         return byte_end;
     }
     let slice = &s[..byte_end];
+    let bytes = slice.as_bytes();
     let mut acc_wire = 0usize;
-    let mut end = 0usize;
-    for ch in slice.chars() {
-        let mut buf = [0u8; 4];
-        let step = json_escaped_len(ch.encode_utf8(&mut buf));
-        if acc_wire.saturating_add(step) > max_wire_bytes {
-            break;
+    for (i, &b) in bytes.iter().enumerate() {
+        let next_wire = acc_wire + ESCAPE_COST[b as usize] as usize;
+        if next_wire > max_wire_bytes {
+            return floor_char_boundary(slice, i);
         }
-        acc_wire = acc_wire.saturating_add(step);
-        end += ch.len_utf8();
+        acc_wire = next_wire;
     }
-    end
+    byte_end
 }
 
 fn non_forging_prefix_of_non_fence_line(line_prefix: &str) -> usize {
@@ -231,50 +388,17 @@ pub(super) fn trim_utf8_fence_safe_to_dual_budget(
         return s.to_owned();
     }
 
-    let toggles = scan_fence_toggles(s);
-    let mut end = dual_prefix_end_up_to(s, s.len(), max_bytes, max_wire_bytes);
-    if end == 0 {
+    let fence_idx = FenceIndex::build(s);
+    let raw_end = dual_prefix_end_up_to(s, s.len(), max_bytes, max_wire_bytes);
+    if raw_end == 0 {
         return String::new();
     }
 
-    // Resolve active open fence at `end`, retreating cleanly before any opening fence line
-    // if `end` falls inside `[open.line_start .. open.after_nl]` so opening fence lengths
-    // and info strings are never truncated or mutated.
-    let mut active_open: Option<(usize, usize, &str)> = None;
-    let mut closed_on_partial_close_line = false;
-    for span in &toggles {
-        if span.line_start >= end {
-            break;
-        }
-        match &span.kind {
-            ToggleKind::Open { close_line } => {
-                if end < span.after_nl {
-                    end = span.line_start;
-                    active_open = None;
-                    break;
-                }
-                active_open = Some((span.line_start, span.after_nl, close_line.as_str()));
-            }
-            ToggleKind::Close => {
-                if end >= span.after_nl {
-                    active_open = None;
-                } else {
-                    if let Some((open_start, open_after_nl, _)) = active_open {
-                        let mut probe = FenceTracker::new();
-                        probe.feed_line(&s[open_start..open_after_nl]);
-                        probe.feed_line(&s[span.line_start..end]);
-                        if !probe.is_open() {
-                            active_open = None;
-                            closed_on_partial_close_line = true;
-                        } else {
-                            end = span.line_start;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    // Resolve active open fence at `end` in O(log F), retreating cleanly before any opening
+    // fence line if `end` falls inside `[open.line_start .. open.after_nl]` so opening fence
+    // lengths and info strings are never truncated or mutated.
+    let (mut end, active_open, closed_on_partial_close_line) =
+        fence_idx.resolve_at_prefix_end(s, raw_end);
 
     let Some((open_start, open_after_nl, close)) = active_open else {
         // Outside any open fence (and not ending on a valid closing fence line): guard against
@@ -422,50 +546,6 @@ pub(super) fn snap_split_away_from_fence_lines(
     }
     tail_start = tail_start.max(head_end);
     (head_end, tail_start)
-}
-
-/// Compute the fence-balancing wrappers needed when splitting `s` into `s[..head_end]` and
-/// `s[tail_start..]` around an omission marker: `(head_close, tail_open, tail_close)`.
-pub(super) fn fence_wrappers_for_split(
-    s: &str,
-    head_end: usize,
-    tail_start: usize,
-) -> (String, String, String) {
-    let head = &s[..head_end];
-    let mut head_tracker = FenceTracker::new();
-    head_tracker.feed_str(head);
-    let head_close = match head_tracker.closing_line() {
-        Some(close) if head.ends_with('\n') => close,
-        Some(close) => format!("\n{close}"),
-        None => String::new(),
-    };
-
-    if tail_start >= s.len() {
-        return (head_close, String::new(), String::new());
-    }
-
-    let pre_tail_end = if tail_start > 0 && !s[..tail_start].ends_with('\n') {
-        s[..tail_start].rfind('\n').map_or(0, |nl| nl + 1)
-    } else {
-        tail_start
-    };
-    let mut pre_tail_tracker = FenceTracker::new();
-    pre_tail_tracker.feed_str(&s[..pre_tail_end]);
-    let tail_open = match pre_tail_tracker.opening_line() {
-        Some(open) => format!("{open}\n"),
-        None => String::new(),
-    };
-
-    let tail = &s[tail_start..];
-    let mut tail_tracker = pre_tail_tracker;
-    tail_tracker.feed_str(tail);
-    let tail_close = match tail_tracker.closing_line() {
-        Some(close) if tail.ends_with('\n') => close,
-        Some(close) => format!("\n{close}"),
-        None => String::new(),
-    };
-
-    (head_close, tail_open, tail_close)
 }
 
 #[cfg(test)]
@@ -912,21 +992,15 @@ mod tests {
                 }
             }
 
-            let toggles = scan_fence_toggles(&doc);
+            let fence_idx = FenceIndex::build(&doc);
             source_open_lines.clear();
-            for t in &toggles {
-                if matches!(t.kind, ToggleKind::Open { .. }) {
-                    let raw_line = doc[t.line_start..t.after_nl]
-                        .strip_suffix('\n')
-                        .unwrap_or(&doc[t.line_start..t.after_nl]);
-                    let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                    source_open_lines.push(raw_line.to_owned());
-                }
+            for b in &fence_idx.blocks {
+                source_open_lines.push(b.open_fence.opening_line.clone());
             }
-            let first_open = toggles.iter().find_map(|t| match &t.kind {
-                ToggleKind::Open { close_line } => Some((t.line_start, t.after_nl, close_line)),
-                ToggleKind::Close => None,
-            });
+            let first_open = fence_idx
+                .blocks
+                .first()
+                .map(|b| (b.open_line_start, b.open_after_nl, &b.close_line));
 
             for sample in 0..18 {
                 let max_bytes = if sample < 12 {

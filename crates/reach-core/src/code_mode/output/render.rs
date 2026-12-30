@@ -14,7 +14,7 @@ fn approx_lines(s: &str) -> usize {
     if s.is_empty() {
         0
     } else {
-        s.bytes().filter(|&b| b == b'\n').count() + usize::from(!s.ends_with('\n'))
+        memchr::memchr_iter(b'\n', s.as_bytes()).count() + usize::from(!s.ends_with('\n'))
     }
 }
 
@@ -69,6 +69,7 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
         let end = floor_char_boundary(s, max_bytes);
         return s[..end].to_owned();
     }
+    let fence_idx = super::wire_fence::FenceIndex::build(s);
     let mut content_budget = max_bytes - max_marker_len;
     let mut head_end = 0usize;
     let mut tail_start = s.len();
@@ -101,7 +102,7 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
             super::wire_fence::snap_split_away_from_fence_lines(s, head_end, tail_start);
 
         let (head_close, tail_open, tail_close) =
-            super::wire_fence::fence_wrappers_for_split(s, head_end, tail_start);
+            fence_idx.wrappers_for_split(s, head_end, tail_start);
         let omitted_slice = &s[head_end..tail_start];
         let marker = omission_marker(
             omitted_slice.len(),
@@ -132,8 +133,7 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
         content_budget -= excess;
     }
 
-    let (head_close, tail_open, tail_close) =
-        super::wire_fence::fence_wrappers_for_split(s, head_end, tail_start);
+    let (head_close, tail_open, tail_close) = fence_idx.wrappers_for_split(s, head_end, tail_start);
     let omitted_slice = &s[head_end..tail_start];
     let marker = omission_marker(
         omitted_slice.len(),
@@ -408,14 +408,16 @@ pub(crate) fn render_collected(
         None
     };
 
+    let mut cached_profile: Option<super::digest::DocProfile> = None;
     let mut attempt_budget = text_budget;
     let mut final_text =
         super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
             .unwrap_or_else(|| {
-                super::digest::render_spilled_with_digest(
+                super::digest::render_spilled_with_profile(
                     &combined,
                     attempt_budget,
                     spill_key.as_deref(),
+                    &mut cached_profile,
                 )
             });
 
@@ -437,10 +439,11 @@ pub(crate) fn render_collected(
             final_text =
                 super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
                     .unwrap_or_else(|| {
-                        super::digest::render_spilled_with_digest(
+                        super::digest::render_spilled_with_profile(
                             &combined,
                             attempt_budget,
                             spill_key.as_deref(),
+                            &mut cached_profile,
                         )
                     });
         }

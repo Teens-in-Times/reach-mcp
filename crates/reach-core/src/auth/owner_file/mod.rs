@@ -17,8 +17,8 @@ mod windows_acl;
 mod windows_ops;
 
 pub use lock::{
-    acquire_file_lock, acquire_file_lock_with_timeout, is_lock_file_held, lock_path_for,
-    try_acquire_lock_file,
+    acquire_file_lock, acquire_file_lock_with_timeout, acquire_in_process_lock_gate,
+    is_lock_file_held, lock_path_for, try_acquire_lock_file,
 };
 
 use std::{fs, io, path::Path};

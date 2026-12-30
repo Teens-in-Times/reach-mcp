@@ -202,9 +202,68 @@ fn normalize_cmd_name(tok: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+#[inline]
+fn contains_ascii_ci(hb: &[u8], nb_lower: &[u8]) -> bool {
+    let Some(&b0) = nb_lower.first() else {
+        return true;
+    };
+    if nb_lower.len() > hb.len() {
+        return false;
+    }
+    let b0_lo = b0.to_ascii_lowercase();
+    let b0_hi = b0.to_ascii_uppercase();
+    let rest = &nb_lower[1..];
+    let last_start = hb.len() - nb_lower.len();
+    let mut pos = 0usize;
+    while pos <= last_start {
+        let Some(rel) = (if b0_lo == b0_hi {
+            memchr::memchr(b0_lo, &hb[pos..=last_start])
+        } else {
+            memchr::memchr2(b0_lo, b0_hi, &hb[pos..=last_start])
+        }) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if hb[idx + 1..idx + 1 + rest.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Zero-allocation fast pre-filter for `is_real_error_line` (`PERF-13`): returns `false` in
+/// nanoseconds for the 99.9% of build/test lines containing neither ASCII nor CJK error substrings.
+#[inline]
+fn has_any_raw_error_marker(line: &str) -> bool {
+    const CJK_ERROR_MARKERS: &[&str] = &["错误", "失败", "报错", "致命", "エラー", "失敗", "例外"];
+    const ASCII_PREFILTER_MARKERS: &[&[u8]] = &[
+        b"error",
+        b"err:",
+        b"failed",
+        b"failure",
+        b"exception",
+        b"fatal",
+        b"panicked at",
+        b"panic:",
+        b"traceback",
+    ];
+    let hb = line.as_bytes();
+    if ASCII_PREFILTER_MARKERS
+        .iter()
+        .any(|m| contains_ascii_ci(hb, m))
+    {
+        return true;
+    }
+    !line.is_ascii() && CJK_ERROR_MARKERS.iter().any(|m| line.contains(m))
+}
+
 /// Returns `true` if `line` signals a real error (English or CJK), excluding zero-count summaries
 /// such as `"0 errors"`, `"0 failed"`, `"Errors: 0"`, `"0个错误"`, or `"无错误"`.
 fn is_real_error_line(line: &str) -> bool {
+    if !has_any_raw_error_marker(line) {
+        return false;
+    }
     let mut lower = line.to_ascii_lowercase();
     const ZERO_COUNT_PATTERNS: &[&str] = &[
         "0 errors",
@@ -234,7 +293,7 @@ fn is_real_error_line(line: &str) -> bool {
         }
     }
     const CJK_ERROR_MARKERS: &[&str] = &["错误", "失败", "报错", "致命", "エラー", "失敗", "例外"];
-    if CJK_ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
+    if !lower.is_ascii() && CJK_ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
     const ASCII_ERROR_MARKERS: &[&str] = &[
@@ -284,13 +343,40 @@ fn strip_zero_count_pattern(text: &str, pat: &str) -> String {
     out
 }
 
+#[inline]
 fn is_warning_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("warning:") || lower.contains("警告")
+    contains_ascii_ci(line.as_bytes(), b"warning:") || (!line.is_ascii() && line.contains("警告"))
 }
 
 fn is_protected_line(line: &str, preserve_warnings: bool) -> bool {
     is_real_error_line(line) || (preserve_warnings && is_warning_line(line))
+}
+
+fn join_headers_and_kept(headers: &[String], kept: &[&str]) -> String {
+    let total_items = headers.len() + kept.len();
+    if total_items == 0 {
+        return String::new();
+    }
+    let body_bytes: usize = headers.iter().map(String::len).sum::<usize>()
+        + kept.iter().map(|s| s.len()).sum::<usize>()
+        + total_items.saturating_sub(1);
+    let mut out = String::with_capacity(body_bytes);
+    let mut first = true;
+    for h in headers {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(h);
+    }
+    for &line in kept {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(line);
+    }
+    out
 }
 
 fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
@@ -320,7 +406,7 @@ fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
 }
 
 fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
-    let mut kept = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
     let mut compiled = 0usize;
     let mut passed_tests = 0usize;
     let mut seen_first_error = false;
@@ -347,13 +433,10 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
         {
             seen_first_error = true;
         }
-        if exit_code == Some(0)
-            && trimmed.is_empty()
-            && kept.last().is_some_and(|l: &String| l.is_empty())
-        {
+        if exit_code == Some(0) && trimmed.is_empty() && kept.last().is_some_and(|l| l.is_empty()) {
             continue;
         }
-        kept.push(line.to_owned());
+        kept.push(line);
     }
 
     // Never silently drop linker/build-script errors when cargo failed without a standard error line.
@@ -361,21 +444,20 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
         return text.to_owned();
     }
 
-    let mut out = Vec::new();
+    let mut headers = Vec::with_capacity(2);
     if compiled > 0 {
-        out.push(format!("[cargo: {compiled} build/check lines omitted]"));
+        headers.push(format!("[cargo: {compiled} build/check lines omitted]"));
     }
     if passed_tests > 0 {
-        out.push(format!(
+        headers.push(format!(
             "[cargo: {passed_tests} passing test lines omitted]"
         ));
     }
-    out.extend(kept);
-    out.join("\n")
+    join_headers_and_kept(&headers, &kept)
 }
 
 fn compact_node_test(text: &str, exit_code: Option<i32>) -> String {
-    let mut kept = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
     let mut passed = 0usize;
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -391,21 +473,20 @@ fn compact_node_test(text: &str, exit_code: Option<i32>) -> String {
         if exit_code == Some(0) && trimmed.starts_with("# Subtest:") {
             continue;
         }
-        kept.push(line.to_owned());
+        kept.push(line);
     }
     if exit_code != Some(0) && kept.is_empty() {
         return text.to_owned();
     }
-    let mut out = Vec::new();
+    let mut headers = Vec::with_capacity(1);
     if passed > 0 {
-        out.push(format!("[test: {passed} passing lines omitted]"));
+        headers.push(format!("[test: {passed} passing lines omitted]"));
     }
-    out.extend(kept);
-    out.join("\n")
+    join_headers_and_kept(&headers, &kept)
 }
 
 fn compact_pytest(text: &str, exit_code: Option<i32>) -> String {
-    let mut kept = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
     let mut passed = 0usize;
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -415,17 +496,16 @@ fn compact_pytest(text: &str, exit_code: Option<i32>) -> String {
             passed += 1;
             continue;
         }
-        kept.push(line.to_owned());
+        kept.push(line);
     }
     if exit_code != Some(0) && kept.is_empty() {
         return text.to_owned();
     }
-    let mut out = Vec::new();
+    let mut headers = Vec::with_capacity(1);
     if passed > 0 {
-        out.push(format!("[pytest: {passed} passing lines omitted]"));
+        headers.push(format!("[pytest: {passed} passing lines omitted]"));
     }
-    out.extend(kept);
-    out.join("\n")
+    join_headers_and_kept(&headers, &kept)
 }
 
 fn compact_git(text: &str, preserve_warnings: bool) -> String {
@@ -433,9 +513,14 @@ fn compact_git(text: &str, preserve_warnings: bool) -> String {
 }
 
 fn compact_generic(text: &str, preserve_warnings: bool) -> String {
-    let mut out: Vec<String> = Vec::new();
+    enum Seg<'a> {
+        Raw(&'a str),
+        Repeat(usize),
+    }
+    let mut segs: Vec<Seg<'_>> = Vec::new();
     let mut prev: Option<&str> = None;
     let mut repeat_count = 0usize;
+    let mut approx_bytes = 0usize;
 
     for line in text.lines() {
         let protected = is_protected_line(line, preserve_warnings);
@@ -444,16 +529,33 @@ fn compact_generic(text: &str, preserve_warnings: bool) -> String {
             continue;
         }
         if repeat_count > 0 {
-            out.push(format!("[... repeated {repeat_count} more times]"));
+            segs.push(Seg::Repeat(repeat_count));
+            approx_bytes += 36;
             repeat_count = 0;
         }
-        out.push(line.to_owned());
+        segs.push(Seg::Raw(line));
+        approx_bytes += line.len() + 1;
         prev = if protected { None } else { Some(line) };
     }
     if repeat_count > 0 {
-        out.push(format!("[... repeated {repeat_count} more times]"));
+        segs.push(Seg::Repeat(repeat_count));
+        approx_bytes += 36;
     }
-    out.join("\n")
+
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(approx_bytes);
+    for (idx, seg) in segs.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match seg {
+            Seg::Raw(line) => out.push_str(line),
+            Seg::Repeat(n) => {
+                let _ = write!(out, "[... repeated {n} more times]");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

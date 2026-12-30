@@ -1,5 +1,5 @@
 //! Per-credential deterministic LRU `store()` / `load()` bucket and isolated `_out_N` spill ring.
-use crate::code_mode::common;
+use crate::code_mode::{common, output::SpillDecodedCache};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -8,6 +8,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub(in crate::code_mode) type StoreValueMap = HashMap<String, (common::SharedRawJson, usize)>;
+pub(in crate::code_mode) type SpillCacheMap = HashMap<String, Arc<SpillDecodedCache>>;
 
 pub(crate) const MAX_SPILL_SLOTS: usize = 4;
 pub(crate) const MAX_SPILL_BYTES: usize = 1024 * 1024;
@@ -19,6 +22,7 @@ pub(in crate::code_mode) struct SpillEntry {
     pub(super) value: common::SharedRawJson,
     pub(super) bytes: usize,
     pub(in crate::code_mode) created_at: Instant,
+    pub(in crate::code_mode) cache: Arc<SpillDecodedCache>,
 }
 
 #[derive(Clone)]
@@ -159,7 +163,8 @@ impl PrincipalBucket {
         self.spill_bytes = 0;
     }
 
-    fn prune_expired_spills(&mut self, global_bytes: &AtomicUsize) {
+    fn prune_expired_spills(&mut self, global_bytes: &AtomicUsize) -> bool {
+        let before = self.spills.len();
         let mut removed_bytes = 0usize;
         self.spills.retain(|e| {
             let keep = e.created_at.elapsed() <= SPILL_TTL;
@@ -172,6 +177,7 @@ impl PrincipalBucket {
             self.spill_bytes = self.spill_bytes.saturating_sub(removed_bytes);
             self.sub_global(global_bytes, removed_bytes);
         }
+        self.spills.len() < before
     }
 
     pub(super) fn spill_reversible(
@@ -198,6 +204,7 @@ impl PrincipalBucket {
             value: Arc::clone(&raw),
             bytes,
             created_at: Instant::now(),
+            cache: Arc::new(SpillDecodedCache::default()),
         });
         SpillCommit {
             key,
@@ -256,30 +263,52 @@ impl PrincipalBucket {
         &mut self,
         key: &str,
         global_bytes: &AtomicUsize,
-    ) -> Option<(common::SharedRawJson, usize)> {
-        self.prune_expired_spills(global_bytes);
-        self.spills
+    ) -> (Option<(common::SharedRawJson, usize)>, bool) {
+        let pruned = self.prune_expired_spills(global_bytes);
+        let hit = self
+            .spills
             .iter()
             .find(|e| e.key == key)
-            .map(|e| (Arc::clone(&e.value), e.bytes))
+            .map(|e| (Arc::clone(&e.value), e.bytes));
+        (hit, pruned)
     }
 
-    pub(super) fn snapshot(
+    pub(super) fn get_spill_with_cache(
+        &mut self,
+        key: &str,
+        global_bytes: &AtomicUsize,
+    ) -> (
+        Option<(common::SharedRawJson, usize, Arc<SpillDecodedCache>)>,
+        bool,
+    ) {
+        let pruned = self.prune_expired_spills(global_bytes);
+        let hit = self
+            .spills
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| (Arc::clone(&e.value), e.bytes, Arc::clone(&e.cache)));
+        (hit, pruned)
+    }
+
+    pub(super) fn snapshot_with_caches(
         &mut self,
         gseq: u64,
         global_bytes: &AtomicUsize,
-    ) -> HashMap<String, (common::SharedRawJson, usize)> {
+    ) -> (StoreValueMap, SpillCacheMap) {
         self.last_touched = gseq;
-        self.prune_expired_spills(global_bytes);
+        let _ = self.prune_expired_spills(global_bytes);
         let mut out: HashMap<String, (common::SharedRawJson, usize)> = self
             .entries
             .iter()
             .map(|(k, e)| (k.clone(), (Arc::clone(&e.value), e.bytes)))
             .collect();
+        let mut caches: HashMap<String, Arc<SpillDecodedCache>> =
+            HashMap::with_capacity(self.spills.len());
         for sp in &self.spills {
             out.insert(sp.key.clone(), (Arc::clone(&sp.value), sp.bytes));
+            caches.insert(sp.key.clone(), Arc::clone(&sp.cache));
         }
-        out
+        (out, caches)
     }
 
     pub(super) fn apply_deletes_only(
@@ -418,7 +447,7 @@ mod tests {
         // Speculative commit5 (_out_5, evicts _out_1) -> [_out_2, _out_3, _out_4, _out_5]
         let (raw5, len5) = mk_raw("payload_5");
         let commit5 = bucket.spill_reversible(raw5, len5, &global);
-        assert!(bucket.get_spill("_out_1", &global).is_none());
+        assert!(bucket.get_spill("_out_1", &global).0.is_none());
 
         // commit4 rolls back first -> [_out_2, _out_3, _out_5] (3 entries, _out_2 still at front)
         bucket.rollback_spill(commit4, &global);

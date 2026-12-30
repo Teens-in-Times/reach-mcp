@@ -63,7 +63,9 @@ use finished::{FINISHED_CELL_TTL, FinishedCellRegistry};
 use output::drain_budgeted;
 #[cfg(test)]
 use store::merge_store;
-use store::{StoreRegistry, snapshot_store};
+#[cfg(test)]
+use store::snapshot_store;
+use store::{StoreRegistry, snapshot_store_with_caches};
 #[cfg(test)]
 use types::MAX_STORE_BUCKETS_GLOBAL;
 use types::{
@@ -78,7 +80,7 @@ pub struct CodeMode {
     twin_index: Arc<Mutex<HashMap<String, twin::TwinEntry>>>,
     finished_cells: Arc<Mutex<FinishedCellRegistry>>,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
-    stores: Arc<Mutex<StoreRegistry>>,
+    stores: Arc<std::sync::RwLock<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
     all_specs: Vec<ToolSpecEntry>,
     specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
@@ -151,7 +153,7 @@ impl CodeMode {
             twin_index: Arc::new(Mutex::new(HashMap::new())),
             finished_cells: Arc::new(Mutex::new(FinishedCellRegistry::default())),
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
-            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
             all_specs,
             specs_cache: Mutex::new(HashMap::new()),
@@ -494,7 +496,8 @@ impl CodeMode {
             )
         };
 
-        let initial_store = snapshot_store(&self.stores, &store_key);
+        let (initial_store, initial_spill_caches) =
+            snapshot_store_with_caches(&self.stores, &store_key);
 
         let tool_surface = hand.resolve_tool_surface(&principal);
         let terminated_flag = Arc::new(AtomicBool::new(false));
@@ -509,6 +512,7 @@ impl CodeMode {
                     source: parsed.code,
                     enabled_tools: specs,
                     stored_values: initial_store,
+                    spill_caches: initial_spill_caches,
                     inputs,
                     tool_surface,
                 },

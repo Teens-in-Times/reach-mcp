@@ -312,7 +312,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             serde_json::value::RawValue::from_string(serde_json::to_string(&v).unwrap()).unwrap(),
         )
     };
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let key = "lru".to_string();
     let batch1: Vec<_> = (0..common::MAX_STORE_KEYS_PER_PRINCIPAL)
         .map(|i| (format!("k{i:02}"), Some((raw_val(JsonValue::from(i)), 2))))
@@ -326,7 +326,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             ("a_second".into(), Some((raw_val(JsonValue::from(2)), 1))),
         ],
     );
-    let reg = stores.lock().unwrap();
+    let reg = stores.read().unwrap();
     let bucket = &reg.buckets[&key];
     assert_eq!(bucket.entries.len(), common::MAX_STORE_KEYS_PER_PRINCIPAL);
     assert!(!bucket.entries.contains_key("k00"));
@@ -339,7 +339,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         "Z".repeat(common::MAX_STORED_VALUE_BYTES + 1024),
     ));
     merge_store(&stores, &key, vec![("spoof".into(), Some((huge, 0)))]);
-    let reg = stores.lock().unwrap();
+    let reg = stores.read().unwrap();
     assert!(!reg.buckets[&key].entries.contains_key("spoof"));
     assert_eq!(
         reg.buckets[&key].entries.len(),
