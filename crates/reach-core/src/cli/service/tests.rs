@@ -21,7 +21,8 @@ fn renders_windows_core_and_tray_task_xml_with_escaping() {
 
     let tray_xml =
         render_windows_tray_task_xml(r"WORKSTATION\alice", r"C:\Reach\reach.exe", r"C:\Reach");
-    assert!(tray_xml.contains("--home &quot;C:\\Reach&quot; tray"));
+    assert!(tray_xml.contains("--home &quot;C:\\Reach&quot; tray --background"));
+    assert!(tray_xml.contains("<Hidden>true</Hidden>"));
 }
 
 #[test]
@@ -55,7 +56,11 @@ fn windows_install_tasks_honors_no_tray_flag() {
     assert_eq!(with_tray.len(), 2);
     assert_eq!(with_tray[0].0, WINDOWS_CORE_TASK);
     assert_eq!(with_tray[1].0, WINDOWS_TRAY_TASK);
-    assert!(with_tray[1].1.contains(r"--home &quot;C:\Reach&quot; tray"));
+    assert!(
+        with_tray[1]
+            .1
+            .contains(r"--home &quot;C:\Reach&quot; tray --background")
+    );
 
     let without_tray =
         render_windows_install_tasks(r"PC\alice", r"C:\Reach\reach.exe", r"C:\Reach", true);

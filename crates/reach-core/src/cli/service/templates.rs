@@ -122,7 +122,7 @@ pub(crate) fn render_windows_core_task_xml(
     )
 }
 
-/// Generate Windows Task Scheduler XML for the tray logon hook (`reach --home <HOME> tray`).
+/// Generate Windows Task Scheduler XML for the tray logon hook (`reach --home <HOME> tray --background`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn render_windows_tray_task_xml(
     user_id: &str,
@@ -131,7 +131,10 @@ pub(crate) fn render_windows_tray_task_xml(
 ) -> String {
     let user = escape_xml(user_id);
     let exe = escape_xml(exe_path);
-    let args = escape_xml(&format!("--home {} tray", quote_windows_arg(home_dir)));
+    let args = escape_xml(&format!(
+        "--home {} tray --background",
+        quote_windows_arg(home_dir)
+    ));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -158,7 +161,7 @@ pub(crate) fn render_windows_tray_task_xml(
     <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
     <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
+    <Hidden>true</Hidden>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
   </Settings>
   <Actions Context="Author">
