@@ -503,6 +503,33 @@ debug1: Exit status 255
         );
     }
 
+    #[tokio::test]
+    async fn ssh_stderr_eof_without_ready_marker_does_not_re_poll_completed_oneshot() {
+        let stderr_bytes = b"Permission denied (publickey).\n";
+        let (tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let (last_err, _) =
+            drain_ssh_stderr(std::io::Cursor::new(&stderr_bytes[..]), Some(tx)).await;
+        assert_eq!(last_err.as_deref(), Some("Permission denied (publickey)."));
+
+        let mut ready_open = true;
+        let mut marked_connected = false;
+        for step in 0..2 {
+            tokio::select! {
+                res = &mut ready_rx, if ready_open && !marked_connected => {
+                    ready_open = false;
+                    if res.is_ok() {
+                        marked_connected = true;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(1)), if step == 1 => {
+                    break;
+                }
+            }
+        }
+        assert!(!ready_open);
+        assert!(!marked_connected);
+    }
+
     #[test]
     fn ssh_optional_knobs_emit_safe_cli_flags() {
         let cfg = SshEndpointConfig {

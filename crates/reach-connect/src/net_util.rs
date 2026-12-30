@@ -137,7 +137,7 @@ pub async fn happy_eyeballs_connect_addrs(
             .await
             .with_context(|| format!("TCP connect timed out for {addr}"))?
             .with_context(|| format!("TCP connect failed for {addr}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         return Ok(stream);
     }
 
@@ -160,7 +160,7 @@ pub async fn happy_eyeballs_connect_addrs(
                         match res {
                             Some(Ok(Ok(stream))) => {
                                 inflight.abort_all();
-                                let _ = stream.set_nodelay(true);
+                                configure_tcp_stream(&stream);
                                 return Ok(stream);
                             }
                             Some(Ok(Err(e))) => {
@@ -182,7 +182,7 @@ pub async fn happy_eyeballs_connect_addrs(
                 match inflight.join_next().await {
                     Some(Ok(Ok(stream))) => {
                         inflight.abort_all();
-                        let _ = stream.set_nodelay(true);
+                        configure_tcp_stream(&stream);
                         return Ok(stream);
                     }
                     Some(Ok(Err(e))) => {
@@ -220,7 +220,7 @@ pub async fn happy_eyeballs_connect(
             .await
             .with_context(|| format!("direct dial timed out for {addr}"))?
             .with_context(|| format!("direct dial failed for {addr}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
         return Ok(stream);
     }
 

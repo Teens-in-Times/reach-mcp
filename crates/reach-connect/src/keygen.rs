@@ -13,8 +13,8 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
-    PKCS_ED25519, SanType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, PKCS_ED25519, SanType,
     string::{BmpString, Ia5String, PrintableString, TeletexString, UniversalString},
 };
 use ring::{
@@ -307,7 +307,7 @@ pub fn sign_leaf_cert(
     ck.keys_match()
         .map_err(|_| anyhow!("CA private key does not match CA certificate public key"))?;
 
-    verify_cert_is_ca(ca_leaf.as_ref())
+    let ca_ski = verify_cert_is_ca_and_extract_ski(ca_leaf.as_ref())
         .context("CA certificate validation failed (refusing to sign with non-CA certificate)")?;
     let ca_dn = parse_cert_subject_dn(ca_leaf.as_ref())
         .context("failed to extract Subject DN from CA certificate")?;
@@ -317,6 +317,9 @@ pub fn sign_leaf_cert(
         KeyPair::from_pem(ca_key_str).context("failed to parse CA private key PEM")?;
     let mut ca_params = CertificateParams::default();
     ca_params.distinguished_name = ca_dn;
+    if let Some(ski) = ca_ski {
+        ca_params.key_identifier_method = KeyIdMethod::PreSpecified(ski);
+    }
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let issuer = Issuer::new(ca_params, ca_key_pair);
@@ -326,6 +329,7 @@ pub fn sign_leaf_cert(
     let primary_cn = normalized[0].clone();
 
     let mut params = CertificateParams::default();
+    params.use_authority_key_identifier_extension = true;
     params.subject_alt_names = san_types;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, primary_cn.clone());
@@ -448,8 +452,10 @@ fn validate_dns_san(raw: &str) -> Result<String> {
 }
 
 /// Verify that an X.509 v3 certificate DER blob contains `BasicConstraints` (`2.5.29.19`)
-/// with `cA = TRUE`. Refuses v1/v2 or leaf certificates without `cA = TRUE`.
-fn verify_cert_is_ca(der: &[u8]) -> Result<()> {
+/// with `cA = TRUE`, and extract its `SubjectKeyIdentifier` (`2.5.29.14`) if present so signed
+/// leaf certificates emit an exact matching `AuthorityKeyIdentifier` even for external OpenSSL/mkcert CAs.
+fn verify_cert_is_ca_and_extract_ski(der: &[u8]) -> Result<Option<Vec<u8>>> {
+    const OID_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1D, 0x0E];
     const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 
     let (tag, cert_body, _) = read_der_tlv(der)?;
@@ -468,6 +474,8 @@ fn verify_cert_is_ca(der: &[u8]) -> Result<()> {
         let (_, _, after) = read_der_tlv(rest)?;
         rest = after;
     }
+    let mut is_ca = false;
+    let mut ski: Option<Vec<u8>> = None;
     while !rest.is_empty() {
         let (field_tag, field_body, after_field) = read_der_tlv(rest)?;
         rest = after_field;
@@ -483,7 +491,7 @@ fn verify_cert_is_ca(der: &[u8]) -> Result<()> {
                 continue;
             }
             let (oid_tag, oid_val, after_oid) = read_der_tlv(ext_body)?;
-            if oid_tag != 0x06 || oid_val != OID_BASIC_CONSTRAINTS {
+            if oid_tag != 0x06 {
                 continue;
             }
             let mut ext_rest = after_oid;
@@ -492,19 +500,31 @@ fn verify_cert_is_ca(der: &[u8]) -> Result<()> {
                 ext_rest = after_crit;
             }
             let (oct_tag, oct_val, _) = read_der_tlv(ext_rest)?;
-            ensure!(oct_tag == 0x04, "expected BasicConstraints OCTET STRING");
-            let (bc_tag, bc_body, _) = read_der_tlv(oct_val)?;
-            ensure!(bc_tag == 0x30, "expected BasicConstraints SEQUENCE");
-            if let Some(&0x01) = bc_body.first() {
-                let (_, bool_val, _) = read_der_tlv(bc_body)?;
-                if bool_val.first().copied().unwrap_or(0) != 0 {
-                    return Ok(());
+            ensure!(oct_tag == 0x04, "expected X.509 extension OCTET STRING");
+            if oid_val == OID_BASIC_CONSTRAINTS {
+                let (bc_tag, bc_body, _) = read_der_tlv(oct_val)?;
+                ensure!(bc_tag == 0x30, "expected BasicConstraints SEQUENCE");
+                if let Some(&0x01) = bc_body.first() {
+                    let (_, bool_val, _) = read_der_tlv(bc_body)?;
+                    if bool_val.first().copied().unwrap_or(0) != 0 {
+                        is_ca = true;
+                        continue;
+                    }
                 }
+                bail!("CA certificate BasicConstraints extension has cA=false");
+            } else if oid_val == OID_SUBJECT_KEY_IDENTIFIER
+                && let Ok((0x04, key_id, _)) = read_der_tlv(oct_val)
+                && !key_id.is_empty()
+            {
+                ski = Some(key_id.to_vec());
             }
-            bail!("CA certificate BasicConstraints extension has cA=false");
         }
     }
-    bail!("CA certificate is missing BasicConstraints(cA=true) extension")
+    ensure!(
+        is_ca,
+        "CA certificate is missing BasicConstraints(cA=true) extension"
+    );
+    Ok(ski)
 }
 
 fn decode_der_oid(bytes: &[u8]) -> Result<Vec<u64>> {
@@ -952,6 +972,48 @@ mod tests {
             format!("{err:#}").contains("BasicConstraints")
                 || format!("{err:#}").contains("non-CA"),
             "unexpected error: {err:#}"
+        );
+
+        // External-style CA with custom 20-byte SKI + multi-RDN Subject DN preserves exact AKI == SKI!
+        let ext_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ext_ca_params = CertificateParams::default();
+        let mut ext_dn = DistinguishedName::new();
+        ext_dn.push(DnType::CountryName, "HK");
+        ext_dn.push(DnType::OrganizationName, "Reach Lab");
+        ext_dn.push(DnType::CommonName, "External Custom SKI CA");
+        ext_ca_params.distinguished_name = ext_dn;
+        let custom_ski = vec![0x42u8; 20];
+        ext_ca_params.key_identifier_method = KeyIdMethod::PreSpecified(custom_ski.clone());
+        ext_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ext_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ext_ca_cert_obj = ext_ca_params.self_signed(&ext_ca_key).unwrap();
+        let ext_ca_cert_path = dir.join("ext-ca.crt");
+        let ext_ca_key_path = dir.join("ext-ca.key");
+        fs::write(&ext_ca_cert_path, ext_ca_cert_obj.pem()).unwrap();
+        fs::write(&ext_ca_key_path, ext_ca_key.serialize_pem()).unwrap();
+
+        let ext_leaf_cert = dir.join("ext-leaf.crt");
+        let ext_leaf_key = dir.join("ext-leaf.key");
+        sign_leaf_cert(
+            &ext_ca_cert_path,
+            &ext_ca_key_path,
+            &["ext.reach.internal".to_owned()],
+            &ext_leaf_cert,
+            &ext_leaf_key,
+            30,
+            KeyAlgorithm::Ed25519,
+            false,
+            true,
+        )
+        .unwrap();
+        let (leaf_certs, _) = load_certs_and_key(&ext_leaf_cert, &ext_leaf_key).unwrap();
+        let expected_aki_field = [vec![0x80u8, 20u8], custom_ski].concat();
+        assert!(
+            leaf_certs[0]
+                .as_ref()
+                .windows(expected_aki_field.len())
+                .any(|w| w == expected_aki_field.as_slice()),
+            "signed leaf AKI must match external CA's custom SKI"
         );
 
         let _ = fs::remove_dir_all(&dir);

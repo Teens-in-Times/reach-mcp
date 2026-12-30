@@ -30,23 +30,32 @@ use tokio_util::{
 };
 
 use crate::forward::{
-    DEFAULT_YAMUX_WINDOW_PER_STREAM, MAX_YAMUX_STREAMS, clamp_yamux_streams,
-    clamp_yamux_window_per_stream,
+    DEFAULT_YAMUX_WINDOW_PER_STREAM, MAX_YAMUX_STREAMS, MIN_YAMUX_WINDOW_PER_STREAM,
+    clamp_yamux_streams, clamp_yamux_window_per_stream,
 };
 
 const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Extra yamux stream-slot slack above the semaphore cap so recently dropped streams awaiting
-/// `on_drop_stream` cleanup inside `yamux` can never trip `ConnectionError::TooManyStreams`.
-const YAMUX_CLOSE_SLACK_STREAMS: usize = 16;
+/// Minimum extra `yamux` stream-table teardown slack above the active `Semaphore` cap so rapid
+/// open+RST churn across high-RTT WAN links (where permits return on Relay before remote close
+/// frames and spawned Host tasks finish `on_drop_stream`) cannot trip `TooManyStreams`.
+const MIN_YAMUX_CLOSE_SLACK_STREAMS: usize = 256;
 
 fn mux_yamux_config(max_streams: usize, window_per_stream: usize) -> (usize, yamux::Config) {
     let clamped_streams = clamp_yamux_streams(max_streams);
-    let yamux_streams = clamped_streams.saturating_add(YAMUX_CLOSE_SLACK_STREAMS);
+    let close_slack = clamped_streams
+        .saturating_mul(3)
+        .max(MIN_YAMUX_CLOSE_SLACK_STREAMS);
+    let yamux_streams = clamped_streams.saturating_add(close_slack);
     let clamped_window = clamp_yamux_window_per_stream(window_per_stream);
+    // `yamux 0.14` requires `max_connection_receive_window >= max_num_streams * 256 KiB`;
+    // budget full BDP window for active semaphore slots and minimal 256 KiB credit for teardown slack.
+    let conn_window = clamped_streams
+        .saturating_mul(clamped_window)
+        .saturating_add(close_slack.saturating_mul(MIN_YAMUX_WINDOW_PER_STREAM));
     let mut cfg = yamux::Config::default();
     cfg.set_max_connection_receive_window(None);
     cfg.set_max_num_streams(yamux_streams);
-    cfg.set_max_connection_receive_window(Some(yamux_streams.saturating_mul(clamped_window)));
+    cfg.set_max_connection_receive_window(Some(conn_window));
     cfg.set_split_send_size(16 * 1024);
     (clamped_streams, cfg)
 }
@@ -512,5 +521,41 @@ mod tests {
         stop.cancel();
         let _ = srv_task.await;
         let _ = cli_task.await;
+    }
+
+    #[tokio::test]
+    async fn rapid_open_drop_churn_exceeding_legacy_16_slack_keeps_host_session_alive() {
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let stop = CancellationToken::new();
+        let (mux_handle, srv_task) = spawn_mux_server(server_io, 4, stop.clone());
+        let client_stop = stop.clone();
+        let cli_task = tokio::spawn(async move {
+            drive_mux_client(client_io, 4, client_stop, |mut s| {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut buf = [0u8; 4];
+                    let _ = s.read(&mut buf).await;
+                });
+            })
+            .await
+        });
+
+        // Rapidly open and immediately drop 40 streams (10x max_streams, well above legacy 16 slack)
+        // while Host spawned tasks are still holding their local yamux::Stream handles!
+        for _ in 0..40 {
+            let mut s = mux_handle.try_open_stream().await.unwrap().unwrap();
+            let _ = s.write_all(b"rst!").await;
+            drop(s);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !mux_handle.is_closed(),
+            "session must survive rapid open+drop churn across delayed host teardown"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+        let cli_res = cli_task.await.unwrap();
+        assert!(cli_res.is_ok(), "client mux errored on churn: {cli_res:?}");
     }
 }

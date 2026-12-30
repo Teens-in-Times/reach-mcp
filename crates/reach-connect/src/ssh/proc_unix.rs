@@ -146,6 +146,7 @@ pub(super) async fn run_attempt(
     let alive_mark = tokio::time::sleep(Duration::from_secs(SSH_ALIVE_MARK_SECS));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
+    let mut ready_open = true;
     let leader_pid = owner.pgid();
     let wait_leader = async {
         if let Some(pid) = leader_pid {
@@ -172,9 +173,12 @@ pub(super) async fn run_attempt(
                 owner.disarm();
                 break Some(result);
             }
-            Ok(()) = &mut ready_rx, if !marked_connected => {
-                marked_connected = true;
-                status.set("connected", None, false);
+            res = &mut ready_rx, if ready_open && !marked_connected => {
+                ready_open = false;
+                if res.is_ok() {
+                    marked_connected = true;
+                    status.set("connected", None, false);
+                }
             }
             _ = &mut alive_mark, if !marked_connected => {
                 marked_connected = true;

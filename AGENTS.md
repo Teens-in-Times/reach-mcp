@@ -9,9 +9,9 @@ Standalone Rust MCP execution plane (Layout A) split into two strictly decoupled
 
 Enforced by `crates/reach-core/tests/arch_fitness.rs`, `catalog::tests`, and `code_mode/wire_ts_contract_tests.rs`:
 
-1. **1,600-Line Budget (`PROD_LINE_BUDGET = 1600`, `LEGACY_LINE_WHITELIST = &[]`)**: applies to every production `.rs` file in both crates (before top-level `#[cfg(test)] mod`) **and** every `crates/reach-core/src/code_mode/js/*.js` (and `web/{js,css}/*`) file (all lines including comments).
+1. **1,200-Line Budget (`PROD_LINE_BUDGET = 1200`, `LEGACY_LINE_WHITELIST = &[]`)**: applies to every production `.rs` file in both crates (before top-level `#[cfg(test)] mod`) **and** every `crates/reach-core/src/code_mode/js/*.js` (and `web/{js,css}/*`) file (all lines including comments).
 2. **Zero Production `.unwrap()`**: `.unwrap()` and `.unwrap_unchecked(` are forbidden in all non-test `.rs` items across both crates.
-3. **Crate Decoupling & Dependency Bans**: `reach-core` never depends on `reach-connect`. `reach-connect` never depends on `reach-core`, `reach-mcp`, `v8`, `tree-sitter*`, `portable-pty`, `vt100`, `rmcp`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, or `rustls-pemfile`.
+3. **Crate Decoupling & Dependency Bans**: `reach-core` never depends on `reach-connect`. `reach-connect` never depends on `reach-core`, `reach-mcp`, `v8`, `tree-sitter*`, `portable-pty`, `vt100`, `axum`, `rmcp`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, `rustls-pemfile`, `ed25519-dalek`, `hmac`, `sha2`, or `sha1`.
 4. **Acyclic Top-Level Module DAGs** (strictly ordered low → high; never import rightward/upward):
    - `reach-core` (`lib.rs`):
      - **T0**: `error`, `util`, `sleep` → `types`, `image`, `media`, `transfer` → `operation` (`OperationKind` SSOT), `outline`, `windows_pty` (forbidden: `engine`, `code_mode`, `jobs`, `http`)
@@ -20,7 +20,7 @@ Enforced by `crates/reach-core/tests/arch_fitness.rs`, `catalog::tests`, and `co
      - **T3**: `results` → `format` → `code_mode` → `catalog` → `normalize` → `engine`
      - **T4**: `http`, `admin` → bin-only `main` + `cli` (`mod cli;` in `src/main.rs`, imports `reach_core::*`)
    - `reach-connect` (`lib.rs`):
-     - **T0**: `crypto`, `dialer`, `forward`, `home`, `sanitize` → **T1**: `status` → `status_file`, `tls` → **T2**: `daemon`, `keygen`, `relay` → **T3**: `config` → **T4**: `doctor`, `ssh` → **Bin**: `main` + `runner` (`reach-connect`) & `bin/reach_relay` (`reach-relay`).
+     - **T0**: `crypto`, `forward`, `fs_util`, `home`, `net_util`, `sanitize`, `sync_util` → `dialer`, `log_util` → **T1**: `status` → `status_file`, `tls` → **T2**: `daemon`, `keygen`, `relay` → **T3**: `config` → **T4**: `doctor`, `ssh` → **Bin**: `main` + `runner` (`reach-connect`) & `bin/reach_relay` (`reach-relay`).
 5. **JS SSOT Injection**: `code_mode/js/03_tools.js` must receive `wrapTools(mutatingOrExecTools)` from Rust `OperationKind` SSOT; never hardcode a mutating tool `Set` in JS.
 6. **Prompt Budgets & Wire↔TS Contract**:
    - Outer schema + guide caps (`catalog.rs`): **`Unified (*) <= 6,800 B`**, **`Split (*) <= 7,800 B`**; hot `ReadOpts` omits `max_image_dim`, `original_image`, `metadata_only`.

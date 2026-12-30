@@ -287,6 +287,46 @@ impl InviteStore {
 
         Ok((frame.node_id.clone(), sni_label))
     }
+
+    /// Revoke `node_id` (case-insensitively) across both `nodes.json` and unconsumed entries in
+    /// `invites.json` under the shared cross-process state lock.
+    /// Returns `(removed_enrolled_node, removed_pending_invite)`.
+    pub fn revoke_node_or_invite(&self, node_id: &str) -> Result<(bool, bool)> {
+        validate_invite_node_id(node_id)?;
+        let _mem_guard = lock_or_recover(&self.io_lock);
+        let _file_lock = CrossProcessStateLock::acquire(&self.nodes_path)?;
+
+        let mut removed_node = false;
+        if fs::symlink_metadata(&self.nodes_path).is_ok() {
+            let mut nodes = load_mutable_nodes(&self.nodes_path)?;
+            let before = nodes.nodes.len();
+            nodes.nodes.retain(|entry| {
+                entry
+                    .get("node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|existing| !existing.eq_ignore_ascii_case(node_id))
+            });
+            if nodes.nodes.len() < before {
+                save_mutable_nodes(&self.nodes_path, &nodes)?;
+                removed_node = true;
+            }
+        }
+
+        let mut removed_invite = false;
+        if fs::symlink_metadata(&self.invites_path).is_ok() {
+            let mut inv_file = load_invite_file(&self.invites_path)?;
+            let before = inv_file.invites.len();
+            inv_file
+                .invites
+                .retain(|rec| !rec.node_id.eq_ignore_ascii_case(node_id));
+            if inv_file.invites.len() < before {
+                save_invite_file(&self.invites_path, &inv_file)?;
+                removed_invite = true;
+            }
+        }
+
+        Ok((removed_node, removed_invite))
+    }
 }
 
 pub fn revoke_node_in_file(nodes_path: &Path, node_id: &str) -> Result<bool> {
@@ -447,6 +487,27 @@ mod tests {
         assert!(!revoke_node_in_file(&nodes_path, "alice").unwrap());
         let reg2 = NodeRegistry::load_file(&nodes_path).unwrap();
         assert!(!reg2.contains_sni("alice.reach.internal"));
+
+        let (pending_tok, _, _) = store
+            .create_invite("bob", "bob.reach.internal", 3600)
+            .unwrap();
+        assert_eq!(
+            store.revoke_node_or_invite("BOB").unwrap(),
+            (false, true),
+            "pending invite must be revocable prior to join"
+        );
+        let bob_frame = EnrollFrame {
+            v: 1,
+            op: "enroll".to_owned(),
+            invite_token: pending_tok,
+            node_id: "bob".to_owned(),
+            sni_label: "bob.reach.internal".to_owned(),
+            public_key_hex: hex_encode(kp.public_key().as_ref()),
+        };
+        assert!(
+            store.consume_and_enroll(&bob_frame).is_err(),
+            "revoked pending invite token must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -410,13 +410,17 @@ where
         Ok(Ok((node_id, sni_label))) => {
             let reg = Arc::clone(&rt.registry);
             let reload_res = tokio::task::spawn_blocking(move || reg.reload_if_changed()).await;
-            if let Ok(Err(err)) = reload_res {
-                log_util::log_warn(
+            match reload_res {
+                Ok(Ok(true)) => rt.metrics.mark_reloaded(),
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => log_util::log_warn(
                     "reach-relay",
                     &format!("post-enroll nodes.json reload failed for '{node_id}': {err}"),
-                );
-            } else {
-                rt.metrics.mark_reloaded();
+                ),
+                Err(err) => log_util::log_warn(
+                    "reach-relay",
+                    &format!("post-enroll nodes.json reload worker error for '{node_id}': {err}"),
+                ),
             }
             rt.metrics.enroll_successes.fetch_add(1, Ordering::Relaxed);
             log_util::log_info(

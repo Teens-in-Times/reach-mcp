@@ -17,7 +17,7 @@ use reach_connect::{
         proto::{InviteTicket, PROTOCOL_VERSION},
         server::{
             HotReloadRelayParams, RelayServerExtras, bind_dual_stack_listener,
-            invites::{InviteStore, revoke_node_in_file},
+            invites::InviteStore,
             limits::{DEFAULT_MAX_PREAUTH_HANDSHAKES, RelayLimits, RelayLimitsConfig},
             metrics::RelayMetrics,
             proxy_proto::IpNet,
@@ -558,32 +558,61 @@ fn run_invite(
     Ok(())
 }
 
-fn resolve_nodes_path(args: &Args) -> Result<(PathBuf, Option<PathBuf>)> {
-    if let Some(nodes) = &args.nodes {
-        return Ok((nodes.clone(), args.config.clone()));
-    }
-    if let Some(cfg_path) = &args.config {
-        let file_cfg = load_relay_file_config(cfg_path)?;
-        return Ok((file_cfg.nodes, Some(cfg_path.clone())));
-    }
-    bail!("missing --nodes (or --config with `nodes`)")
+fn resolve_revoke_paths(args: &Args) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let file_cfg = match &args.config {
+        Some(cfg_path) => Some(load_relay_file_config(cfg_path)?),
+        None => None,
+    };
+    let nodes = args
+        .nodes
+        .clone()
+        .or_else(|| file_cfg.as_ref().map(|f| f.nodes.clone()))
+        .context("missing --nodes (or --config with `nodes`)")?;
+    let invites = args
+        .invites
+        .clone()
+        .or_else(|| file_cfg.as_ref().and_then(|f| f.invites.clone()))
+        .unwrap_or_else(|| InviteStore::default_path_for_nodes(&nodes));
+    Ok((nodes, invites, args.config.clone()))
 }
 
-fn run_revoke(nodes_path: &Path, config_path: Option<&Path>, node_id: &str) -> Result<()> {
-    let removed = revoke_node_in_file(nodes_path, node_id)?;
+fn resolve_relay_reload_req_path(config_path: Option<&Path>, nodes_path: &Path) -> Option<PathBuf> {
+    ReachHome::resolve(None, config_path.or(Some(nodes_path)))
+        .ok()
+        .map(|(h, _)| h.relay_reload_req_file())
+}
+
+fn run_revoke(
+    nodes_path: &Path,
+    invites_path: &Path,
+    config_path: Option<&Path>,
+    node_id: &str,
+) -> Result<()> {
+    let store = InviteStore::new(invites_path, nodes_path);
+    let (removed_node, removed_invite) = store.revoke_node_or_invite(node_id)?;
     ensure!(
-        removed,
-        "node_id '{node_id}' was not found in {}",
-        nodes_path.display()
+        removed_node || removed_invite,
+        "node_id '{node_id}' was not found in {} or {}",
+        nodes_path.display(),
+        invites_path.display()
     );
-    if let Ok((h, _)) = ReachHome::resolve(None, config_path) {
-        let req = h.relay_reload_req_file();
+    if removed_node && let Some(req) = resolve_relay_reload_req_path(config_path, nodes_path) {
         let _ = write_file_atomic(&req, b"1\n", true);
     }
-    println!(
-        "Revoked node '{node_id}' from {} (reload marker triggered)",
-        nodes_path.display()
-    );
+    match (removed_node, removed_invite) {
+        (true, true) => println!(
+            "Revoked enrolled node and pending invite for '{node_id}' (reload marker triggered)"
+        ),
+        (true, false) => println!(
+            "Revoked node '{node_id}' from {} (reload marker triggered)",
+            nodes_path.display()
+        ),
+        (false, true) => println!(
+            "Revoked pending invite for '{node_id}' from {}",
+            invites_path.display()
+        ),
+        (false, false) => {}
+    }
     Ok(())
 }
 
@@ -632,9 +661,7 @@ async fn run_serve(eff: EffectiveRelayArgs) -> Result<()> {
     let registry = Arc::new(ReloadableRegistry::load_file(&eff.nodes)?);
     let limits =
         RelayLimits::new(eff.limits).with_max_preauth_handshakes(eff.max_preauth_handshakes);
-    let reload_req_file = ReachHome::resolve(None, eff.config_path.as_deref())
-        .ok()
-        .map(|(h, _)| h.relay_reload_req_file());
+    let reload_req_file = resolve_relay_reload_req_path(eff.config_path.as_deref(), &eff.nodes);
 
     let params = HotReloadRelayParams {
         control_sni: eff.control_sni,
@@ -708,8 +735,8 @@ fn main() -> Result<()> {
             run_invite(&eff, &node_id, sni, relay_host, relay_port, ttl_secs)
         }
         Some(RelayCommand::Revoke { node_id }) => {
-            let (nodes_path, config_path) = resolve_nodes_path(&args)?;
-            run_revoke(&nodes_path, config_path.as_deref(), &node_id)
+            let (nodes_path, invites_path, config_path) = resolve_revoke_paths(&args)?;
+            run_revoke(&nodes_path, &invites_path, config_path.as_deref(), &node_id)
         }
         Some(RelayCommand::Status { admin_addr }) => {
             let addr = if let Some(a) = admin_addr.or(args.admin_listen) {
@@ -838,8 +865,14 @@ mod tests {
             "alice",
         ])
         .unwrap();
-        let (rev_nodes, _) = resolve_nodes_path(&rev_args).unwrap();
+        let (rev_nodes, rev_invites, rev_cfg) = resolve_revoke_paths(&rev_args).unwrap();
         assert_eq!(rev_nodes, dir.join("nodes.json"));
+        assert_eq!(rev_invites, dir.join("invites.json"));
+        run_revoke(&rev_nodes, &rev_invites, rev_cfg.as_deref(), "alice").unwrap();
+        assert!(
+            run_revoke(&rev_nodes, &rev_invites, rev_cfg.as_deref(), "alice").is_err(),
+            "second revoke after invite removal must return not-found error"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,12 +1,15 @@
 //! Cross-platform process ownership verification and signal/termination helpers
 //! for `reach-connect stop` and `reach-connect status`.
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 use anyhow::Context;
 use anyhow::Result;
-use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::fs;
 #[cfg(not(windows))]
-use std::{fs, path::Path};
+use std::path::Path;
+#[cfg(not(target_os = "linux"))]
+use std::process::Command;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -231,9 +234,10 @@ pub(super) fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
             exe == expected_name || exe == "reach-connect"
         });
         if comm_ok || cmdline_ok {
-            return Ok(ProcessOwnership::Owned);
+            Ok(ProcessOwnership::Owned)
+        } else {
+            Ok(ProcessOwnership::OtherProgram)
         }
-        return Ok(ProcessOwnership::OtherProgram);
     }
 
     #[cfg(not(target_os = "linux"))]

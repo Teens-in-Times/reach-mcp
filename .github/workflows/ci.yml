@@ -75,9 +75,9 @@ jobs:
       - name: Test reach-connect
         run: cargo test -p reach-connect --locked
 
-      - name: Verify reach-connect TLS backend purity (ring-only)
+      - name: Verify reach-connect dependency purity (ring-only)
         run: |
-          for forbidden in aws-lc-rs aws-lc-sys native-tls rustls-pemfile; do
+          for forbidden in aws-lc-rs aws-lc-sys native-tls rustls-pemfile ed25519-dalek hmac sha2 sha1 iroh; do
             if cargo tree --locked -p reach-connect -e normal -i "$forbidden" >/dev/null 2>&1; then
               echo "Forbidden dependency found in reach-connect default tree: $forbidden" >&2
               exit 1

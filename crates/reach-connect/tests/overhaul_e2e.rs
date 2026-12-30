@@ -974,9 +974,26 @@ async fn blind_client_stream_flood_fails_fast_without_killing_host_session() {
         "alice must NOT have been disconnected and forced to reconnect"
     );
 
-    // 3. Release the 3 held streams and verify a brand-new client stream still succeeds cleanly!
+    // 3. Release the 3 held streams, blast a rapid 24-connection open+drop churn wave
+    // (> 16 legacy close slack), and verify Alice's session STILL survives without reconnect!
     drop(held);
+    for _ in 0..24 {
+        let conn = connector.clone();
+        if let Ok(tcp) = TcpStream::connect(relay_addr).await {
+            let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
+            let h = tokio::spawn(async move {
+                let _ = conn.connect(sn, tcp).await;
+            });
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            h.abort();
+        }
+    }
     tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        metrics.auth_successes.load(Ordering::Relaxed),
+        1,
+        "alice must survive rapid open+RST churn waves without TooManyStreams disconnect"
+    );
     let tcp = TcpStream::connect(relay_addr).await.unwrap();
     let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
     let mut fresh = connector.connect(sn, tcp).await.unwrap();

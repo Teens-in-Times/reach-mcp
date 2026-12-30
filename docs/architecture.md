@@ -271,14 +271,15 @@ aliases, and non-enumerable `.ok` / `.content` / `.lines` / `.exitCode` /
 
 `reach` binds strictly to loopback addresses. All remote transport, proxy
 dialing, TLS termination, and relay multiplexing live in the zero-mutual-dep
-`crates/reach-connect` crate (`ring`-backed TLS; zero `reach-core`, `v8`,
-`tree-sitter*`, `portable-pty`, `vt100`, `rmcp`, `aws-lc-*`, `native-tls`, or `rustls-pemfile`):
+`crates/reach-connect` crate (`ring`-only cryptography; zero `aws-lc-*`,
+`native-tls`, `ed25519-dalek`, `hmac`, `sha2`, `sha1`, `v8`, `axum`, or `rmcp`):
 
-- **Four unified modes (`connect.json`)**: concurrent `ssh` (supervised
+- **Five unified modes (`connect.json`)**: concurrent `ssh` (supervised
   `ssh -R` with process-tree isolation), `tls` (`tls-direct` TLS 1.3 with
   hot-reloading certs/CA and mTLS / multi-SPKI pinning), `relay` (WSS or
-  TLS-ALPN tunnel multiplexed over `yamux 0.14` with BDP window tuning), and
-  Mode B `proxy`.
+  TLS-ALPN tunnel with `ka-v1` keepalive, `EpochStore`, and `yamux 0.14` BDP
+  window tuning), Mode B `proxy`, and loopback multi-peer HTTP/SSE `gateway`
+  (`/peers/<name>/*`).
 - **Outbound dialing (`dialer/`)**: `Direct`, RFC 1928–1929 `SOCKS5`,
   `HTTP CONNECT`, plus `reach-connect __dial` helper for OpenSSH `ProxyCommand`.
 - **Single-port blind relay (`bin/reach_relay.rs`, `relay/server/`)**: PQ-safe
@@ -355,7 +356,8 @@ Enforced statically via `syn` AST inspection in
   - **T3**: `results` → `format` → `code_mode` → `catalog` → `normalize` → `engine`
   - **T4**: `http`, `admin` → bin-only `main` + `cli`
 - **`reach-connect`** (`crates/reach-connect/src/lib.rs`):
-  - **T0**: `crypto`, `dialer`, `forward`, `fs_util`, `home`, `sanitize`
+  - **T0**: `crypto`, `forward`, `fs_util`, `home`, `net_util`, `sanitize`,
+    `sync_util` → `dialer`, `log_util`
   - **T1**: `status` → `status_file`, `tls`
   - **T2**: `daemon`, `keygen`, `relay`
   - **T3**: `config`
@@ -365,7 +367,7 @@ Enforced statically via `syn` AST inspection in
 ### Automated fitness & CI gates
 
 - **`crates/reach-core/tests/arch_fitness.rs`**:
-  - `PROD_LINE_BUDGET = 1600` (`LEGACY_LINE_WHITELIST = &[]`) for every
+  - `PROD_LINE_BUDGET = 1200` (`LEGACY_LINE_WHITELIST = &[]`) for every
     production `.rs` file in both crates (before top-level `#[cfg(test)] mod`)
     and every `crates/reach-core/src/code_mode/js/*.js`, `web/js/*.js`, and
     `web/css/*.css` file.

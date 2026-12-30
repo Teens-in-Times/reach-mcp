@@ -981,6 +981,8 @@ fn run_cli(args: Args) -> Result<()> {
             client_cert,
             client_key,
         } => {
+            let proxy =
+                proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
             let cfg = ConnectConfig {
                 target: DEFAULT_TARGET,
                 endpoints: vec![EndpointConfig::Proxy(ProxyEndpointConfig {

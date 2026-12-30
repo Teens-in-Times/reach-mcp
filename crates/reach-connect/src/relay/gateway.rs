@@ -455,6 +455,20 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
             "connection" | "proxy-connection" => {
                 for tok in val_trimmed.split(',') {
                     let t = tok.trim().to_ascii_lowercase();
+                    if matches!(
+                        t.as_str(),
+                        "content-length"
+                            | "transfer-encoding"
+                            | "host"
+                            | "authorization"
+                            | "content-encoding"
+                            | "content-type"
+                            | "trailer"
+                    ) {
+                        return ParsedGatewayRequest::BadRequest(format!(
+                            "forbidden Connection header nomination '{t}'"
+                        ));
+                    }
                     if t == "upgrade" {
                         connection_has_upgrade = true;
                     }
@@ -561,9 +575,6 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         if lower == "keep-alive" {
             continue;
         }
-        if lower != "upgrade" && connection_nominated.contains(&lower) {
-            continue;
-        }
         if lower == "content-length" {
             if emitted_cl {
                 continue;
@@ -572,6 +583,12 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                 out.push_str(&format!("Content-Length: {cl}\r\n"));
                 emitted_cl = true;
             }
+            continue;
+        }
+        if lower != "upgrade"
+            && lower != "transfer-encoding"
+            && connection_nominated.contains(&lower)
+        {
             continue;
         }
         out.push_str(line);
@@ -896,6 +913,24 @@ Content-Length: 2\r\n\r\n";
             ),
             ParsedGatewayRequest::BadRequest(_)
         ));
+        // RFC 9110 §7.6.1: Connection nominating framing/routing/auth headers MUST be rejected
+        for forbidden_nom in [
+            "content-length",
+            "Transfer-Encoding",
+            "Host",
+            "Authorization",
+        ] {
+            let req = format!(
+                "POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: {forbidden_nom}\r\nContent-Length: 2\r\n\r\n"
+            );
+            assert!(
+                matches!(
+                    parse_and_rewrite_request_head(req.as_bytes()),
+                    ParsedGatewayRequest::BadRequest(_)
+                ),
+                "Connection: {forbidden_nom} must be rejected"
+            );
+        }
         // Bogus Upgrade: bogus MUST NOT bypass Connection: close
         let bogus = parse_and_rewrite_request_head(
             b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: bogus\r\nConnection: Upgrade\r\n\r\n",
