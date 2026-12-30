@@ -72,7 +72,7 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
 /// - `rollback_original == Some(orig)` means truncation/spill or gap rendering ran and `orig`
 ///   holds the lossless pre-truncation `RawSnapshot` for rollback.
 pub(in crate::code_mode) fn prepare_delivery_snapshot(
-    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
+    stores: &Arc<std::sync::RwLock<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
     raw: output::RawSnapshot,
     max_tokens: usize,
@@ -100,7 +100,7 @@ pub(in crate::code_mode) fn prepare_delivery_snapshot(
 
 #[cfg(test)]
 fn drain_snapshot_with_deferred_spill(
-    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
+    stores: &Arc<std::sync::RwLock<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
     raw: &output::RawSnapshot,
     max_tokens: usize,
@@ -182,11 +182,12 @@ mod tests {
     use super::*;
     use crate::code_mode::store::rollback_spill_commit;
     use crate::code_mode::store::{StoreRegistry, get_spill};
-    use std::sync::Mutex;
+    use crate::util::rwlock_read_or_recover;
+    use std::sync::RwLock;
 
     #[test]
     fn deferred_spill_rollback_preserves_seq_and_raw_snapshot() {
-        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+        let stores = Arc::new(RwLock::new(StoreRegistry::default()));
         let mut out = output::OutputBuffer::default();
         let payload = "HEAD_LINE\n".to_string()
             + &"middle_payload_line_0123456789\n".repeat(40)
@@ -212,7 +213,7 @@ mod tests {
         out.restore_front(raw);
 
         assert!(get_spill(&stores, "cred-rb", "_out_1").is_none());
-        let seq = lock_or_recover(&stores)
+        let seq = rwlock_read_or_recover(&stores)
             .buckets
             .get("cred-rb")
             .map_or(0, |b| b.spill_seq);
@@ -243,7 +244,7 @@ mod tests {
         let raw = drain_raw_snapshot(&mut out);
         assert_eq!(raw.collected.items.len(), 10);
         assert!(!raw.runtime_truncated);
-        let stores = Arc::new(std::sync::Mutex::new(
+        let stores = Arc::new(RwLock::new(
             crate::code_mode::store::StoreRegistry::default(),
         ));
         let (delivered, delivered_trunc, _) =
@@ -269,7 +270,7 @@ mod tests {
         let max_tokens = 8_800 / BYTES_PER_TOKEN; // 2,200
         assert!(!fits_budget_without_mutation(&raw, max_tokens));
 
-        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+        let stores = Arc::new(RwLock::new(StoreRegistry::default()));
         let (items, truncated, pending, rollback) =
             prepare_delivery_snapshot(&stores, "cred-wire", raw, max_tokens);
         assert!(truncated);

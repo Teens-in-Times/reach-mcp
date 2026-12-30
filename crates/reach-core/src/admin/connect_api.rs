@@ -105,10 +105,10 @@ fn classify_connect_error(action: &str, err: anyhow::Error, default_bad_request:
     internal(format!("connect {action} failed: {err:#}"))
 }
 
-fn save_connect_config_atomic(
+fn validate_connect_config_candidate(
     home: &ReachHome,
     candidate: &Value,
-) -> std::result::Result<String, ApiError> {
+) -> std::result::Result<(Vec<u8>, String), ApiError> {
     if !candidate.is_object() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -145,7 +145,43 @@ fn save_connect_config_atomic(
     let check_out = connect_bridge::connect_check_file(&check_path)
         .map_err(|e| classify_connect_error("check", e, true))?;
     drop(check_path);
+    Ok((pretty, check_out))
+}
 
+fn map_connect_lock_error(e: anyhow::Error) -> ApiError {
+    let is_link_refusal = e.chain().any(|cause| {
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("symbolic link") || msg.contains("reparse point")
+    });
+    let is_lock_busy = e
+        .to_string()
+        .contains("connect.json is locked by another update")
+        || e.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                io.kind() == std::io::ErrorKind::WouldBlock
+                    || matches!(io.raw_os_error(), Some(32 | 33))
+            })
+        });
+    if is_link_refusal {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "Refusing symlinked connect.json.lock",
+        )
+    } else if is_lock_busy {
+        fail(
+            StatusCode::CONFLICT,
+            "connect.json is locked by another update; retry shortly",
+        )
+    } else {
+        internal(e)
+    }
+}
+
+fn commit_connect_config_atomic(
+    home: &ReachHome,
+    pretty: &[u8],
+    check_out: String,
+) -> std::result::Result<String, ApiError> {
     // Validation succeeded: serialize backup + atomic replacement under `connect.json.lock`.
     let target = home.connect_config_file();
     let _lock_file = crate::auth::acquire_file_lock_with_timeout(
@@ -153,34 +189,7 @@ fn save_connect_config_atomic(
         std::time::Duration::from_secs(10),
         "connect.json is locked by another update",
     )
-    .map_err(|e| {
-        let is_link_refusal = e.chain().any(|cause| {
-            let msg = cause.to_string().to_ascii_lowercase();
-            msg.contains("symbolic link") || msg.contains("reparse point")
-        });
-        let is_lock_busy = e
-            .to_string()
-            .contains("connect.json is locked by another update")
-            || e.chain().any(|cause| {
-                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                    io.kind() == std::io::ErrorKind::WouldBlock
-                        || matches!(io.raw_os_error(), Some(32 | 33))
-                })
-            });
-        if is_link_refusal {
-            fail(
-                StatusCode::BAD_REQUEST,
-                "Refusing symlinked connect.json.lock",
-            )
-        } else if is_lock_busy {
-            fail(
-                StatusCode::CONFLICT,
-                "connect.json is locked by another update; retry shortly",
-            )
-        } else {
-            internal(e)
-        }
-    })?;
+    .map_err(map_connect_lock_error)?;
 
     // Refuse symlinks on connect.json / connect.json.bak and replace atomically.
     let backup = home.connect_backup_file();
@@ -228,7 +237,7 @@ fn save_connect_config_atomic(
         Err(e) => return Err(internal(e)),
     }
     let mut dest_tmp = crate::auth::create_owner_only_temp_file(home.root()).map_err(internal)?;
-    dest_tmp.write_all(&pretty).map_err(internal)?;
+    dest_tmp.write_all(pretty).map_err(internal)?;
     dest_tmp.write_all(b"\n").map_err(internal)?;
     dest_tmp.as_file().sync_all().map_err(internal)?;
     dest_tmp.persist(&target).map_err(|e| internal(e.error))?;
@@ -245,10 +254,25 @@ pub(super) async fn put_connect_config(
     Json(candidate): Json<Value>,
 ) -> ApiResult {
     let home = home_from_admin(&admin);
-    let check_out =
-        tokio::task::spawn_blocking(move || save_connect_config_atomic(&home, &candidate))
-            .await
-            .map_err(internal)??;
+    let home_check = home.clone();
+    let (pretty, check_out) = tokio::task::spawn_blocking(move || {
+        validate_connect_config_candidate(&home_check, &candidate)
+    })
+    .await
+    .map_err(internal)??;
+    let target = home.connect_config_file();
+    let _gate = crate::auth::acquire_in_process_lock_gate(
+        &target,
+        std::time::Duration::from_secs(10),
+        "connect.json is locked by another update",
+    )
+    .await
+    .map_err(map_connect_lock_error)?;
+    let check_out = tokio::task::spawn_blocking(move || {
+        commit_connect_config_atomic(&home, &pretty, check_out)
+    })
+    .await
+    .map_err(internal)??;
     audit(&admin, "connect.config.update", "connect.json").await;
     Ok(Json(json!({
         "ok": true,

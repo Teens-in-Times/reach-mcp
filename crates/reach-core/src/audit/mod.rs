@@ -43,6 +43,7 @@ struct CallRow<'a> {
 enum AuditMsg {
     Line(Vec<u8>),
     Flush(SyncSender<()>),
+    Shutdown,
 }
 
 const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
@@ -143,7 +144,9 @@ impl Writer {
             self.reopen_append()?;
         }
 
-        let file = self.file.as_mut().expect("audit file");
+        let Some(file) = self.file.as_mut() else {
+            anyhow::bail!("audit writer file handle unavailable");
+        };
         file.write_all(line)?;
         self.bytes = self.bytes.saturating_add(line.len() as u64);
         Ok(())
@@ -159,10 +162,13 @@ impl Writer {
 }
 
 pub struct Audit {
-    tx: Mutex<Option<SyncSender<AuditMsg>>>,
+    /// Lock-free `SyncSender` (`Sync` in std since Rust 1.72; zero mutex on hot `try_record` / `record`).
+    tx: SyncSender<AuditMsg>,
     worker: Mutex<Option<JoinHandle<()>>>,
     dropped: AtomicU64,
-    last_drop_warn: Mutex<Option<Instant>>,
+    epoch: Instant,
+    /// `0` = never warned; `>= 1` = `epoch.elapsed().as_millis() + 1` of last rate-limited drop warning.
+    last_drop_warn_ms: AtomicU64,
     telemetry: Arc<Telemetry>,
 }
 
@@ -177,31 +183,42 @@ impl Audit {
         let worker = std::thread::Builder::new()
             .name("reach-audit".into())
             .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut handle_msg = |msg: AuditMsg| match msg {
-                        AuditMsg::Line(line) => {
-                            if let Err(e) = writer.write_line(&line) {
-                                eprintln!("Audit write failed: {e}");
+                let mut stop = false;
+                while !stop && let Ok(first) = rx.recv() {
+                    let mut handle_msg = |msg: AuditMsg| -> bool {
+                        match msg {
+                            AuditMsg::Line(line) => {
+                                if let Err(e) = writer.write_line(&line) {
+                                    eprintln!("Audit write failed: {e}");
+                                }
+                                false
                             }
-                        }
-                        AuditMsg::Flush(done) => {
-                            writer.flush();
-                            let _ = done.send(());
+                            AuditMsg::Flush(done) => {
+                                writer.flush();
+                                let _ = done.send(());
+                                false
+                            }
+                            AuditMsg::Shutdown => true,
                         }
                     };
-                    handle_msg(first);
-                    while let Ok(next) = rx.try_recv() {
-                        handle_msg(next);
+                    if handle_msg(first) {
+                        stop = true;
+                    }
+                    while !stop && let Ok(next) = rx.try_recv() {
+                        if handle_msg(next) {
+                            stop = true;
+                        }
                     }
                     writer.flush();
                 }
                 writer.flush();
             })?;
         Ok(Self {
-            tx: Mutex::new(Some(tx)),
+            tx,
             worker: Mutex::new(Some(worker)),
             dropped: AtomicU64::new(0),
-            last_drop_warn: Mutex::new(None),
+            epoch: Instant::now(),
+            last_drop_warn_ms: AtomicU64::new(0),
             telemetry: Arc::new(Telemetry::new()),
         })
     }
@@ -235,24 +252,31 @@ impl Audit {
         let buf = Self::format_call_row(p, tool, started, ok)?;
         self.enqueue(buf)
     }
-    /// Non-blocking audit enqueue for async Tokio worker threads. Never blocks the runtime;
-    /// increments a drop counter and emits a rate-limited stderr warning if the queue is full.
+    /// Non-blocking, zero-lock audit enqueue for async Tokio worker threads (`LOCK-05`).
+    /// Never blocks the runtime; increments an atomic drop counter and emits a CAS-rate-limited
+    /// stderr warning if the bounded channel is full.
     pub fn try_record(&self, p: &Principal, tool: &str, started: Instant, ok: bool) {
         let Ok(buf) = Self::format_call_row(p, tool, started, ok) else {
             return;
         };
-        let sender = crate::util::lock_or_recover(&self.tx).clone();
-        let Some(tx) = sender else {
-            return;
-        };
-        match tx.try_send(AuditMsg::Line(buf)) {
+        match self.tx.try_send(AuditMsg::Line(buf)) {
             Ok(()) => {}
             Err(err) => {
                 let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                let now = Instant::now();
-                let mut last = crate::util::lock_or_recover(&self.last_drop_warn);
-                if last.is_none_or(|t| now.duration_since(t) >= DROP_WARN_INTERVAL) {
-                    *last = Some(now);
+                let now_ms = (self
+                    .epoch
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX - 1)) as u64)
+                    + 1;
+                let prev = self.last_drop_warn_ms.load(Ordering::Relaxed);
+                let interval_ms = DROP_WARN_INTERVAL.as_millis() as u64;
+                if (prev == 0 || now_ms.saturating_sub(prev) >= interval_ms)
+                    && self
+                        .last_drop_warn_ms
+                        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
                     match err {
                         TrySendError::Full(_) => {
                             eprintln!("Audit queue full; dropped {total} audit record(s)");
@@ -269,28 +293,22 @@ impl Audit {
         self.dropped.load(Ordering::Relaxed)
     }
     fn enqueue(&self, line: Vec<u8>) -> Result<()> {
-        let sender = crate::util::lock_or_recover(&self.tx).clone();
-        let Some(tx) = sender else {
-            return Ok(());
-        };
-        tx.send(AuditMsg::Line(line))
+        self.tx
+            .send(AuditMsg::Line(line))
             .map_err(|_| anyhow::anyhow!("audit writer stopped"))
     }
     /// Wait until all previously enqueued audit entries are flushed to disk.
     pub fn flush(&self) {
-        let sender = crate::util::lock_or_recover(&self.tx).clone();
-        if let Some(tx) = sender {
-            let (done_tx, done_rx) = mpsc::sync_channel(1);
-            if tx.send(AuditMsg::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.tx.send(AuditMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
         }
     }
 }
 
 impl Drop for Audit {
     fn drop(&mut self) {
-        crate::util::lock_or_recover(&self.tx).take();
+        let _ = self.tx.send(AuditMsg::Shutdown);
         if let Some(h) = crate::util::lock_or_recover(&self.worker).take() {
             let _ = h.join();
         }

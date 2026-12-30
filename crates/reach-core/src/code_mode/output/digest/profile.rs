@@ -33,12 +33,21 @@ impl LineSpan {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DocFenceSpan {
+    pub(crate) open_line: usize,
+    pub(crate) close_line: Option<usize>,
+    pub(crate) opening_text: String,
+    pub(crate) closing_text: String,
+}
+
 pub(crate) struct DocProfile {
     pub(crate) kind: DocKind,
     pub(crate) byte_len: usize,
     pub(crate) line_count: usize,
     pub(crate) lines: Vec<LineSpan>,
     pub(crate) line_signals: Vec<u8>,
+    pub(crate) fences: Option<Vec<DocFenceSpan>>,
     pub(crate) chunks: Vec<Chunk>,
     pub(crate) sub_chunks: Vec<Chunk>,
     pub(crate) parsed_json: Option<Value>,
@@ -326,6 +335,45 @@ fn count_csv_commas(tr: &str) -> Option<usize> {
     }
 }
 
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix_lower: &[u8]) -> bool {
+    s.len() >= prefix_lower.len()
+        && s.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
+}
+
+#[inline]
+fn contains_ascii_ci(s: &str, needle_lower: &[u8]) -> bool {
+    let hb = s.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hb.len() {
+        return false;
+    }
+    let b0_lo = needle_lower[0];
+    let b0_hi = b0_lo.to_ascii_uppercase();
+    let rest = &needle_lower[1..];
+    let last_start = hb.len() - nlen;
+    let mut pos = 0usize;
+    while pos <= last_start {
+        let found = if b0_lo == b0_hi {
+            memchr::memchr(b0_lo, &hb[pos..=last_start])
+        } else {
+            memchr::memchr2(b0_lo, b0_hi, &hb[pos..=last_start])
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let idx = pos + rel;
+        if hb[idx + 1..idx + nlen].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 fn classify_log_signals(trimmed: &str) -> (bool, bool, bool) {
     if trimmed.is_empty() {
         return (false, false, false);
@@ -340,12 +388,11 @@ fn classify_log_signals(trimmed: &str) -> (bool, bool, bool) {
         || sample.starts_with("FAIL ")
         || sample.contains(": error TS")
         || sample.contains(": fatal error:");
-    let lower = sample.to_ascii_lowercase();
-    let warn = lower.starts_with("warning:")
-        || lower.starts_with("warning[")
-        || lower.starts_with("[warn]")
-        || lower.starts_with("warn ")
-        || lower.contains(": warning:");
+    let warn = starts_with_ascii_ci(sample, b"warning:")
+        || starts_with_ascii_ci(sample, b"warning[")
+        || starts_with_ascii_ci(sample, b"[warn]")
+        || starts_with_ascii_ci(sample, b"warn ")
+        || contains_ascii_ci(sample, b": warning:");
     let chatter = sample.starts_with("Compiling ")
         || sample.starts_with("Checking ")
         || sample.starts_with("Finished ")
@@ -364,10 +411,10 @@ fn classify_log_signals(trimmed: &str) -> (bool, bool, bool) {
         || (sample.starts_with("---- ") && sample.ends_with(" ----"))
         || sample.starts_with("--> ")
         || (sample.contains("--> ") && sample.contains(':') && trimmed.len() < 160)
-        || lower.starts_with("[info]")
-        || lower.starts_with("info ")
-        || lower.starts_with("collecting ")
-        || (lower.starts_with("collected ") && lower.contains(" item"));
+        || starts_with_ascii_ci(sample, b"[info]")
+        || starts_with_ascii_ci(sample, b"info ")
+        || starts_with_ascii_ci(sample, b"collecting ")
+        || (starts_with_ascii_ci(sample, b"collected ") && contains_ascii_ci(sample, b" item"));
     (hard_err, warn, chatter)
 }
 
@@ -487,6 +534,7 @@ impl DocProfile {
                 line_count,
                 lines,
                 line_signals,
+                fences: None,
                 chunks,
                 sub_chunks,
                 parsed_json,
@@ -496,6 +544,7 @@ impl DocProfile {
 
         let is_log_hint = matches!(kind_hint, Some("log" | "failed"));
         let mut line_signals = Vec::with_capacity(line_count);
+        let mut fences: Vec<DocFenceSpan> = Vec::new();
         let mut fence = FenceTracker::new();
         let mut fence_open = false;
         let mut in_block_comment = false;
@@ -525,8 +574,25 @@ impl DocProfile {
             let line = span.as_str(text);
             let was_open = fence_open;
             fence.feed_line(line);
-            let now_open = fence.closing_line().is_some();
+            let now_open = fence.is_open();
             fence_open = now_open;
+            if !was_open && now_open {
+                if let (Some(opening_text), Some(closing_text)) =
+                    (fence.opening_line(), fence.closing_line())
+                {
+                    fences.push(DocFenceSpan {
+                        open_line: idx,
+                        close_line: None,
+                        opening_text,
+                        closing_text,
+                    });
+                }
+            } else if was_open
+                && !now_open
+                && let Some(last) = fences.last_mut()
+            {
+                last.close_line = Some(idx);
+            }
             let in_or_on_fence = was_open || now_open;
 
             let mut sig = 0u8;
@@ -671,6 +737,7 @@ impl DocProfile {
             line_count,
             lines,
             line_signals,
+            fences: Some(fences),
             chunks,
             sub_chunks,
             parsed_json: None,

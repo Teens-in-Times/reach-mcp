@@ -684,7 +684,7 @@ mod tests {
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             cell_status: Arc::new(AtomicU8::new(0)),
             started_at: tokio::time::Instant::now(),
-            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),
         });
         actor.cell_id_delivered = cell_id_delivered;
@@ -845,7 +845,7 @@ mod tests {
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             cell_status: Arc::new(AtomicU8::new(0)),
             started_at: tokio::time::Instant::now(),
-            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),
         });
         drop(obs_rx);

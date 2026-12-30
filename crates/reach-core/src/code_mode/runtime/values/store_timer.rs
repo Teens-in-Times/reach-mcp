@@ -100,18 +100,29 @@ v8_cb!(pub(in crate::code_mode::runtime) load_callback(scope, args, mut retval) 
     } else {
         None
     };
+    if let Some(opts) = query_opts {
+        let found = scope
+            .get_slot::<RuntimeState>()
+            .and_then(|s| s.host.load_stored_with_cache(&key));
+        match found {
+            Some((v, cache)) => {
+                match crate::code_mode::output::query_stored_cached(v.get(), Some(&cache), &opts) {
+                    Ok(out) => match v8::String::new(scope, &out) {
+                        Some(js) => retval.set(js.into()),
+                        None => throw_error(scope, "load() query result exceeds V8 string limit"),
+                    },
+                    Err(msg) => crate::code_mode::runtime::load_opts::throw_type_error(scope, &msg),
+                }
+            }
+            None => retval.set(v8::undefined(scope).into()),
+        }
+        return;
+    }
     let found = scope
         .get_slot::<RuntimeState>()
         .and_then(|s| s.host.load_stored(&key));
-    match (found, query_opts) {
-        (Some(v), Some(opts)) => match crate::code_mode::output::query_stored_raw(v.get(), &opts) {
-            Ok(out) => match v8::String::new(scope, &out) {
-                Some(js) => retval.set(js.into()),
-                None => throw_error(scope, "load() query result exceeds V8 string limit"),
-            },
-            Err(msg) => crate::code_mode::runtime::load_opts::throw_type_error(scope, &msg),
-        },
-        (Some(v), None) => {
+    match found {
+        Some(v) => {
             tc!(tc = scope);
             match raw_json_to_v8(&mut tc, v.get()) {
                 Some(js) => retval.set(js),
@@ -121,7 +132,7 @@ v8_cb!(pub(in crate::code_mode::runtime) load_callback(scope, args, mut retval) 
                 None => throw_error(&mut tc, "failed to deserialize stored value"),
             }
         }
-        (None, _) => retval.set(v8::undefined(scope).into()),
+        None => retval.set(v8::undefined(scope).into()),
     }
 });
 

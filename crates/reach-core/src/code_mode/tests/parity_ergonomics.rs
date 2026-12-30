@@ -198,6 +198,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
                 source: r#"await tools.read(["a.txt", "b.txt"]);"#.into(),
                 enabled_tools: Arc::new(only_read),
                 stored_values: std::collections::HashMap::new(),
+                spill_caches: std::collections::HashMap::new(),
                 inputs: Default::default(),
                 tool_surface: crate::types::ToolSurface::Split,
             },

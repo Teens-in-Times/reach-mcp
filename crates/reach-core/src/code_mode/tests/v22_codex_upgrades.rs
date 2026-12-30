@@ -17,7 +17,7 @@ use crate::{
     config::Config,
 };
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[test]
 fn rolling_head_tail_50mib_spam_keeps_head_tail_images_and_supports_spill_rollback() {
@@ -100,7 +100,7 @@ fn rolling_head_tail_50mib_spam_keeps_head_tail_images_and_supports_spill_rollba
     assert_eq!(img_count, 2, "both images must survive rolling text spam");
 
     // Prepare budgeted delivery with Spill-to-Store, then roll back and verify lossless restore.
-    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let max_tokens = 256;
     let (items, truncated, pending, rollback) =
         prepare_delivery_snapshot(&stores, "cred-50m", raw, max_tokens);

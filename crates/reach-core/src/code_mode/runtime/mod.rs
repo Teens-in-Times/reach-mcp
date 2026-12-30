@@ -317,6 +317,7 @@ pub(crate) fn run_warm_isolate(
             host: CellHostState::new(
                 spec.enabled_tools,
                 spec.stored_values,
+                spec.spill_caches,
                 event_sink,
                 Arc::clone(&terminated_flag),
                 yield_queued,

@@ -137,6 +137,19 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
     let max_output_tokens = parse_optional_max_output_tokens(input.max_output_tokens)?;
     let requested_default_cwd = parse_optional_default_cwd_raw(input.default_cwd.as_deref());
     let auth_file = admin.hand.config.auth_file.clone();
+    let _auth_gate = auth::acquire_in_process_lock_gate(
+        &auth_file,
+        std::time::Duration::from_secs(2),
+        "Credential store is busy",
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("Management lock contended: {e:#}");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Credential store is busy; retry shortly",
+        )
+    })?;
     let auth_cache = admin.hand.auth_cache.clone();
     let base_policy = admin.hand.base_policy.clone();
     let config = admin.hand.config.clone();
@@ -221,6 +234,19 @@ pub(super) async fn rotate(
     Json(_input): Json<Rotate>,
 ) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
+    let _auth_gate = auth::acquire_in_process_lock_gate(
+        &auth_file,
+        std::time::Duration::from_secs(2),
+        "Credential store is busy",
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("Management lock contended: {e:#}");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Credential store is busy; retry shortly",
+        )
+    })?;
     let auth_cache = admin.hand.auth_cache.clone();
     let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
@@ -333,6 +359,19 @@ pub(super) async fn update_roots(
 ) -> ApiResult {
     let parsed = parse_update_roots_inputs(&input)?;
     let auth_file = admin.hand.config.auth_file.clone();
+    let _auth_gate = auth::acquire_in_process_lock_gate(
+        &auth_file,
+        std::time::Duration::from_secs(2),
+        "Credential store is busy",
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("Management lock contended: {e:#}");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Credential store is busy; retry shortly",
+        )
+    })?;
     let auth_cache = Arc::clone(&admin.hand.auth_cache);
     let base_policy = Arc::clone(&admin.hand.base_policy);
     let config = Arc::clone(&admin.hand.config);
@@ -437,6 +476,19 @@ pub(super) async fn update_roots(
 
 pub(super) async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
+    let _auth_gate = auth::acquire_in_process_lock_gate(
+        &auth_file,
+        std::time::Duration::from_secs(2),
+        "Credential store is busy",
+    )
+    .await
+    .map_err(|e| {
+        eprintln!("Management lock contended: {e:#}");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Credential store is busy; retry shortly",
+        )
+    })?;
     let auth_cache = admin.hand.auth_cache.clone();
     let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();

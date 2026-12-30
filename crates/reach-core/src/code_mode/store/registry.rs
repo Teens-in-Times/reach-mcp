@@ -5,11 +5,14 @@
 use super::bucket::PrincipalBucket;
 #[cfg(test)]
 use super::bucket::StoreBucket;
-use crate::{code_mode::types::MAX_STORE_BUCKETS_GLOBAL, util::lock_or_recover};
+use crate::{
+    code_mode::types::MAX_STORE_BUCKETS_GLOBAL,
+    util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover},
+};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -145,22 +148,35 @@ fn finalize_evicted(evicted: Option<Arc<Mutex<PrincipalBucket>>>, global_bytes: 
 }
 
 #[cfg(test)]
-fn sync_test_mirror(stores: &Arc<Mutex<StoreRegistry>>, key: &str, snap: StoreBucket) {
-    let mut reg = lock_or_recover(stores);
+fn sync_test_mirror(stores: &Arc<RwLock<StoreRegistry>>, key: &str, snap: StoreBucket) {
+    let mut reg = rwlock_write_or_recover(stores);
     if reg.shards.contains_key(key) {
         reg.buckets.insert(key.to_owned(), snap);
     }
 }
 
-/// Acquire or create a shard (evicting the LRU shard if at capacity), release the outer lock,
-/// and run `f` exclusively under the per-principal bucket lock.
+/// Acquire or create a shard (taking only a shared read lock when the shard already exists,
+/// upgrading to a brief write lock only on cold shard creation / LRU eviction), release the
+/// outer lock immediately, and run `f` exclusively under the per-principal bucket lock.
 pub(super) fn with_shard_mut_create<R>(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     f: impl FnOnce(&mut PrincipalBucket, u64, &AtomicUsize) -> R,
 ) -> R {
     let (result, _snap) = loop {
-        let acquired = lock_or_recover(stores).acquire_or_create(store_key);
+        let existing = rwlock_read_or_recover(stores).lookup_existing(store_key, true);
+        if let Some(existing) = existing {
+            let mut bucket = lock_or_recover(&existing.bucket);
+            if !bucket.is_evicted() {
+                let result = f(&mut bucket, existing.gseq, &existing.global_bytes);
+                #[cfg(test)]
+                let snap = bucket.to_test_bucket();
+                #[cfg(not(test))]
+                let snap = ();
+                break (result, snap);
+            }
+        }
+        let acquired = rwlock_write_or_recover(stores).acquire_or_create(store_key);
         finalize_evicted(acquired.evicted, &acquired.global_bytes);
 
         let mut bucket = lock_or_recover(&acquired.bucket);
@@ -179,39 +195,41 @@ pub(super) fn with_shard_mut_create<R>(
     result
 }
 
-/// Look up an existing shard without touching its LRU timestamp, release the outer lock,
-/// and run `f` exclusively under the per-principal bucket lock.
+/// Look up an existing shard under a shared outer read lock without touching its LRU timestamp,
+/// release the outer lock, and run `f` (returning `(result, mutated)`) under the bucket lock.
 pub(super) fn with_shard_mut_existing<R>(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
-    f: impl FnOnce(&mut PrincipalBucket, &AtomicUsize) -> R,
+    f: impl FnOnce(&mut PrincipalBucket, &AtomicUsize) -> (R, bool),
 ) -> Option<R> {
-    let existing = lock_or_recover(stores).lookup_existing(store_key, false)?;
-    let (result, _snap) = {
+    let existing = rwlock_read_or_recover(stores).lookup_existing(store_key, false)?;
+    let (result, _mutated, _snap) = {
         let mut bucket = lock_or_recover(&existing.bucket);
         if bucket.is_evicted() {
             return None;
         }
-        let result = f(&mut bucket, &existing.global_bytes);
+        let (result, mutated) = f(&mut bucket, &existing.global_bytes);
         #[cfg(test)]
-        let snap = bucket.to_test_bucket();
+        let snap = mutated.then(|| bucket.to_test_bucket());
         #[cfg(not(test))]
         let snap = ();
-        (result, snap)
+        (result, mutated, snap)
     };
     #[cfg(test)]
-    sync_test_mirror(stores, store_key, _snap);
+    if let Some(snap) = _snap {
+        sync_test_mirror(stores, store_key, snap);
+    }
     Some(result)
 }
 
-/// Look up an existing shard, bump its lock-free LRU timestamp, release the outer lock,
-/// and run `f` exclusively under the per-principal bucket lock.
+/// Look up an existing shard under a shared outer read lock, bump its lock-free LRU timestamp,
+/// release the outer lock, and run `f` under the per-principal bucket lock.
 pub(super) fn with_shard_touch_existing<R>(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     f: impl FnOnce(&mut PrincipalBucket, u64, &AtomicUsize) -> R,
 ) -> Option<R> {
-    let existing = lock_or_recover(stores).lookup_existing(store_key, true)?;
+    let existing = rwlock_read_or_recover(stores).lookup_existing(store_key, true)?;
     let (result, _snap) = {
         let mut bucket = lock_or_recover(&existing.bucket);
         if bucket.is_evicted() {
@@ -232,11 +250,11 @@ pub(super) fn with_shard_touch_existing<R>(
 /// Run a delete-only closure on an existing shard without creating/evicting a bucket,
 /// touching `last_touched` only when `f` returns `true` (at least one entry removed).
 pub(super) fn with_shard_delete_only(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     f: impl FnOnce(&mut PrincipalBucket, &AtomicUsize) -> bool,
 ) {
-    let Some(existing) = lock_or_recover(stores).lookup_existing(store_key, false) else {
+    let Some(existing) = rwlock_read_or_recover(stores).lookup_existing(store_key, false) else {
         return;
     };
     #[cfg(test)]

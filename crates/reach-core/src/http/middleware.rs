@@ -451,6 +451,7 @@ pub(super) async fn compress_json_response(request: Request, next: Next) -> Resp
     if !is_json {
         return response;
     }
+    const MIN_COMPRESS_BYTES: usize = 1024;
     const MAX_COMPRESS_BYTES: usize = 32 * 1024 * 1024;
     let content_length = response
         .headers()
@@ -460,7 +461,7 @@ pub(super) async fn compress_json_response(request: Request, next: Next) -> Resp
     let hint = axum::body::HttpBody::size_hint(response.body());
     let known_bound = content_length.or_else(|| hint.upper().and_then(|u| usize::try_from(u).ok()));
     match known_bound {
-        Some(bound) if bound <= MAX_COMPRESS_BYTES => {}
+        Some(bound) if bound > MIN_COMPRESS_BYTES && bound <= MAX_COMPRESS_BYTES => {}
         _ => return response,
     }
     if hint.lower() > MAX_COMPRESS_BYTES as u64 {

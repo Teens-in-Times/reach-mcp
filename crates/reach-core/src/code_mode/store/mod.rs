@@ -10,14 +10,12 @@ mod bucket;
 mod registry;
 
 pub(crate) use bucket::{MAX_SPILL_BYTES, MAX_SPILL_SLOTS, SpillCommit};
+use bucket::{SpillCacheMap, StoreValueMap};
 pub use registry::StoreRegistry;
 
-use crate::code_mode::common;
+use crate::code_mode::{common, output::SpillDecodedCache};
 use serde_json::value::RawValue;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, RwLock};
 
 pub(super) fn is_spill_key(key: &str) -> bool {
     key.starts_with("_out_")
@@ -26,7 +24,7 @@ pub(super) fn is_spill_key(key: &str) -> bool {
 /// Spill raw output text into this credential's isolated `_out_N` FIFO ring (max 4 slots,
 /// 1 MiB per slot, 10 min TTL). Returns `(key, raw_json, bytes)` for live same-cell injection.
 pub(crate) fn spill_text_entry(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     text: &str,
 ) -> Option<(String, common::SharedRawJson, usize)> {
@@ -34,7 +32,7 @@ pub(crate) fn spill_text_entry(
 }
 
 pub(crate) fn spill_text_entry_reversible(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     text: &str,
 ) -> Option<SpillCommit> {
@@ -53,17 +51,18 @@ pub(crate) fn spill_text_entry_reversible(
 }
 
 pub(crate) fn rollback_spill_commit(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     commit: SpillCommit,
 ) {
     let _ = registry::with_shard_mut_existing(stores, store_key, |b, gb| {
         b.rollback_spill(commit, gb);
+        ((), true)
     });
 }
 
 pub(crate) fn spill_text(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     text: &str,
 ) -> Option<String> {
@@ -71,23 +70,43 @@ pub(crate) fn spill_text(
 }
 
 pub(crate) fn get_spill(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
     key: &str,
 ) -> Option<(common::SharedRawJson, usize)> {
     registry::with_shard_mut_existing(stores, store_key, |b, gb| b.get_spill(key, gb)).flatten()
 }
 
-pub(super) fn snapshot_store(
-    stores: &Arc<Mutex<StoreRegistry>>,
+#[allow(dead_code)]
+pub(crate) fn get_spill_with_cache(
+    stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
-) -> HashMap<String, (common::SharedRawJson, usize)> {
-    registry::with_shard_touch_existing(stores, store_key, |b, gseq, gb| b.snapshot(gseq, gb))
-        .unwrap_or_default()
+    key: &str,
+) -> Option<(common::SharedRawJson, usize, Arc<SpillDecodedCache>)> {
+    registry::with_shard_mut_existing(stores, store_key, |b, gb| b.get_spill_with_cache(key, gb))
+        .flatten()
+}
+
+pub(super) fn snapshot_store_with_caches(
+    stores: &Arc<RwLock<StoreRegistry>>,
+    store_key: &str,
+) -> (StoreValueMap, SpillCacheMap) {
+    registry::with_shard_touch_existing(stores, store_key, |b, gseq, gb| {
+        b.snapshot_with_caches(gseq, gb)
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_store(
+    stores: &Arc<RwLock<StoreRegistry>>,
+    store_key: &str,
+) -> StoreValueMap {
+    snapshot_store_with_caches(stores, store_key).0
 }
 
 pub(super) fn merge_store(
-    stores: &Arc<Mutex<StoreRegistry>>,
+    stores: &Arc<RwLock<StoreRegistry>>,
     key: &str,
     writes: Vec<common::StoredWrite>,
 ) {
@@ -110,7 +129,7 @@ mod spill_tests {
 
     #[test]
     fn spill_ring_is_fifo_4_slots_and_isolated_from_manual_store() {
-        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+        let stores = Arc::new(RwLock::new(StoreRegistry::default()));
         let raw = Arc::new(RawValue::from_string("\"keep\"".into()).unwrap());
         merge_store(&stores, "cred-1", vec![("user_key".into(), Some((raw, 6)))]);
 

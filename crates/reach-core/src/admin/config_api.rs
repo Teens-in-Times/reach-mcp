@@ -118,6 +118,14 @@ pub(super) async fn put_config(
 ) -> ApiResult {
     let home = home_from_admin(&admin);
     incoming.bind_home(&home);
+    let config_file = home.config_file();
+    let _cfg_gate = crate::auth::acquire_in_process_lock_gate(
+        &config_file,
+        std::time::Duration::from_secs(2),
+        "Config lock is busy",
+    )
+    .await
+    .map_err(map_save_config_error)?;
     let res = tokio::task::spawn_blocking(move || -> std::result::Result<_, super::ApiError> {
         incoming
             .validate()
