@@ -247,8 +247,11 @@ mod win_dir_watch {
         if !arm_dir_watch(dir, &shared.io_event, &mut ov, &mut buf) {
             shared.dirty.store(true, Ordering::SeqCst);
             shared.healthy.store(false, Ordering::SeqCst);
+            shared.rearming.store(false, Ordering::SeqCst);
             return;
         }
+        shared.change_seq.fetch_add(1, Ordering::SeqCst);
+        shared.rearming.store(false, Ordering::SeqCst);
         let mut pending = true;
         let handles = [shared.stop_event.raw(), shared.io_event.raw()];
         loop {
@@ -327,7 +330,9 @@ mod win_dir_watch {
                 io_event: WinEvent::new_manual().ok()?,
                 stop_event: WinEvent::new_manual().ok()?,
                 dirty: AtomicBool::new(true),
-                rearming: AtomicBool::new(false),
+                // Keep `rearming = true` until the worker executes its first `ReadDirectoryChangesW`
+                // so the kernel directory change buffer is guaranteed armed before `dirty` can clear.
+                rearming: AtomicBool::new(true),
                 healthy: AtomicBool::new(true),
                 change_seq: AtomicU64::new(1),
             });
@@ -349,6 +354,7 @@ mod win_dir_watch {
 
         #[inline]
         pub(super) fn mark_dirty(&self) {
+            self.shared.change_seq.fetch_add(1, Ordering::SeqCst);
             self.shared.dirty.store(true, Ordering::SeqCst);
         }
 
@@ -508,6 +514,7 @@ impl CachedStore {
         {
             return Ok(Some(store));
         }
+        let pre_gen = self.generation.load(Ordering::Acquire);
         let obs_seq = watch.as_ref().and_then(|w| w.observe_quiescent_seq());
         let path = self.path.clone();
         let stamp = tokio::task::spawn_blocking(move || FileStamp::from_path(&path))
@@ -515,6 +522,7 @@ impl CachedStore {
             .map_err(|e| anyhow::anyhow!("Credential cache stamp task failed: {e}"))??;
         let hit = self.lookup_stamp(stamp);
         if hit.is_some()
+            && self.generation.load(Ordering::Acquire) == pre_gen
             && let Some(w) = watch.as_ref()
         {
             w.try_clear_dirty(obs_seq);
@@ -624,5 +632,47 @@ mod tests {
         store.save(&path).unwrap();
         let after_revoke = cached.load().await.unwrap();
         assert!(after_revoke.authenticate(&token).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auth_dir_watch_starts_armed_safely_and_mark_dirty_rejects_stale_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        let watch = win_dir_watch::AuthDirWatch::start(&path).expect("start AuthDirWatch");
+
+        // Wait until the background thread completes its initial `ReadDirectoryChangesW` arming.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let obs1 = loop {
+            if let Some(seq) = watch.observe_quiescent_seq() {
+                break seq;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "AuthDirWatch failed to arm initial ReadDirectoryChangesW within 2s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(
+            obs1 >= 2,
+            "initial arming must advance change_seq before clearing rearming (got {obs1})"
+        );
+
+        // Concurrent `mark_dirty()` must advance `change_seq` so an in-flight stale `obs1`
+        // captured before `invalidate()` cannot clear `dirty` back to false.
+        watch.mark_dirty();
+        watch.try_clear_dirty(Some(obs1));
+        assert!(
+            !watch.is_clean_zero_ms(),
+            "stale quiescent seq must not clear dirty flag set by mark_dirty()"
+        );
+
+        // A fresh quiescent observation after `mark_dirty()` cleanly transitions to steady state.
+        let obs2 = watch
+            .observe_quiescent_seq()
+            .expect("quiescent after mark_dirty");
+        assert!(obs2 > obs1);
+        watch.try_clear_dirty(Some(obs2));
+        assert!(watch.is_clean_zero_ms());
     }
 }
