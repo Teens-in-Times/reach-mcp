@@ -232,9 +232,12 @@ pub async fn happy_eyeballs_connect(
             .with_context(|| format!("DNS lookup failed for {bare}:{port}"))?
             .collect();
 
-    let remaining = deadline
-        .saturating_duration_since(tokio::time::Instant::now())
-        .max(Duration::from_millis(50));
+    let now = tokio::time::Instant::now();
+    anyhow::ensure!(
+        now < deadline,
+        "DNS lookup exhausted connect timeout for {bare}:{port}"
+    );
+    let remaining = deadline.saturating_duration_since(now);
     happy_eyeballs_connect_addrs(resolved, remaining, HAPPY_EYEBALLS_DELAY)
         .await
         .with_context(|| format!("direct dial failed for {bare}:{port}"))

@@ -584,14 +584,20 @@ async fn apply_incremental_reload(
                 continue;
             }
             // In-place Gateway peer-list hot swap without unbinding listener or dropping active streams.
+            // Run PEM/cert preparation off the async worker pool via `spawn_blocking`.
             if let (EndpointConfig::Gateway(old_gw), EndpointConfig::Gateway(new_gw), Some(table)) =
                 (&cur.config, new_ep, &cur.gateway_table)
                 && old_gw.listen == new_gw.listen
             {
-                match new_gw
-                    .to_gateway_config()
-                    .and_then(|c| table.replace_peers(&c.peers))
-                {
+                let new_gw_cloned = new_gw.clone();
+                let table_cloned = table.clone();
+                let swap_res = tokio::task::spawn_blocking(move || {
+                    let gw_cfg = new_gw_cloned.to_gateway_config()?;
+                    table_cloned.replace_peers(&gw_cfg.peers)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("gateway reload worker failed: {e}")));
+                match swap_res {
                     Ok(()) => {
                         cur.config = new_ep.clone();
                         kept_names.insert(name.clone());
@@ -653,8 +659,6 @@ async fn apply_incremental_reload(
         }
     }
 
-    registry.set_target(new_cfg.target.to_string());
-
     // Stop removed/validated-replacement endpoints BEFORE binding replacements so ports are freed first.
     for (name, old_ep) in to_stop {
         log_util::log_info("runner", &format!("stopping endpoint '{name}' for reload"));
@@ -706,6 +710,21 @@ async fn apply_incremental_reload(
                 }
             }
         }
+    }
+
+    // Only publish `new_cfg.target` as the global status target if no active endpoint relying on
+    // the global default target remained pinned to a previous target due to reload failure.
+    let global_target_consistent = running.values().all(|ep| {
+        let uses_global_default = match &ep.config {
+            EndpointConfig::Ssh(c) => c.target.is_none(),
+            EndpointConfig::Tls(c) => c.target.is_none(),
+            EndpointConfig::Relay(c) => c.target.is_none(),
+            EndpointConfig::Proxy(_) | EndpointConfig::Gateway(_) => false,
+        };
+        !uses_global_default || ep.effective_target == Some(new_cfg.target)
+    });
+    if global_target_consistent {
+        registry.set_target(new_cfg.target.to_string());
     }
 }
 

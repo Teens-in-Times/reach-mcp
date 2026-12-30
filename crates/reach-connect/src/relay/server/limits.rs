@@ -250,6 +250,7 @@ impl LimitsState {
     }
 
     fn try_acquire_pre_sni_for_ip(&mut self, ip: IpAddr, max_per_ip: usize, now: Instant) -> bool {
+        self.maybe_prune(now);
         let cap = max_per_ip.max(1);
         if !self.buckets.contains_key(&ip) && !self.make_room_for_new_ip() {
             return false;

@@ -405,13 +405,16 @@ pub fn connect_status(home: &ReachHome) -> ConnectBridgeStatus {
         use std::io::Read as _;
         const MAX_STATUS_BYTES: u64 = 64 * 1024;
         let path = home.connect_status_file();
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATUS_BYTES {
+        let mut file = crate::changes::open_regular_read(&path, true).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_STATUS_BYTES {
             return None;
         }
-        let file = std::fs::File::open(&path).ok()?;
         let mut buf = Vec::new();
-        file.take(MAX_STATUS_BYTES + 1).read_to_end(&mut buf).ok()?;
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_STATUS_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
         if (buf.len() as u64) > MAX_STATUS_BYTES {
             return None;
         }

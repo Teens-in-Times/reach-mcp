@@ -127,8 +127,8 @@ impl ConnectConfig {
                 }
             };
             ensure!(
-                names.insert(name.clone()),
-                "duplicate endpoint name '{name}'"
+                names.insert(name.to_ascii_lowercase()),
+                "duplicate endpoint name '{name}' (case-insensitive)"
             );
         }
         Ok(())
@@ -373,5 +373,78 @@ mod tests {
         assert!(make(129, None).validate().is_err());
         assert!(make(64, Some(262_143)).validate().is_err());
         assert!(make(64, Some(4_194_305)).validate().is_err());
+    }
+
+    #[test]
+    fn rejects_case_insensitive_collisions_leading_dash_identity_and_unsafe_names() {
+        let dup_ep: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [
+                {
+                    "kind": "ssh",
+                    "name": "Home",
+                    "host": "h1",
+                    "hostname": "1.2.3.4",
+                    "host_key_alias": "k1",
+                    "remote_port": 18080
+                },
+                {
+                    "kind": "ssh",
+                    "name": "home",
+                    "host": "h2",
+                    "hostname": "1.2.3.5",
+                    "host_key_alias": "k2",
+                    "remote_port": 18081
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(dup_ep.validate().is_err());
+
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dup_peer: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "name": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [
+                    { "name": "Alice", "relay_host": "r.test", "sni": "a.reach.internal", "pinned_spki_sha256": pin },
+                    { "name": "alice", "relay_host": "r.test", "sni": "b.reach.internal", "pinned_spki_sha256": pin }
+                ]
+            }]
+        }))
+        .unwrap();
+        assert!(dup_peer.validate().is_err());
+
+        let dash_id: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "ssh",
+                "name": "ssh1",
+                "host": "h1",
+                "hostname": "1.2.3.4",
+                "host_key_alias": "k1",
+                "remote_port": 18080,
+                "identity_file": "-oProxyCommand=calc"
+            }]
+        }))
+        .unwrap();
+        assert!(dash_id.validate().is_err());
+
+        for bad_ep in ["CON", "../escape", "a/b", "a\\b", "node."] {
+            let cfg: ConnectConfig = serde_json::from_value(serde_json::json!({
+                "endpoints": [{
+                    "kind": "ssh",
+                    "name": bad_ep,
+                    "host": "h1",
+                    "hostname": "1.2.3.4",
+                    "host_key_alias": "k1",
+                    "remote_port": 18080
+                }]
+            }))
+            .unwrap();
+            assert!(
+                cfg.validate().is_err(),
+                "must reject endpoint name {bad_ep}"
+            );
+        }
     }
 }

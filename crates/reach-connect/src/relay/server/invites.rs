@@ -34,11 +34,6 @@ const MAX_INVITES_FILE_BYTES: u64 = 256 * 1024;
 const MAX_NODES_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ACTIVE_INVITES: usize = 256;
 
-const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InviteFile {
     invites: Vec<InviteRecord>,
@@ -124,22 +119,60 @@ pub fn validate_invite_node_id(node_id: &str) -> Result<()> {
         "node_id '{}' may contain only [a-zA-Z0-9._-]",
         node_id
     );
-    let stem = node_id
-        .split('.')
-        .next()
-        .unwrap_or(node_id)
-        .to_ascii_lowercase();
     ensure!(
-        !WINDOWS_RESERVED_NAMES.contains(&stem.as_str()),
+        !crate::sanitize::is_windows_reserved_device_name(node_id),
         "node_id '{node_id}' uses a reserved OS device name"
     );
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-struct InviteFileHint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetadataStamp {
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FileMetadataStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InviteFileHint {
+    stamp: FileMetadataStamp,
     max_active_expires_at_unix: Option<u64>,
 }
 
@@ -189,12 +222,10 @@ impl InviteStore {
             *lock_or_recover(&self.hint) = None;
             return false;
         };
-        let modified = meta.modified().ok();
-        let len = meta.len();
+        let stamp = FileMetadataStamp::from_metadata(&meta);
         let guard = lock_or_recover(&self.hint);
         if let Some(cached) = *guard
-            && cached.modified == modified
-            && cached.len == len
+            && cached.stamp == stamp
         {
             return cached
                 .max_active_expires_at_unix
@@ -212,8 +243,7 @@ impl InviteStore {
             .max();
         if let Ok(meta) = fs::symlink_metadata(&self.invites_path) {
             *lock_or_recover(&self.hint) = Some(InviteFileHint {
-                modified: meta.modified().ok(),
-                len: meta.len(),
+                stamp: FileMetadataStamp::from_metadata(&meta),
                 max_active_expires_at_unix,
             });
         } else {
@@ -320,11 +350,13 @@ impl InviteStore {
         let base_dir = self.nodes_path.parent().unwrap_or_else(|| Path::new("."));
         let pub_rel = format!("enrolled-keys/{}.pub", frame.node_id.to_ascii_lowercase());
         let pub_path = base_dir.join(&pub_rel);
-        let pub_existed = fs::symlink_metadata(&pub_path).is_ok();
+        let prev_pub = fs::read(&pub_path).ok();
+        let pub_existed = prev_pub.is_some() || fs::symlink_metadata(&pub_path).is_ok();
         let pub_content = format!("{}\n", hex_encode(&pub_bytes));
         write_file_atomic(&pub_path, pub_content.as_bytes(), true)
             .with_context(|| format!("failed to write enrolled key '{}'", pub_path.display()))?;
 
+        let prev_nodes = nodes.clone();
         nodes.nodes.push(serde_json::json!({
             "node_id": frame.node_id,
             "sni_label": sni_label,
@@ -332,14 +364,24 @@ impl InviteStore {
             "key_file": pub_rel,
         }));
         if let Err(err) = save_mutable_nodes(&self.nodes_path, &nodes) {
-            if !pub_existed {
+            if let Some(prev) = &prev_pub {
+                let _ = write_file_atomic(&pub_path, prev, true);
+            } else if !pub_existed {
                 let _ = fs::remove_file(&pub_path);
             }
             return Err(err);
         }
 
         inv_file.invites[idx].consumed_at_unix = Some(now);
-        save_invite_file(&self.invites_path, &inv_file)?;
+        if let Err(err) = save_invite_file(&self.invites_path, &inv_file) {
+            let _ = save_mutable_nodes(&self.nodes_path, &prev_nodes);
+            if let Some(prev) = &prev_pub {
+                let _ = write_file_atomic(&pub_path, prev, true);
+            } else if !pub_existed {
+                let _ = fs::remove_file(&pub_path);
+            }
+            return Err(err);
+        }
         self.refresh_hint_from_loaded(&inv_file, now);
 
         Ok((frame.node_id.clone(), sni_label))
@@ -598,6 +640,14 @@ mod tests {
             store.consume_and_enroll(&bob_frame).is_err(),
             "revoked pending invite token must be rejected"
         );
+        assert!(!store.may_have_active_invites());
+
+        // Cross-process InviteStore writing a new invite invalidates the server store's cached negative hint.
+        let cli_store = InviteStore::new(&invites_path, &nodes_path);
+        let _ = cli_store
+            .create_invite("carol", "carol.reach.internal", 3600)
+            .unwrap();
+        assert!(store.may_have_active_invites());
 
         let _ = fs::remove_dir_all(&dir);
     }

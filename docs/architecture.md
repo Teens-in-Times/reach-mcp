@@ -376,7 +376,9 @@ Enforced statically via `syn` AST inspection in
   - Monotonic `PROD_EXPECT_RATCHET`: `crates/reach-core/src <= 29`,
     `crates/reach-connect/src == 0`.
   - Acyclic module DAGs, clean `windows_pty` boundary, strict crate decoupling
-    and banned dependency checks, and JS SSOT injection check on `03_tools.js`.
+    and `reach-connect` `ring`-only dependency bans (`axum`, `aws-lc-*`,
+    `native-tls`, `rustls-pemfile`, `ed25519-dalek`, `hmac`, `sha2`, `sha1`),
+    and JS SSOT injection check on `03_tools.js`.
 - **Contract & behavioral suites**: `code_mode/wire_ts_contract_tests.rs`,
   `catalog::tests`, `tests/v2_core_contract.rs`, `tests/code_mode_worker.rs`
   (including `REACH_V8_JITLESS=1`), `tests/w2_*`, `tests/s2_*`, `tests/s3_*`,

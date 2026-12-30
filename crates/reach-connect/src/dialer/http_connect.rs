@@ -43,15 +43,31 @@ impl HttpConnectDialer {
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await?;
 
-        let header_buf = read_connect_response(stream).await?;
-        let header_text = std::str::from_utf8(&header_buf)
-            .context("HTTP CONNECT proxy returned non-UTF-8 headers")?;
-        let status_line = header_text
-            .split("\r\n")
-            .next()
-            .context("HTTP CONNECT proxy returned empty response")?;
-        validate_connect_status_line(status_line)?;
-        Ok(())
+        let mut remaining_budget = MAX_RESPONSE_HEADER_BYTES;
+        loop {
+            ensure!(
+                remaining_budget >= 4,
+                "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
+            );
+            let header_buf = read_connect_response_bounded(stream, remaining_budget).await?;
+            remaining_budget = remaining_budget.saturating_sub(header_buf.len());
+            let line_end = header_buf
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .unwrap_or(header_buf.len());
+            // Validate only the HTTP status line as UTF-8/ASCII so RFC 9110 obs-text (0x80..=0xFF)
+            // in corporate proxy header fields (e.g. Via / Server) does not break tunneling.
+            let status_line = std::str::from_utf8(&header_buf[..line_end])
+                .context("HTTP CONNECT proxy returned non-UTF-8 status line")?;
+            let code = parse_connect_status_code(status_line)?;
+            if (100..=199).contains(&code) {
+                continue;
+            }
+            if !(200..=299).contains(&code) {
+                bail!("HTTP CONNECT proxy rejected tunnel with status {code}");
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -73,16 +89,19 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// Drain the HTTP CONNECT response headers up to and including `\r\n\r\n` using `TcpStream::peek`
 /// and exact consumption (`PERF-03`), avoiding 1-byte `read_u8` syscall overhead while
 /// guaranteeing zero tunnel payload over-read past `\r\n\r\n`.
-async fn read_connect_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
+async fn read_connect_response_bounded(
+    stream: &mut TcpStream,
+    max_header_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut header_buf = Vec::with_capacity(512);
     let mut peek_buf = [0u8; PEEK_CHUNK_BYTES];
 
     loop {
         ensure!(
-            header_buf.len() < MAX_RESPONSE_HEADER_BYTES,
+            header_buf.len() < max_header_bytes,
             "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
         );
-        let remaining_budget = MAX_RESPONSE_HEADER_BYTES - header_buf.len();
+        let remaining_budget = max_header_bytes - header_buf.len();
         let max_peek = remaining_budget.min(peek_buf.len());
         let n = stream
             .peek(&mut peek_buf[..max_peek])
@@ -107,7 +126,7 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
 
         if let Some(consume) = boundary_end.or_else(|| find_header_end(&peek_buf[..n])) {
             ensure!(
-                header_buf.len() + consume <= MAX_RESPONSE_HEADER_BYTES,
+                header_buf.len() + consume <= max_header_bytes,
                 "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
             );
             let old_len = header_buf.len();
@@ -119,13 +138,13 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
             return Ok(header_buf);
         }
 
-        if header_buf.len() + n >= MAX_RESPONSE_HEADER_BYTES {
+        if header_buf.len() + n >= max_header_bytes {
             bail!("HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes");
         }
 
         let consume = if n > 3 { n - 3 } else { 1 };
         ensure!(
-            header_buf.len() + consume < MAX_RESPONSE_HEADER_BYTES,
+            header_buf.len() + consume < max_header_bytes,
             "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
         );
         let old_len = header_buf.len();
@@ -135,7 +154,7 @@ async fn read_connect_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
             .await
             .context("HTTP CONNECT proxy closed before completing response headers")?;
         ensure!(
-            header_buf.len() < MAX_RESPONSE_HEADER_BYTES,
+            header_buf.len() < max_header_bytes,
             "HTTP CONNECT proxy response headers exceeded {MAX_RESPONSE_HEADER_BYTES} bytes"
         );
     }
@@ -145,7 +164,7 @@ fn sanitize_proxy_fragment(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_control()).take(128).collect()
 }
 
-pub(super) fn validate_connect_status_line(status_line: &str) -> Result<()> {
+fn parse_connect_status_code(status_line: &str) -> Result<u16> {
     let rest = status_line
         .strip_prefix("HTTP/1.1 ")
         .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
@@ -161,12 +180,17 @@ pub(super) fn validate_connect_status_line(status_line: &str) -> Result<()> {
         "HTTP CONNECT proxy returned invalid status code '{}'",
         sanitize_proxy_fragment(code_str)
     );
-    let code: u16 = code_str.parse().with_context(|| {
+    code_str.parse().with_context(|| {
         format!(
             "HTTP CONNECT proxy returned invalid status code '{}'",
             sanitize_proxy_fragment(code_str)
         )
-    })?;
+    })
+}
+
+#[cfg(test)]
+pub(super) fn validate_connect_status_line(status_line: &str) -> Result<()> {
+    let code = parse_connect_status_code(status_line)?;
     if !(200..=299).contains(&code) {
         bail!("HTTP CONNECT proxy rejected tunnel with status {code}");
     }

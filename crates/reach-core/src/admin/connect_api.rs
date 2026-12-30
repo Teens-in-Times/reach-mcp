@@ -294,10 +294,8 @@ async fn run_connect_action(admin: Admin, action: &'static str) -> ApiResult {
         let output = match action {
             "start" => connect_bridge::connect_start(&home),
             "stop" => connect_bridge::connect_stop(&home),
-            "restart" => {
-                let _ = connect_bridge::connect_stop(&home);
-                connect_bridge::connect_start(&home)
-            }
+            "restart" => connect_bridge::connect_stop(&home)
+                .and_then(|_| connect_bridge::connect_start(&home)),
             _ => {
                 return Err(fail(StatusCode::BAD_REQUEST, "Unknown connect action"));
             }
@@ -346,9 +344,44 @@ pub(super) struct KeygenRequest {
     force: bool,
 }
 
+fn is_windows_reserved_device_name(raw: &str) -> bool {
+    let stem = raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 pub(super) fn is_valid_key_slug(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
+        && !is_windows_reserved_device_name(name)
         && name
             .bytes()
             .next()
@@ -358,11 +391,28 @@ pub(super) fn is_valid_key_slug(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_valid_san_input(san: &str) -> bool {
-    let trimmed = san.trim().trim_end_matches('.');
-    !trimmed.is_empty()
+pub(super) fn normalize_san_input(san: &str) -> Option<String> {
+    let raw = san.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(v6_raw) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6_raw
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|ip| ip.to_string());
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if raw.contains(['[', ']']) {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches('.');
+    let is_dns = !trimmed.is_empty()
         && trimmed.len() <= 253
         && trimmed.is_ascii()
+        && !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && trimmed.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -371,7 +421,8 @@ fn is_valid_san_input(san: &str) -> bool {
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+        });
+    is_dns.then(|| trimmed.to_ascii_lowercase())
 }
 
 fn parse_ed25519_stdout(stdout: &str) -> (String, String) {
@@ -425,13 +476,13 @@ pub(super) async fn connect_keygen(
 
     let san = if kind == "self_signed" {
         let raw = input.san.as_deref().map(str::trim).unwrap_or("");
-        if !is_valid_san_input(raw) {
+        let Some(normalized) = normalize_san_input(raw) else {
             return Err(fail(
                 StatusCode::BAD_REQUEST,
-                "Valid DNS hostname 'san' is required for self_signed certificates",
+                "Valid DNS hostname or IP address 'san' is required for self_signed certificates",
             ));
-        }
-        Some(raw.to_ascii_lowercase())
+        };
+        Some(normalized)
     } else {
         None
     };
@@ -641,5 +692,30 @@ mod tests {
             parse_self_signed_stdout(cert_indented),
             ("peer.local".to_owned(), "89abcdef".to_owned())
         );
+    }
+
+    #[test]
+    fn key_slug_rejects_reserved_devices_and_san_accepts_ip_literals() {
+        for bad in ["CON", "prn", "Aux", "nul", "COM1", "lpt9", "-bad", "a.b"] {
+            assert!(!is_valid_key_slug(bad), "must reject key slug: {bad}");
+        }
+        for good in ["con1", "com10", "node_1", "relay-ed25519"] {
+            assert!(is_valid_key_slug(good), "must allow key slug: {good}");
+        }
+
+        assert_eq!(
+            normalize_san_input("Node-1.Reach.Internal."),
+            Some("node-1.reach.internal".to_owned())
+        );
+        assert_eq!(
+            normalize_san_input("127.0.0.1"),
+            Some("127.0.0.1".to_owned())
+        );
+        assert_eq!(normalize_san_input("::1"), Some("::1".to_owned()));
+        assert_eq!(normalize_san_input("[::1]"), Some("::1".to_owned()));
+        assert_eq!(normalize_san_input("[127.0.0.1]"), None);
+        assert_eq!(normalize_san_input("999.999.999.999"), None);
+        assert_eq!(normalize_san_input("[not-an-ip]"), None);
+        assert_eq!(normalize_san_input(""), None);
     }
 }

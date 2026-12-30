@@ -104,12 +104,15 @@ pub fn generate_ed25519_keypair(
         .map_err(|_| anyhow!("failed to parse generated Ed25519 PKCS#8 keypair"))?;
     let public_key_hex = hex_encode(kp.public_key().as_ref());
 
-    let key_existed = fs::symlink_metadata(out_key).is_ok();
+    let prev_key = if force { fs::read(out_key).ok() } else { None };
+    let key_existed = prev_key.is_some() || fs::symlink_metadata(out_key).is_ok();
     write_file_checked(out_key, pkcs8.as_ref(), force, true)?;
     if let Some(pub_path) = out_pub {
         let content = format!("{public_key_hex}\n");
         if let Err(err) = write_file_checked(pub_path, content.as_bytes(), force, false) {
-            if !key_existed {
+            if let Some(prev) = prev_key {
+                let _ = crate::fs_util::write_file_atomic(out_key, &prev, true);
+            } else if !key_existed {
                 let _ = fs::remove_file(out_key);
             }
             return Err(err);
@@ -331,6 +334,7 @@ pub fn sign_leaf_cert(
         std::str::from_utf8(&ca_key_bytes).context("CA private key is not UTF-8 PEM")?;
     let ca_key_pair =
         KeyPair::from_pem(ca_key_str).context("failed to parse CA private key PEM")?;
+    let has_ca_ski = ca_ski.is_some();
     let mut ca_params = CertificateParams::default();
     ca_params.distinguished_name = ca_dn;
     if let Some(ski) = ca_ski {
@@ -345,7 +349,7 @@ pub fn sign_leaf_cert(
     let primary_cn = normalized[0].clone();
 
     let mut params = CertificateParams::default();
-    params.use_authority_key_identifier_extension = true;
+    params.use_authority_key_identifier_extension = has_ca_ski;
     params.subject_alt_names = san_types;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, primary_cn.clone());
@@ -429,7 +433,13 @@ fn parse_and_validate_sans(raw_sans: &[String]) -> Result<(Vec<String>, Vec<SanT
     let mut san_types = Vec::with_capacity(raw_sans.len());
     for raw in raw_sans {
         let trimmed = raw.trim();
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let parsed_ip =
+            if let Some(v6_raw) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                v6_raw.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6)
+            } else {
+                trimmed.parse::<IpAddr>().ok()
+            };
+        if let Some(ip) = parsed_ip {
             normalized.push(ip.to_string());
             san_types.push(SanType::IpAddress(ip));
         } else {
@@ -479,8 +489,11 @@ fn verify_cert_is_ca_and_extract_ski(der: &[u8]) -> Result<Option<Vec<u8>>> {
     const OID_SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1D, 0x0E];
     const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
 
-    let (tag, cert_body, _) = read_der_tlv(der)?;
-    ensure!(tag == 0x30, "expected outer Certificate SEQUENCE");
+    let (tag, cert_body, cert_after) = read_der_tlv(der)?;
+    ensure!(
+        tag == 0x30 && cert_after.is_empty(),
+        "expected outer Certificate SEQUENCE without trailing bytes"
+    );
     let (tbs_tag, tbs_body, _) = read_der_tlv(cert_body)?;
     ensure!(tbs_tag == 0x30, "expected TBSCertificate SEQUENCE");
 
@@ -496,47 +509,88 @@ fn verify_cert_is_ca_and_extract_ski(der: &[u8]) -> Result<Option<Vec<u8>>> {
         rest = after;
     }
     let mut is_ca = false;
+    let mut bc_seen = false;
     let mut ski: Option<Vec<u8>> = None;
+    let mut exts_seen = false;
     while !rest.is_empty() {
         let (field_tag, field_body, after_field) = read_der_tlv(rest)?;
         rest = after_field;
         if field_tag != 0xA3 {
             continue;
         }
-        let (exts_tag, mut exts_body, _) = read_der_tlv(field_body)?;
-        ensure!(exts_tag == 0x30, "expected Extensions SEQUENCE");
+        ensure!(
+            !exts_seen,
+            "duplicate Extensions [3] field in TBSCertificate"
+        );
+        exts_seen = true;
+        let (exts_tag, mut exts_body, exts_after) = read_der_tlv(field_body)?;
+        ensure!(
+            exts_tag == 0x30 && exts_after.is_empty(),
+            "expected Extensions SEQUENCE"
+        );
         while !exts_body.is_empty() {
             let (ext_tag, ext_body, after_ext) = read_der_tlv(exts_body)?;
             exts_body = after_ext;
-            if ext_tag != 0x30 {
-                continue;
-            }
+            ensure!(ext_tag == 0x30, "expected Extension SEQUENCE");
             let (oid_tag, oid_val, after_oid) = read_der_tlv(ext_body)?;
-            if oid_tag != 0x06 {
-                continue;
-            }
+            ensure!(oid_tag == 0x06, "expected Extension OID");
             let mut ext_rest = after_oid;
             if ext_rest.first() == Some(&0x01) {
-                let (_, _, after_crit) = read_der_tlv(ext_rest)?;
+                let (_, crit_val, after_crit) = read_der_tlv(ext_rest)?;
+                ensure!(
+                    crit_val == [0xFF] || crit_val == [0x00],
+                    "non-canonical DER BOOLEAN in extension criticality"
+                );
                 ext_rest = after_crit;
             }
-            let (oct_tag, oct_val, _) = read_der_tlv(ext_rest)?;
-            ensure!(oct_tag == 0x04, "expected X.509 extension OCTET STRING");
+            let (oct_tag, oct_val, ext_after) = read_der_tlv(ext_rest)?;
+            ensure!(
+                oct_tag == 0x04 && ext_after.is_empty(),
+                "expected X.509 extension OCTET STRING"
+            );
             if oid_val == OID_BASIC_CONSTRAINTS {
-                let (bc_tag, bc_body, _) = read_der_tlv(oct_val)?;
-                ensure!(bc_tag == 0x30, "expected BasicConstraints SEQUENCE");
-                if let Some(&0x01) = bc_body.first() {
-                    let (_, bool_val, _) = read_der_tlv(bc_body)?;
-                    if bool_val.first().copied().unwrap_or(0) != 0 {
-                        is_ca = true;
-                        continue;
-                    }
+                ensure!(
+                    !bc_seen,
+                    "duplicate BasicConstraints extension in CA certificate"
+                );
+                bc_seen = true;
+                let (bc_tag, bc_body, bc_after) = read_der_tlv(oct_val)?;
+                ensure!(
+                    bc_tag == 0x30 && bc_after.is_empty(),
+                    "expected BasicConstraints SEQUENCE"
+                );
+                let Some(&0x01) = bc_body.first() else {
+                    bail!("CA certificate BasicConstraints extension has cA=false");
+                };
+                let (_, bool_val, after_bool) = read_der_tlv(bc_body)?;
+                if bool_val == [0x00] {
+                    bail!("CA certificate BasicConstraints extension has cA=false");
                 }
-                bail!("CA certificate BasicConstraints extension has cA=false");
-            } else if oid_val == OID_SUBJECT_KEY_IDENTIFIER
-                && let Ok((0x04, key_id, _)) = read_der_tlv(oct_val)
-                && !key_id.is_empty()
-            {
+                ensure!(
+                    bool_val == [0xFF],
+                    "non-canonical DER BOOLEAN in BasicConstraints"
+                );
+                if !after_bool.is_empty() {
+                    let (plen_tag, plen_val, after_plen) = read_der_tlv(after_bool)?;
+                    ensure!(
+                        plen_tag == 0x02
+                            && !plen_val.is_empty()
+                            && (plen_val[0] & 0x80) == 0
+                            && after_plen.is_empty(),
+                        "invalid pathLenConstraint in BasicConstraints"
+                    );
+                }
+                is_ca = true;
+            } else if oid_val == OID_SUBJECT_KEY_IDENTIFIER {
+                ensure!(
+                    ski.is_none(),
+                    "duplicate SubjectKeyIdentifier extension in CA certificate"
+                );
+                let (ski_tag, key_id, ski_after) = read_der_tlv(oct_val)?;
+                ensure!(
+                    ski_tag == 0x04 && !key_id.is_empty() && ski_after.is_empty(),
+                    "invalid SubjectKeyIdentifier OCTET STRING"
+                );
                 ski = Some(key_id.to_vec());
             }
         }
@@ -766,10 +820,17 @@ fn write_cert_and_key_pair(
     key_pem: &[u8],
     force: bool,
 ) -> Result<()> {
-    let cert_existed = fs::symlink_metadata(out_cert).is_ok();
+    ensure!(
+        out_cert != out_key,
+        "certificate and private key output paths must differ"
+    );
+    let prev_cert = if force { fs::read(out_cert).ok() } else { None };
+    let cert_existed = prev_cert.is_some() || fs::symlink_metadata(out_cert).is_ok();
     write_file_checked(out_cert, cert_pem, force, false)?;
     if let Err(err) = write_file_checked(out_key, key_pem, force, true) {
-        if !cert_existed {
+        if let Some(prev) = prev_cert {
+            let _ = crate::fs_util::write_file_atomic(out_cert, &prev, false);
+        } else if !cert_existed {
             let _ = fs::remove_file(out_cert);
         }
         return Err(err);
@@ -1128,6 +1189,208 @@ mod tests {
         c_tls.read_exact(&mut r).await.unwrap();
         assert_eq!(&r, b"ok");
         s_task.await.unwrap();
+
+        // External minimal v3 CA without SubjectKeyIdentifier must NOT get a mismatched synthesized AKI on signed leaves!
+        let noski_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut noski_ca_params = CertificateParams::default();
+        noski_ca_params.use_authority_key_identifier_extension = false;
+        let mut noski_dn = DistinguishedName::new();
+        noski_dn.push(DnType::CommonName, "Minimal No-SKI External CA");
+        noski_ca_params.distinguished_name = noski_dn;
+        noski_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        noski_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let raw_ca_der = noski_ca_params
+            .self_signed(&noski_ca_key)
+            .unwrap()
+            .der()
+            .to_vec();
+        // Verify helper test builder: strip SKI by building a v3 CA without SKI if rcgen emitted one,
+        // or check `verify_cert_is_ca_and_extract_ski` when SKI is absent.
+        let noski_der = strip_ski_extension_for_test(&raw_ca_der, &noski_ca_key);
+        assert_eq!(
+            verify_cert_is_ca_and_extract_ski(&noski_der).unwrap(),
+            None,
+            "test CA must have BasicConstraints(cA=true) and no SKI"
+        );
+        let noski_ca_pem = pem_encode_cert_for_test(&noski_der);
+        let noski_ca_cert_path = dir.join("noski-ca.crt");
+        let noski_ca_key_path = dir.join("noski-ca.key");
+        fs::write(&noski_ca_cert_path, noski_ca_pem).unwrap();
+        fs::write(&noski_ca_key_path, noski_ca_key.serialize_pem()).unwrap();
+
+        let noski_leaf_cert = dir.join("noski-leaf.crt");
+        let noski_leaf_key = dir.join("noski-leaf.key");
+        sign_leaf_cert(
+            &noski_ca_cert_path,
+            &noski_ca_key_path,
+            &["noski.reach.internal".to_owned()],
+            &noski_leaf_cert,
+            &noski_leaf_key,
+            30,
+            KeyAlgorithm::Ed25519,
+            false,
+            true,
+        )
+        .unwrap();
+        let (noski_leaf_ders, _) = load_certs_and_key(&noski_leaf_cert, &noski_leaf_key).unwrap();
+        // OID 2.5.29.35 (AuthorityKeyIdentifier) = 06 03 55 1d 23 must be absent when CA had no SKI!
+        assert!(
+            !noski_leaf_ders[0]
+                .as_ref()
+                .windows(5)
+                .any(|w| w == [0x06, 0x03, 0x55, 0x1D, 0x23]),
+            "leaf signed by SKI-less CA must omit AKI extension rather than synthesizing a mismatched AKI"
+        );
+        let noski_cli_cfg =
+            build_tls13_client_config(None, Some(&noski_ca_cert_path), None, vec![]).unwrap();
+        let noski_acc =
+            TlsStreamAcceptor::new(TlsServerConfig::new(&noski_leaf_cert, &noski_leaf_key))
+                .unwrap();
+        let (ns_io, nc_io) = tokio::io::duplex(64 * 1024);
+        let ns_task = tokio::spawn(async move {
+            let (mut s, _) = noski_acc.accept(box_stream(ns_io)).await.unwrap();
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let mut nc_tls = TlsConnector::from(noski_cli_cfg)
+            .connect(ServerName::try_from("noski.reach.internal").unwrap(), nc_io)
+            .await
+            .unwrap();
+        nc_tls.write_all(b"hi").await.unwrap();
+        let mut nr = [0u8; 2];
+        nc_tls.read_exact(&mut nr).await.unwrap();
+        assert_eq!(&nr, b"hi");
+        ns_task.await.unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 128 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (len >> 8) as u8, (len & 0xFF) as u8]);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn strip_ski_extension_for_test(ca_der: &[u8], ca_key: &KeyPair) -> Vec<u8> {
+        use ring::{
+            rand::SystemRandom, signature::ECDSA_P256_SHA256_ASN1_SIGNING, signature::EcdsaKeyPair,
+        };
+        let (_, cert_body, _) = read_der_tlv(ca_der).unwrap();
+        let (_, tbs_body, after_tbs) = read_der_tlv(cert_body).unwrap();
+        let (alg_tag, alg_body, _) = read_der_tlv(after_tbs).unwrap();
+        let alg_tlv = der_wrap(alg_tag, alg_body);
+
+        let mut rest = tbs_body;
+        let mut new_tbs_fields = Vec::new();
+        while !rest.is_empty() {
+            let (ftag, fbody, after) = read_der_tlv(rest).unwrap();
+            rest = after;
+            if ftag == 0xA3 {
+                let (_, mut exts_seq, _) = read_der_tlv(fbody).unwrap();
+                let mut kept_exts = Vec::new();
+                while !exts_seq.is_empty() {
+                    let (etag, ebody, eafter) = read_der_tlv(exts_seq).unwrap();
+                    exts_seq = eafter;
+                    let (_, oid, _) = read_der_tlv(ebody).unwrap();
+                    if oid != [0x55, 0x1D, 0x0E] {
+                        kept_exts.extend_from_slice(&der_wrap(etag, ebody));
+                    }
+                }
+                let seq = der_wrap(0x30, &kept_exts);
+                new_tbs_fields.extend_from_slice(&der_wrap(0xA3, &seq));
+            } else {
+                new_tbs_fields.extend_from_slice(&der_wrap(ftag, fbody));
+            }
+        }
+        let new_tbs = der_wrap(0x30, &new_tbs_fields);
+        let pkcs8 = ca_key.serialize_der();
+        let rng = SystemRandom::new();
+        let ring_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng).unwrap();
+        let sig = ring_kp.sign(&rng, &new_tbs).unwrap();
+        let mut bit_str = vec![0x00];
+        bit_str.extend_from_slice(sig.as_ref());
+        let sig_tlv = der_wrap(0x03, &bit_str);
+        let mut full_cert = new_tbs;
+        full_cert.extend_from_slice(&alg_tlv);
+        full_cert.extend_from_slice(&sig_tlv);
+        der_wrap(0x30, &full_cert)
+    }
+
+    fn pem_encode_cert_for_test(der: &[u8]) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+        out
+    }
+
+    #[test]
+    fn ca_der_parser_enforces_canonical_boolean_and_pair_writer_rolls_back_on_key_error() {
+        let dir = temp_dir("der-and-rollback");
+        let ca_cert = dir.join("ca.crt");
+        let ca_key = dir.join("ca.key");
+        generate_ca_cert(
+            "Test Strict CA",
+            &ca_cert,
+            &ca_key,
+            30,
+            KeyAlgorithm::Ed25519,
+            false,
+        )
+        .unwrap();
+        let pem_bytes = fs::read(&ca_cert).unwrap();
+        let certs = parse_pem_certs(&pem_bytes).unwrap();
+        let valid_der = certs[0].as_ref().to_vec();
+        assert!(verify_cert_is_ca_and_extract_ski(&valid_der).is_ok());
+
+        // 1. Trailing byte after outer Certificate SEQUENCE must be rejected.
+        let mut trailing = valid_der.clone();
+        trailing.push(0x00);
+        assert!(verify_cert_is_ca_and_extract_ski(&trailing).is_err());
+
+        // 2. Non-canonical DER BOOLEAN (0x01 instead of 0xFF inside BasicConstraints 30 06 01 01 FF ...)
+        // must be rejected per ITU-T X.690 §11.1.
+        if let Some(pos) = valid_der
+            .windows(4)
+            .position(|w| w == [0x01, 0x01, 0xFF, 0x02])
+        {
+            let mut non_canon = valid_der.clone();
+            non_canon[pos + 2] = 0x01;
+            let err = verify_cert_is_ca_and_extract_ski(&non_canon).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("non-canonical DER BOOLEAN"),
+                "unexpected err: {err:#}"
+            );
+        }
+
+        // 3. write_cert_and_key_pair with force=true must restore previous cert if key write fails!
+        let existing_cert = dir.join("existing.crt");
+        let bad_key_dir = dir.join("key_is_a_dir");
+        fs::write(&existing_cert, b"ORIGINAL_CERT_PEM").unwrap();
+        fs::create_dir_all(&bad_key_dir).unwrap();
+        let res = write_cert_and_key_pair(
+            &existing_cert,
+            b"NEW_CERT_PEM",
+            &bad_key_dir,
+            b"NEW_KEY_PEM",
+            true,
+        );
+        assert!(res.is_err());
+        assert_eq!(fs::read(&existing_cert).unwrap(), b"ORIGINAL_CERT_PEM");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -84,17 +84,51 @@ impl EpochStore {
             evict_lowest(&mut map, Some(&k));
         }
         map.insert(k.clone(), epoch);
-
-        let mut bytes =
-            serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
-        while (bytes.len() as u64) > MAX_EPOCHS_FILE_BYTES && map.len() > 1 {
-            if !evict_lowest(&mut map, Some(&k)) {
-                break;
-            }
-            bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
-        }
-        write_file_atomic(&self.path, &bytes, true)
+        persist_map(&self.path, &mut map, Some(&k))
     }
+
+    /// Resynchronize the stored epoch hint to an authenticated `reach-relay` `409` `current_epoch`
+    /// (including `0` after a `reach-relay` restart or node revoke + re-enrollment) so the host
+    /// never deadlocks trying `saved_epoch + 1` against a fresh `current_epoch == 0` router.
+    pub fn sync_server_epoch(
+        &self,
+        control_sni: &str,
+        node_id: &str,
+        sni_label: &str,
+        server_epoch: u64,
+    ) -> Result<()> {
+        let k = Self::key(control_sni, node_id, sni_label);
+        let legacy = Self::legacy_key(control_sni, node_id, sni_label);
+        let mut map = lock_or_recover(&self.entries);
+        if server_epoch == 0 {
+            let removed_k = map.remove(&k).is_some();
+            let removed_legacy = map.remove(&legacy).is_some();
+            if !removed_k && !removed_legacy {
+                return Ok(());
+            }
+            return persist_map(&self.path, &mut map, None);
+        }
+        if map.get(&k) == Some(&server_epoch) && !map.contains_key(&legacy) {
+            return Ok(());
+        }
+        map.remove(&legacy);
+        if !map.contains_key(&k) && map.len() >= MAX_STORED_KEYS {
+            evict_lowest(&mut map, Some(&k));
+        }
+        map.insert(k.clone(), server_epoch);
+        persist_map(&self.path, &mut map, Some(&k))
+    }
+}
+
+fn persist_map(path: &Path, map: &mut BTreeMap<String, u64>, keep_key: Option<&str>) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
+    while (bytes.len() as u64) > MAX_EPOCHS_FILE_BYTES && map.len() > 1 {
+        if !evict_lowest(map, keep_key) {
+            break;
+        }
+        bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
+    }
+    write_file_atomic(path, &bytes, true)
 }
 
 fn evict_lowest(map: &mut BTreeMap<String, u64>, keep_key: Option<&str>) -> bool {
@@ -153,6 +187,18 @@ mod tests {
 
         let reopened = EpochStore::open(&path);
         assert_eq!(reopened.get("ctrl.test", "n1", "n1.test"), 5);
+
+        // Authenticated server restart (current_epoch == 0) resets persisted hint cleanly.
+        reopened
+            .sync_server_epoch("ctrl.test", "n1", "n1.test", 0)
+            .unwrap();
+        assert_eq!(reopened.get("ctrl.test", "n1", "n1.test"), 0);
+        let after_reset = EpochStore::open(&path);
+        assert_eq!(after_reset.get("ctrl.test", "n1", "n1.test"), 0);
+        after_reset
+            .sync_server_epoch("ctrl.test", "n1", "n1.test", 2)
+            .unwrap();
+        assert_eq!(EpochStore::open(&path).get("ctrl.test", "n1", "n1.test"), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

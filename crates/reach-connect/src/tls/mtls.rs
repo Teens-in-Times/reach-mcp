@@ -125,7 +125,13 @@ pub fn build_client_verifier_with_ca_bytes(
         Some((ca_bytes, fp)) => {
             let ca_certs = crate::tls::cert::parse_pem_certs(&ca_bytes)?;
             let mut roots = RootCertStore::empty();
-            let (added, _ignored) = roots.add_parsable_certificates(ca_certs);
+            let (added, ignored) = roots.add_parsable_certificates(ca_certs);
+            if ignored > 0 {
+                crate::log_util::log_warn(
+                    "tls",
+                    &format!("ignored {ignored} unparsable certificate(s) in client CA bundle"),
+                );
+            }
             ensure!(
                 added > 0,
                 "client CA file contains no valid trust anchor certificates"
