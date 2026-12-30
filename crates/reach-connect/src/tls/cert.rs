@@ -1,6 +1,7 @@
 //! Zero-downtime TLS certificate hot reloading with content-hash change detection
 //! and atomic `CertifiedKey` validation.
 
+use crate::sync_util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover};
 use anyhow::{Context, Result, anyhow, ensure};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -166,28 +167,18 @@ impl CertStore {
 
     /// Return a clone of the currently active validated `CertifiedKey`.
     pub fn current_key(&self) -> Arc<CertifiedKey> {
-        self.current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        rwlock_read_or_recover(&self.current).clone()
     }
 
     /// Return a clone of the currently active certificate pair fingerprint.
     pub fn current_fingerprint(&self) -> CertFingerprint {
-        self.fingerprint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_or_recover(&self.fingerprint).clone()
     }
 
     /// Atomically snapshot both the active `CertifiedKey` and its matching `CertFingerprint`.
     pub fn current_snapshot(&self) -> (Arc<CertifiedKey>, CertFingerprint) {
-        let fp_guard = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
-        let key = self
-            .current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let fp_guard = lock_or_recover(&self.fingerprint);
+        let key = rwlock_read_or_recover(&self.current).clone();
         (key, fp_guard.clone())
     }
 
@@ -222,37 +213,36 @@ impl CertStore {
     ///
     /// Returns `true` if committed, or `false` if another caller updated the store concurrently.
     pub fn commit_staged(&self, staged: StagedCert) -> bool {
-        let mut fp_guard = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fp_guard = lock_or_recover(&self.fingerprint);
         if *fp_guard != staged.expected_prev_fp {
             // A newer certificate was already committed concurrently; do not overwrite it.
             return false;
         }
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = staged.key;
+        *rwlock_write_or_recover(&self.current) = staged.key;
         *fp_guard = staged.next_fp;
         true
     }
 
     /// Check disk files via canonical path and SHA-256 content hashes and atomically commit on change.
     ///
-    /// Serialized across concurrent callers; on error, preserves the previously active
-    /// `CertifiedKey` and fingerprint untouched.
+    /// Executes disk reads, SHA-256 hashing, PEM parsing, and keypair validation outside locks,
+    /// acquiring brief locks only for compare-and-swap commit; on error, preserves the previously
+    /// active `CertifiedKey` and fingerprint untouched.
     pub fn reload_if_changed(&self) -> Result<CertReloadOutcome> {
-        let mut fp_guard = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
-        let (cert_bytes, cert_fp) = read_canonical_file(&self.cert_path)?;
-        let (key_bytes, key_fp) = read_canonical_file(&self.key_path)?;
-        let next_fp = CertFingerprint {
-            canonical_cert_path: cert_fp.canonical_path,
-            canonical_key_path: key_fp.canonical_path,
-            cert_sha256: cert_fp.sha256,
-            key_sha256: key_fp.sha256,
-        };
-        if next_fp == *fp_guard {
-            return Ok(CertReloadOutcome::Unchanged);
+        for _ in 0..2 {
+            let Some(staged) = self.stage_reload_if_changed()? else {
+                return Ok(CertReloadOutcome::Unchanged);
+            };
+            let next_key = Arc::clone(&staged.key);
+            let target_fp = staged.next_fp.clone();
+            if self.commit_staged(staged) {
+                return Ok(CertReloadOutcome::Reloaded(next_key));
+            }
+            if self.current_fingerprint() == target_fp {
+                return Ok(CertReloadOutcome::Unchanged);
+            }
         }
-        let next_key = build_validated_certified_key(&cert_bytes, &key_bytes)?;
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&next_key);
-        *fp_guard = next_fp;
-        Ok(CertReloadOutcome::Reloaded(next_key))
+        Ok(CertReloadOutcome::Unchanged)
     }
 }
 

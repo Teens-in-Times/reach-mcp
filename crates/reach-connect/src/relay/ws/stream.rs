@@ -12,9 +12,12 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::sync_util::lock_or_recover;
+
 use super::frame::{
-    CursorBuf, OP_BINARY, OP_CLOSE, OP_CONT, OP_PING, OP_PONG, Role, encode_frame, invalid_data,
-    parse_frame_header, xor_mask_in_place,
+    ClientMaskPool, CursorBuf, MAX_WS_RD_RAW, OP_BINARY, OP_CLOSE, OP_CONT, OP_PING, OP_PONG,
+    READ_CHUNK_LEN, Role, encode_frame_with_pool, invalid_data, parse_frame_header,
+    xor_mask_in_place,
 };
 
 const MAX_WS_WRITE_CHUNK: usize = 64 * 1024;
@@ -45,12 +48,7 @@ impl WsKeepaliveState {
 
     pub fn request_ping(&self) {
         self.ping_due.store(true, Ordering::Release);
-        if let Some(w) = self
-            .read_waker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some(w) = lock_or_recover(&self.read_waker).take() {
             w.wake();
         }
     }
@@ -69,7 +67,7 @@ impl WsKeepaliveState {
     }
 
     fn register_waker(&self, waker: &Waker) {
-        let mut slot = self.read_waker.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = lock_or_recover(&self.read_waker);
         if slot.as_ref().is_none_or(|w| !w.will_wake(waker)) {
             *slot = Some(waker.clone());
         }
@@ -88,6 +86,7 @@ pub struct WsStream<S> {
     role: Role,
     pub(super) rd: ReadFrameState,
     pub(super) wr: CursorBuf,
+    mask_pool: ClientMaskPool,
     pending_pong: Option<Vec<u8>>,
     pending_ping: bool,
     pending_close: Option<[u8; 2]>,
@@ -107,6 +106,7 @@ impl<S> WsStream<S> {
                 eof: false,
             },
             wr: CursorBuf::new(),
+            mask_pool: ClientMaskPool::new(),
             pending_pong: None,
             pending_ping: false,
             pending_close: None,
@@ -120,7 +120,11 @@ impl<S> WsStream<S> {
     }
 
     fn queue_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        encode_frame(self.role, opcode, payload, self.wr.as_vec_mut())
+        let role = self.role;
+        let pool = &mut self.mask_pool;
+        self.wr.with_vec_mut(|out| {
+            encode_frame_with_pool(role, true, opcode, payload, Some(pool), out)
+        })
     }
 
     fn has_pending_control(&self) -> bool {
@@ -134,14 +138,14 @@ impl<S> WsStream<S> {
             return Ok(());
         }
         if let Some(pong) = self.pending_pong.take() {
-            encode_frame(self.role, OP_PONG, &pong, self.wr.as_vec_mut())?;
+            self.queue_frame(OP_PONG, &pong)?;
         }
         if self.pending_ping {
             self.pending_ping = false;
-            encode_frame(self.role, OP_PING, &[], self.wr.as_vec_mut())?;
+            self.queue_frame(OP_PING, &[])?;
         }
         if let Some(code) = self.pending_close.take() {
-            encode_frame(self.role, OP_CLOSE, &code, self.wr.as_vec_mut())?;
+            self.queue_frame(OP_CLOSE, &code)?;
         }
         Ok(())
     }
@@ -307,12 +311,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 }
                 continue;
             }
-            let mut tmp = [0u8; 8192];
-            let mut rbuf = ReadBuf::new(&mut tmp);
+            let tail = this
+                .rd
+                .raw
+                .prepare_read_tail(READ_CHUNK_LEN, MAX_WS_RD_RAW)?;
+            let mut rbuf = ReadBuf::new(tail);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
                         if this.rd.in_fragmented_binary || !this.rd.raw.is_empty() {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -322,7 +329,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         this.rd.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    this.rd.raw.extend_from_slice(filled);
+                    this.rd.raw.commit_read(n);
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,

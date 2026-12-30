@@ -1,7 +1,7 @@
-//! Anti-DoS guardrails for `reach-relay`: per-IP concurrency, token-bucket rate limit,
-//! IPv4-mapped IPv6 canonicalization, IPv6 `/64` bucketing, bounded bucket table with
-//! force-prune + LRU idle eviction, pre-SNI per-IP & global handshake caps, pre-auth cap,
-//! and global stream semaphore.
+//! Anti-DoS guardrails for `reach-relay`: 16-shard cache-line-aligned per-IP concurrency &
+//! token-bucket rate limiter (`LOCK-03`), IPv4-mapped IPv6 canonicalization, IPv6 `/64` bucketing,
+//! bounded per-shard bucket table with force-prune + LRU idle eviction, pre-SNI per-IP & global
+//! handshake caps, pre-auth cap, and global stream semaphore.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -14,10 +14,16 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::sync_util::lock_or_recover;
+
+pub(crate) const NUM_LIMIT_SHARDS: usize = 16;
+const _: () = assert!(NUM_LIMIT_SHARDS.is_power_of_two() && NUM_LIMIT_SHARDS <= u8::MAX as usize);
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
 const PRUNE_THRESHOLD: usize = 1024;
+const SHARD_PRUNE_THRESHOLD: usize = PRUNE_THRESHOLD / NUM_LIMIT_SHARDS;
 const PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_PRUNE_BATCH: usize = 512;
+const SHARD_MAX_PRUNE_BATCH: usize = MAX_PRUNE_BATCH / NUM_LIMIT_SHARDS;
 const MAX_BUCKETS: usize = 65_536;
 pub const DEFAULT_MAX_PREAUTH_HANDSHAKES: usize = 64;
 pub const DEFAULT_MAX_PRE_SNI_HANDSHAKES: usize = 256;
@@ -55,6 +61,32 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+#[inline]
+fn fnv1a64_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Route a canonicalized `IpAddr` to one of the 16 `LimitShard`s using per-instance salted 64-bit FNV-1a.
+#[inline]
+fn ip_shard_index(canonical_ip: IpAddr, seed: u64) -> usize {
+    let init = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    let h = match canonical_ip {
+        IpAddr::V4(v4) => {
+            let h = fnv1a64_step(init, &[4]);
+            fnv1a64_step(h, &v4.octets())
+        }
+        IpAddr::V6(v6) => {
+            let h = fnv1a64_step(init, &[6]);
+            fnv1a64_step(h, &v6.octets())
+        }
+    };
+    ((h ^ (h >> 32)) as usize) & (NUM_LIMIT_SHARDS - 1)
+}
+
 struct IpBucket {
     active_conns: usize,
     active_pre_sni: usize,
@@ -73,17 +105,31 @@ struct LimitsState {
     max_buckets: usize,
 }
 
+#[repr(align(64))]
+struct LimitShard(Mutex<LimitsState>);
+
 impl LimitsState {
+    fn new(cfg: RelayLimitsConfig, max_buckets: usize, now: Instant) -> Self {
+        Self {
+            cfg,
+            buckets: HashMap::new(),
+            idle_order: BTreeSet::new(),
+            last_prune: now,
+            next_seq: 0,
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
     fn prune_stale(&mut self, now: Instant) -> usize {
         let mut stale = Vec::new();
-        for &(seq, ip) in self.idle_order.iter().take(MAX_PRUNE_BATCH) {
+        for &(seq, ip) in self.idle_order.iter().take(SHARD_MAX_PRUNE_BATCH) {
             let Some(b) = self.buckets.get(&ip) else {
                 stale.push((seq, ip));
                 continue;
             };
             if b.active_conns > 0 || b.active_pre_sni > 0 {
                 continue;
-            }
+            };
             let idle_since = b.idle_since.unwrap_or(b.last_refill);
             if now.duration_since(idle_since) >= STALE_BUCKET_TTL {
                 stale.push((seq, ip));
@@ -102,7 +148,7 @@ impl LimitsState {
     }
 
     fn maybe_prune(&mut self, now: Instant) {
-        if self.buckets.len() < PRUNE_THRESHOLD {
+        if self.buckets.len() < SHARD_PRUNE_THRESHOLD {
             return;
         }
         if now.duration_since(self.last_prune) < PRUNE_COOLDOWN {
@@ -257,7 +303,8 @@ impl LimitsState {
 
 #[derive(Clone)]
 pub struct RelayLimits {
-    state: Arc<Mutex<LimitsState>>,
+    shards: Arc<[LimitShard; NUM_LIMIT_SHARDS]>,
+    shard_seed: u64,
     global_streams: Arc<Semaphore>,
     preauth_handshakes: Arc<Semaphore>,
     pre_sni_handshakes: Arc<Semaphore>,
@@ -266,17 +313,14 @@ pub struct RelayLimits {
 
 pub struct IpConnPermit {
     ip: IpAddr,
-    state: Arc<Mutex<LimitsState>>,
+    shard_idx: u8,
+    shards: Arc<[LimitShard; NUM_LIMIT_SHARDS]>,
 }
 
 impl Drop for IpConnPermit {
     fn drop(&mut self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        st.release(self.ip, now);
+        let mut st = lock_or_recover(&self.shards[usize::from(self.shard_idx)].0);
+        st.release(self.ip, Instant::now());
     }
 }
 
@@ -284,15 +328,13 @@ impl Drop for IpConnPermit {
 /// per-canonical-IP pre-SNI concurrency sub-quota (`DEFAULT_MAX_PRE_SNI_PER_IP = 6`).
 pub struct PreSniPermit {
     _global: OwnedSemaphorePermit,
-    ip: Option<(IpAddr, Arc<Mutex<LimitsState>>)>,
+    ip_shard: Option<(IpAddr, u8, Arc<[LimitShard; NUM_LIMIT_SHARDS]>)>,
 }
 
 impl Drop for PreSniPermit {
     fn drop(&mut self) {
-        if let Some((ip, state)) = self.ip.take() {
-            let mut st = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((ip, shard_idx, shards)) = self.ip_shard.take() {
+            let mut st = lock_or_recover(&shards[usize::from(shard_idx)].0);
             st.release_pre_sni_for_ip(ip, Instant::now());
         }
     }
@@ -301,15 +343,19 @@ impl Drop for PreSniPermit {
 impl RelayLimits {
     pub fn new(cfg: RelayLimitsConfig) -> Self {
         let max_streams = cfg.max_global_streams.max(1);
+        let per_shard_max = MAX_BUCKETS.div_ceil(NUM_LIMIT_SHARDS);
+        let now = Instant::now();
+        let shard_seed = crate::crypto::random_bytes::<8>().map_or(0, u64::from_le_bytes);
+        let shards = Arc::new(std::array::from_fn(|_| {
+            LimitShard(Mutex::new(LimitsState::new(
+                cfg.clone(),
+                per_shard_max,
+                now,
+            )))
+        }));
         Self {
-            state: Arc::new(Mutex::new(LimitsState {
-                cfg,
-                buckets: HashMap::new(),
-                idle_order: BTreeSet::new(),
-                last_prune: Instant::now(),
-                next_seq: 0,
-                max_buckets: MAX_BUCKETS,
-            })),
+            shards,
+            shard_seed,
             global_streams: Arc::new(Semaphore::new(max_streams)),
             preauth_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PREAUTH_HANDSHAKES)),
             pre_sni_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PRE_SNI_HANDSHAKES)),
@@ -338,25 +384,36 @@ impl RelayLimits {
 
     #[cfg(test)]
     pub(crate) fn with_max_buckets(self, max_buckets: usize) -> Self {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_max_buckets(max_buckets);
+        let per_shard = max_buckets.div_ceil(NUM_LIMIT_SHARDS).max(1);
+        for shard in self.shards.iter() {
+            lock_or_recover(&shard.0).set_max_buckets(per_shard);
+        }
         self
+    }
+
+    /// Sum `(active_conns, active_pre_sni)` across all 16 shards (acquiring one shard lock at a time).
+    pub fn active_totals(&self) -> (usize, usize) {
+        let mut conns = 0usize;
+        let mut pre_sni = 0usize;
+        for shard in self.shards.iter() {
+            let st = lock_or_recover(&shard.0);
+            for b in st.buckets.values() {
+                conns = conns.saturating_add(b.active_conns);
+                pre_sni = pre_sni.saturating_add(b.active_pre_sni);
+            }
+        }
+        (conns, pre_sni)
     }
 
     /// Admit an incoming TCP connection if the source IP is within rate and concurrency limits.
     pub fn try_acquire_conn(&self, raw_ip: IpAddr) -> Option<IpConnPermit> {
         let ip = canonicalize_ip(raw_ip);
-        let now = Instant::now();
-        let acquired = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .try_acquire(ip, now);
+        let shard_idx = ip_shard_index(ip, self.shard_seed);
+        let acquired = lock_or_recover(&self.shards[shard_idx].0).try_acquire(ip, Instant::now());
         acquired.then(|| IpConnPermit {
             ip,
-            state: Arc::clone(&self.state),
+            shard_idx: shard_idx as u8,
+            shards: Arc::clone(&self.shards),
         })
     }
 
@@ -381,26 +438,27 @@ impl RelayLimits {
 
     /// Acquire both the global pre-SNI permit AND the per-IP pre-SNI sub-quota without blocking.
     ///
-    /// Lock ordering: acquires the lock-free `Semaphore` permit BEFORE locking `self.state` and
-    /// never awaits while holding `self.state`, guaranteeing zero deadlock or lock contention.
+    /// Lock ordering: acquires the lock-free `Semaphore` permit BEFORE locking the routed `LimitShard`
+    /// and never awaits while holding a shard mutex, guaranteeing zero deadlock or cross-shard contention.
     pub fn try_acquire_pre_sni_for_ip(&self, raw_ip: IpAddr) -> Option<PreSniPermit> {
         let global = Arc::clone(&self.pre_sni_handshakes)
             .try_acquire_owned()
             .ok()?;
         let ip = canonicalize_ip(raw_ip);
+        let shard_idx = ip_shard_index(ip, self.shard_seed);
         let per_ip_cap = self.max_pre_sni_per_ip.load(Ordering::Acquire).max(1);
-        let ok = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .try_acquire_pre_sni_for_ip(ip, per_ip_cap, Instant::now());
+        let ok = lock_or_recover(&self.shards[shard_idx].0).try_acquire_pre_sni_for_ip(
+            ip,
+            per_ip_cap,
+            Instant::now(),
+        );
         if !ok {
             drop(global);
             return None;
         }
         Some(PreSniPermit {
             _global: global,
-            ip: Some((ip, Arc::clone(&self.state))),
+            ip_shard: Some((ip, shard_idx as u8, Arc::clone(&self.shards))),
         })
     }
 }
@@ -409,6 +467,19 @@ impl RelayLimits {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    fn ips_in_shard(limits: &RelayLimits, target_shard: usize, count: usize) -> Vec<IpAddr> {
+        let mut out = Vec::with_capacity(count);
+        let mut raw = 0xC633_6401u32;
+        while out.len() < count {
+            let ip = IpAddr::V4(Ipv4Addr::from(raw));
+            raw = raw.wrapping_add(1);
+            if ip_shard_index(canonicalize_ip(ip), limits.shard_seed) == target_shard {
+                out.push(ip);
+            }
+        }
+        out
+    }
 
     #[test]
     fn ipv6_addresses_share_slash_64_bucket() {
@@ -438,11 +509,10 @@ mod tests {
             conn_burst: 5.0,
             max_global_streams: 4,
         })
-        .with_max_buckets(2);
+        .with_max_buckets(2 * NUM_LIMIT_SHARDS);
 
-        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
-        let ip3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        let same_shard = ips_in_shard(&limits, 0, 4);
+        let (ip1, ip2, ip3, ip4) = (same_shard[0], same_shard[1], same_shard[2], same_shard[3]);
 
         // ip1 is acquired and released (idle, oldest seq).
         drop(limits.try_acquire_conn(ip1).unwrap());
@@ -452,8 +522,7 @@ mod tests {
         // New ip3 evicts idle ip1 instead of rejecting.
         let _p3 = limits.try_acquire_conn(ip3).unwrap();
 
-        // Both ip2 and ip3 are active, so a 4th IP must be rejected.
-        let ip4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+        // Both ip2 and ip3 are active in shard 0 (cap = 2), so a 4th IP in shard 0 must be rejected.
         assert!(limits.try_acquire_conn(ip4).is_none());
 
         // Releasing ip2 allows ip4 to evict ip2.
@@ -505,12 +574,13 @@ mod tests {
         );
         drop(legit_permit);
         drop(held);
+        assert_eq!(default_limits.active_totals(), (0, 0));
 
         // Verify reversed drop order (`IpConnPermit` dropped BEFORE `PreSniPermit`) keeps `idle_order`
         // consistent so idle LRU eviction still reclaims the bucket cleanly once both permits drop.
         let rev_limits = RelayLimits::new(RelayLimitsConfig::default()).with_max_buckets(1);
-        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let pair = ips_in_shard(&rev_limits, 0, 2);
+        let (ip_a, ip_b) = (pair[0], pair[1]);
         let conn_a = rev_limits.try_acquire_conn(ip_a).unwrap();
         let pre_a = rev_limits.try_acquire_pre_sni_for_ip(ip_a).unwrap();
         drop(conn_a);
@@ -523,19 +593,26 @@ mod tests {
     fn prune_stale_is_bounded_at_max_prune_batch_for_65536_buckets() {
         let limits = RelayLimits::new(RelayLimitsConfig::default());
         let t0 = Instant::now();
-        {
-            let mut st = limits.state.lock().unwrap();
-            for i in 0..MAX_BUCKETS {
-                let ip = IpAddr::V4(Ipv4Addr::from(i as u32));
+        let per_shard = MAX_BUCKETS / NUM_LIMIT_SHARDS;
+        for shard_idx in 0..NUM_LIMIT_SHARDS {
+            let ips = ips_in_shard(&limits, shard_idx, per_shard);
+            let mut st = lock_or_recover(&limits.shards[shard_idx].0);
+            for ip in ips {
                 assert!(st.try_acquire(ip, t0));
                 st.release(ip, t0);
             }
-            assert_eq!(st.buckets.len(), MAX_BUCKETS);
-            let t_expired = t0 + STALE_BUCKET_TTL + Duration::from_secs(1);
-            let evicted = st.prune_stale(t_expired);
-            assert_eq!(evicted, MAX_PRUNE_BATCH);
-            assert_eq!(st.buckets.len(), MAX_BUCKETS - MAX_PRUNE_BATCH);
+            assert_eq!(st.buckets.len(), per_shard);
         }
+        let t_expired = t0 + STALE_BUCKET_TTL + Duration::from_secs(1);
+        let mut total_evicted = 0usize;
+        let mut total_remaining = 0usize;
+        for shard in limits.shards.iter() {
+            let mut st = lock_or_recover(&shard.0);
+            total_evicted += st.prune_stale(t_expired);
+            total_remaining += st.buckets.len();
+        }
+        assert_eq!(total_evicted, MAX_PRUNE_BATCH);
+        assert_eq!(total_remaining, MAX_BUCKETS - MAX_PRUNE_BATCH);
     }
 
     #[test]
@@ -547,9 +624,10 @@ mod tests {
             max_global_streams: 4,
         });
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let shard_idx = ip_shard_index(canonicalize_ip(ip), limits.shard_seed);
         let t0 = Instant::now();
         {
-            let mut st = limits.state.lock().unwrap();
+            let mut st = lock_or_recover(&limits.shards[shard_idx].0);
             assert!(st.try_acquire(ip, t0));
             st.release(ip, t0);
             let idle_since_initial = st.buckets.get(&ip).unwrap().idle_since.unwrap();

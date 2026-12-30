@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     relay::server::{auth::NodeRegistry, router::RelayRouter},
     sanitize::sanitize_tunnel_error,
+    sync_util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover},
     tls::{
         cert::{FileFingerprint, retry_delay_for_failure},
         server::TlsStreamAcceptor,
@@ -83,28 +84,21 @@ impl ReloadableRegistry {
 
     /// Bind a live `RelayRouter` so `reload_if_changed` reconciles unregistered idle slots.
     pub fn bind_router(&self, router: RelayRouter) {
-        *self.bound_router.write().unwrap_or_else(|e| e.into_inner()) = Some(router);
+        *rwlock_write_or_recover(&self.bound_router) = Some(router);
     }
 
     /// Return a snapshot of the currently active `Arc<NodeRegistry>`.
     pub fn snapshot(&self) -> Arc<NodeRegistry> {
-        self.registry
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        rwlock_read_or_recover(&self.registry).clone()
     }
 
     /// Prune unregistered idle slots from the bound `RelayRouter` while holding `self.registry`
     /// shared read lock so a concurrent `reload_if_changed` swap cannot race a stale snapshot.
     ///
-    /// Lock order: `self.registry (read)` -> `self.bound_router (read)` -> `router.slots (write)`.
+    /// Lock order: `self.registry (read)` -> `self.bound_router (read, cloned & dropped)` -> per-shard `router` write.
     pub fn prune_bound_router_idle(&self) {
-        let reg_guard = self.registry.read().unwrap_or_else(|e| e.into_inner());
-        let router_opt = self
-            .bound_router
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let reg_guard = rwlock_read_or_recover(&self.registry);
+        let router_opt = rwlock_read_or_recover(&self.bound_router).clone();
         if let Some(router) = router_opt {
             let _ = router.prune_unregistered_idle(reg_guard.registered_sni_set());
         }
@@ -112,29 +106,46 @@ impl ReloadableRegistry {
 
     /// Check `nodes.json` and all referenced key files for SHA-256 or canonical-path changes.
     ///
-    /// Returns `Ok(true)` if swapped, `Ok(false)` if unchanged, or `Err` on failure while
-    /// preserving the previously active `Arc<NodeRegistry>`.
+    /// Executes disk reads, SHA-256 hashing, and JSON/key parsing outside locks, acquiring a brief
+    /// lock only to compare baseline fingerprints and swap `Arc<NodeRegistry>`.
     pub fn reload_if_changed(&self) -> Result<bool> {
         let Some(path) = &self.nodes_file else {
             return Ok(false);
         };
-        let mut fp_guard = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
-        let (next_reg, loaded_fps) = NodeRegistry::load_file_with_fingerprints(path)?;
-        if *fp_guard == loaded_fps {
-            return Ok(false);
+        for _ in 0..2 {
+            let prev_fps = lock_or_recover(&self.fingerprints).clone();
+            let (next_reg, loaded_fps) = NodeRegistry::load_file_with_fingerprints(path)?;
+            if prev_fps == loaded_fps {
+                return Ok(false);
+            }
+            let next_arc = Arc::new(next_reg);
+            let committed = {
+                let mut fp_guard = lock_or_recover(&self.fingerprints);
+                if *fp_guard == loaded_fps {
+                    return Ok(false);
+                }
+                if *fp_guard == prev_fps {
+                    *fp_guard = loaded_fps;
+                    *rwlock_write_or_recover(&self.registry) = next_arc;
+                    true
+                } else {
+                    false
+                }
+            };
+            if committed {
+                self.prune_bound_router_idle();
+                return Ok(true);
+            }
         }
-        let next_arc = Arc::new(next_reg);
-        *fp_guard = loaded_fps;
-        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = next_arc;
-        self.prune_bound_router_idle();
-        drop(fp_guard);
-        Ok(true)
+        Ok(false)
     }
 }
 
 /// If `path` exists as a reload trigger file (`relay.reload.req`), remove it and return `true`.
+/// Uses a lightweight `symlink_metadata` existence check (`PERF-13`) so absent-file polls skip
+/// delete-intent file-open syscalls.
 pub fn consume_reload_request_file(path: &Path) -> bool {
-    std::fs::remove_file(path).is_ok()
+    std::fs::symlink_metadata(path).is_ok() && std::fs::remove_file(path).is_ok()
 }
 
 /// Background hot-reload coordinator for `reach-relay`.
