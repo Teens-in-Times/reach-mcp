@@ -1,0 +1,1127 @@
+//! End-to-end integration tests covering the `reach-connect` & `reach-relay` overhaul:
+//! 1. Friend collaboration full lifecycle (`invite` -> `enroll` -> `tls-alpn` + `ka-v1` -> multi-peer `Gateway` HTTP/SSE -> `/metrics` -> `revoke`).
+//! 2. PROXY protocol v2 real client IP extraction & per-IP rate limiting behind L4 proxies.
+//! 3. `doctor` mTLS client-cert probe and non-zero exit on failure.
+//! 4. `EpochStore` persistent epoch cache eliminating double-handshake 409 conflicts on restart.
+
+use reach_connect::{
+    crypto::decode_sha256_hex,
+    doctor::{collect_doctor_report, run_doctor},
+    keygen::{
+        KeyAlgorithm, fingerprint_cert_file, generate_ca_cert, generate_ed25519_keypair,
+        generate_self_signed_cert, sign_leaf_cert,
+    },
+    relay::{
+        RELAY_ALPN, RelayTransport, build_tls13_client_config_multi,
+        epoch_store::EpochStore,
+        gateway::{GatewayPeer, GatewayPeerTable, run_gateway_on_listener_with_table},
+        host::{RelayHostConfig, perform_enrollment, run_relay_host_with_epoch_store},
+        proto::{AuthAlgorithm, InviteTicket, PROTOCOL_VERSION},
+        server::{
+            HotReloadRelayParams, RelayServerExtras,
+            invites::{InviteStore, revoke_node_in_file},
+            limits::{RelayLimits, RelayLimitsConfig},
+            metrics::RelayMetrics,
+            proxy_proto::{IpNet, PROXY_V2_SIG},
+            reload::ReloadableRegistry,
+            run_relay_server_with_reloader_and_extras,
+        },
+        ws::DEFAULT_WS_PATH,
+    },
+    status::ConnectStatus,
+    tls::{
+        StreamAcceptor as _, box_stream,
+        mtls::{MtlsConfig, MtlsMode},
+        server::{TlsServerConfig, TlsStreamAcceptor},
+    },
+};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use tokio_util::sync::CancellationToken;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "reach-connect-overhaul-{tag}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn friend_collaboration_invite_enroll_gateway_sse_metrics_and_revoke_e2e() {
+    let dir = temp_dir("friend-e2e");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let nodes_file = dir.join("nodes.json");
+    let invites_file = dir.join("invites.json");
+    let reload_req = dir.join("relay.reload.req");
+    let epoch_file = dir.join("relay-epochs.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.relay.test", &relay_cert, &relay_key, 30, true).unwrap();
+    fs::write(&nodes_file, r#"{"nodes":[]}"#).unwrap();
+
+    // 1. Start reach-relay over `tls-alpn` with InviteStore + RelayMetrics + loopback admin HTTP.
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let mut tls_cfg = TlsServerConfig::new(&relay_cert, &relay_key);
+    tls_cfg.alpn_protocols = vec![RELAY_ALPN.to_vec()];
+    let tls_acceptor = Arc::new(TlsStreamAcceptor::new(tls_cfg).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+    let invite_store = Arc::new(InviteStore::new(&invites_file, &nodes_file));
+    let metrics = Arc::new(RelayMetrics::new());
+
+    // Reserve a free loopback port for admin HTTP server.
+    let probe_admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = probe_admin.local_addr().unwrap();
+    drop(probe_admin);
+
+    let relay_stop = CancellationToken::new();
+    let relay_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        relay_listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.relay.test".to_owned(),
+            tls_acceptor,
+            registry: Arc::clone(&registry),
+            transport: RelayTransport::TlsAlpn,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 32,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig::default()),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: Some(reload_req.clone()),
+        },
+        RelayServerExtras {
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            invites: Some(Arc::clone(&invite_store)),
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: Some(admin_addr),
+        },
+        relay_stop.clone(),
+    ));
+
+    // 2. Mint one-time invite for friend `alice`.
+    let (token, sni_label, expires_at_unix) = invite_store
+        .create_invite("alice", "alice.reach.internal", 600)
+        .unwrap();
+    let ticket = InviteTicket {
+        v: PROTOCOL_VERSION,
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port,
+        control_sni: "ctrl.relay.test".to_owned(),
+        relay_spki_sha256: relay_cert_res.spki_sha256_hex.clone(),
+        transport: RelayTransport::TlsAlpn,
+        ws_path: DEFAULT_WS_PATH.to_owned(),
+        node_id: "alice".to_owned(),
+        sni_label: sni_label.clone(),
+        invite_token: token,
+        expires_at_unix,
+    };
+
+    // 3. Alice generates Ed25519 key + inner TLS cert and enrolls over TLS 1.3.
+    let alice_auth_key = dir.join("alice.auth.key");
+    let alice_auth_pub = dir.join("alice.auth.pub");
+    let alice_tls_cert = dir.join("alice.tls.crt");
+    let alice_tls_key = dir.join("alice.tls.key");
+    let ed_res = generate_ed25519_keypair(&alice_auth_key, Some(&alice_auth_pub), true).unwrap();
+    let alice_cert_res =
+        generate_self_signed_cert(&sni_label, &alice_tls_cert, &alice_tls_key, 30, true).unwrap();
+
+    let enrolled = perform_enrollment(&ticket, None, &ed_res.public_key_hex)
+        .await
+        .expect("enrollment must succeed");
+    assert_eq!(enrolled.node_id, "alice");
+    assert_eq!(enrolled.sni_label, sni_label);
+
+    // Replaying the same one-time invite MUST fail.
+    assert!(
+        perform_enrollment(&ticket, None, &ed_res.public_key_hex)
+            .await
+            .is_err()
+    );
+
+    // 4. Start Alice's fake local MCP HTTP/SSE backend.
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_stop = CancellationToken::new();
+    let bstop = backend_stop.clone();
+    let backend_task = tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = tokio::select! {
+                _ = bstop.cancelled() => break,
+                res = backend_listener.accept() => res.unwrap(),
+            };
+            tokio::spawn(async move {
+                let mut req = vec![0u8; 4096];
+                let n = tcp.read(&mut req).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                assert!(
+                    text.starts_with("POST /mcp HTTP/1.1\r\n"),
+                    "bad req: {text}"
+                );
+                assert!(text.contains("\r\nHost: 127.0.0.1\r\n"), "bad host: {text}");
+                let sse_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                tcp.write_all(sse_resp.as_bytes()).await.unwrap();
+                tcp.write_all(b"data: chunk-1\n\n").await.unwrap();
+                tcp.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tcp.write_all(b"data: chunk-2\n\n").await.unwrap();
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+
+    // 5. Start Alice's `reach-connect` relay host with `EpochStore` over `tls-alpn` (`ka-v1`).
+    let epoch_store = Arc::new(EpochStore::open(&epoch_file));
+    let alice_acceptor = Arc::new(
+        TlsStreamAcceptor::new(TlsServerConfig::new(&alice_tls_cert, &alice_tls_key)).unwrap(),
+    );
+    let host_stop = CancellationToken::new();
+    let host_status = ConnectStatus::new("alice", true);
+    let host_cfg = RelayHostConfig {
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port,
+        control_sni: "ctrl.relay.test".to_owned(),
+        node_id: "alice".to_owned(),
+        sni_label: sni_label.clone(),
+        auth_alg: AuthAlgorithm::Ed25519,
+        key_file: alice_auth_key.clone(),
+        transport: RelayTransport::TlsAlpn,
+        ws_path: DEFAULT_WS_PATH.to_owned(),
+        relay_spki_sha256: vec![decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap()],
+        relay_ca_cert: None,
+        proxy: None,
+        target: backend_addr,
+        max_streams: 32,
+        yamux_window_bytes: None,
+    };
+    let host_task = tokio::spawn(run_relay_host_with_epoch_store(
+        host_cfg,
+        alice_acceptor,
+        Some(Arc::clone(&epoch_store)),
+        host_stop.clone(),
+        host_status.clone(),
+    ));
+
+    // Wait until Alice connects to the relay.
+    for _ in 0..80 {
+        if host_status.snapshot().state == "connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(host_status.snapshot().state, "connected");
+    assert_eq!(host_status.snapshot().current_epoch, Some(1));
+    assert_eq!(epoch_store.get("ctrl.relay.test", "alice", &sni_label), 1);
+
+    // 6. Start Caller's multi-peer local HTTP Gateway pointing to Alice via the blind relay.
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_table = GatewayPeerTable::new(&[GatewayPeer {
+        name: "alice".to_owned(),
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port,
+        sni: sni_label.clone(),
+        pinned_spki_sha256: vec![decode_sha256_hex(&alice_cert_res.spki_sha256_hex).unwrap()],
+        proxy: None,
+        client_cert: None,
+        client_key: None,
+    }])
+    .unwrap();
+    let gw_stop = CancellationToken::new();
+    let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
+        gw_listener,
+        gw_table,
+        32,
+        None,
+        gw_stop.clone(),
+    ));
+
+    // 7. Caller sends Streamable-HTTP MCP request to `/peers/alice/mcp` and receives streamed SSE!
+    let mut cli = TcpStream::connect(gw_addr).await.unwrap();
+    cli.write_all(
+        b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await
+    .unwrap();
+    let mut resp = String::new();
+    cli.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    assert!(
+        resp.contains("data: chunk-1\n\n"),
+        "missing chunk-1: {resp}"
+    );
+    assert!(
+        resp.contains("data: chunk-2\n\n"),
+        "missing chunk-2: {resp}"
+    );
+
+    // 8. Query loopback admin `/metrics` and verify telemetry accuracy.
+    let mut adm = TcpStream::connect(admin_addr).await.unwrap();
+    adm.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut adm_raw = String::new();
+    adm.read_to_string(&mut adm_raw).await.unwrap();
+    let (_, body) = adm_raw.split_once("\r\n\r\n").unwrap();
+    let m: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(m["ok"], true);
+    assert_eq!(m["registered_nodes"], 1);
+    assert_eq!(m["active_nodes"], 1);
+    assert_eq!(m["enroll_successes"], 1);
+    assert_eq!(m["enroll_failures"], 1);
+    assert_eq!(m["auth_successes"], 1);
+    assert!(m["total_forwarded_streams"].as_u64().unwrap() >= 1);
+    assert!(m["bytes_tx"].as_u64().unwrap() > 0);
+    assert!(m["bytes_rx"].as_u64().unwrap() > 0);
+    assert_eq!(m["nodes"][0]["node_id"], "alice");
+
+    // 9. Revoke Alice in nodes.json, trigger hot reload, and verify the already-connected
+    // host session is immediately disconnected AND new requests fail closed!
+    assert!(revoke_node_in_file(&nodes_file, "alice").unwrap());
+    assert!(registry.reload_if_changed().unwrap());
+    for _ in 0..80 {
+        if metrics.snapshot(0).active_nodes == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        metrics.snapshot(0).active_nodes,
+        0,
+        "revoking alice must actively disconnect her live relay host session"
+    );
+
+    let mut cli2 = TcpStream::connect(gw_addr).await.unwrap();
+    cli2.write_all(
+        b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await
+    .unwrap();
+    let mut resp2 = String::new();
+    cli2.read_to_string(&mut resp2).await.unwrap();
+    assert!(
+        resp2.starts_with("HTTP/1.1 502 Bad Gateway"),
+        "revoked peer must fail closed with 502, got: {resp2}"
+    );
+
+    gw_stop.cancel();
+    host_stop.cancel();
+    backend_stop.cancel();
+    relay_stop.cancel();
+    let _ = gw_task.await;
+    let _ = host_task.await;
+    let _ = backend_task.await;
+    let _ = relay_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_protocol_v2_enforces_per_real_client_ip_limits_behind_l4_proxy() {
+    let dir = temp_dir("proxy-v2");
+    let cert = dir.join("relay.crt");
+    let key = dir.join("relay.key");
+    let nodes = dir.join("nodes.json");
+    generate_self_signed_cert("ctrl.v2.test", &cert, &key, 10, true).unwrap();
+    fs::write(&nodes, r#"{"nodes":[]}"#).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls_acceptor = Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&cert, &key)).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let stop = CancellationToken::new();
+
+    // Limit to 1 active connection per client IP.
+    let limits = RelayLimits::new(RelayLimitsConfig {
+        max_conns_per_ip: 1,
+        conn_rate_per_sec: 50.0,
+        conn_burst: 50.0,
+        max_global_streams: 64,
+    });
+
+    let srv_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.v2.test".to_owned(),
+            tls_acceptor,
+            registry,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 16,
+            yamux_window_bytes: None,
+            limits,
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: true,
+            trusted_proxies: Vec::new(),
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        stop.clone(),
+    ));
+
+    fn make_v2_header(src_ip: Ipv4Addr) -> Vec<u8> {
+        let mut h = Vec::from(PROXY_V2_SIG);
+        h.push(0x21); // v2 + PROXY
+        h.push(0x11); // AF_INET + STREAM
+        h.extend_from_slice(&12u16.to_be_bytes());
+        h.extend_from_slice(&src_ip.octets());
+        h.extend_from_slice(&[127, 0, 0, 1]);
+        h.extend_from_slice(&40000u16.to_be_bytes());
+        h.extend_from_slice(&443u16.to_be_bytes());
+        h
+    }
+
+    // Hold 1st connection open from real IP 203.0.113.10 (before sending ClientHello).
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(&make_v2_header(Ipv4Addr::new(203, 0, 113, 10)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 2nd simultaneous connection from DIFFERENT real IP 203.0.113.11 MUST NOT trigger dos_conn_drops.
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(&make_v2_header(Ipv4Addr::new(203, 0, 113, 11)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(metrics.dos_conn_drops.load(Ordering::Relaxed), 0);
+
+    // 3rd simultaneous connection from SAME real IP 203.0.113.10 MUST be dropped by per-IP quota!
+    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    c3.write_all(&make_v2_header(Ipv4Addr::new(203, 0, 113, 10)))
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if metrics.dos_conn_drops.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        metrics.dos_conn_drops.load(Ordering::Relaxed) >= 1,
+        "second concurrent connection for same PROXY v2 client IP must be dropped"
+    );
+
+    drop(c1);
+    drop(c2);
+    drop(c3);
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn doctor_verifies_mtls_proxy_endpoint_and_returns_err_on_failure() {
+    let dir = temp_dir("doctor-mtls");
+    let ca_cert = dir.join("ca.crt");
+    let ca_key = dir.join("ca.key");
+    let srv_cert = dir.join("srv.crt");
+    let srv_key = dir.join("srv.key");
+    let cli_cert = dir.join("cli.crt");
+    let cli_key = dir.join("cli.key");
+
+    generate_ca_cert(
+        "Doctor Test CA",
+        &ca_cert,
+        &ca_key,
+        30,
+        KeyAlgorithm::EcdsaP256,
+        true,
+    )
+    .unwrap();
+    sign_leaf_cert(
+        &ca_cert,
+        &ca_key,
+        &["mtls.reach.internal".to_owned()],
+        &srv_cert,
+        &srv_key,
+        30,
+        KeyAlgorithm::Ed25519,
+        false,
+        true,
+    )
+    .unwrap();
+    sign_leaf_cert(
+        &ca_cert,
+        &ca_key,
+        &["caller.local".to_owned()],
+        &cli_cert,
+        &cli_key,
+        30,
+        KeyAlgorithm::Ed25519,
+        true,
+        true,
+    )
+    .unwrap();
+    let srv_pin = fingerprint_cert_file(&srv_cert).unwrap();
+
+    // Start an mTLS-required TLS 1.3 server.
+    let acceptor = Arc::new(
+        TlsStreamAcceptor::new(TlsServerConfig {
+            cert_path: srv_cert,
+            key_path: srv_key,
+            mtls: MtlsConfig {
+                mode: MtlsMode::Required,
+                client_ca_path: Some(ca_cert),
+                pinned_spki_sha256: vec![],
+            },
+            reload_poll_secs: 60,
+            alpn_protocols: vec![],
+        })
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = CancellationToken::new();
+    let srv_stop = stop.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = tokio::select! {
+                _ = srv_stop.cancelled() => break,
+                res = listener.accept() => res.unwrap(),
+            };
+            let acc = Arc::clone(&acceptor);
+            tokio::spawn(async move {
+                let _ = acc.accept(box_stream(tcp)).await;
+            });
+        }
+    });
+
+    // 1. Valid mTLS proxy config -> doctor passes!
+    let good_cfg = dir.join("good.json");
+    fs::write(
+        &good_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "endpoints": [{
+                "name": "mtls-proxy",
+                "kind": "proxy",
+                "listen": "127.0.0.1:42990",
+                "relay_host": "127.0.0.1",
+                "relay_port": port,
+                "sni": "mtls.reach.internal",
+                "pinned_spki_sha256": srv_pin,
+                "client_cert": cli_cert,
+                "client_key": cli_key
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = collect_doctor_report(&good_cfg).await.unwrap();
+    assert!(report.ok, "mTLS proxy doctor must succeed: {report:?}");
+
+    // 2. Proxy config missing client_cert against mTLS-required server -> run_doctor returns Err!
+    let bad_cfg = dir.join("bad.json");
+    fs::write(
+        &bad_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "endpoints": [{
+                "name": "no-mtls-proxy",
+                "kind": "proxy",
+                "listen": "127.0.0.1:42991",
+                "relay_host": "127.0.0.1",
+                "relay_port": port,
+                "sni": "mtls.reach.internal",
+                "pinned_spki_sha256": srv_pin
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        run_doctor(&bad_cfg, true).await.is_err(),
+        "run_doctor must return Err when endpoint probe fails"
+    );
+
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn epoch_store_eliminates_409_conflict_across_host_restart() {
+    let dir = temp_dir("epoch-restart");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let node_key = dir.join("node.key");
+    let node_pub = dir.join("node.pub");
+    let host_cert = dir.join("host.crt");
+    let host_key = dir.join("host.key");
+    let nodes_file = dir.join("nodes.json");
+    let epoch_file = dir.join("relay-epochs.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.ep.test", &relay_cert, &relay_key, 30, true).unwrap();
+    generate_ed25519_keypair(&node_key, Some(&node_pub), true).unwrap();
+    generate_self_signed_cert("n1.ep.internal", &host_cert, &host_key, 30, true).unwrap();
+    fs::write(
+        &nodes_file,
+        serde_json::to_vec(&serde_json::json!({
+            "nodes": [{
+                "node_id": "n1",
+                "sni_label": "n1.ep.internal",
+                "auth": "ed25519",
+                "key_file": node_pub
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let tls_acceptor =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&relay_cert, &relay_key)).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let relay_stop = CancellationToken::new();
+    let relay_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        relay_listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.ep.test".to_owned(),
+            tls_acceptor,
+            registry,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 16,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig::default()),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        relay_stop.clone(),
+    ));
+
+    let base_cfg = RelayHostConfig {
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port,
+        control_sni: "ctrl.ep.test".to_owned(),
+        node_id: "n1".to_owned(),
+        sni_label: "n1.ep.internal".to_owned(),
+        auth_alg: AuthAlgorithm::Ed25519,
+        key_file: node_key,
+        transport: RelayTransport::Wss,
+        ws_path: DEFAULT_WS_PATH.to_owned(),
+        relay_spki_sha256: vec![decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap()],
+        relay_ca_cert: None,
+        proxy: None,
+        target: SocketAddr::from(([127, 0, 0, 1], 42373)),
+        max_streams: 16,
+        yamux_window_bytes: None,
+    };
+
+    // Session 1: fresh EpochStore -> connects at epoch 1.
+    let s1_stop = CancellationToken::new();
+    let s1_status = ConnectStatus::new("n1", true);
+    let acc1 =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&host_cert, &host_key)).unwrap());
+    let store1 = Arc::new(EpochStore::open(&epoch_file));
+    let t1 = tokio::spawn(run_relay_host_with_epoch_store(
+        base_cfg.clone(),
+        acc1,
+        Some(store1),
+        s1_stop.clone(),
+        s1_status.clone(),
+    ));
+    for _ in 0..80 {
+        if s1_status.snapshot().state == "connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(s1_status.snapshot().current_epoch, Some(1));
+    s1_stop.cancel();
+    let _ = t1.await;
+
+    // Session 2 (simulated daemon restart): reloads EpochStore from disk -> connects directly at epoch 2 with ZERO 409 auth_failures!
+    let s2_stop = CancellationToken::new();
+    let s2_status = ConnectStatus::new("n1", true);
+    let acc2 =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&host_cert, &host_key)).unwrap());
+    let store2 = Arc::new(EpochStore::open(&epoch_file));
+    let t2 = tokio::spawn(run_relay_host_with_epoch_store(
+        base_cfg,
+        acc2,
+        Some(store2),
+        s2_stop.clone(),
+        s2_status.clone(),
+    ));
+    for _ in 0..80 {
+        if s2_status.snapshot().state == "connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(s2_status.snapshot().current_epoch, Some(2));
+    assert_eq!(
+        metrics.auth_failures.load(Ordering::Relaxed),
+        0,
+        "persisted EpochStore must eliminate 409 epoch conflict on daemon restart"
+    );
+    assert_eq!(metrics.auth_successes.load(Ordering::Relaxed), 2);
+
+    s2_stop.cancel();
+    relay_stop.cancel();
+    let _ = t2.await;
+    let _ = relay_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invite_expiry_guard_works() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let t = InviteTicket {
+        v: PROTOCOL_VERSION,
+        relay_host: "relay.example.com".to_owned(),
+        relay_port: 443,
+        control_sni: "ctrl.relay.example.com".to_owned(),
+        relay_spki_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        transport: RelayTransport::Wss,
+        ws_path: DEFAULT_WS_PATH.to_owned(),
+        node_id: "bob".to_owned(),
+        sni_label: "bob.reach.internal".to_owned(),
+        invite_token: "deadbeef".to_owned(),
+        expires_at_unix: now + 300,
+    };
+    let uri = t.encode_uri().unwrap();
+    assert_eq!(InviteTicket::decode_uri(&uri).unwrap(), t);
+}
+
+#[tokio::test]
+async fn untrusted_proxy_protocol_peer_is_rejected_immediately() {
+    let dir = temp_dir("proxy-v2-untrusted");
+    let cert = dir.join("relay.crt");
+    let key = dir.join("relay.key");
+    let nodes = dir.join("nodes.json");
+    generate_self_signed_cert("ctrl.untrusted.test", &cert, &key, 10, true).unwrap();
+    fs::write(&nodes, r#"{"nodes":[]}"#).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls_acceptor = Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&cert, &key)).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let stop = CancellationToken::new();
+
+    // Only trust 10.0.0.0/8 - direct connections from 127.0.0.1 MUST be dropped immediately!
+    let trusted: IpNet = "10.0.0.0/8".parse().unwrap();
+    let srv_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.untrusted.test".to_owned(),
+            tls_acceptor,
+            registry,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 16,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig::default()),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: true,
+            trusted_proxies: vec![trusted],
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        stop.clone(),
+    ));
+
+    let mut forged = Vec::from(PROXY_V2_SIG);
+    forged.push(0x21); // v2 + PROXY
+    forged.push(0x11); // AF_INET + STREAM
+    forged.extend_from_slice(&12u16.to_be_bytes());
+    forged.extend_from_slice(&[203, 0, 113, 42]);
+    forged.extend_from_slice(&[127, 0, 0, 1]);
+    forged.extend_from_slice(&40000u16.to_be_bytes());
+    forged.extend_from_slice(&443u16.to_be_bytes());
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let _ = stream.write_all(&forged).await;
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+    match read_res {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        other => panic!("untrusted PROXY v2 peer must be closed immediately, got {other:?}"),
+    }
+
+    for _ in 0..40 {
+        if metrics.dos_conn_drops.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        metrics.dos_conn_drops.load(Ordering::Relaxed) >= 1,
+        "untrusted PROXY v2 peer must increment dos_conn_drops"
+    );
+
+    stop.cancel();
+    let _ = srv_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn blind_client_stream_flood_fails_fast_without_killing_host_session() {
+    use rustls_pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let dir = temp_dir("stream-flood");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let node_key = dir.join("alice.key");
+    let node_pub = dir.join("alice.pub");
+    let host_cert = dir.join("alice.crt");
+    let host_key = dir.join("alice.tls.key");
+    let nodes_file = dir.join("nodes.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.flood.test", &relay_cert, &relay_key, 30, true).unwrap();
+    generate_ed25519_keypair(&node_key, Some(&node_pub), true).unwrap();
+    let host_cert_res =
+        generate_self_signed_cert("alice.flood.internal", &host_cert, &host_key, 30, true).unwrap();
+    fs::write(
+        &nodes_file,
+        serde_json::to_vec(&serde_json::json!({
+            "nodes": [{
+                "node_id": "alice",
+                "sni_label": "alice.flood.internal",
+                "auth": "ed25519",
+                "key_file": node_pub
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Local TCP backend: echoes 4 bytes back, then waits until client closes.
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_stop = CancellationToken::new();
+    let bstop = backend_stop.clone();
+    let backend_task = tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = tokio::select! {
+                _ = bstop.cancelled() => break,
+                res = backend_listener.accept() => res.unwrap(),
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4];
+                if tcp.read_exact(&mut buf).await.is_ok() {
+                    let _ = tcp.write_all(&buf).await;
+                    let _ = tcp.flush().await;
+                    let mut drain = [0u8; 16];
+                    let _ = tcp.read(&mut drain).await;
+                }
+            });
+        }
+    });
+
+    // Start reach-relay with a tight per-node stream cap (max_streams_per_node = 3).
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let tls_acceptor =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&relay_cert, &relay_key)).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let relay_stop = CancellationToken::new();
+    let relay_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        relay_listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.flood.test".to_owned(),
+            tls_acceptor,
+            registry,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 3,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig {
+                max_conns_per_ip: 64,
+                conn_rate_per_sec: 100.0,
+                conn_burst: 100.0,
+                max_global_streams: 128,
+            }),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        relay_stop.clone(),
+    ));
+
+    // Start Alice's relay host.
+    let host_stop = CancellationToken::new();
+    let host_status = ConnectStatus::new("alice", true);
+    let host_acceptor =
+        Arc::new(TlsStreamAcceptor::new(TlsServerConfig::new(&host_cert, &host_key)).unwrap());
+    let host_task = tokio::spawn(run_relay_host_with_epoch_store(
+        RelayHostConfig {
+            relay_host: "127.0.0.1".to_owned(),
+            relay_port: relay_addr.port(),
+            control_sni: "ctrl.flood.test".to_owned(),
+            node_id: "alice".to_owned(),
+            sni_label: "alice.flood.internal".to_owned(),
+            auth_alg: AuthAlgorithm::Ed25519,
+            key_file: node_key,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            relay_spki_sha256: vec![decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap()],
+            relay_ca_cert: None,
+            proxy: None,
+            target: backend_addr,
+            max_streams: 3,
+            yamux_window_bytes: None,
+        },
+        host_acceptor,
+        None,
+        host_stop.clone(),
+        host_status.clone(),
+    ));
+
+    for _ in 0..80 {
+        if host_status.snapshot().state == "connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(host_status.snapshot().state, "connected");
+
+    let host_pin = decode_sha256_hex(&host_cert_res.spki_sha256_hex).unwrap();
+    let client_tls = build_tls13_client_config_multi(&[host_pin], None, None, Vec::new()).unwrap();
+    let connector = TlsConnector::from(client_tls);
+
+    // 1. Saturate all 3 permitted streams with live TLS-over-relay connections.
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let tcp = TcpStream::connect(relay_addr).await.unwrap();
+        let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
+        let mut tls = connector.connect(sn, tcp).await.unwrap();
+        tls.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        tls.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        held.push(tls);
+    }
+
+    // 2. Flood 8 extra concurrent blind L4 ClientHello connections targeting alice.flood.internal.
+    // These MUST fail fast via the per-session semaphore without causing yamux TooManyStreams!
+    let mut flood_tasks = Vec::new();
+    for _ in 0..8 {
+        let conn = connector.clone();
+        flood_tasks.push(tokio::spawn(async move {
+            let tcp = TcpStream::connect(relay_addr).await.unwrap();
+            let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.connect(sn, tcp)).await;
+        }));
+    }
+    for t in flood_tasks {
+        let _ = t.await;
+    }
+
+    assert!(
+        metrics.dos_stream_drops.load(Ordering::Relaxed) >= 1,
+        "excess streams above max_streams_per_node must increment dos_stream_drops"
+    );
+    assert_eq!(
+        metrics.snapshot(1).active_nodes,
+        1,
+        "alice's relay host control session MUST survive blind stream flood"
+    );
+    assert_eq!(
+        metrics.auth_successes.load(Ordering::Relaxed),
+        1,
+        "alice must NOT have been disconnected and forced to reconnect"
+    );
+
+    // 3. Release the 3 held streams, blast a rapid 24-connection open+drop churn wave
+    // (> 16 legacy close slack), and verify Alice's session STILL survives without reconnect!
+    drop(held);
+    for _ in 0..24 {
+        let conn = connector.clone();
+        if let Ok(tcp) = TcpStream::connect(relay_addr).await {
+            let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
+            let h = tokio::spawn(async move {
+                let _ = conn.connect(sn, tcp).await;
+            });
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            h.abort();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        metrics.auth_successes.load(Ordering::Relaxed),
+        1,
+        "alice must survive rapid open+RST churn waves without TooManyStreams disconnect"
+    );
+    let tcp = TcpStream::connect(relay_addr).await.unwrap();
+    let sn = ServerName::try_from("alice.flood.internal".to_owned()).unwrap();
+    let mut fresh = connector.connect(sn, tcp).await.unwrap();
+    fresh.write_all(b"ok!!").await.unwrap();
+    let mut echo = [0u8; 4];
+    fresh.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"ok!!");
+
+    drop(fresh);
+    host_stop.cancel();
+    backend_stop.cancel();
+    relay_stop.cancel();
+    let _ = host_task.await;
+    let _ = backend_task.await;
+    let _ = relay_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn in_flight_auth_handshake_revoked_before_auth_frame_is_rejected() {
+    use reach_connect::relay::proto::{
+        AuthResult, ChallengeFrame, HostAuthKey, build_auth_frame, read_frame, write_frame,
+    };
+    use rustls_pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let dir = temp_dir("inflight-revoke");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let node_key = dir.join("alice.key");
+    let node_pub = dir.join("alice.pub");
+    let nodes_file = dir.join("nodes.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.rev.test", &relay_cert, &relay_key, 30, true).unwrap();
+    generate_ed25519_keypair(&node_key, Some(&node_pub), true).unwrap();
+    fs::write(
+        &nodes_file,
+        serde_json::to_vec(&serde_json::json!({
+            "nodes": [{
+                "node_id": "alice",
+                "sni_label": "alice.rev.internal",
+                "auth": "ed25519",
+                "key_file": node_pub
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let mut tls_cfg = TlsServerConfig::new(&relay_cert, &relay_key);
+    tls_cfg.alpn_protocols = vec![RELAY_ALPN.to_vec()];
+    let tls_acceptor = Arc::new(TlsStreamAcceptor::new(tls_cfg).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let relay_stop = CancellationToken::new();
+
+    let relay_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        relay_listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.rev.test".to_owned(),
+            tls_acceptor,
+            registry: Arc::clone(&registry),
+            transport: RelayTransport::TlsAlpn,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 16,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig::default()),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        relay_stop.clone(),
+    ));
+
+    // 1. Connect control TLS and read ChallengeFrame while alice is still registered.
+    let relay_pin = decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap();
+    let client_tls =
+        build_tls13_client_config_multi(&[relay_pin], None, None, vec![RELAY_ALPN.to_vec()])
+            .unwrap();
+    let connector = TlsConnector::from(client_tls);
+    let tcp = TcpStream::connect(relay_addr).await.unwrap();
+    let sn = ServerName::try_from("ctrl.rev.test".to_owned()).unwrap();
+    let mut tls = connector.connect(sn, tcp).await.unwrap();
+    let challenge: ChallengeFrame = read_frame(&mut tls).await.unwrap();
+
+    // 2. Revoke alice and reload registry BEFORE alice sends AuthFrame!
+    assert!(revoke_node_in_file(&nodes_file, "alice").unwrap());
+    assert!(registry.reload_if_changed().unwrap());
+
+    // 3. Alice sends a validly signed AuthFrame; relay MUST reject using the latest registry!
+    let auth_key = HostAuthKey::load(AuthAlgorithm::Ed25519, &node_key).unwrap();
+    let server_nonce = reach_connect::crypto::decode_sha256_hex(&challenge.server_nonce).unwrap();
+    let client_nonce = [0x42u8; 32];
+    let auth = build_auth_frame(
+        "ctrl.rev.test",
+        "alice",
+        "alice.rev.internal",
+        1,
+        &server_nonce,
+        &client_nonce,
+        &auth_key,
+    )
+    .unwrap();
+    write_frame(&mut tls, &auth).await.unwrap();
+    let reply: AuthResult = read_frame(&mut tls).await.unwrap();
+    assert!(
+        matches!(
+            reply,
+            AuthResult::AuthErr {
+                code: 401 | 403,
+                ..
+            }
+        ),
+        "in-flight handshake revoked before AuthFrame must fail closed, got: {reply:?}"
+    );
+    assert_eq!(metrics.active_node_count(), 0);
+    assert_eq!(metrics.auth_successes.load(Ordering::Relaxed), 0);
+
+    relay_stop.cancel();
+    let _ = relay_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}

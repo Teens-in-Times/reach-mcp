@@ -2,16 +2,16 @@
 //! Slowloris handshake timeout, and pure L4 bidirectional forwarding.
 
 use crate::{
-    forward::copy_bidirectional_with_cancel,
-    sanitize::sanitize_tunnel_error,
+    forward::{MeteredStream, copy_bidirectional_with_cancel},
+    log_util::log_warn,
+    net_util,
     status::ConnectStatus,
     tls::{
         StreamAcceptor, box_stream,
         server::{TlsServerConfig, TlsStreamAcceptor},
     },
 };
-use anyhow::{Context, Result, ensure};
-use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, TcpKeepalive, Type};
+use anyhow::{Result, ensure};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -37,9 +37,6 @@ pub const MIN_HANDSHAKE_TIMEOUT_MS: u64 = 1_000;
 /// Maximum allowed TLS handshake timeout (milliseconds).
 pub const MAX_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 
-const TCP_LISTEN_BACKLOG: i32 = 1024;
-const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const TARGET_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RELOADER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -79,46 +76,7 @@ impl TlsListenerConfig {
 /// Bind a `tokio::net::TcpListener` via `socket2::Socket` with explicit `IPV6_V6ONLY`
 /// semantics unified across Windows and Unix, `nonblocking`, and safe address reuse.
 pub fn bind_dual_stack_listener(listen: SocketAddr, ipv6_only: bool) -> Result<TcpListener> {
-    let domain = Domain::for_address(listen);
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
-        .context("failed to create TCP listener socket")?;
-
-    if listen.is_ipv6() {
-        socket
-            .set_only_v6(ipv6_only)
-            .with_context(|| format!("failed to set IPV6_V6ONLY={ipv6_only} on {listen}"))?;
-    }
-
-    socket
-        .set_nonblocking(true)
-        .context("failed to set nonblocking on TCP listener socket")?;
-
-    // On Unix, SO_REUSEADDR allows rapid rebind across TIME_WAIT.
-    // On Windows, SO_REUSEADDR allows port hijacking by other processes, so omit it.
-    #[cfg(not(windows))]
-    socket
-        .set_reuse_address(true)
-        .context("failed to set SO_REUSEADDR on TCP listener socket")?;
-
-    socket
-        .bind(&SockAddr::from(listen))
-        .with_context(|| format!("failed to bind TLS listener on {listen}"))?;
-    socket
-        .listen(TCP_LISTEN_BACKLOG)
-        .with_context(|| format!("failed to listen on {listen}"))?;
-
-    let std_listener: std::net::TcpListener = socket.into();
-    TcpListener::from_std(std_listener)
-        .context("failed to convert std TcpListener into tokio TcpListener")
-}
-
-fn configure_tcp_socket(tcp: &TcpStream) {
-    let _ = tcp.set_nodelay(true);
-    let sock_ref = SockRef::from(tcp);
-    let keepalive = TcpKeepalive::new()
-        .with_time(TCP_KEEPALIVE_TIME)
-        .with_interval(TCP_KEEPALIVE_INTERVAL);
-    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    net_util::bind_dual_stack_listener(listen, ipv6_only)
 }
 
 /// Serve inbound TLS connections on an already-bound `TcpListener` using any `StreamAcceptor`.
@@ -139,11 +97,7 @@ pub async fn serve_tls_listener<A: StreamAcceptor>(
             _ = stop.cancelled() => break,
             Some(join_res) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(join_err) = join_res {
-                    let safe = sanitize_tunnel_error(&join_err.to_string());
-                    eprintln!(
-                        "reach-connect tls [{}]: connection task failed: {safe}",
-                        cfg.name
-                    );
+                    log_warn(&format!("tls:{}", cfg.name), &format!("connection task failed: {join_err}"));
                 }
                 continue;
             }
@@ -153,9 +107,10 @@ pub async fn serve_tls_listener<A: StreamAcceptor>(
         let (tcp, _peer) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
-                let safe = sanitize_tunnel_error(&err.to_string());
-                eprintln!("reach-connect tls [{}]: accept failed: {safe}", cfg.name);
-                // Avoid busy-spinning on transient EMFILE/ENFILE errors.
+                log_warn(
+                    &format!("tls:{}", cfg.name),
+                    &format!("accept failed: {err}"),
+                );
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
@@ -169,18 +124,32 @@ pub async fn serve_tls_listener<A: StreamAcceptor>(
             continue;
         };
 
-        configure_tcp_socket(&tcp);
+        net_util::configure_tcp_stream(&tcp);
         let acc = Arc::clone(&acceptor);
         let conn_stop = stop.clone();
         let target = cfg.target;
         let handshake_timeout = cfg.handshake_timeout;
         let ep_name = cfg.name.clone();
+        let ep_status = status.clone();
 
         connections.spawn(async move {
             let _permit = permit;
-            handle_tls_connection(tcp, acc, target, handshake_timeout, conn_stop, &ep_name).await;
+            let _guard = ep_status.enter_stream();
+            handle_tls_connection(
+                tcp,
+                acc,
+                target,
+                handshake_timeout,
+                conn_stop,
+                &ep_name,
+                &ep_status,
+            )
+            .await;
         });
     }
+
+    // Release the listening socket BEFORE draining active connections so hot-reload can rebind cleanly.
+    drop(listener);
 
     // Drain active connections briefly on graceful shutdown.
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -201,7 +170,9 @@ async fn handle_tls_connection<A: StreamAcceptor>(
     handshake_timeout: Duration,
     stop: CancellationToken,
     ep_name: &str,
+    status: &ConnectStatus,
 ) {
+    let tag = format!("tls:{ep_name}");
     let accept_res = tokio::select! {
         biased;
         _ = stop.cancelled() => return,
@@ -211,12 +182,11 @@ async fn handle_tls_connection<A: StreamAcceptor>(
     let (mut tls_stream, _peer_info) = match accept_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
-            let safe = sanitize_tunnel_error(&err.to_string());
-            eprintln!("reach-connect tls [{ep_name}]: handshake failed: {safe}");
+            log_warn(&tag, &format!("handshake failed: {err}"));
             return;
         }
         Err(_) => {
-            eprintln!("reach-connect tls [{ep_name}]: handshake timed out");
+            log_warn(&tag, "handshake timed out");
             return;
         }
     };
@@ -227,23 +197,28 @@ async fn handle_tls_connection<A: StreamAcceptor>(
         res = tokio::time::timeout(TARGET_DIAL_TIMEOUT, TcpStream::connect(target)) => res,
     };
 
-    let mut upstream = match connect_res {
+    let upstream = match connect_res {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
-            let safe = sanitize_tunnel_error(&err.to_string());
-            eprintln!("reach-connect tls [{ep_name}]: target dial failed: {safe}");
+            let msg = format!("target dial failed: {err}");
+            log_warn(&tag, &msg);
+            status.record_error_without_state_change(msg);
             return;
         }
         Err(_) => {
-            eprintln!("reach-connect tls [{ep_name}]: target dial timed out");
+            let msg = "target dial timed out".to_owned();
+            log_warn(&tag, &msg);
+            status.record_error_without_state_change(msg);
             return;
         }
     };
 
-    configure_tcp_socket(&upstream);
-    if let Err(err) = copy_bidirectional_with_cancel(&mut tls_stream, &mut upstream, &stop).await {
-        let safe = sanitize_tunnel_error(&err.to_string());
-        eprintln!("reach-connect tls [{ep_name}]: forward error: {safe}");
+    net_util::configure_tcp_stream(&upstream);
+    let m = status.metrics();
+    let mut metered =
+        MeteredStream::new(upstream, Arc::clone(&m.bytes_tx), Arc::clone(&m.bytes_rx));
+    if let Err(err) = copy_bidirectional_with_cancel(&mut tls_stream, &mut metered, &stop).await {
+        log_warn(&tag, &format!("forward error: {err}"));
     }
 }
 
@@ -268,7 +243,27 @@ pub async fn run_prepared_tls_endpoint(
     stop: CancellationToken,
     status: ConnectStatus,
 ) {
-    let reloader = acceptor.spawn_reloader(stop.clone());
+    run_prepared_tls_endpoint_with_trigger(listener, acceptor, listener_cfg, None, stop, status)
+        .await;
+}
+
+/// Run a prepared `tls-direct` endpoint with an optional external reload wakeup trigger.
+pub async fn run_prepared_tls_endpoint_with_trigger(
+    listener: TcpListener,
+    acceptor: Arc<TlsStreamAcceptor>,
+    listener_cfg: TlsListenerConfig,
+    reload_trigger: Option<Arc<tokio::sync::Notify>>,
+    stop: CancellationToken,
+    status: ConnectStatus,
+) {
+    status.set_cert_expires_at(acceptor.leaf_cert_not_after_unix());
+    let poll = acceptor.reload_poll_interval();
+    let reloader = acceptor.spawn_reloader_with_trigger_and_status(
+        poll,
+        reload_trigger,
+        Some(status.clone()),
+        stop.clone(),
+    );
     serve_tls_listener(listener, acceptor, listener_cfg, stop, status).await;
     if tokio::time::timeout(RELOADER_SHUTDOWN_TIMEOUT, reloader)
         .await

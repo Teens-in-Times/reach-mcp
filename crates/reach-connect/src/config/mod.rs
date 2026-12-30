@@ -3,9 +3,9 @@ mod endpoints;
 mod validate;
 
 pub use endpoints::{
-    DEFAULT_RELAY_MAX_STREAMS, DEFAULT_RELAY_PORT, EndpointConfig, MAX_RELAY_MAX_STREAMS,
-    ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig, RelayEndpointConfig, SshEndpointConfig,
-    TlsAdvanced, TlsEndpointConfig,
+    DEFAULT_RELAY_MAX_STREAMS, DEFAULT_RELAY_PORT, EndpointConfig, GatewayEndpointConfig,
+    GatewayPeerConfig, MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
+    RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -23,7 +23,7 @@ fn default_target() -> SocketAddr {
     DEFAULT_TARGET
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectConfig {
     /// Default local `reach` MCP target address (defaults to `127.0.0.1:42373`).
@@ -49,22 +49,12 @@ const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl ConnectConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        use std::io::Read as _;
-        let (file, meta) = crate::fs_util::open_regular_file_read(path, false, "connect config")?;
-        ensure!(
-            meta.len() <= MAX_CONFIG_FILE_BYTES,
-            "connect config {} exceeds {MAX_CONFIG_FILE_BYTES}-byte safety limit",
-            path.display()
-        );
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(MAX_CONFIG_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read connect config {}", path.display()))?;
-        ensure!(
-            (bytes.len() as u64) <= MAX_CONFIG_FILE_BYTES,
-            "connect config {} grew beyond {MAX_CONFIG_FILE_BYTES}-byte safety limit during read",
-            path.display()
-        );
+        let (bytes, _) = crate::fs_util::read_regular_file_bounded(
+            path,
+            false,
+            MAX_CONFIG_FILE_BYTES,
+            "connect config",
+        )?;
         let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse connect config {}", path.display()))?;
         cfg.validate()?;
@@ -77,7 +67,9 @@ impl ConnectConfig {
     pub fn resolve_relative_paths(&mut self, base_dir: &Path) {
         for ep in &mut self.endpoints {
             match ep {
-                EndpointConfig::Ssh(_) => {}
+                EndpointConfig::Ssh(ssh) => {
+                    resolve_opt_rel_path(base_dir, &mut ssh.identity_file);
+                }
                 EndpointConfig::Tls(tls) => {
                     resolve_rel_path(base_dir, &mut tls.cert);
                     resolve_rel_path(base_dir, &mut tls.key);
@@ -93,6 +85,12 @@ impl ConnectConfig {
                 EndpointConfig::Proxy(proxy) => {
                     resolve_opt_rel_path(base_dir, &mut proxy.client_cert);
                     resolve_opt_rel_path(base_dir, &mut proxy.client_key);
+                }
+                EndpointConfig::Gateway(gw) => {
+                    for peer in &mut gw.peers {
+                        resolve_opt_rel_path(base_dir, &mut peer.client_cert);
+                        resolve_opt_rel_path(base_dir, &mut peer.client_key);
+                    }
                 }
             }
         }
@@ -122,6 +120,10 @@ impl ConnectConfig {
                 EndpointConfig::Proxy(proxy) => {
                     proxy.validate()?;
                     &proxy.name
+                }
+                EndpointConfig::Gateway(gw) => {
+                    gw.validate()?;
+                    &gw.name
                 }
             };
             ensure!(

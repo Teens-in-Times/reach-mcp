@@ -1,6 +1,10 @@
-//! Reach v3.0 Phase 3 relay tunnel: host connector, Mode B proxy client, and blind-forward server.
+//! Reach relay tunnel: host connector, Mode B proxy client, multi-peer HTTP gateway,
+//! and single-port blind-forward server.
 
+pub mod epoch_store;
+pub mod gateway;
 pub mod host;
+pub mod keepalive;
 pub mod mux;
 pub mod proto;
 pub mod proxy;
@@ -18,8 +22,7 @@ use rustls::{
     crypto::{verify_tls12_signature, verify_tls13_signature},
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
-use socket2::{SockRef, TcpKeepalive};
-use std::{io, path::Path, str::FromStr, sync::Arc, time::Duration};
+use std::{io, path::Path, str::FromStr, sync::Arc};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
@@ -60,11 +63,7 @@ impl FromStr for RelayTransport {
 
 /// Apply `TCP_NODELAY = true` and OS TCP keepalive probes to a connected socket.
 pub fn configure_tcp_stream(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
-    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    crate::net_util::configure_tcp_stream(stream);
 }
 
 /// Load PEM-encoded certificate chain and private key via `rustls-pki-types` (`PemObject`).
@@ -72,7 +71,24 @@ pub fn load_certs_and_key(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let (cert_bytes, _cert_fp) = crate::tls::cert::read_canonical_file(cert_path)
+    let (certs, key, _, _) = load_certs_and_key_with_fingerprints(cert_path, key_path)?;
+    Ok((certs, key))
+}
+
+/// Loaded PEM certificate chain, private key, and their canonical SHA-256 file fingerprints.
+pub type CertsAndKeyWithFingerprints = (
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+    [u8; 32],
+    [u8; 32],
+);
+
+/// Load PEM-encoded certificate chain and private key alongside their canonical SHA-256 hashes.
+pub fn load_certs_and_key_with_fingerprints(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<CertsAndKeyWithFingerprints> {
+    let (cert_bytes, cert_fp) = crate::tls::cert::read_canonical_file(cert_path)
         .with_context(|| format!("failed to read certificate PEM '{}'", cert_path.display()))?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -82,11 +98,11 @@ pub fn load_certs_and_key(
         "certificate PEM '{}' contained no certificates",
         cert_path.display()
     );
-    let (key_bytes, _key_fp) = crate::tls::cert::read_canonical_file(key_path)
+    let (key_bytes, key_fp) = crate::tls::cert::read_canonical_file(key_path)
         .with_context(|| format!("failed to read private key PEM '{}'", key_path.display()))?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .with_context(|| format!("failed to load private key PEM '{}'", key_path.display()))?;
-    Ok((certs, key))
+    Ok((certs, key, cert_fp.sha256, key_fp.sha256))
 }
 
 /// Build a hardened TLS 1.3 `ServerConfig` using `ring_crypto_provider()` and zero early data.
@@ -106,8 +122,8 @@ pub fn build_tls13_server_config(
     Ok(Arc::new(cfg))
 }
 
-/// Static TLS 1.3 `StreamAcceptor` used by `reach-connect relay` on this standalone branch.
-/// Phase 2's hot-reloading `TlsStreamAcceptor` can be dropped in directly at merge time.
+/// Static TLS 1.3 `StreamAcceptor` helper for tests and fixed-certificate harnesses.
+/// Production endpoints use hot-reloading `crate::tls::server::TlsStreamAcceptor`.
 #[derive(Clone)]
 pub struct SimpleTlsAcceptor {
     inner: TlsAcceptor,
@@ -231,6 +247,31 @@ pub fn build_tls13_client_config_multi(
     client_cert_and_key: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<ClientConfig>> {
+    let ca_bytes = if pinned_spki_sha256.is_empty() {
+        let ca_path = ca_cert_path.ok_or_else(|| {
+            anyhow!("either SPKI pin or CA certificate path must be configured for TLS 1.3 client")
+        })?;
+        let (bytes, _fp) = crate::tls::cert::read_canonical_file(ca_path)
+            .with_context(|| format!("failed to read CA cert PEM '{}'", ca_path.display()))?;
+        Some(bytes)
+    } else {
+        None
+    };
+    build_tls13_client_config_from_ca_pem(
+        pinned_spki_sha256,
+        ca_bytes.as_deref(),
+        client_cert_and_key,
+        alpn_protocols,
+    )
+}
+
+/// Build a TLS 1.3 `ClientConfig` from pre-read CA PEM bytes (avoids double-reading CA files).
+pub fn build_tls13_client_config_from_ca_pem(
+    pinned_spki_sha256: &[[u8; 32]],
+    ca_pem: Option<&[u8]>,
+    client_cert_and_key: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ClientConfig>> {
     let builder = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("failed to configure TLS 1.3 client protocol version")?;
@@ -248,15 +289,12 @@ pub fn build_tls13_client_config_multi(
             None => with_verifier.with_no_client_auth(),
         }
     } else {
-        let ca_path = ca_cert_path.ok_or_else(|| {
-            anyhow!("either SPKI pin or CA certificate path must be configured for TLS 1.3 client")
+        let ca_bytes = ca_pem.ok_or_else(|| {
+            anyhow!("either SPKI pin or CA certificate PEM must be provided for TLS 1.3 client")
         })?;
-        let (ca_bytes, _ca_fp) = crate::tls::cert::read_canonical_file(ca_path)
-            .with_context(|| format!("failed to read CA cert PEM '{}'", ca_path.display()))?;
         let mut roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_slice_iter(&ca_bytes) {
-            let cert = cert
-                .with_context(|| format!("failed to parse CA cert PEM '{}'", ca_path.display()))?;
+        for cert in CertificateDer::pem_slice_iter(ca_bytes) {
+            let cert = cert.context("failed to parse CA cert PEM")?;
             roots
                 .add(cert)
                 .context("failed to add CA certificate to root store")?;
@@ -273,26 +311,11 @@ pub fn build_tls13_client_config_multi(
     Ok(Arc::new(cfg))
 }
 
-/// Spawn a keepalive monitor driving periodic WebSocket Ping frames and enforcing Pong timeout.
+/// Spawn a keepalive monitor driving periodic Ping frames, RTT updates, sleep/wake checks,
+/// and Pong timeout enforcement.
 pub fn spawn_ws_keepalive(
     keepalive: Arc<ws::WsKeepaliveState>,
     stop: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(ws::WS_PING_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = ticker.tick() => {
-                    if keepalive.idle_duration() > ws::WS_PONG_TIMEOUT {
-                        stop.cancel();
-                        break;
-                    }
-                    keepalive.request_ping();
-                }
-            }
-        }
-    })
+    keepalive::spawn_keepalive_monitor(keepalive, None, stop)
 }

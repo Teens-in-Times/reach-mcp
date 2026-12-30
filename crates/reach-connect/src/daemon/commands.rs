@@ -3,8 +3,10 @@
 #[cfg(windows)]
 use super::{lock_files::write_shutdown_request, win_spawn};
 use super::{
-    lock_files::{is_lock_held, read_pid_file, remove_pid_file_if_matches_unlocked},
-    log_writer::{DEFAULT_LOG_MAX_BYTES, append_daemon_log_line, open_rotating_log_append},
+    lock_files::{
+        is_lock_held, read_pid_file, remove_pid_file_if_matches_unlocked, write_reload_request,
+    },
+    log_writer::append_daemon_log_line,
     process::{self, ProcessOwnership, check_process_ownership, is_connect_process_alive},
 };
 use crate::{
@@ -80,11 +82,13 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
     }
 
     let log_path = home.connect_log_file();
-    let stdout_log = open_rotating_log_append(&log_path, DEFAULT_LOG_MAX_BYTES)?;
-    let stderr_log = stdout_log
-        .try_clone()
-        .context("failed to duplicate rotating connect.log handle")?;
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state dir '{}'", parent.display()))?;
+    }
 
+    // Pass `--background-child` so the daemon owns `RotatingLogWriter` exclusively and rotates
+    // `connect.log` -> `connect.log.1` at runtime without Windows sharing violations.
     let exe = std::env::current_exe().context("failed to locate current reach-connect binary")?;
     let child_args: Vec<std::ffi::OsString> = vec![
         "--home".into(),
@@ -92,11 +96,21 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
         "--config".into(),
         config_path.as_os_str().to_os_string(),
         "serve".into(),
+        "--background-child".into(),
     ];
 
     #[cfg(windows)]
-    let child = win_spawn::spawn_detached_with_stdio(&exe, &child_args, stdout_log, stderr_log)
-        .context("failed to spawn detached background reach-connect process")?;
+    let child = {
+        let null_out = fs::OpenOptions::new()
+            .write(true)
+            .open("NUL")
+            .context("failed to open Windows NUL device for background child stdout")?;
+        let null_err = null_out
+            .try_clone()
+            .context("failed to duplicate Windows NUL device handle")?;
+        win_spawn::spawn_detached_with_stdio(&exe, &child_args, null_out, null_err)
+            .context("failed to spawn detached background reach-connect process")?
+    };
 
     #[cfg(not(windows))]
     let mut child = {
@@ -104,8 +118,8 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
         std::process::Command::new(&exe)
             .args(&child_args)
             .stdin(Stdio::null())
-            .stdout(stdout_log)
-            .stderr(stderr_log)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .process_group(0)
             .spawn()
             .context("failed to spawn background reach-connect process")?
@@ -147,14 +161,47 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
         );
     }
 
-    append_daemon_log_line(
-        &log_path,
-        &format!("[daemon] started background reach-connect PID {pid}"),
-    );
+    // Do not open/rotate connect.log from the parent while the child owns RotatingLogWriter.
     println!(
         "reach-connect started in background, PID {pid} (ready). Stop it with: reach-connect --home {} stop",
         home.root().display()
     );
+    Ok(())
+}
+
+/// Trigger a live config & TLS hot reload on the running `reach-connect` daemon.
+pub fn cmd_reload(home: &ReachHome) -> Result<()> {
+    let pid_file = home.connect_pid_file();
+    let Some(pid) = read_pid_file(&pid_file) else {
+        bail!(
+            "reach-connect is not running (no PID file at {})",
+            pid_file.display()
+        );
+    };
+    match check_process_ownership(pid)? {
+        ProcessOwnership::NotRunning => {
+            bail!("reach-connect PID {pid} is not running");
+        }
+        ProcessOwnership::OtherProgram => {
+            bail!(
+                "PID {pid} now belongs to another program; inspect {}",
+                pid_file.display()
+            );
+        }
+        ProcessOwnership::Owned => {}
+    }
+    ensure!(
+        is_lock_held(home),
+        "reach-connect PID {pid} does not hold daemon lock {}",
+        home.connect_lock_file().display()
+    );
+
+    write_reload_request(&home.connect_reload_req_file(), pid)?;
+    #[cfg(not(windows))]
+    {
+        let _ = process::send_unix_signal(pid, process::SIGHUP);
+    }
+    println!("Triggered hot reload for reach-connect PID {pid}");
     Ok(())
 }
 

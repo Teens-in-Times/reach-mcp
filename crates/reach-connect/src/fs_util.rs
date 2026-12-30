@@ -266,6 +266,13 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// If `path` exists as a reload trigger file (e.g. `connect.reload.req` or `relay.reload.req`),
+/// remove it and return `true`. Uses a lightweight `symlink_metadata` existence pre-check so
+/// absent-file polls skip delete-intent open syscalls.
+pub fn consume_reload_request_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok() && fs::remove_file(path).is_ok()
+}
+
 /// Atomically write `data` to `path` via a unique same-directory temp file + `sync_all` + rename.
 /// On Unix, sets `0o600` when `private` is `true`, else `0o644`.
 pub fn write_file_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {

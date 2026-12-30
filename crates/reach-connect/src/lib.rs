@@ -9,6 +9,8 @@ pub mod forward;
 pub mod fs_util;
 pub mod home;
 pub mod keygen;
+pub mod log_util;
+pub mod net_util;
 pub mod relay;
 pub mod sanitize;
 pub mod ssh;

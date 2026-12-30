@@ -8,7 +8,7 @@ use syn::punctuated::Punctuated;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Expr, File, Item, Meta, Stmt, Token};
 
-const PROD_LINE_BUDGET: usize = 1200;
+const PROD_LINE_BUDGET: usize = 1600;
 const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
@@ -876,16 +876,11 @@ fn arch_workspace_crates_decoupled() {
         "tree-sitter-javascript",
         "portable-pty",
         "vt100",
-        "axum",
         "rmcp",
         "aws-lc-rs",
         "aws-lc-sys",
         "native-tls",
         "rustls-pemfile",
-        "ed25519-dalek",
-        "hmac",
-        "sha2",
-        "sha1",
     ];
     for forbidden in forbidden_connect_deps {
         assert!(

@@ -1,7 +1,6 @@
 //! Relay server configuration, WebSocket path validation, and dual-stack listener binding.
 
 use anyhow::{Context, Result, ensure};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -94,26 +93,21 @@ pub struct HotReloadRelayParams {
     pub reload_req_file: Option<PathBuf>,
 }
 
+/// Optional operational extensions for `run_relay_server_with_reloader_and_extras`.
+#[derive(Default)]
+pub struct RelayServerExtras {
+    pub proxy_protocol: bool,
+    /// Trusted L4 proxy IP/CIDR allowlist when `proxy_protocol` is enabled.
+    /// Defaults strictly to loopback (`127.0.0.0/8`, `::1/128`) if empty.
+    pub trusted_proxies: Vec<crate::relay::server::proxy_proto::IpNet>,
+    pub invites: Option<Arc<crate::relay::server::invites::InviteStore>>,
+    pub metrics: Option<Arc<crate::relay::server::metrics::RelayMetrics>>,
+    pub admin_listen: Option<SocketAddr>,
+}
+
 /// Bind a dual-stack TCP listener (for IPv6 bind addresses).
 pub fn bind_dual_stack_listener(addr: SocketAddr) -> Result<TcpListener> {
-    let domain = Domain::for_address(addr);
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
-        .context("failed to create TCP listener socket")?;
-    // Omit SO_REUSEADDR on Windows where it allows another process to hijack the bound port.
-    #[cfg(not(windows))]
-    socket.set_reuse_address(true)?;
-    if addr.is_ipv6() {
-        socket
-            .set_only_v6(false)
-            .context("failed to enable dual-stack IPV6_V6ONLY=0 on IPv6 listener")?;
-    }
-    socket.set_nonblocking(true)?;
-    socket
-        .bind(&addr.into())
-        .with_context(|| format!("failed to bind relay listener on {addr}"))?;
-    socket.listen(1024)?;
-    let std_listener: std::net::TcpListener = socket.into();
-    TcpListener::from_std(std_listener).context("failed to wrap TcpListener in tokio")
+    crate::net_util::bind_dual_stack_listener(addr, false)
 }
 
 #[cfg(test)]

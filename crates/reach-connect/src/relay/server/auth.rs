@@ -200,6 +200,16 @@ impl NodeRegistry {
         self.registered_snis.contains(sni_label)
     }
 
+    /// Number of currently registered nodes.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Return `true` if no nodes are registered.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     /// Authenticate an incoming `AuthFrame` against the registry.
     ///
     /// Evaluates all configured keys (1 or 2) without short-circuiting.

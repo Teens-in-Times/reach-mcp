@@ -59,6 +59,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             let to_copy = remaining.len().min(buf.remaining());
             buf.put_slice(&remaining[..to_copy]);
             self.pos += to_copy;
+            if self.pos >= self.prefix.len() {
+                // Free the ClientHello prefix buffer immediately once fully replayed.
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -132,6 +137,34 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result
         let start = raw_buf.len();
         raw_buf.resize(start + rec_len, 0);
         stream.read_exact(&mut raw_buf[start..]).await?;
+
+        // Fast path: single-record ClientHello (99%+ of connections) avoids allocating/copying `hs_buf`.
+        if hs_buf.is_empty() && start == 5 {
+            let rec = &raw_buf[5..];
+            if rec[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                bail!("expected TLS ClientHello (0x01), got 0x{:02x}", rec[0]);
+            }
+            if rec.len() >= 4 {
+                let hs_len =
+                    (usize::from(rec[1]) << 16) | (usize::from(rec[2]) << 8) | usize::from(rec[3]);
+                ensure!(
+                    hs_len > 0
+                        && hs_len
+                            .checked_add(4)
+                            .is_some_and(|total| total <= 2 * MAX_TLS_RECORD_LEN),
+                    "invalid ClientHello length {hs_len}"
+                );
+                if rec.len() >= 4 + hs_len {
+                    let sni = parse_client_hello_sni(&rec[4..4 + hs_len])?;
+                    return Ok(ClientHelloPeek { sni, raw_buf });
+                }
+                expected_hs_len = Some(hs_len);
+            }
+            // Fragmented across multiple TLS records (e.g., PQ hybrid): promote into `hs_buf`.
+            hs_buf.extend_from_slice(rec);
+            continue;
+        }
+
         hs_buf.extend_from_slice(&raw_buf[start..]);
 
         if hs_buf[0] != TLS_HANDSHAKE_CLIENT_HELLO {

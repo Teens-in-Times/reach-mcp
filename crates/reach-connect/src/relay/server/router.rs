@@ -217,6 +217,40 @@ impl RelayRouter {
         pruned
     }
 
+    /// Disconnect currently active or pending sessions for revoked/unregistered `sni_label`s
+    /// (cancelling their `CancellationToken`s after dropping each shard lock) and prune all idle
+    /// unregistered slots, while preserving monotonic epochs for every still-registered node.
+    pub fn disconnect_and_prune_unregistered(&self, registered_snis: &HashSet<String>) -> usize {
+        let mut pruned = 0usize;
+        for shard in self.shards.iter() {
+            let mut tokens_to_cancel = Vec::new();
+            {
+                let mut guard = rwlock_write_or_recover(&shard.0);
+                let before = guard.len();
+                for (sni, slot) in guard.iter_mut() {
+                    if !registered_snis.contains(sni) {
+                        if let Some(active) = slot.active.take() {
+                            tokens_to_cancel.push(active.stop);
+                        }
+                        if let Some(pending) = slot.pending_stop.take() {
+                            tokens_to_cancel.push(pending);
+                        }
+                    }
+                }
+                guard.retain(|sni, slot| {
+                    registered_snis.contains(sni)
+                        || slot.active.is_some()
+                        || slot.pending_stop.is_some()
+                });
+                pruned = pruned.saturating_add(before.saturating_sub(guard.len()));
+            }
+            for token in tokens_to_cancel {
+                token.cancel();
+            }
+        }
+        pruned
+    }
+
     /// Alias for [`Self::prune_unregistered_idle`] reconciling per-shard registered node slots.
     pub fn reconcile_registered_nodes(&self, registered_snis: &HashSet<String>) -> usize {
         self.prune_unregistered_idle(registered_snis)

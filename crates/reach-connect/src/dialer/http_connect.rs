@@ -176,12 +176,14 @@ pub(super) fn validate_connect_status_line(status_line: &str) -> Result<()> {
 impl OutboundDialer for HttpConnectDialer {
     async fn dial(&self, host: &str, port: u16) -> Result<TcpStream> {
         validate_target(host, port)?;
-        let proxy_addr = self.proxy.connect_addr();
         let fut = async {
-            let mut stream = TcpStream::connect(&proxy_addr)
-                .await
-                .with_context(|| format!("could not connect to HTTP proxy {}", self.proxy))?;
-            let _ = stream.set_nodelay(true);
+            let mut stream = crate::net_util::happy_eyeballs_connect(
+                &self.proxy.host,
+                self.proxy.port,
+                DIAL_TIMEOUT,
+            )
+            .await
+            .with_context(|| format!("could not connect to HTTP proxy {}", self.proxy))?;
             self.handshake(&mut stream, host, port).await?;
             Ok(stream)
         };

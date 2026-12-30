@@ -16,12 +16,13 @@ mod process;
 #[cfg(windows)]
 mod win_spawn;
 
-pub use commands::{cmd_serve_background, cmd_status, cmd_stop};
+pub use commands::{cmd_reload, cmd_serve_background, cmd_status, cmd_stop};
 #[cfg(windows)]
 pub use lock_files::spawn_shutdown_req_watcher;
 pub use lock_files::{
-    DaemonLockGuard, check_and_consume_shutdown_request, is_lock_held, read_pid_file,
-    write_pid_file_atomic, write_shutdown_request,
+    DaemonLockGuard, check_and_consume_reload_request, check_and_consume_shutdown_request,
+    is_lock_held, read_pid_file, spawn_reload_req_watcher, write_pid_file_atomic,
+    write_reload_request, write_shutdown_request,
 };
 pub use log_writer::{DEFAULT_LOG_MAX_BYTES, RotatingLogWriter, open_rotating_log_append};
 pub use process::is_connect_process_alive;

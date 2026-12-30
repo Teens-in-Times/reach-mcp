@@ -57,16 +57,17 @@ where
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EndpointConfig {
     Ssh(SshEndpointConfig),
     Tls(TlsEndpointConfig),
     Relay(RelayEndpointConfig),
     Proxy(ProxyEndpointConfig),
+    Gateway(GatewayEndpointConfig),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshEndpointConfig {
     #[serde(default = "default_endpoint_name")]
@@ -81,6 +82,24 @@ pub struct SshEndpointConfig {
     /// Optional outbound proxy URI (`socks5://...`, `socks5h://...`, `http://...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Optional SSH port override (passes `-p <port>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional SSH username override (passes `-l <user>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional SSH private key file override (passes `-i <path>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<PathBuf>,
+    /// Optional remote bind address for `-R` forwarding (defaults to `127.0.0.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bind_addr: Option<String>,
+    /// Optional `ServerAliveInterval` in seconds (defaults to `10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_alive_interval: Option<u16>,
+    /// Optional `ServerAliveCountMax` count (defaults to `4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_alive_count_max: Option<u16>,
 }
 
 /// Optional tuning knobs for direct TLS endpoints.
@@ -114,7 +133,7 @@ impl TlsAdvanced {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsEndpointConfig {
     #[serde(default = "default_tls_endpoint_name")]
@@ -185,7 +204,7 @@ impl RelayAdvanced {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelayEndpointConfig {
     #[serde(default = "default_relay_endpoint_name")]
@@ -227,7 +246,7 @@ pub struct RelayEndpointConfig {
     pub advanced: RelayAdvanced,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyEndpointConfig {
     #[serde(default = "default_proxy_endpoint_name")]
@@ -262,8 +281,43 @@ fn default_relay_endpoint_name() -> String {
     "relay".to_owned()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPeerConfig {
+    pub name: String,
+    pub relay_host: String,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    pub sni: String,
+    #[serde(
+        deserialize_with = "de_string_or_vec_nonempty",
+        serialize_with = "ser_single_or_vec"
+    )]
+    pub pinned_spki_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayEndpointConfig {
+    #[serde(default = "default_gateway_endpoint_name")]
+    pub name: String,
+    pub listen: SocketAddr,
+    #[serde(default)]
+    pub peers: Vec<GatewayPeerConfig>,
+}
+
 fn default_proxy_endpoint_name() -> String {
     "proxy".to_owned()
+}
+
+fn default_gateway_endpoint_name() -> String {
+    "gateway".to_owned()
 }
 
 fn default_relay_port() -> u16 {

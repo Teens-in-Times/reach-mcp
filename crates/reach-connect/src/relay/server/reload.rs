@@ -19,8 +19,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    relay::server::{auth::NodeRegistry, router::RelayRouter},
-    sanitize::sanitize_tunnel_error,
+    log_util,
+    relay::server::{auth::NodeRegistry, metrics::RelayMetrics, router::RelayRouter},
     sync_util::{lock_or_recover, rwlock_read_or_recover, rwlock_write_or_recover},
     tls::{
         cert::{FileFingerprint, retry_delay_for_failure},
@@ -87,6 +87,11 @@ impl ReloadableRegistry {
         *rwlock_write_or_recover(&self.bound_router) = Some(router);
     }
 
+    /// Path to the watched `nodes.json`, if any.
+    pub fn nodes_file(&self) -> Option<&Path> {
+        self.nodes_file.as_deref()
+    }
+
     /// Return a snapshot of the currently active `Arc<NodeRegistry>`.
     pub fn snapshot(&self) -> Arc<NodeRegistry> {
         rwlock_read_or_recover(&self.registry).clone()
@@ -98,6 +103,28 @@ impl ReloadableRegistry {
     /// Lock order: `self.registry (read)` -> `self.bound_router (read, cloned & dropped)` -> per-shard `router` write.
     pub fn prune_bound_router_idle(&self) {
         let reg_guard = rwlock_read_or_recover(&self.registry);
+        let router_opt = rwlock_read_or_recover(&self.bound_router).clone();
+        if let Some(router) = router_opt {
+            let _ = router.prune_unregistered_idle(reg_guard.registered_sni_set());
+        }
+    }
+
+    /// Actively disconnect revoked sessions and prune unregistered slots on `nodes.json` reload.
+    pub fn disconnect_and_prune_bound_router(&self) {
+        let reg_guard = rwlock_read_or_recover(&self.registry);
+        let router_opt = rwlock_read_or_recover(&self.bound_router).clone();
+        if let Some(router) = router_opt {
+            let _ = router.disconnect_and_prune_unregistered(reg_guard.registered_sni_set());
+        }
+    }
+
+    /// Fast-path prune used on session disconnect: skips scanning all 16 router shards when
+    /// `sni_label` is still registered in the latest `NodeRegistry`.
+    pub fn prune_if_unregistered(&self, sni_label: &str) {
+        let reg_guard = rwlock_read_or_recover(&self.registry);
+        if reg_guard.contains_sni(sni_label) {
+            return;
+        }
         let router_opt = rwlock_read_or_recover(&self.bound_router).clone();
         if let Some(router) = router_opt {
             let _ = router.prune_unregistered_idle(reg_guard.registered_sni_set());
@@ -133,7 +160,7 @@ impl ReloadableRegistry {
                 }
             };
             if committed {
-                self.prune_bound_router_idle();
+                self.disconnect_and_prune_bound_router();
                 return Ok(true);
             }
         }
@@ -142,10 +169,8 @@ impl ReloadableRegistry {
 }
 
 /// If `path` exists as a reload trigger file (`relay.reload.req`), remove it and return `true`.
-/// Uses a lightweight `symlink_metadata` existence check (`PERF-13`) so absent-file polls skip
-/// delete-intent file-open syscalls.
 pub fn consume_reload_request_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok() && std::fs::remove_file(path).is_ok()
+    crate::fs_util::consume_reload_request_file(path)
 }
 
 /// Background hot-reload coordinator for `reach-relay`.
@@ -154,6 +179,7 @@ pub struct RelayHotReloader {
     registry: Arc<ReloadableRegistry>,
     poll_interval: Duration,
     reload_req_file: Option<PathBuf>,
+    metrics: Option<Arc<RelayMetrics>>,
 }
 
 impl RelayHotReloader {
@@ -168,22 +194,45 @@ impl RelayHotReloader {
             registry,
             poll_interval,
             reload_req_file,
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<RelayMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Attempt to reload both TLS certificates and `nodes.json`, logging sanitized errors
     /// and returning `true` if all attempted reloads succeeded.
     pub fn reload_all_if_changed(&self) -> bool {
         let mut ok = true;
-        if let Err(err) = self.tls_acceptor.reload_if_changed() {
-            ok = false;
-            let safe = sanitize_tunnel_error(&err.to_string());
-            eprintln!("reach-relay: TLS certificate reload failed (keeping active cert): {safe}");
+        let mut any_changed = false;
+        match self.tls_acceptor.reload_if_changed() {
+            Ok(changed) => any_changed |= changed,
+            Err(err) => {
+                ok = false;
+                log_util::log_warn(
+                    "reach-relay",
+                    &format!("TLS certificate reload failed (keeping active cert): {err}"),
+                );
+            }
         }
-        if let Err(err) = self.registry.reload_if_changed() {
-            ok = false;
-            let safe = sanitize_tunnel_error(&err.to_string());
-            eprintln!("reach-relay: nodes.json reload failed (keeping active registry): {safe}");
+        match self.registry.reload_if_changed() {
+            Ok(changed) => any_changed |= changed,
+            Err(err) => {
+                ok = false;
+                log_util::log_warn(
+                    "reach-relay",
+                    &format!("nodes.json reload failed (keeping active registry): {err}"),
+                );
+            }
+        }
+        if any_changed {
+            log_util::log_info("reach-relay", "hot-reloaded TLS/nodes configuration");
+            if let Some(m) = &self.metrics {
+                m.mark_reloaded();
+            }
         }
         ok
     }

@@ -1,15 +1,19 @@
 //! Multi-endpoint connector status snapshot schema and atomic file persistence.
+//!
+//! Supports dynamic registration/removal of endpoints so `connect.json` hot-reload
+//! reflects added, removed, and restarted endpoints without restarting the daemon.
 
 use crate::{
     sanitize::sanitize_tunnel_error,
     status::{ConnectStatus, now_unix},
+    sync_util::{rwlock_read_or_recover, rwlock_write_or_recover},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -20,17 +24,37 @@ pub const STATUS_HEARTBEAT_SECS: u64 = 15;
 pub const STATUS_STALE_SECS: u64 = 60;
 pub const MAX_STATUS_FILE_BYTES: u64 = 64 * 1024;
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectEndpointStatus {
     pub name: String,
     pub kind: String,
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub reconnects: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_since_unix: Option<u64>,
     pub updated_at_unix: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_streams: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_connections: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub bytes_tx: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub bytes_rx: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_expires_at_unix: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,32 +66,56 @@ pub struct ConnectStatusSnapshot {
     pub endpoints: Vec<ConnectEndpointStatus>,
 }
 
-/// Shared registry of all active endpoints managed by a `reach-connect` instance.
+/// Shared dynamically-updatable registry of all active endpoints managed by `reach-connect`.
 pub struct StatusRegistry {
-    target: String,
-    entries: Vec<(&'static str, ConnectStatus)>,
+    target: RwLock<String>,
+    entries: RwLock<Vec<(String, &'static str, ConnectStatus)>>,
     notify: Arc<Notify>,
 }
 
 impl StatusRegistry {
     pub fn new(target: impl Into<String>) -> Self {
         Self {
-            target: target.into(),
-            entries: Vec::new(),
+            target: RwLock::new(target.into()),
+            entries: RwLock::new(Vec::new()),
             notify: Arc::new(Notify::new()),
         }
     }
 
-    pub fn register(&mut self, kind: &'static str, name: impl Into<String>) -> ConnectStatus {
-        let status = ConnectStatus::with_notifier(name, true, Arc::clone(&self.notify));
-        self.entries.push((kind, status.clone()));
+    pub fn set_target(&self, target: impl Into<String>) {
+        *rwlock_write_or_recover(&self.target) = target.into();
+        self.notify.notify_one();
+    }
+
+    pub fn register(&self, kind: &'static str, name: impl Into<String>) -> ConnectStatus {
+        let name = name.into();
+        let status = ConnectStatus::with_notifier(name.clone(), true, Arc::clone(&self.notify));
+        let mut entries = rwlock_write_or_recover(&self.entries);
+        if let Some(existing) = entries.iter_mut().find(|(n, _, _)| n == &name) {
+            *existing = (name, kind, status.clone());
+        } else {
+            entries.push((name, kind, status.clone()));
+        }
+        drop(entries);
+        self.notify.notify_one();
         status
+    }
+
+    pub fn unregister(&self, name: &str) {
+        let mut entries = rwlock_write_or_recover(&self.entries);
+        entries.retain(|(n, _, _)| n != name);
+        drop(entries);
+        self.notify.notify_one();
     }
 
     pub fn snapshot(&self, force_stopped: bool) -> ConnectStatusSnapshot {
         let now_s = now_unix();
-        let endpoints = self
-            .entries
+        let target = rwlock_read_or_recover(&self.target).clone();
+        let entries: Vec<(&'static str, ConnectStatus)> = rwlock_read_or_recover(&self.entries)
+            .iter()
+            .map(|(_, kind, st)| (*kind, st.clone()))
+            .collect();
+        let endpoints = entries
             .iter()
             .map(|(kind, status)| {
                 let snap = status.snapshot();
@@ -78,6 +126,11 @@ impl StatusRegistry {
                         "stopped".to_owned()
                     } else {
                         snap.state.to_owned()
+                    },
+                    last_error_kind: if force_stopped {
+                        None
+                    } else {
+                        snap.last_error_kind.map(str::to_owned)
                     },
                     detail: if force_stopped {
                         None
@@ -95,6 +148,17 @@ impl StatusRegistry {
                     } else {
                         snap.updated_at_unix
                     },
+                    active_streams: if force_stopped {
+                        0
+                    } else {
+                        snap.active_streams
+                    },
+                    total_connections: snap.total_connections,
+                    bytes_tx: snap.bytes_tx,
+                    bytes_rx: snap.bytes_rx,
+                    rtt_ms: if force_stopped { None } else { snap.rtt_ms },
+                    current_epoch: snap.current_epoch,
+                    cert_expires_at_unix: snap.cert_expires_at_unix,
                 }
             })
             .collect();
@@ -102,7 +166,7 @@ impl StatusRegistry {
             version: STATUS_SCHEMA_VERSION,
             pid: std::process::id(),
             updated_at_unix: now_s,
-            target: self.target.clone(),
+            target,
             endpoints,
         }
     }
@@ -173,7 +237,7 @@ mod tests {
     static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn atomic_snapshot_write_sanitizes_and_marks_stopped() {
+    fn atomic_snapshot_write_sanitizes_preserves_metrics_and_supports_dynamic_unregister() {
         let dir = std::env::temp_dir().join(format!(
             "reach-connect-status-file-{}-{}",
             std::process::id(),
@@ -182,7 +246,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let status_path = dir.join("connect-status.json");
 
-        let mut reg = StatusRegistry::new("127.0.0.1:42373");
+        let reg = StatusRegistry::new("127.0.0.1:42373");
         let ssh = reg.register("ssh", "primary-ssh");
         let tls = reg.register("tls", "direct-tls");
         ssh.set(
@@ -195,6 +259,11 @@ mod tests {
         );
         ssh.set("reconnecting", None, true);
         tls.set("connected", None, false);
+        tls.record_rtt_ms(18);
+        tls.set_epoch(3);
+        let _g = tls.enter_stream();
+        tls.metrics().bytes_tx.fetch_add(100, Ordering::Relaxed);
+        tls.metrics().bytes_rx.fetch_add(200, Ordering::Relaxed);
 
         let snap = reg.snapshot(false);
         write_status_snapshot_atomic(&status_path, &snap).unwrap();
@@ -206,11 +275,24 @@ mod tests {
         assert_eq!(loaded.endpoints[0].name, "primary-ssh");
         assert_eq!(loaded.endpoints[0].kind, "ssh");
         assert_eq!(loaded.endpoints[0].reconnects, 1);
+        assert_eq!(
+            loaded.endpoints[0].last_error_kind.as_deref(),
+            Some("other")
+        );
         let detail = loaded.endpoints[0].detail.as_deref().unwrap_or("");
         assert!(!detail.contains("supersecret"));
         assert!(!detail.contains("/home/alice"));
         assert_eq!(loaded.endpoints[1].state, "connected");
+        assert_eq!(loaded.endpoints[1].active_streams, 1);
+        assert_eq!(loaded.endpoints[1].total_connections, 1);
+        assert_eq!(loaded.endpoints[1].bytes_tx, 100);
+        assert_eq!(loaded.endpoints[1].bytes_rx, 200);
+        assert_eq!(loaded.endpoints[1].rtt_ms, Some(18));
+        assert_eq!(loaded.endpoints[1].current_epoch, Some(3));
         assert!(loaded.endpoints[1].connected_since_unix.is_some());
+
+        reg.unregister("primary-ssh");
+        assert_eq!(reg.snapshot(false).endpoints.len(), 1);
 
         let stopped = reg.snapshot(true);
         write_status_snapshot_atomic(&status_path, &stopped).unwrap();
@@ -219,7 +301,7 @@ mod tests {
             loaded_stopped
                 .endpoints
                 .iter()
-                .all(|e| e.state == "stopped")
+                .all(|e| e.state == "stopped" && e.active_streams == 0 && e.rtt_ms.is_none())
         );
         assert!(
             loaded_stopped
