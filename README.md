@@ -55,7 +55,7 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 ## 架构概览（双 Crate 零互依赖 + L0–L4 分层 DAG）
 
-`crates/reach-core/tests/arch_fitness.rs` 强制校验两 crate 绝对零互依赖（`arch_workspace_crates_decoupled`）、顶层模块无环 DAG（L4 → L0）、`windows_pty` 边界、单文件 `<= 700` 生产行（零白名单）与零生产 `.unwrap()`：
+`crates/reach-core/tests/arch_fitness.rs` 强制校验两 crate 绝对零互依赖（`arch_workspace_crates_decoupled`）、顶层模块无环 DAG（L4 → L0）、`windows_pty` 边界、单文件 `<= 1600` 生产行（零白名单）与零生产 `.unwrap()`：
 
 ```mermaid
 flowchart TB
