@@ -215,6 +215,16 @@ pub(super) fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
                 Ok(ProcessOwnership::OtherProgram)
             };
         }
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let (Ok(self_meta), Ok(target_meta)) = (
+                fs::metadata("/proc/self"),
+                fs::metadata(format!("/proc/{pid}")),
+            ) && self_meta.uid() != target_meta.uid()
+            {
+                return Ok(ProcessOwnership::OtherProgram);
+            }
+        }
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok();
         let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
         if comm.is_none() && cmdline.is_none() && !is_unix_pid_alive(pid) {

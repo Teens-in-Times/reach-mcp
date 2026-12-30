@@ -220,8 +220,12 @@ enum Command {
     },
     /// Enroll this host into a relay using a one-time `reach-invite://v1/...` URI and print a `reach-peer://v1/...` sharing ticket.
     Join {
-        /// One-time invite URI issued by `reach-relay invite`.
-        invite: String,
+        /// One-time invite URI issued by `reach-relay invite` (omit with `--invite-stdin` or pass `-` to read from stdin).
+        #[arg(required_unless_present = "invite_stdin")]
+        invite: Option<String>,
+        /// Read the one-time `reach-invite://v1/...` URI from stdin instead of argv to keep tokens out of process listings and shell history.
+        #[arg(long = "invite-stdin", conflicts_with = "invite")]
+        invite_stdin: bool,
         /// Local endpoint name in connect.json (default: invite's node_id).
         #[arg(long)]
         name: Option<String>,
@@ -603,9 +607,15 @@ async fn run_join(
         .endpoints
         .iter()
         .position(|ep| endpoint_cfg_name(ep) == ep_name);
-    if existing_slot.is_some() && !force {
-        bail!(
+    if let Some(idx) = existing_slot {
+        ensure!(
+            force,
             "endpoint '{ep_name}' already exists in {} (pass --force to overwrite)",
+            config_path.display()
+        );
+        ensure!(
+            matches!(cfg.endpoints.get(idx), Some(EndpointConfig::Relay(_))),
+            "endpoint '{ep_name}' in {} is not a relay endpoint; refusing to overwrite with join --force",
             config_path.display()
         );
     }
@@ -624,9 +634,52 @@ async fn run_join(
     let abs_cert = base_dir.join(&rel_cert);
     let abs_tls_key = base_dir.join(&rel_tls_key);
 
-    // Pre-validate final credential paths BEFORE staging or consuming the remote invite.
+    // Pre-validate final credential paths and candidate ConnectConfig BEFORE staging or consuming the remote invite.
     for dst in [&abs_key, &abs_pub, &abs_cert, &abs_tls_key] {
         ensure_join_target_writable(dst, force)?;
+    }
+    let normalized_sni =
+        reach_connect::relay::server::sni::validate_sni_hostname(&ticket.sni_label)
+            .context("invalid sni_label in invite ticket")?;
+    {
+        let mut candidate_cfg = cfg.clone();
+        let preview_ep = EndpointConfig::Relay(RelayEndpointConfig {
+            name: ep_name.clone(),
+            relay_host: ticket.relay_host.clone(),
+            relay_port: ticket.relay_port,
+            control_sni: ticket.control_sni.clone(),
+            node_id: ticket.node_id.clone(),
+            sni_label: normalized_sni,
+            auth: RelayAuthConfig::Ed25519,
+            key_file: rel_key.clone(),
+            tls_cert: rel_cert.clone(),
+            tls_key: rel_tls_key.clone(),
+            mtls: MtlsMode::Off,
+            client_ca: None,
+            pinned_spki_sha256: Vec::new(),
+            transport: ticket.transport,
+            relay_spki_sha256: vec![ticket.relay_spki_sha256.clone()],
+            relay_ca: None,
+            proxy: proxy_raw.clone(),
+            target,
+            advanced: RelayAdvanced {
+                ws_path: ticket.ws_path.clone(),
+                ..RelayAdvanced::default()
+            },
+        });
+        if let Some(idx) = existing_slot
+            && let Some(slot) = candidate_cfg.endpoints.get_mut(idx)
+        {
+            *slot = preview_ep;
+        } else {
+            candidate_cfg.endpoints.push(preview_ep);
+        }
+        candidate_cfg.validate().with_context(|| {
+            format!(
+                "existing config {} would fail validation",
+                config_path.display()
+            )
+        })?;
     }
 
     // Generate credentials into same-directory staged temp files so a failed `join --force`
@@ -676,21 +729,43 @@ async fn run_join(
 
     let outcome = perform_enrollment(&ticket, proxy_cfg, &ed_res.public_key_hex).await?;
 
-    // Enrollment succeeded on the relay: atomically promote staged credentials into place.
-    for (staged, dst) in [
-        (&staged_key, &abs_key),
-        (&staged_pub, &abs_pub),
-        (&staged_cert, &abs_cert),
-        (&staged_tls_key, &abs_tls_key),
-    ] {
-        ensure_join_target_writable(dst, true)?;
-        rename_with_retry(staged, dst).with_context(|| {
-            format!(
-                "relay invite was consumed for '{}' but promoting credential to '{}' failed",
-                outcome.node_id,
-                dst.display()
-            )
-        })?;
+    // Enrollment succeeded on the relay: promote staged credentials with rollback on mid-way failure.
+    let promotion_plan = [
+        (&staged_key, &abs_key, true),
+        (&staged_pub, &abs_pub, false),
+        (&staged_cert, &abs_cert, false),
+        (&staged_tls_key, &abs_tls_key, true),
+    ];
+    let backups: [Option<Vec<u8>>; 4] = [
+        std::fs::read(&abs_key).ok(),
+        std::fs::read(&abs_pub).ok(),
+        std::fs::read(&abs_cert).ok(),
+        std::fs::read(&abs_tls_key).ok(),
+    ];
+    for (idx, (staged, dst, _private)) in promotion_plan.iter().enumerate() {
+        let step_res = ensure_join_target_writable(dst, true)
+            .and_then(|()| rename_with_retry(staged, dst).map_err(anyhow::Error::from))
+            .with_context(|| {
+                format!(
+                    "relay invite was consumed for '{}' but promoting credential to '{}' failed",
+                    outcome.node_id,
+                    dst.display()
+                )
+            });
+        if let Err(err) = step_res {
+            for prev_idx in (0..idx).rev() {
+                let (_, prev_dst, prev_priv) = promotion_plan[prev_idx];
+                match &backups[prev_idx] {
+                    Some(bytes) => {
+                        let _ = write_file_atomic(prev_dst, bytes, prev_priv);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(prev_dst);
+                    }
+                }
+            }
+            return Err(err);
+        }
     }
     staged_guard.committed = true;
     let new_ep = EndpointConfig::Relay(RelayEndpointConfig {
@@ -784,6 +859,7 @@ fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result
             let parsed = PeerTicket::decode_uri(&ticket)?;
             let peer_name = name.unwrap_or(parsed.name);
             validate_peer_name(&peer_name)?;
+            validate_peer_name(&gateway).context("invalid --gateway endpoint name")?;
             if let Some(p) = &proxy {
                 ProxyConfig::parse(p).context("invalid --proxy URI")?;
             }
@@ -870,18 +946,21 @@ fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result
             let Some(EndpointConfig::Gateway(gw)) = cfg
                 .endpoints
                 .iter_mut()
-                .find(|ep| matches!(ep, EndpointConfig::Gateway(g) if g.name == gateway))
+                .find(|ep| {
+                    matches!(ep, EndpointConfig::Gateway(g) if g.name.eq_ignore_ascii_case(&gateway))
+                })
             else {
                 bail!(
                     "gateway endpoint '{gateway}' not found in {}",
                     config_path.display()
                 );
             };
+            let gw_actual_name = gw.name.clone();
             let before = gw.peers.len();
-            gw.peers.retain(|p| p.name != name);
+            gw.peers.retain(|p| !p.name.eq_ignore_ascii_case(&name));
             ensure!(
                 gw.peers.len() < before,
-                "peer '{name}' not found in gateway '{gateway}'"
+                "peer '{name}' not found in gateway '{gw_actual_name}'"
             );
             save_connect_config_atomic(home, config_path, &cfg)?;
             println!(
@@ -979,16 +1058,40 @@ fn run_cli(args: Args) -> Result<()> {
         }
         Command::Join {
             invite,
+            invite_stdin,
             name,
             proxy,
             target,
             force,
         } => {
+            let invite_uri = if invite_stdin || invite.as_deref() == Some("-") {
+                use std::io::Read as _;
+                let mut buf = Vec::with_capacity(512);
+                std::io::stdin()
+                    .take(8193)
+                    .read_to_end(&mut buf)
+                    .context("failed to read invite URI from stdin")?;
+                ensure!(
+                    buf.len() <= 8192,
+                    "invite URI read from stdin exceeds 8192 bytes"
+                );
+                let text = std::str::from_utf8(&buf)
+                    .context("invite URI read from stdin is not valid UTF-8")?
+                    .trim()
+                    .to_owned();
+                ensure!(!text.is_empty(), "no invite URI provided on stdin");
+                text
+            } else {
+                invite
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .context("missing invite URI (pass <INVITE> or --invite-stdin)")?
+            };
             let rt = build_multi_thread_rt()?;
             rt.block_on(run_join(
                 &home,
                 &config_path,
-                &invite,
+                &invite_uri,
                 name,
                 proxy,
                 target,
@@ -1398,6 +1501,75 @@ mod tests {
             "unexpected error: {collide_err:#}"
         );
         assert_eq!(std::fs::read(&live_key).unwrap(), b"OLD_AUTH_KEY");
+
+        // 4. Exact-name non-Relay endpoint ('alice' is an Ssh endpoint) must ALSO be refused under --force!
+        let same_name_ssh_cfg = ConnectConfig {
+            target: DEFAULT_TARGET,
+            endpoints: vec![EndpointConfig::Ssh(SshEndpointConfig {
+                name: "alice".to_owned(),
+                host: "vps".to_owned(),
+                hostname: "203.0.113.1".to_owned(),
+                host_key_alias: "vps-key".to_owned(),
+                remote_port: 18080,
+                target: None,
+                proxy: None,
+                port: None,
+                user: None,
+                identity_file: None,
+                remote_bind_addr: None,
+                server_alive_interval: None,
+                server_alive_count_max: None,
+            })],
+        };
+        save_connect_config_atomic(&home, &cfg_path, &same_name_ssh_cfg).unwrap();
+        let non_relay_err = run_join(&home, &cfg_path, &uri, None, None, None, true)
+            .await
+            .expect_err("join --force must not clobber a non-Relay endpoint");
+        assert!(
+            format!("{non_relay_err:#}").contains("not a relay endpoint"),
+            "unexpected error: {non_relay_err:#}"
+        );
+        assert_eq!(std::fs::read(&live_key).unwrap(), b"OLD_AUTH_KEY");
+
+        // 5. PeerCommand::Remove matches gateway and peer names case-insensitively.
+        let gw_cfg_path = dir.join("peer-remove.json");
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let p_ticket = PeerTicket {
+            v: PROTOCOL_VERSION,
+            name: "FriendBox".to_owned(),
+            relay_host: "relay.example.com".to_owned(),
+            relay_port: 443,
+            sni: "friend.reach.internal".to_owned(),
+            pinned_spki_sha256: pin.to_owned(),
+        }
+        .encode_uri()
+        .unwrap();
+        run_peer(
+            &home,
+            &gw_cfg_path,
+            PeerCommand::Add {
+                ticket: p_ticket,
+                name: None,
+                gateway: "MainGateway".to_owned(),
+                listen: "127.0.0.1:42400".parse().unwrap(),
+                proxy: None,
+            },
+        )
+        .unwrap();
+        run_peer(
+            &home,
+            &gw_cfg_path,
+            PeerCommand::Remove {
+                name: "friendbox".to_owned(),
+                gateway: "maingateway".to_owned(),
+            },
+        )
+        .unwrap();
+        let after_rm = load_raw_connect_config_or_empty(&gw_cfg_path).unwrap();
+        match &after_rm.endpoints[0] {
+            EndpointConfig::Gateway(gw) => assert!(gw.peers.is_empty()),
+            other => panic!("expected gateway endpoint, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

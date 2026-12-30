@@ -125,6 +125,74 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<S> {
 
 /// Copy bytes bidirectionally between `a` and `b` until EOF, I/O error, or cancellation.
 /// Returns `(a_to_b_bytes, b_to_a_bytes)`.
+struct CountingWriter<'a, W> {
+    inner: &'a mut W,
+    written: &'a AtomicU64,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.written.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+struct CountingBidir<'a, S> {
+    inner: &'a mut S,
+    written: &'a AtomicU64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingBidir<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingBidir<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll
+            && *n > 0
+        {
+            self.written.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
 pub async fn copy_bidirectional_with_cancel<A, B>(
     a: &mut A,
     b: &mut B,
@@ -134,23 +202,38 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::select! {
-        res = tokio::io::copy_bidirectional_with_sizes(
-            a,
-            b,
-            FORWARD_COPY_BUF_BYTES,
-            FORWARD_COPY_BUF_BYTES,
-        ) => Ok(res?),
-        _ = stop.cancelled() => {
-            const CANCEL_SHUTDOWN_TIMEOUT: std::time::Duration =
-                std::time::Duration::from_millis(750);
-            let _ = tokio::join!(
-                tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, a.shutdown()),
-                tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, b.shutdown()),
-            );
-            Ok((0, 0))
+    let a_to_b_bytes = AtomicU64::new(0);
+    let b_to_a_bytes = AtomicU64::new(0);
+    let cancelled = {
+        let mut ca = CountingBidir {
+            inner: a,
+            written: &b_to_a_bytes,
+        };
+        let mut cb = CountingBidir {
+            inner: b,
+            written: &a_to_b_bytes,
+        };
+        tokio::select! {
+            res = tokio::io::copy_bidirectional_with_sizes(
+                &mut ca,
+                &mut cb,
+                FORWARD_COPY_BUF_BYTES,
+                FORWARD_COPY_BUF_BYTES,
+            ) => return Ok(res?),
+            _ = stop.cancelled() => true,
         }
+    };
+    if cancelled {
+        const CANCEL_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+        let _ = tokio::join!(
+            tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, a.shutdown()),
+            tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, b.shutdown()),
+        );
     }
+    Ok((
+        a_to_b_bytes.load(Ordering::Relaxed),
+        b_to_a_bytes.load(Ordering::Relaxed),
+    ))
 }
 
 /// Bridge an arbitrary async reader/writer pair (such as stdin/stdout) to a remote stream.
@@ -172,49 +255,58 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     const HALF_CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    let outcome = {
+    let in_written = AtomicU64::new(0);
+    let out_written = AtomicU64::new(0);
+    let cancelled = {
         let (mut remote_rd, mut remote_wr) = tokio::io::split(&mut remote);
+        let mut counted_remote_wr = CountingWriter {
+            inner: &mut remote_wr,
+            written: &in_written,
+        };
+        let mut counted_output = CountingWriter {
+            inner: &mut output,
+            written: &out_written,
+        };
         let in_to_remote = async {
-            let n = tokio::io::copy(&mut input, &mut remote_wr).await?;
-            let _ = remote_wr.shutdown().await;
-            Ok::<u64, std::io::Error>(n)
+            let _ = tokio::io::copy(&mut input, &mut counted_remote_wr).await?;
+            let _ = counted_remote_wr.shutdown().await;
+            Ok::<(), std::io::Error>(())
         };
         let remote_to_out = async {
-            let n = tokio::io::copy(&mut remote_rd, &mut output).await?;
-            let _ = output.flush().await;
-            let _ = output.shutdown().await;
-            Ok::<u64, std::io::Error>(n)
+            let _ = tokio::io::copy(&mut remote_rd, &mut counted_output).await?;
+            let _ = counted_output.flush().await;
+            let _ = counted_output.shutdown().await;
+            Ok::<(), std::io::Error>(())
         };
         tokio::pin!(in_to_remote);
         tokio::pin!(remote_to_out);
         tokio::select! {
             res = &mut remote_to_out => {
-                let out_bytes = res?;
-                Some((0, out_bytes))
+                res?;
+                false
             }
             res = &mut in_to_remote => {
-                let in_bytes = res?;
-                let out_bytes = tokio::select! {
+                res?;
+                tokio::select! {
                     drain = tokio::time::timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut remote_to_out) => {
-                        match drain {
-                            Ok(r) => r?,
-                            Err(_) => 0,
+                        if let Ok(r) = drain {
+                            r?;
                         }
                     }
-                    _ = stop.cancelled() => 0,
-                };
-                Some((in_bytes, out_bytes))
+                    _ = stop.cancelled() => {}
+                }
+                false
             }
-            _ = stop.cancelled() => None,
+            _ = stop.cancelled() => true,
         }
     };
-    match outcome {
-        Some(counts) => Ok(counts),
-        None => {
-            let _ = output.flush().await;
-            Ok((0, 0))
-        }
+    if cancelled {
+        let _ = output.flush().await;
     }
+    Ok((
+        in_written.load(Ordering::Relaxed),
+        out_written.load(Ordering::Relaxed),
+    ))
 }
 
 #[cfg(test)]
@@ -379,5 +471,39 @@ mod tests {
         stop.cancel();
         let _ = srv_task.await;
         let _ = cli_task.await;
+    }
+
+    #[tokio::test]
+    async fn copy_split_stdio_retains_inbound_byte_count_when_remote_closes_first() {
+        let (mut remote_peer, remote_local) = tokio::io::duplex(4096);
+        let (mut stdin_tx, stdin_rx) = tokio::io::duplex(4096);
+        let (stdout_wr, mut stdout_rd) = tokio::io::duplex(4096);
+        let stop = CancellationToken::new();
+        let stop_clone = stop.clone();
+
+        let copy_task = tokio::spawn(async move {
+            copy_split_stdio(stdin_rx, stdout_wr, remote_local, &stop_clone).await
+        });
+
+        // Write 11 bytes into stdin (kept open!) while remote reads 11 bytes, writes 5 bytes, and closes.
+        stdin_tx.write_all(b"hello-world").await.unwrap();
+        let mut got = [0u8; 11];
+        tokio::io::AsyncReadExt::read_exact(&mut remote_peer, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(&got, b"hello-world");
+        remote_peer.write_all(b"reply").await.unwrap();
+        drop(remote_peer);
+
+        let mut out_buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stdout_rd, &mut out_buf)
+            .await
+            .unwrap();
+        assert_eq!(out_buf, b"reply");
+
+        let (in_bytes, out_bytes) = copy_task.await.unwrap().unwrap();
+        assert_eq!(in_bytes, 11);
+        assert_eq!(out_bytes, 5);
+        drop(stdin_tx);
     }
 }

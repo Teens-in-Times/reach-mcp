@@ -659,8 +659,6 @@ async fn apply_incremental_reload(
         }
     }
 
-    registry.set_target(new_cfg.target.to_string());
-
     // Stop removed/validated-replacement endpoints BEFORE binding replacements so ports are freed first.
     for (name, old_ep) in to_stop {
         log_util::log_info("runner", &format!("stopping endpoint '{name}' for reload"));
@@ -712,6 +710,21 @@ async fn apply_incremental_reload(
                 }
             }
         }
+    }
+
+    // Only publish `new_cfg.target` as the global status target if no active endpoint relying on
+    // the global default target remained pinned to a previous target due to reload failure.
+    let global_target_consistent = running.values().all(|ep| {
+        let uses_global_default = match &ep.config {
+            EndpointConfig::Ssh(c) => c.target.is_none(),
+            EndpointConfig::Tls(c) => c.target.is_none(),
+            EndpointConfig::Relay(c) => c.target.is_none(),
+            EndpointConfig::Proxy(_) | EndpointConfig::Gateway(_) => false,
+        };
+        !uses_global_default || ep.effective_target == Some(new_cfg.target)
+    });
+    if global_target_consistent {
+        registry.set_target(new_cfg.target.to_string());
     }
 }
 

@@ -207,7 +207,9 @@ where
     let opened_task = Arc::clone(&opened_total);
 
     let handle = tokio::spawn(async move {
+        const MAX_UNEXPECTED_INBOUND_STREAMS: usize = 16;
         let mut pending: Option<OpenRequest> = None;
+        let mut unexpected_inbound = 0usize;
         loop {
             // Drop any cancelled/timed-out pending caller before polling yamux outbound open.
             if pending.as_ref().is_some_and(|r| r.tx.is_closed()) {
@@ -240,7 +242,20 @@ where
                     // Poll inbound FIRST so yamux processes pending `on_drop_stream` removals
                     // before attempting to allocate a new outbound stream slot.
                     match conn.poll_next_inbound(cx) {
-                        Poll::Ready(Some(Ok(_unexpected))) => return Poll::Ready(Some(Ok(()))),
+                        Poll::Ready(Some(Ok(unexpected))) => {
+                            drop(unexpected);
+                            unexpected_inbound = unexpected_inbound.saturating_add(1);
+                            if unexpected_inbound > MAX_UNEXPECTED_INBOUND_STREAMS {
+                                crate::log_util::log_warn(
+                                    "relay-mux",
+                                    "closing relay mux session after excessive unexpected inbound streams from host",
+                                );
+                                return Poll::Ready(Some(Err(
+                                    yamux::ConnectionError::TooManyStreams,
+                                )));
+                            }
+                            return Poll::Ready(Some(Ok(())));
+                        }
                         Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                         Poll::Ready(None) => return Poll::Ready(None),
                         Poll::Pending => {}

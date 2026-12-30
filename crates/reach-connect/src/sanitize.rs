@@ -8,6 +8,41 @@ pub fn is_safe_ssh_token(value: &str) -> bool {
         && value.bytes().all(|b| b > 0x20 && b != 0x7f && b != b'%')
 }
 
+/// Return true if `raw` (or its stem before `.`) is a Windows reserved DOS device name.
+pub fn is_windows_reserved_device_name(raw: &str) -> bool {
+    let stem = raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or(raw)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 pub fn classify_tunnel_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("remote port forwarding failed") || lower.contains("address already in use") {
@@ -111,11 +146,32 @@ fn redact_quoted_paths(msg: &str) -> String {
         if ch == '"' || (ch == '\'' && !prev_alnum) {
             let quote = ch;
             let mut end_idx = None;
-            for (idx, c) in chars.by_ref() {
+            let mut abort_nl_idx = None;
+            let mut inner_prev_alnum = false;
+            while let Some((idx, c)) = chars.next() {
+                if c == '\r' || c == '\n' {
+                    abort_nl_idx = Some(idx);
+                    break;
+                }
                 if c == quote {
+                    // Keep intra-word apostrophes inside single-quoted paths (e.g. '/Users/O'Connor/id_rsa')
+                    // when a later closing single quote exists on the same line.
+                    let next_is_alnum = chars
+                        .peek()
+                        .is_some_and(|&(_, next_c)| next_c.is_ascii_alphanumeric());
+                    let same_line_tail = msg[idx + 1..].split(['\r', '\n']).next().unwrap_or("");
+                    if quote == '\''
+                        && inner_prev_alnum
+                        && next_is_alnum
+                        && same_line_tail.contains('\'')
+                    {
+                        inner_prev_alnum = false;
+                        continue;
+                    }
                     end_idx = Some(idx);
                     break;
                 }
+                inner_prev_alnum = c.is_ascii_alphanumeric();
             }
             if let Some(end) = end_idx {
                 let inner = &msg[start + 1..end];
@@ -126,6 +182,8 @@ fn redact_quoted_paths(msg: &str) -> String {
                 } else {
                     out.push_str(&msg[start..=end]);
                 }
+            } else if let Some(nl_idx) = abort_nl_idx {
+                out.push_str(&msg[start..=nl_idx]);
             } else {
                 out.push_str(&msg[start..]);
             }
@@ -366,5 +424,34 @@ mod tests {
         assert!(!recorded.contains("alice"), "got: {recorded}");
         assert!(!recorded.contains("Private"), "got: {recorded}");
         assert!(!recorded.contains("Vault"), "got: {recorded}");
+    }
+
+    #[test]
+    fn sanitizes_single_quoted_path_with_interior_apostrophes_and_reserved_names() {
+        let raw = "Couldn't open '/Users/O'Connor/alice's_keys/id_ed25519' due to permission";
+        let san = sanitize_tunnel_error(raw);
+        assert!(!san.contains("O'Connor"), "got: {san}");
+        assert!(!san.contains("alice's_keys"), "got: {san}");
+        assert!(
+            san.contains("Couldn't open '<path>' due to permission"),
+            "got: {san}"
+        );
+
+        let multiline = "unclosed 'can't token\nfailed to open '/Users/Alice Secret/id_ed25519'";
+        let san_ml = sanitize_tunnel_error(multiline);
+        assert!(!san_ml.contains("Alice Secret"), "got: {san_ml}");
+
+        for reserved in ["CON", "prn", "Aux.txt", "NUL", "com1", "LPT9.key"] {
+            assert!(
+                is_windows_reserved_device_name(reserved),
+                "expected reserved: {reserved}"
+            );
+        }
+        for valid in ["con1", "com10", "lpt0", "node-1", "alice"] {
+            assert!(
+                !is_windows_reserved_device_name(valid),
+                "expected non-reserved: {valid}"
+            );
+        }
     }
 }

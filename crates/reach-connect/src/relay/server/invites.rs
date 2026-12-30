@@ -34,11 +34,6 @@ const MAX_INVITES_FILE_BYTES: u64 = 256 * 1024;
 const MAX_NODES_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ACTIVE_INVITES: usize = 256;
 
-const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InviteFile {
     invites: Vec<InviteRecord>,
@@ -124,13 +119,8 @@ pub fn validate_invite_node_id(node_id: &str) -> Result<()> {
         "node_id '{}' may contain only [a-zA-Z0-9._-]",
         node_id
     );
-    let stem = node_id
-        .split('.')
-        .next()
-        .unwrap_or(node_id)
-        .to_ascii_lowercase();
     ensure!(
-        !WINDOWS_RESERVED_NAMES.contains(&stem.as_str()),
+        !crate::sanitize::is_windows_reserved_device_name(node_id),
         "node_id '{node_id}' uses a reserved OS device name"
     );
     Ok(())
@@ -360,11 +350,13 @@ impl InviteStore {
         let base_dir = self.nodes_path.parent().unwrap_or_else(|| Path::new("."));
         let pub_rel = format!("enrolled-keys/{}.pub", frame.node_id.to_ascii_lowercase());
         let pub_path = base_dir.join(&pub_rel);
-        let pub_existed = fs::symlink_metadata(&pub_path).is_ok();
+        let prev_pub = fs::read(&pub_path).ok();
+        let pub_existed = prev_pub.is_some() || fs::symlink_metadata(&pub_path).is_ok();
         let pub_content = format!("{}\n", hex_encode(&pub_bytes));
         write_file_atomic(&pub_path, pub_content.as_bytes(), true)
             .with_context(|| format!("failed to write enrolled key '{}'", pub_path.display()))?;
 
+        let prev_nodes = nodes.clone();
         nodes.nodes.push(serde_json::json!({
             "node_id": frame.node_id,
             "sni_label": sni_label,
@@ -372,14 +364,24 @@ impl InviteStore {
             "key_file": pub_rel,
         }));
         if let Err(err) = save_mutable_nodes(&self.nodes_path, &nodes) {
-            if !pub_existed {
+            if let Some(prev) = &prev_pub {
+                let _ = write_file_atomic(&pub_path, prev, true);
+            } else if !pub_existed {
                 let _ = fs::remove_file(&pub_path);
             }
             return Err(err);
         }
 
         inv_file.invites[idx].consumed_at_unix = Some(now);
-        save_invite_file(&self.invites_path, &inv_file)?;
+        if let Err(err) = save_invite_file(&self.invites_path, &inv_file) {
+            let _ = save_mutable_nodes(&self.nodes_path, &prev_nodes);
+            if let Some(prev) = &prev_pub {
+                let _ = write_file_atomic(&pub_path, prev, true);
+            } else if !pub_existed {
+                let _ = fs::remove_file(&pub_path);
+            }
+            return Err(err);
+        }
         self.refresh_hint_from_loaded(&inv_file, now);
 
         Ok((frame.node_id.clone(), sni_label))

@@ -151,11 +151,16 @@ impl GatewayPeerTable {
 
 fn build_peer_map(peers: &[GatewayPeer]) -> Result<HashMap<String, Arc<PreparedPeer>>> {
     let mut map = HashMap::with_capacity(peers.len());
+    let mut seen_lower = HashSet::with_capacity(peers.len());
     for peer in peers {
-        let prepared = PreparedPeer::from_peer(peer)?;
-        if map.insert(peer.name.clone(), Arc::new(prepared)).is_some() {
-            bail!("duplicate gateway peer name '{}'", peer.name);
+        if !seen_lower.insert(peer.name.to_ascii_lowercase()) {
+            bail!(
+                "duplicate gateway peer name '{}' (case-insensitive)",
+                peer.name
+            );
         }
+        let prepared = PreparedPeer::from_peer(peer)?;
+        map.insert(peer.name.clone(), Arc::new(prepared));
     }
     Ok(map)
 }
@@ -167,13 +172,18 @@ pub fn validate_peer_name(name: &str) -> Result<()> {
         "gateway peer name must be 1..=64 ASCII characters"
     );
     ensure!(
-        name != "." && name != "..",
-        "gateway peer name cannot be '.' or '..'"
+        name != "." && name != ".." && !name.ends_with('.'),
+        "gateway peer name cannot be '.', '..', or end with '.'"
     );
     ensure!(
         name.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
         "gateway peer name '{}' may contain only [a-zA-Z0-9._-]",
+        name
+    );
+    ensure!(
+        !crate::sanitize::is_windows_reserved_device_name(name),
+        "gateway peer name '{}' uses a reserved OS device name",
         name
     );
     Ok(())
@@ -186,7 +196,10 @@ pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
         return false;
     }
     let is_valid_port = |s: &str| {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
+        !s.is_empty()
+            && !s.starts_with('0')
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u16>().is_ok_and(|p| p > 0)
     };
     if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((inside, after)) = rest.split_once(']') else {
@@ -251,6 +264,13 @@ pub async fn run_gateway_on_listener_with_table(
     status: Option<ConnectStatus>,
     stop: CancellationToken,
 ) -> Result<()> {
+    let local_addr = listener
+        .local_addr()
+        .context("failed to query gateway listener local_addr")?;
+    ensure!(
+        local_addr.ip().is_loopback(),
+        "gateway listener ({local_addr}) must be bound to a loopback address (127.0.0.1 or ::1)"
+    );
     let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut connections = JoinSet::new();
 
@@ -412,6 +432,13 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
             }
             "origin" => {
                 has_origin = true;
+            }
+            "sec-fetch-site" => {
+                if !val_trimmed.eq_ignore_ascii_case("none")
+                    && !val_trimmed.eq_ignore_ascii_case("same-origin")
+                {
+                    has_origin = true;
+                }
             }
             "transfer-encoding" => {
                 if version == "HTTP/1.0" {
@@ -1231,6 +1258,9 @@ Content-Length: 2\r\n\r\n";
         }
         for bad in [
             "",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "127.0.0.1:0080",
             "127.0.0.1:+80",
             "[::1]:+443",
             "[127.0.0.1]:8080",
@@ -1240,6 +1270,20 @@ Content-Length: 2\r\n\r\n";
         ] {
             assert!(!is_loopback_host_header(bad), "must reject host: {bad}");
         }
+        assert!(validate_peer_name("CON").is_err());
+        assert!(validate_peer_name("alice.").is_err());
+        assert!(matches!(
+            parse_and_rewrite_request_head(
+                b"GET /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1:42400\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+            ),
+            ParsedGatewayRequest::Forbidden(_)
+        ));
+        assert!(matches!(
+            parse_and_rewrite_request_head(
+                b"GET /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1:42400\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+            ),
+            ParsedGatewayRequest::Forward { .. }
+        ));
     }
 
     #[tokio::test]

@@ -170,7 +170,14 @@ impl CachedClientTlsConnector {
         let mut guard = lock_or_recover(&self.state);
         if guard.generation == expected_gen {
             guard.refreshing = false;
-            guard.last_checked = std::time::Instant::now();
+            let now = std::time::Instant::now();
+            // Retry sooner (after ~2s instead of full 5s) when reload fails due to transient cert/key rotation skew.
+            guard.last_checked = if outcome.is_err() {
+                now.checked_sub(std::time::Duration::from_secs(3))
+                    .unwrap_or(now)
+            } else {
+                now
+            };
         }
         match outcome {
             Ok(None) => None,

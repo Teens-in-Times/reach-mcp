@@ -224,24 +224,44 @@ fn read_key_bytes(path: &Path) -> Result<Vec<u8>> {
     decode_key_bytes(&raw, &path.display().to_string())
 }
 
-/// Decode raw key bytes: trimmed hex if valid ASCII hex text, otherwise trimmed UTF-8/raw bytes.
+fn decode_hex_str(hex_str: &str, label: &str) -> Result<Vec<u8>> {
+    ensure!(
+        !hex_str.is_empty() && hex_str.len().is_multiple_of(2),
+        "hex key in '{label}' must contain a non-empty even number of hex digits"
+    );
+    let mut decoded = Vec::with_capacity(hex_str.len() / 2);
+    for chunk in hex_str.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        decoded.push((hi << 4) | lo);
+    }
+    Ok(decoded)
+}
+
+/// Decode raw key bytes: supports explicit `raw:<utf8>` (preserving internal spaces, stripping
+/// only trailing line breaks) and `hex:<hex>` prefixes, or falls back to auto-detecting even-length
+/// ASCII hex vs trimmed UTF-8/raw bytes.
 fn decode_key_bytes(raw: &[u8], label: &str) -> Result<Vec<u8>> {
     ensure!(!raw.is_empty(), "key file '{label}' is empty");
     if let Ok(text) = std::str::from_utf8(raw) {
+        let line_trimmed = text.trim_end_matches(['\r', '\n']);
+        if let Some(raw_secret) = line_trimmed.strip_prefix("raw:") {
+            ensure!(
+                !raw_secret.is_empty(),
+                "key file '{label}' has empty 'raw:' payload"
+            );
+            return Ok(raw_secret.as_bytes().to_vec());
+        }
         let trimmed = text.trim();
         ensure!(
             !trimmed.is_empty(),
             "key file '{label}' contains only whitespace"
         );
+        if let Some(hex_secret) = trimmed.strip_prefix("hex:") {
+            return decode_hex_str(hex_secret.trim(), label);
+        }
         if trimmed.len().is_multiple_of(2) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let mut decoded = Vec::with_capacity(trimmed.len() / 2);
-            let bytes = trimmed.as_bytes();
-            for chunk in bytes.as_chunks::<2>().0 {
-                let hi = hex_nibble(chunk[0])?;
-                let lo = hex_nibble(chunk[1])?;
-                decoded.push((hi << 4) | lo);
-            }
-            return Ok(decoded);
+            return decode_hex_str(trimmed, label);
         }
         return Ok(trimmed.as_bytes().to_vec());
     }
@@ -512,5 +532,40 @@ mod tests {
             serde_json::from_slice::<ControlClientFrame>(&raw_a).unwrap(),
             ControlClientFrame::Auth(_)
         ));
+    }
+
+    #[test]
+    fn decode_key_bytes_supports_explicit_raw_and_hex_prefixes() {
+        // 24 ASCII hex characters without 'raw:' decode to 12 bytes (rejected as <16B PSK),
+        // whereas 'raw:' preserves all 24 literal ASCII passphrase bytes.
+        let hex_like_passphrase = b"a1b2c3d4e5f6a1b2c3d4e5f6\n";
+        assert!(
+            HostAuthKey::from_raw_bytes(
+                AuthAlgorithm::HmacSha256,
+                hex_like_passphrase,
+                "unprefixed"
+            )
+            .is_err()
+        );
+
+        let raw_prefixed = b"raw:a1b2c3d4e5f6a1b2c3d4e5f6\n";
+        let host_k =
+            HostAuthKey::from_raw_bytes(AuthAlgorithm::HmacSha256, raw_prefixed, "raw-psk")
+                .expect("raw: prefix must preserve 24 literal bytes");
+        let srv_k = ServerAuthKey::from_bytes(AuthAlgorithm::HmacSha256, raw_prefixed)
+            .expect("server raw: prefix");
+        let sig = host_k.sign(b"transcript");
+        assert!(srv_k.verify(b"transcript", &sig));
+
+        let hex_prefixed = b"hex:00112233445566778899aabbccddeeff\n";
+        let host_hex =
+            HostAuthKey::from_raw_bytes(AuthAlgorithm::HmacSha256, hex_prefixed, "hex-psk")
+                .expect("hex: prefix must decode 16 bytes");
+        let srv_hex = ServerAuthKey::from_bytes(
+            AuthAlgorithm::HmacSha256,
+            b"00112233445566778899aabbccddeeff",
+        )
+        .expect("unprefixed hex compatibility");
+        assert!(srv_hex.verify(b"transcript", &host_hex.sign(b"transcript")));
     }
 }

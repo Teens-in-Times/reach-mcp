@@ -83,29 +83,37 @@ fn is_excluded_from_scan(rel: &str) -> bool {
     parts.any(|dir| dir == "tests" || dir.ends_with("_tests"))
 }
 
-fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
-    let line = lines[idx];
-    if !(line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test,")) {
-        return false;
+/// Computes the exact production line count of a Rust source file using `syn` AST token spans,
+/// masking out lines covered by top-level `#[cfg(test)]` / `#[cfg(all(test, ...))]` items
+/// regardless of attribute whitespace or whether a test module appears mid-file or at EOF.
+fn prod_line_count(content: &str) -> usize {
+    let total_lines = content.lines().count();
+    if total_lines == 0 {
+        return 0;
     }
-    for next in lines.iter().skip(idx + 1) {
-        let trimmed = next.trim();
-        if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+    let ast: File = syn::parse_file(content).expect("valid Rust syntax in production file");
+    let mut is_prod = vec![true; total_lines];
+    for item in &ast.items {
+        if !has_cfg_test_attr(item_attrs(item)) {
             continue;
         }
-        return trimmed.starts_with("mod ") && trimmed.contains('{');
+        let mut iter = item.to_token_stream().into_iter();
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        let start_line = first.span().start().line;
+        let end_line = iter
+            .last()
+            .map_or_else(|| first.span().end().line, |t| t.span().end().line);
+        if start_line >= 1 && end_line >= start_line {
+            let lo = start_line - 1;
+            let hi = end_line.min(total_lines);
+            for slot in &mut is_prod[lo..hi] {
+                *slot = false;
+            }
+        }
     }
-    false
-}
-
-/// Returns the production portion of a Rust source file (everything before the
-/// first unindented `#[cfg(test)]` / `#[cfg(all(test,` that opens an inline test module).
-fn prod_source(content: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let end = (0..lines.len())
-        .find(|&i| is_inline_test_mod_header(&lines, i))
-        .unwrap_or(lines.len());
-    lines[..end].join("\n")
+    is_prod.into_iter().filter(|&keep| keep).count()
 }
 
 fn meta_requires_test(meta: &Meta) -> bool {
@@ -449,9 +457,8 @@ fn arch_module_dag_is_acyclic() {
                 continue;
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
-            let prod = prod_source(&content);
             let deps = graph.entry(self_mod.clone()).or_default();
-            extract_crate_deps(&prod, &known, &self_mod, deps);
+            extract_crate_deps(&content, &known, &self_mod, deps);
         }
 
         let cycles = tarjan_nontrivial_sccs(&graph);
@@ -478,12 +485,7 @@ fn arch_prod_file_line_budget() {
                 continue;
             }
             let content = fs::read_to_string(&path).expect("failed to read source file");
-            let prod = prod_source(&content);
-            let line_count = if prod.is_empty() {
-                0
-            } else {
-                prod.lines().count()
-            };
+            let line_count = prod_line_count(&content);
             let budget = whitelist
                 .get(rel.as_str())
                 .copied()
@@ -536,9 +538,8 @@ fn arch_windows_pty_boundary_clean() {
     let mut violations = Vec::new();
     for path in files {
         let content = fs::read_to_string(&path).expect("failed to read windows_pty file");
-        let prod = prod_source(&content);
         let mut deps = BTreeSet::new();
-        extract_crate_deps(&prod, &known_mods, "windows_pty", &mut deps);
+        extract_crate_deps(&content, &known_mods, "windows_pty", &mut deps);
         for forbidden in WINDOWS_PTY_FORBIDDEN_MODS {
             if deps.contains(*forbidden) {
                 violations.push(format!(
@@ -650,8 +651,7 @@ fn scan_token_panics(stream: TokenStream, scan: &mut ProdPanicScan) {
 }
 
 fn scan_prod_panics_and_expects(content: &str) -> ProdPanicScan {
-    let prod = prod_source(content);
-    let tokens = parse_non_test_prod_tokens(&prod);
+    let tokens = parse_non_test_prod_tokens(content);
     let mut scan = ProdPanicScan::default();
     scan_token_panics(tokens, &mut scan);
     scan
@@ -908,4 +908,27 @@ fn arch_workspace_crates_decoupled() {
             "parser missed renamed dep `{expected}`: {parsed:?}"
         );
     }
+}
+
+#[test]
+fn arch_mid_file_cfg_test_mod_does_not_hide_trailing_prod_code() {
+    let synthetic = concat!(
+        "pub fn head_ok() -> i32 { 1 }\n",
+        "#[ cfg ( test ) ]\n",
+        "mod mid_tests {\n",
+        "    #[test]\n",
+        "    fn allowed_test_unwrap() { let _ = Some(1).unwrap(); }\n",
+        "}\n",
+        "pub fn tail_prod_violation() -> i32 {\n",
+        "    Some(2).unwrap()\n",
+        "}\n",
+    );
+    let scan = scan_prod_panics_and_expects(synthetic);
+    assert_eq!(
+        scan.forbidden,
+        vec![(8, ".unwrap()")],
+        "AST scanner must ignore mid-file #[cfg(test)] mod while catching trailing prod .unwrap()"
+    );
+    // Total 9 lines minus 5 lines of #[ cfg ( test ) ] mod mid_tests = 4 prod lines.
+    assert_eq!(prod_line_count(synthetic), 4);
 }

@@ -7,7 +7,7 @@
 use crate::{auth, config::Config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::Read as _};
+use std::io::Read as _;
 
 const MAX_CONNECT_STATUS_BYTES: u64 = 64 * 1024;
 const CONNECT_STATUS_STALE_SECS: u64 = 60;
@@ -57,13 +57,14 @@ struct RawConnectSnapshot {
 
 pub(super) fn read_connect_status(config: &Config) -> Option<Value> {
     let path = config.connect_status_file();
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECT_STATUS_BYTES {
+    let mut file = crate::changes::open_regular_read(&path, true).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONNECT_STATUS_BYTES {
         return None;
     }
-    let file = fs::File::open(&path).ok()?;
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(MAX_CONNECT_STATUS_BYTES + 1)
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_CONNECT_STATUS_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if (bytes.len() as u64) > MAX_CONNECT_STATUS_BYTES {

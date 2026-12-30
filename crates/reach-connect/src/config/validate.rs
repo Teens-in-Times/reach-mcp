@@ -13,7 +13,7 @@ use crate::{
         proxy::ProxyClientConfig,
         server::sni::validate_sni_hostname,
     },
-    sanitize::is_safe_ssh_token,
+    sanitize::{is_safe_ssh_token, is_windows_reserved_device_name},
     tls::{
         cert::MIN_RELOAD_POLL_SECS,
         listener::{
@@ -27,12 +27,26 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, time::Duration};
 
-fn validate_endpoint_name(name: &str) -> Result<()> {
+fn validate_safe_config_identifier(kind: &str, value: &str) -> Result<()> {
     ensure!(
-        !name.trim().is_empty() && !name.chars().any(char::is_control),
-        "endpoint name must be non-empty without control characters"
+        !value.trim().is_empty()
+            && !value.chars().any(char::is_control)
+            && !value.as_bytes().contains(&0),
+        "{kind} must be non-empty without control/NUL characters"
+    );
+    ensure!(
+        value != "." && value != ".." && !value.ends_with('.') && !value.contains(['/', '\\']),
+        "{kind} '{value}' must not contain path separators or relative dot segments"
+    );
+    ensure!(
+        !is_windows_reserved_device_name(value),
+        "{kind} '{value}' uses a reserved OS device name"
     );
     Ok(())
+}
+
+fn validate_endpoint_name(name: &str) -> Result<()> {
+    validate_safe_config_identifier("endpoint name", name)
 }
 
 fn validate_host_field(endpoint_name: &str, field: &str, value: &str) -> Result<()> {
@@ -89,8 +103,11 @@ impl SshEndpointConfig {
         if let Some(id_file) = &self.identity_file {
             let raw = id_file.to_string_lossy();
             ensure!(
-                !id_file.as_os_str().is_empty() && !raw.chars().any(|c| c.is_control()),
-                "endpoint '{}': identity_file must be non-empty without control characters",
+                !id_file.as_os_str().is_empty()
+                    && !raw.trim().is_empty()
+                    && !raw.trim_start().starts_with('-')
+                    && !raw.chars().any(|c| c.is_control()),
+                "endpoint '{}': identity_file must be non-empty without leading '-' or control characters",
                 self.name
             );
         }
@@ -240,13 +257,8 @@ impl RelayEndpointConfig {
             .with_context(|| format!("endpoint '{}': invalid control_sni", self.name))?;
         validate_sni_hostname(&self.sni_label)
             .with_context(|| format!("endpoint '{}': invalid sni_label", self.name))?;
-        ensure!(
-            !self.node_id.trim().is_empty()
-                && !self.node_id.chars().any(char::is_control)
-                && !self.node_id.as_bytes().contains(&0),
-            "endpoint '{}': node_id must be non-empty without control/NUL characters",
-            self.name
-        );
+        validate_safe_config_identifier("node_id", &self.node_id)
+            .with_context(|| format!("endpoint '{}': invalid node_id", self.name))?;
         for (field, path) in [
             ("key_file", &self.key_file),
             ("tls_cert", &self.tls_cert),
@@ -552,8 +564,8 @@ impl GatewayEndpointConfig {
         for peer in &self.peers {
             peer.validate(&self.name)?;
             ensure!(
-                seen.insert(peer.name.as_str()),
-                "endpoint '{}': duplicate gateway peer name '{}'",
+                seen.insert(peer.name.to_ascii_lowercase()),
+                "endpoint '{}': duplicate gateway peer name '{}' (case-insensitive)",
                 self.name,
                 peer.name
             );

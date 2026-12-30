@@ -123,7 +123,12 @@ fn parse_host_port(authority: &str) -> Result<(String, u16)> {
         .rsplit_once(':')
         .context("proxy URI must include an explicit :port")?;
     ensure!(
-        !host.is_empty() && !host.contains(':') && !host.contains('[') && !host.contains(']'),
+        !host.is_empty()
+            && host.len() <= 255
+            && !host.contains(':')
+            && !host.contains('[')
+            && !host.contains(']')
+            && !host.contains('\\'),
         "invalid proxy host"
     );
     let port: u16 = port_part.parse().context("invalid proxy port")?;

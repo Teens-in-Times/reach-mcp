@@ -144,12 +144,20 @@ pub(super) async fn run_attempt(
         .map_err(|error| format!("could not start ssh.exe: {error}"))?;
     // Best-effort containment immediately after Tokio spawn; KILL_ON_JOB_CLOSE cleans up ssh.exe
     // and any ProxyCommand descendant spawned after assignment.
-    if let Some(raw_handle) = child.raw_handle()
-        && let Err(err) = job.assign(raw_handle)
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(err);
+    match child.raw_handle() {
+        Some(raw_handle) => {
+            if let Err(err) = job.assign(raw_handle) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        }
+        None => {
+            crate::log_util::log_warn(
+                "ssh",
+                "spawned ssh.exe without raw OS handle; Job Object containment unavailable",
+            );
+        }
     }
 
     let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel::<()>();

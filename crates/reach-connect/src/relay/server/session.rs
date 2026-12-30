@@ -504,15 +504,17 @@ where
     let registry_snapshot = rt.registry.snapshot();
     let sni_label = match registry_snapshot.authenticate(&rt.control_sni, server_nonce, &auth) {
         Ok(sni) => sni,
-        Err((code, msg)) => {
+        Err((_code, _msg)) => {
             rt.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
             let _ = tokio::time::timeout(
                 CONTROL_HANDSHAKE_TIMEOUT,
                 write_frame(
                     &mut stream,
                     &AuthResult::AuthErr {
-                        code,
-                        message: msg.to_owned(),
+                        // Return a uniform 401 message to unauthenticated callers so node_id /
+                        // sni_label registration cannot be enumerated prior to signature verification.
+                        code: 401,
+                        message: "authentication failed".to_owned(),
                         // Never leak current_epoch before valid signature/HMAC authentication.
                         current_epoch: None,
                     },
