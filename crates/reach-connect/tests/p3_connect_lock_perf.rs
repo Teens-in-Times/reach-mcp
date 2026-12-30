@@ -306,23 +306,30 @@ fn lock07_poison_recovery_and_lock_free_disk_io_hot_reload() {
     let router = RelayRouter::new();
     registry.bind_router(router);
 
+    let start_barrier = Arc::new(Barrier::new(5));
     let done = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
     for _ in 0..4 {
         let acc = Arc::clone(&acceptor);
         let reg = Arc::clone(&registry);
+        let b = Arc::clone(&start_barrier);
         let d = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
+            b.wait();
             let mut reads = 0usize;
-            while !d.load(Ordering::Relaxed) {
+            loop {
                 let _a = acc.current_acceptor();
                 let s = reg.snapshot();
                 assert!(s.contains_sni("n1.relay.test"));
                 reads += 1;
+                if d.load(Ordering::Acquire) {
+                    break;
+                }
             }
             reads
         }));
     }
+    start_barrier.wait();
 
     let ck2 = generate_simple_self_signed(vec!["relay.test".into()]).expect("gen cert 2");
     std::fs::write(&cert_path, ck2.cert.pem()).expect("write cert 2");
@@ -354,7 +361,7 @@ fn lock07_poison_recovery_and_lock_free_disk_io_hot_reload() {
     assert!(registry.reload_if_changed().expect("reload nodes changed"));
     assert!(registry.snapshot().contains_sni("n2.relay.test"));
 
-    done.store(true, Ordering::Relaxed);
+    done.store(true, Ordering::Release);
     for r in readers {
         assert!(r.join().expect("reader join") > 0);
     }
