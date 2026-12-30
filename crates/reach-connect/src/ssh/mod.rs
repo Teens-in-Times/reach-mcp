@@ -4,10 +4,13 @@
 mod proc_unix;
 #[cfg(windows)]
 mod proc_windows;
+#[cfg(windows)]
+pub(crate) use proc_windows::resolve_windows_ssh_exe;
 
 use crate::{
     config::SshEndpointConfig,
-    sanitize::{record_tunnel_stderr_line, sanitize_tunnel_error},
+    log_util,
+    sanitize::record_tunnel_stderr_line,
     status::{ConnectStatus, TUNNEL_STABLE_SECS, jittered_backoff, next_backoff_secs},
 };
 use anyhow::{Context, Result, ensure};
@@ -58,7 +61,22 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-pub(super) async fn drain_ssh_stderr<R: AsyncRead + Unpin>(stderr: R) -> (Option<String>, bool) {
+/// Detect OpenSSH `-v` stderr readiness lines proving remote `-R` forwarding succeeded.
+/// Anchored to OpenSSH's own line prefixes to prevent pre-auth server `Banner` spoofing.
+pub(crate) fn is_ssh_ready_marker(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if lower.starts_with("debug1:") {
+        lower.contains("remote forward success")
+            || lower.contains("all remote forwarding requests processed")
+    } else {
+        lower.starts_with("allocated port ")
+    }
+}
+
+pub(super) async fn drain_ssh_stderr<R: AsyncRead + Unpin>(
+    stderr: R,
+    mut ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+) -> (Option<String>, bool) {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::with_capacity(256);
     let mut last = None;
@@ -68,7 +86,16 @@ pub(super) async fn drain_ssh_stderr<R: AsyncRead + Unpin>(stderr: R) -> (Option
             break;
         }
         let line = String::from_utf8_lossy(&buf);
-        record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+        if is_ssh_ready_marker(&line)
+            && let Some(tx) = ready_tx.take()
+        {
+            let _ = tx.send(());
+        }
+        // Skip normal OpenSSH verbose `debug1:` chatter so genuine error lines stay intact.
+        let trimmed = line.trim();
+        if !trimmed.starts_with("debug1:") {
+            record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+        }
     }
     (last, saw_forward_busy)
 }
@@ -136,9 +163,12 @@ pub fn ssh_tunnel_args(
         SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
         SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
     };
+    let alive_interval = config.server_alive_interval.unwrap_or(10);
+    let alive_count = config.server_alive_count_max.unwrap_or(4);
     let mut args = vec![
         "-N".into(),
         "-T".into(),
+        "-v".into(),
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
@@ -148,9 +178,9 @@ pub fn ssh_tunnel_args(
         "-o".into(),
         "TCPKeepAlive=yes".into(),
         "-o".into(),
-        "ServerAliveInterval=10".into(),
+        format!("ServerAliveInterval={alive_interval}"),
         "-o".into(),
-        "ServerAliveCountMax=4".into(),
+        format!("ServerAliveCountMax={alive_count}"),
         "-o".into(),
         "ConnectTimeout=8".into(),
         "-o".into(),
@@ -160,13 +190,31 @@ pub fn ssh_tunnel_args(
         "-o".into(),
         format!("HostKeyAlias={}", config.host_key_alias),
     ];
+    if let Some(port) = config.port {
+        args.push("-p".into());
+        args.push(port.to_string());
+    }
+    if let Some(user) = &config.user {
+        args.push("-l".into());
+        args.push(user.clone());
+    }
+    if let Some(id_file) = &config.identity_file {
+        args.push("-i".into());
+        args.push(id_file.display().to_string());
+    }
     if let Some(cmd) = proxy_command {
         args.push("-o".into());
         args.push(format!("ProxyCommand={cmd}"));
     }
+    let raw_bind = config.remote_bind_addr.as_deref().unwrap_or("127.0.0.1");
+    let formatted_bind = if raw_bind.contains(':') && !raw_bind.starts_with('[') {
+        format!("[{raw_bind}]")
+    } else {
+        raw_bind.to_owned()
+    };
     args.extend([
         "-R".into(),
-        format!("127.0.0.1:{}:{local_target}", config.remote_port),
+        format!("{formatted_bind}:{}:{local_target}", config.remote_port),
         "--".into(),
         config.host.clone(),
     ]);
@@ -205,7 +253,7 @@ pub async fn run_ssh_tunnel(
             Ok(cmd) => Some(cmd),
             Err(err) => {
                 let msg = format!("cannot prepare ProxyCommand: {err}");
-                eprintln!("[{}] SSH {}", config.name, sanitize_tunnel_error(&msg));
+                log_util::log_error(&format!("ssh/{}", config.name), &msg);
                 status.set("stopped", Some(msg), false);
                 return;
             }
@@ -223,10 +271,9 @@ pub async fn run_ssh_tunnel(
         let elapsed = started.elapsed();
         let (sleep_secs, next_backoff) = match outcome {
             Ok(Some((msg, forward_busy))) => {
-                eprintln!(
-                    "[{}] SSH transport exited: {}",
-                    config.name,
-                    sanitize_tunnel_error(&msg)
+                log_util::log_warn(
+                    &format!("ssh/{}", config.name),
+                    &format!("SSH transport exited: {msg}"),
                 );
                 status.set("reconnecting", Some(msg), false);
                 next_sleep_and_backoff(
@@ -239,7 +286,7 @@ pub async fn run_ssh_tunnel(
             }
             Ok(None) => (backoff_secs, next_backoff_secs(backoff_secs)),
             Err(msg) => {
-                eprintln!("[{}] SSH {}", config.name, sanitize_tunnel_error(&msg));
+                log_util::log_warn(&format!("ssh/{}", config.name), &msg);
                 status.set("reconnecting", Some(msg), false);
                 (backoff_secs, next_backoff_secs(backoff_secs))
             }
@@ -270,6 +317,12 @@ mod tests {
             remote_port: 9000,
             target: None,
             proxy: None,
+            port: None,
+            user: None,
+            identity_file: None,
+            remote_bind_addr: None,
+            server_alive_interval: None,
+            server_alive_count_max: None,
         };
         let target: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let args = ssh_tunnel_args(&cfg, target, None);
@@ -319,6 +372,12 @@ mod tests {
             remote_port: 18080,
             target: None,
             proxy: Some("socks5://user:topsecret@127.0.0.1:7890".into()),
+            port: None,
+            user: None,
+            identity_file: None,
+            remote_bind_addr: None,
+            server_alive_interval: None,
+            server_alive_count_max: None,
         };
         let pcmd = build_proxy_command(Path::new("/opt/reach/reach-connect")).unwrap();
         let args = ssh_tunnel_args(&cfg, "127.0.0.1:42373".parse().unwrap(), Some(&pcmd));
@@ -420,6 +479,64 @@ mod tests {
             next_sleep_and_backoff(next1, Duration::from_secs(1), false, &mut fast_retries, 3);
         assert_eq!(sleep2, 1);
         assert_eq!(next2, 2);
+    }
+
+    #[tokio::test]
+    async fn ssh_verbose_stderr_triggers_ready_and_ignores_debug1_noise() {
+        let stderr_bytes = b"debug1: Connecting to vps...
+debug1: remote forward success for: listen 127.0.0.1:18080, connect 127.0.0.1:42373
+debug1: All remote forwarding requests processed
+Connection to vps closed by remote host.
+debug1: Exit status 255
+";
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (last_err, forward_busy) =
+            drain_ssh_stderr(std::io::Cursor::new(&stderr_bytes[..]), Some(tx)).await;
+        assert!(
+            rx.await.is_ok(),
+            "ready signal must fire on remote forward success"
+        );
+        assert!(!forward_busy);
+        assert_eq!(
+            last_err.as_deref(),
+            Some("Connection to vps closed by remote host.")
+        );
+    }
+
+    #[test]
+    fn ssh_optional_knobs_emit_safe_cli_flags() {
+        let cfg = SshEndpointConfig {
+            name: "custom".into(),
+            host: "vps".into(),
+            hostname: "203.0.113.10".into(),
+            host_key_alias: "vps".into(),
+            remote_port: 18080,
+            target: None,
+            proxy: None,
+            port: Some(2222),
+            user: Some("deploy".into()),
+            identity_file: Some(std::path::PathBuf::from("/keys/id_ed25519")),
+            remote_bind_addr: Some("::1".into()),
+            server_alive_interval: Some(15),
+            server_alive_count_max: Some(3),
+        };
+        let args = ssh_tunnel_args(&cfg, "127.0.0.1:42373".parse().unwrap(), None);
+        assert!(args.iter().any(|a| a == "-v"));
+        assert!(args.windows(2).any(|w| w == ["-p", "2222"]));
+        assert!(args.windows(2).any(|w| w == ["-l", "deploy"]));
+        assert!(args.windows(2).any(|w| w == ["-i", "/keys/id_ed25519"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-o", "ServerAliveInterval=15"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-o", "ServerAliveCountMax=3"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["-R", "[::1]:18080:127.0.0.1:42373"])
+        );
     }
 
     #[test]

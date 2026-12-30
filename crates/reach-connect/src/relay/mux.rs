@@ -1,39 +1,114 @@
 //! `yamux 0.14.1` multiplexing session wrappers built on `tokio_util::compat`.
+//!
+//! Security & stability guarantees:
+//! - Per-session `Semaphore` strictly bounds active outbound streams to `clamp_yamux_streams(max_streams)`,
+//!   while giving underlying `yamux` `YAMUX_CLOSE_SLACK_STREAMS` headroom and draining
+//!   `poll_next_inbound` before `poll_new_outbound` so rapid stream bursts or unauthenticated
+//!   floods can NEVER trigger `yamux::ConnectionError::TooManyStreams` and kill the control tunnel.
+//! - Proactively drops cancelled/timed-out `OpenRequest`s (`tx.is_closed()`) before calling
+//!   `poll_new_outbound` so timed-out callers never open ghost streams.
 
 use anyhow::{Result, anyhow};
 use std::{
     future::poll_fn,
     io,
+    pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::Poll,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 use tokio_util::{
     compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
     sync::CancellationToken,
 };
 
-use crate::forward::{DEFAULT_YAMUX_WINDOW_PER_STREAM, hardened_yamux_config_with_window};
+use crate::forward::{
+    DEFAULT_YAMUX_WINDOW_PER_STREAM, MAX_YAMUX_STREAMS, clamp_yamux_streams,
+    clamp_yamux_window_per_stream,
+};
 
 const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra yamux stream-slot slack above the semaphore cap so recently dropped streams awaiting
+/// `on_drop_stream` cleanup inside `yamux` can never trip `ConnectionError::TooManyStreams`.
+const YAMUX_CLOSE_SLACK_STREAMS: usize = 16;
+
+fn mux_yamux_config(max_streams: usize, window_per_stream: usize) -> (usize, yamux::Config) {
+    let clamped_streams = clamp_yamux_streams(max_streams);
+    let yamux_streams = clamped_streams.saturating_add(YAMUX_CLOSE_SLACK_STREAMS);
+    let clamped_window = clamp_yamux_window_per_stream(window_per_stream);
+    let mut cfg = yamux::Config::default();
+    cfg.set_max_connection_receive_window(None);
+    cfg.set_max_num_streams(yamux_streams);
+    cfg.set_max_connection_receive_window(Some(yamux_streams.saturating_mul(clamped_window)));
+    cfg.set_split_send_size(16 * 1024);
+    (clamped_streams, cfg)
+}
 
 /// Bidirectional multiplexed stream adapted to `tokio::io::{AsyncRead, AsyncWrite}`.
-pub type MuxStream = Compat<yamux::Stream>;
+///
+/// Optionally holds the per-session concurrency permit until drop so `MuxHandle`'s active-stream
+/// semaphore always tracks live outbound streams accurately.
+pub struct MuxStream {
+    inner: Compat<yamux::Stream>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
 
-type OpenRequest = oneshot::Sender<io::Result<MuxStream>>;
+impl MuxStream {
+    fn new(stream: yamux::Stream, permit: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            inner: stream.compat(),
+            _permit: permit,
+        }
+    }
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct OpenRequest {
+    tx: oneshot::Sender<io::Result<MuxStream>>,
+    permit: OwnedSemaphorePermit,
+}
 
 /// Cloneable handle used by the relay router to open outbound `yamux` streams on a node tunnel.
 #[derive(Clone)]
 pub struct MuxHandle {
     open_tx: mpsc::Sender<OpenRequest>,
+    stream_sem: Arc<Semaphore>,
     closed: Arc<AtomicBool>,
+    opened_total: Arc<AtomicU64>,
 }
 
 impl MuxHandle {
@@ -41,10 +116,37 @@ impl MuxHandle {
         self.closed.load(Ordering::Acquire) || self.open_tx.is_closed()
     }
 
+    pub fn opened_total(&self) -> u64 {
+        self.opened_total.load(Ordering::Relaxed)
+    }
+
+    /// Open a new outbound stream, waiting for a per-node concurrency slot if at capacity.
     pub async fn open_stream(&self) -> Result<MuxStream> {
+        let permit = Arc::clone(&self.stream_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("mux session closed"))?;
+        self.open_with_permit(permit).await
+    }
+
+    /// Fast-fail outbound stream open used on the unauthenticated blind L4 forward path:
+    /// returns `Ok(None)` immediately when this node's `max_streams` concurrency cap is saturated
+    /// without queuing or risking `yamux::ConnectionError::TooManyStreams`.
+    pub async fn try_open_stream(&self) -> Result<Option<MuxStream>> {
+        if self.is_closed() {
+            return Err(anyhow!("mux session closed"));
+        }
+        let Ok(permit) = Arc::clone(&self.stream_sem).try_acquire_owned() else {
+            return Ok(None);
+        };
+        let stream = self.open_with_permit(permit).await?;
+        Ok(Some(stream))
+    }
+
+    async fn open_with_permit(&self, permit: OwnedSemaphorePermit) -> Result<MuxStream> {
         let (tx, rx) = oneshot::channel();
         self.open_tx
-            .send(tx)
+            .send(OpenRequest { tx, permit })
             .await
             .map_err(|_| anyhow!("mux session closed"))?;
         let stream = rx
@@ -76,58 +178,83 @@ pub fn spawn_mux_server_with_window<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let cfg = hardened_yamux_config_with_window(
+    let (clamped_streams, cfg) = mux_yamux_config(
         max_streams,
         yamux_window_bytes.unwrap_or(DEFAULT_YAMUX_WINDOW_PER_STREAM),
     );
     let mut conn = yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Server);
-    let (open_tx, mut open_rx) = mpsc::channel::<OpenRequest>(64);
+    let (open_tx, mut open_rx) = mpsc::channel::<OpenRequest>(MAX_YAMUX_STREAMS);
+    let stream_sem = Arc::new(Semaphore::new(clamped_streams));
+    let sem_task = Arc::clone(&stream_sem);
     let closed = Arc::new(AtomicBool::new(false));
     let closed_task = Arc::clone(&closed);
+    let opened_total = Arc::new(AtomicU64::new(0));
+    let opened_task = Arc::clone(&opened_total);
 
     let handle = tokio::spawn(async move {
         let mut pending: Option<OpenRequest> = None;
         loop {
+            // Drop any cancelled/timed-out pending caller before polling yamux outbound open.
+            if pending.as_ref().is_some_and(|r| r.tx.is_closed()) {
+                pending = None;
+            }
+            if pending.is_none() {
+                while let Ok(req) = open_rx.try_recv() {
+                    if !req.tx.is_closed() {
+                        pending = Some(req);
+                        break;
+                    }
+                }
+            }
+
             let outcome = tokio::select! {
                 _ = stop.cancelled() => break,
                 req = open_rx.recv(), if pending.is_none() => {
                     match req {
-                        Some(tx) => {
-                            pending = Some(tx);
+                        Some(r) => {
+                            if !r.tx.is_closed() {
+                                pending = Some(r);
+                            }
                             continue;
                         }
                         None => break,
                     }
                 }
                 res = poll_fn(|cx| {
-                    // Always drain inbound control frames and complete pending outbound opens.
                     let mut progressed = false;
-                    if let Some(tx) = pending.take() {
-                        match conn.poll_new_outbound(cx) {
-                            Poll::Ready(Ok(s)) => {
-                                let _ = tx.send(Ok(s.compat()));
-                                progressed = true;
-                            }
-                            Poll::Ready(Err(e)) => {
-                                let _ = tx.send(Err(io::Error::other(e.to_string())));
-                                return Poll::Ready(None);
-                            }
-                            Poll::Pending => {
-                                pending = Some(tx);
+                    // Poll inbound FIRST so yamux processes pending `on_drop_stream` removals
+                    // before attempting to allocate a new outbound stream slot.
+                    match conn.poll_next_inbound(cx) {
+                        Poll::Ready(Some(Ok(_unexpected))) => return Poll::Ready(Some(Ok(()))),
+                        Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                        Poll::Ready(None) => return Poll::Ready(None),
+                        Poll::Pending => {}
+                    }
+                    if let Some(req) = pending.take() {
+                        if req.tx.is_closed() {
+                            progressed = true;
+                        } else {
+                            match conn.poll_new_outbound(cx) {
+                                Poll::Ready(Ok(s)) => {
+                                    opened_task.fetch_add(1, Ordering::Relaxed);
+                                    let wrapped = MuxStream::new(s, Some(req.permit));
+                                    let _ = req.tx.send(Ok(wrapped));
+                                    progressed = true;
+                                }
+                                Poll::Ready(Err(e)) => {
+                                    let _ = req.tx.send(Err(io::Error::other(e.to_string())));
+                                    return Poll::Ready(None);
+                                }
+                                Poll::Pending => {
+                                    pending = Some(req);
+                                }
                             }
                         }
                     }
-                    match conn.poll_next_inbound(cx) {
-                        Poll::Ready(Some(Ok(_unexpected))) => Poll::Ready(Some(Ok(()))),
-                        Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-                        Poll::Ready(None) => Poll::Ready(None),
-                        Poll::Pending => {
-                            if progressed {
-                                Poll::Ready(Some(Ok(())))
-                            } else {
-                                Poll::Pending
-                            }
-                        }
+                    if progressed {
+                        Poll::Ready(Some(Ok(())))
+                    } else {
+                        Poll::Pending
                     }
                 }) => res,
             };
@@ -138,9 +265,10 @@ where
             }
         }
         closed_task.store(true, Ordering::Release);
+        sem_task.close();
         drop(open_rx);
-        if let Some(tx) = pending.take() {
-            let _ = tx.send(Err(io::Error::new(
+        if let Some(req) = pending.take() {
+            let _ = req.tx.send(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "mux session closed",
             )));
@@ -148,7 +276,15 @@ where
         let _ = tokio::time::timeout(MUX_CLOSE_TIMEOUT, poll_fn(|cx| conn.poll_close(cx))).await;
     });
 
-    (MuxHandle { open_tx, closed }, handle)
+    (
+        MuxHandle {
+            open_tx,
+            stream_sem,
+            closed,
+            opened_total,
+        },
+        handle,
+    )
 }
 
 /// Drive a client-side `yamux` connection, invoking `on_stream` for each accepted inbound stream.
@@ -177,7 +313,7 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     F: FnMut(MuxStream) + Send,
 {
-    let cfg = hardened_yamux_config_with_window(
+    let (_clamped, cfg) = mux_yamux_config(
         max_streams,
         yamux_window_bytes.unwrap_or(DEFAULT_YAMUX_WINDOW_PER_STREAM),
     );
@@ -192,7 +328,7 @@ where
         match next {
             None => break,
             Some(None) => break,
-            Some(Some(Ok(inbound))) => on_stream(inbound.compat()),
+            Some(Some(Ok(inbound))) => on_stream(MuxStream::new(inbound, None)),
             Some(Some(Err(e))) => {
                 exit_err = Some(anyhow!("yamux client connection error: {e}"));
                 break;
@@ -266,7 +402,113 @@ mod tests {
             res.is_ok(),
             "64-stream burst must complete without starvation"
         );
+        assert_eq!(mux_handle.opened_total(), 64);
 
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = cli_task.await;
+    }
+
+    #[tokio::test]
+    async fn dropped_open_requests_are_skipped_without_opening_ghost_streams() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let stop = CancellationToken::new();
+        let (mux_handle, srv_task) = spawn_mux_server(server_io, 8, stop.clone());
+        let accepted = Arc::new(AtomicU64::new(0));
+        let accepted_cli = Arc::clone(&accepted);
+        let client_stop = stop.clone();
+        let cli_task = tokio::spawn(async move {
+            drive_mux_client(client_io, 8, client_stop, |mut s| {
+                accepted_cli.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            })
+            .await
+        });
+
+        // Enqueue 5 already-cancelled open requests (dropped receivers).
+        for _ in 0..5 {
+            let (tx, rx) = oneshot::channel();
+            drop(rx);
+            let permit = Arc::clone(&mux_handle.stream_sem)
+                .try_acquire_owned()
+                .expect("permit");
+            mux_handle
+                .open_tx
+                .send(OpenRequest { tx, permit })
+                .await
+                .expect("send cancelled req");
+        }
+
+        // Open one live stream; none of the cancelled requests should have opened ghost streams.
+        let mut s1 = mux_handle.open_stream().await.expect("open_stream");
+        s1.write_all(b"ping").await.expect("write");
+        let mut r1 = [0u8; 4];
+        s1.read_exact(&mut r1).await.expect("read_exact");
+        assert_eq!(&r1, b"ping");
+        assert_eq!(mux_handle.opened_total(), 1);
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = cli_task.await;
+    }
+
+    #[tokio::test]
+    async fn excess_streams_above_max_streams_fail_fast_without_killing_session() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let stop = CancellationToken::new();
+        let (mux_handle, srv_task) = spawn_mux_server(server_io, 2, stop.clone());
+        let client_stop = stop.clone();
+        let cli_task = tokio::spawn(async move {
+            drive_mux_client(client_io, 2, client_stop, |mut s| {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                        let _ = s.flush().await;
+                    }
+                    // Keep stream open until server drops it.
+                    let mut sink = [0u8; 8];
+                    let _ = s.read(&mut sink).await;
+                });
+            })
+            .await
+        });
+
+        let mut s1 = mux_handle.try_open_stream().await.unwrap().unwrap();
+        let s2 = mux_handle.try_open_stream().await.unwrap().unwrap();
+
+        // 20 excess open attempts MUST return Ok(None) immediately and NEVER poison yamux!
+        for _ in 0..20 {
+            assert!(
+                mux_handle.try_open_stream().await.unwrap().is_none(),
+                "must fail fast at max_streams=2"
+            );
+        }
+        assert!(!mux_handle.is_closed(), "control session must remain alive");
+
+        // Existing streams still work cleanly.
+        s1.write_all(b"aaaa").await.unwrap();
+        let mut r1 = [0u8; 4];
+        s1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"aaaa");
+
+        // Dropping s1 frees a slot so a 3rd stream succeeds cleanly.
+        drop(s1);
+        let mut s3 = mux_handle.try_open_stream().await.unwrap().unwrap();
+        s3.write_all(b"bbbb").await.unwrap();
+        let mut r3 = [0u8; 4];
+        s3.read_exact(&mut r3).await.unwrap();
+        assert_eq!(&r3, b"bbbb");
+
+        drop(s2);
+        drop(s3);
         stop.cancel();
         let _ = srv_task.await;
         let _ = cli_task.await;

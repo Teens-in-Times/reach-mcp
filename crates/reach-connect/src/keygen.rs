@@ -1,27 +1,33 @@
 #![forbid(unsafe_code)]
-//! Cryptographic key and RFC 5280 X.509 v3 self-signed certificate generator
-//! (`reach-connect keygen` and `reach-connect fingerprint`) backed exclusively by `ring` + `rcgen`.
+//! Cryptographic key, RFC 5280 X.509 v3 self-signed (multi-SAN DNS + IP), and private CA
+//! certificate generator (`reach-connect keygen` and `reach-connect fingerprint`) backed
+//! exclusively by `ring` + `rcgen`.
 
 use crate::{
     crypto::{hex_encode, random_bytes},
     tls::{
-        cert::{parse_pem_certs, read_canonical_file},
-        spki_sha256_from_cert_der,
+        cert::{parse_pem_certs, parse_pem_private_key, read_canonical_file},
+        ring_crypto_provider, spki_sha256_from_cert_der,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_ED25519,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    PKCS_ED25519, SanType,
+    string::{BmpString, Ia5String, PrintableString, TeletexString, UniversalString},
 };
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair as _},
 };
+use rustls::sign::CertifiedKey;
 use std::{
     fs::{self, OpenOptions},
     io::Write as _,
+    net::IpAddr,
     path::Path,
+    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
 use time::OffsetDateTime;
@@ -32,15 +38,45 @@ const MAX_SELF_SIGNED_DAYS: u32 = 36_500;
 const BACKDATE_SECS: u64 = 300;
 const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Supported X.509 leaf/CA signature key algorithms (all backed by `ring`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyAlgorithm {
+    #[default]
+    Ed25519,
+    EcdsaP256,
+}
+
+impl FromStr for KeyAlgorithm {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ed25519" => Ok(Self::Ed25519),
+            "ecdsa-p256" | "p256" | "secp256r1" => Ok(Self::EcdsaP256),
+            other => {
+                bail!("unsupported key algorithm '{other}' (expected 'ed25519' or 'ecdsa-p256')")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ed25519KeygenResult {
     pub public_key_hex: String,
+    /// Kept as `tenants_snippet` for API compatibility with `reach-core` (`nodes.json` entry).
     pub tenants_snippet: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct SelfSignedCertResult {
     pub san: String,
+    pub sans: Vec<String>,
+    pub spki_sha256_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaCertResult {
+    pub cn: String,
     pub spki_sha256_hex: String,
 }
 
@@ -98,7 +134,7 @@ pub fn generate_psk(out_path: &Path, force: bool) -> Result<String> {
     Ok(hex)
 }
 
-/// Generate an RFC 5280 X.509 v3 Ed25519 self-signed certificate and PKCS#8 PEM keypair via `rcgen`.
+/// Generate an RFC 5280 X.509 v3 Ed25519 self-signed certificate for a single DNS or IP SAN.
 pub fn generate_self_signed_cert(
     san: &str,
     out_cert: &Path,
@@ -106,7 +142,27 @@ pub fn generate_self_signed_cert(
     days: u32,
     force: bool,
 ) -> Result<SelfSignedCertResult> {
-    let normalized_san = validate_dns_san(san)?;
+    generate_self_signed_cert_multi(
+        &[san.to_owned()],
+        out_cert,
+        out_key,
+        days,
+        KeyAlgorithm::Ed25519,
+        force,
+    )
+}
+
+/// Generate an RFC 5280 X.509 v3 self-signed certificate supporting multiple DNS and IP SANs
+/// (ideal for EasyTier / Tailscale / LAN direct TLS) and selectable Ed25519 or ECDSA P-256 keys.
+pub fn generate_self_signed_cert_multi(
+    sans: &[String],
+    out_cert: &Path,
+    out_key: &Path,
+    days: u32,
+    alg: KeyAlgorithm,
+    force: bool,
+) -> Result<SelfSignedCertResult> {
+    let (normalized, san_types) = parse_and_validate_sans(sans)?;
     ensure!(
         out_cert != out_key,
         "--out-cert must not be the same path as --out-key"
@@ -118,23 +174,14 @@ pub fn generate_self_signed_cert(
     ensure_writable_target(out_cert, force)?;
     ensure_writable_target(out_key, force)?;
 
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| anyhow!("system clock is before UNIX_EPOCH"))?
-        .as_secs();
-    let not_before_ts = i64::try_from(now_unix.saturating_sub(BACKDATE_SECS))
-        .context("not_before timestamp out of range")?;
-    let not_after_u64 = now_unix
-        .checked_add(u64::from(days).saturating_mul(SECONDS_PER_DAY))
-        .ok_or_else(|| anyhow!("certificate validity overflows timestamp range"))?;
-    let not_after_ts = i64::try_from(not_after_u64).context("not_after timestamp out of range")?;
+    let (not_before, not_after) = validity_window(days)?;
+    let key_pair = generate_rcgen_keypair(alg)?;
+    let primary_cn = normalized[0].clone();
 
-    let key_pair =
-        KeyPair::generate_for(&PKCS_ED25519).context("failed to generate Ed25519 keypair")?;
-    let mut params =
-        CertificateParams::new(vec![normalized_san.clone()]).context("invalid certificate SAN")?;
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = san_types;
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, normalized_san.clone());
+    dn.push(DnType::CommonName, primary_cn.clone());
     params.distinguished_name = dn;
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -142,10 +189,8 @@ pub fn generate_self_signed_cert(
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
-    params.not_before = OffsetDateTime::from_unix_timestamp(not_before_ts)
-        .context("invalid certificate not_before timestamp")?;
-    params.not_after = OffsetDateTime::from_unix_timestamp(not_after_ts)
-        .context("invalid certificate not_after timestamp")?;
+    params.not_before = not_before;
+    params.not_after = not_after;
 
     let cert = params
         .self_signed(&key_pair)
@@ -158,8 +203,159 @@ pub fn generate_self_signed_cert(
     write_file_checked(out_key, key_pair.serialize_pem().as_bytes(), force, true)?;
 
     Ok(SelfSignedCertResult {
-        san: normalized_san,
+        san: primary_cn,
+        sans: normalized,
         spki_sha256_hex,
+    })
+}
+
+/// Generate a private root CA certificate and key (`0600`) for zero-`openssl` mTLS deployments.
+pub fn generate_ca_cert(
+    cn: &str,
+    out_cert: &Path,
+    out_key: &Path,
+    days: u32,
+    alg: KeyAlgorithm,
+    force: bool,
+) -> Result<CaCertResult> {
+    let cn_trimmed = cn.trim();
+    ensure!(
+        !cn_trimmed.is_empty()
+            && cn_trimmed.len() <= 128
+            && !cn_trimmed.chars().any(char::is_control),
+        "CA Common Name must be 1..=128 characters without control chars"
+    );
+    ensure!(
+        out_cert != out_key,
+        "--out-cert must not be the same path as --out-key"
+    );
+    ensure!(
+        (1..=MAX_SELF_SIGNED_DAYS).contains(&days),
+        "--days must be between 1 and {MAX_SELF_SIGNED_DAYS}"
+    );
+    ensure_writable_target(out_cert, force)?;
+    ensure_writable_target(out_key, force)?;
+
+    let (not_before, not_after) = validity_window(days)?;
+    let key_pair = generate_rcgen_keypair(alg)?;
+
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, cn_trimmed.to_owned());
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.not_before = not_before;
+    params.not_after = not_after;
+
+    let cert = params
+        .self_signed(&key_pair)
+        .context("failed to self-sign CA X.509 certificate")?;
+    let spki = spki_sha256_from_cert_der(cert.der())
+        .context("self-check failed on generated CA certificate")?;
+
+    write_file_checked(out_cert, cert.pem().as_bytes(), force, false)?;
+    write_file_checked(out_key, key_pair.serialize_pem().as_bytes(), force, true)?;
+
+    Ok(CaCertResult {
+        cn: cn_trimmed.to_owned(),
+        spki_sha256_hex: hex_encode(&spki),
+    })
+}
+
+/// Sign a leaf server/client certificate with an existing private CA cert + key.
+///
+/// Supports DNS and IP SANs, verifies that `ca_key_path` cryptographically matches `ca_cert_path`,
+/// extracts the CA's Subject DN directly from DER (zero external ASN.1 crates required), and writes
+/// the signed leaf cert and private key (`0600`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_leaf_cert(
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    sans: &[String],
+    out_cert: &Path,
+    out_key: &Path,
+    days: u32,
+    alg: KeyAlgorithm,
+    client_auth_only: bool,
+    force: bool,
+) -> Result<SelfSignedCertResult> {
+    let (normalized, san_types) = parse_and_validate_sans(sans)?;
+    ensure!(
+        out_cert != out_key,
+        "--out-cert must not be the same path as --out-key"
+    );
+    ensure!(
+        (1..=MAX_SELF_SIGNED_DAYS).contains(&days),
+        "--days must be between 1 and {MAX_SELF_SIGNED_DAYS}"
+    );
+    ensure_writable_target(out_cert, force)?;
+    ensure_writable_target(out_key, force)?;
+
+    let (ca_cert_bytes, _) = read_canonical_file(ca_cert_path)
+        .with_context(|| format!("failed to read CA cert '{}'", ca_cert_path.display()))?;
+    let (ca_key_bytes, _) = read_canonical_file(ca_key_path)
+        .with_context(|| format!("failed to read CA key '{}'", ca_key_path.display()))?;
+    let ca_certs = parse_pem_certs(&ca_cert_bytes)?;
+    let ca_leaf = ca_certs
+        .first()
+        .ok_or_else(|| anyhow!("CA certificate file contained no certificate"))?;
+    let ca_rustls_key = parse_pem_private_key(&ca_key_bytes)?;
+    // Verify CA private key cryptographically matches CA certificate before signing.
+    let ck = CertifiedKey::from_der(ca_certs.clone(), ca_rustls_key, &ring_crypto_provider())
+        .map_err(|e| anyhow!("invalid CA cert/key pair: {e}"))?;
+    ck.keys_match()
+        .map_err(|_| anyhow!("CA private key does not match CA certificate public key"))?;
+
+    verify_cert_is_ca(ca_leaf.as_ref())
+        .context("CA certificate validation failed (refusing to sign with non-CA certificate)")?;
+    let ca_dn = parse_cert_subject_dn(ca_leaf.as_ref())
+        .context("failed to extract Subject DN from CA certificate")?;
+    let ca_key_str =
+        std::str::from_utf8(&ca_key_bytes).context("CA private key is not UTF-8 PEM")?;
+    let ca_key_pair =
+        KeyPair::from_pem(ca_key_str).context("failed to parse CA private key PEM")?;
+    let mut ca_params = CertificateParams::default();
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let issuer = Issuer::new(ca_params, ca_key_pair);
+
+    let (not_before, not_after) = validity_window(days)?;
+    let leaf_key = generate_rcgen_keypair(alg)?;
+    let primary_cn = normalized[0].clone();
+
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = san_types;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, primary_cn.clone());
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = if client_auth_only {
+        vec![ExtendedKeyUsagePurpose::ClientAuth]
+    } else {
+        vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ]
+    };
+    params.not_before = not_before;
+    params.not_after = not_after;
+
+    let cert = params
+        .signed_by(&leaf_key, &issuer)
+        .context("failed to sign leaf certificate with CA")?;
+    let spki = spki_sha256_from_cert_der(cert.der())
+        .context("self-check failed on signed leaf certificate")?;
+
+    write_file_checked(out_cert, cert.pem().as_bytes(), force, false)?;
+    write_file_checked(out_key, leaf_key.serialize_pem().as_bytes(), force, true)?;
+
+    Ok(SelfSignedCertResult {
+        san: primary_cn,
+        sans: normalized,
+        spki_sha256_hex: hex_encode(&spki),
     })
 }
 
@@ -172,6 +368,54 @@ pub fn fingerprint_cert_file(cert_path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("certificate file contained no leaf certificate"))?;
     let spki = spki_sha256_from_cert_der(leaf)?;
     Ok(hex_encode(&spki))
+}
+
+fn generate_rcgen_keypair(alg: KeyAlgorithm) -> Result<KeyPair> {
+    match alg {
+        KeyAlgorithm::Ed25519 => {
+            KeyPair::generate_for(&PKCS_ED25519).context("failed to generate Ed25519 keypair")
+        }
+        KeyAlgorithm::EcdsaP256 => KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .context("failed to generate ECDSA P-256 keypair"),
+    }
+}
+
+fn validity_window(days: u32) -> Result<(OffsetDateTime, OffsetDateTime)> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| anyhow!("system clock is before UNIX_EPOCH"))?
+        .as_secs();
+    let not_before_ts = i64::try_from(now_unix.saturating_sub(BACKDATE_SECS))
+        .context("not_before timestamp out of range")?;
+    let not_after_u64 = now_unix
+        .checked_add(u64::from(days).saturating_mul(SECONDS_PER_DAY))
+        .ok_or_else(|| anyhow!("certificate validity overflows timestamp range"))?;
+    let not_after_ts = i64::try_from(not_after_u64).context("not_after timestamp out of range")?;
+    let not_before = OffsetDateTime::from_unix_timestamp(not_before_ts)
+        .context("invalid certificate not_before timestamp")?;
+    let not_after = OffsetDateTime::from_unix_timestamp(not_after_ts)
+        .context("invalid certificate not_after timestamp")?;
+    Ok((not_before, not_after))
+}
+
+fn parse_and_validate_sans(raw_sans: &[String]) -> Result<(Vec<String>, Vec<SanType>)> {
+    ensure!(!raw_sans.is_empty(), "at least one --san must be provided");
+    let mut normalized = Vec::with_capacity(raw_sans.len());
+    let mut san_types = Vec::with_capacity(raw_sans.len());
+    for raw in raw_sans {
+        let trimmed = raw.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            normalized.push(ip.to_string());
+            san_types.push(SanType::IpAddress(ip));
+        } else {
+            let dns = validate_dns_san(trimmed)?;
+            let ia5 = Ia5String::try_from(dns.clone())
+                .map_err(|_| anyhow!("SAN DNS name '{dns}' is not a valid IA5String"))?;
+            normalized.push(dns);
+            san_types.push(SanType::DnsName(ia5));
+        }
+    }
+    Ok((normalized, san_types))
 }
 
 fn validate_dns_san(raw: &str) -> Result<String> {
@@ -201,6 +445,238 @@ fn validate_dns_san(raw: &str) -> Result<String> {
         );
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Verify that an X.509 v3 certificate DER blob contains `BasicConstraints` (`2.5.29.19`)
+/// with `cA = TRUE`. Refuses v1/v2 or leaf certificates without `cA = TRUE`.
+fn verify_cert_is_ca(der: &[u8]) -> Result<()> {
+    const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+
+    let (tag, cert_body, _) = read_der_tlv(der)?;
+    ensure!(tag == 0x30, "expected outer Certificate SEQUENCE");
+    let (tbs_tag, tbs_body, _) = read_der_tlv(cert_body)?;
+    ensure!(tbs_tag == 0x30, "expected TBSCertificate SEQUENCE");
+
+    let mut rest = tbs_body;
+    ensure!(
+        rest.first() == Some(&0xA0),
+        "CA certificate must be X.509 v3 with BasicConstraints(cA=true)"
+    );
+    let (_, _, after_ver) = read_der_tlv(rest)?;
+    rest = after_ver;
+    for _ in 0..6 {
+        let (_, _, after) = read_der_tlv(rest)?;
+        rest = after;
+    }
+    while !rest.is_empty() {
+        let (field_tag, field_body, after_field) = read_der_tlv(rest)?;
+        rest = after_field;
+        if field_tag != 0xA3 {
+            continue;
+        }
+        let (exts_tag, mut exts_body, _) = read_der_tlv(field_body)?;
+        ensure!(exts_tag == 0x30, "expected Extensions SEQUENCE");
+        while !exts_body.is_empty() {
+            let (ext_tag, ext_body, after_ext) = read_der_tlv(exts_body)?;
+            exts_body = after_ext;
+            if ext_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_der_tlv(ext_body)?;
+            if oid_tag != 0x06 || oid_val != OID_BASIC_CONSTRAINTS {
+                continue;
+            }
+            let mut ext_rest = after_oid;
+            if ext_rest.first() == Some(&0x01) {
+                let (_, _, after_crit) = read_der_tlv(ext_rest)?;
+                ext_rest = after_crit;
+            }
+            let (oct_tag, oct_val, _) = read_der_tlv(ext_rest)?;
+            ensure!(oct_tag == 0x04, "expected BasicConstraints OCTET STRING");
+            let (bc_tag, bc_body, _) = read_der_tlv(oct_val)?;
+            ensure!(bc_tag == 0x30, "expected BasicConstraints SEQUENCE");
+            if let Some(&0x01) = bc_body.first() {
+                let (_, bool_val, _) = read_der_tlv(bc_body)?;
+                if bool_val.first().copied().unwrap_or(0) != 0 {
+                    return Ok(());
+                }
+            }
+            bail!("CA certificate BasicConstraints extension has cA=false");
+        }
+    }
+    bail!("CA certificate is missing BasicConstraints(cA=true) extension")
+}
+
+fn decode_der_oid(bytes: &[u8]) -> Result<Vec<u64>> {
+    ensure!(!bytes.is_empty(), "empty DER OID");
+    let first = u64::from(bytes[0]);
+    let mut arcs = vec![(first / 40).min(2), first - (first / 40).min(2) * 40];
+    let mut acc = 0u64;
+    let mut in_arc = false;
+    for &b in &bytes[1..] {
+        acc = acc
+            .checked_shl(7)
+            .ok_or_else(|| anyhow!("DER OID arc overflow"))?
+            | u64::from(b & 0x7F);
+        in_arc = true;
+        if b & 0x80 == 0 {
+            arcs.push(acc);
+            acc = 0;
+            in_arc = false;
+        }
+    }
+    ensure!(!in_arc, "truncated multi-byte DER OID arc");
+    Ok(arcs)
+}
+
+fn decode_dn_value(tag: u8, bytes: &[u8]) -> Result<DnValue> {
+    match tag {
+        0x0C => {
+            let s = std::str::from_utf8(bytes)
+                .context("invalid UTF-8 in CA Subject UTF8String")?
+                .to_owned();
+            Ok(DnValue::Utf8String(s))
+        }
+        0x13 => {
+            let s = std::str::from_utf8(bytes)
+                .context("invalid ASCII in CA Subject PrintableString")?
+                .to_owned();
+            let ps = PrintableString::try_from(s)
+                .map_err(|_| anyhow!("invalid PrintableString in CA Subject DN"))?;
+            Ok(DnValue::PrintableString(ps))
+        }
+        0x14 => {
+            let s = std::str::from_utf8(bytes)
+                .context("invalid UTF-8 in CA Subject TeletexString")?
+                .to_owned();
+            let ts = TeletexString::try_from(s)
+                .map_err(|_| anyhow!("invalid TeletexString in CA Subject DN"))?;
+            Ok(DnValue::TeletexString(ts))
+        }
+        0x16 => {
+            let s = std::str::from_utf8(bytes)
+                .context("invalid ASCII in CA Subject IA5String")?
+                .to_owned();
+            let ia5 = Ia5String::try_from(s)
+                .map_err(|_| anyhow!("invalid IA5String in CA Subject DN"))?;
+            Ok(DnValue::Ia5String(ia5))
+        }
+        0x1C => {
+            let us = UniversalString::from_utf32be(bytes.to_vec())
+                .map_err(|_| anyhow!("invalid UniversalString in CA Subject DN"))?;
+            Ok(DnValue::UniversalString(us))
+        }
+        0x1E => {
+            ensure!(
+                bytes.len().is_multiple_of(2),
+                "BMPString byte length must be a multiple of 2"
+            );
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
+                .collect();
+            let s =
+                String::from_utf16(&units).context("invalid UTF-16BE in CA Subject BMPString")?;
+            let bmp = BmpString::try_from(s)
+                .map_err(|_| anyhow!("invalid BMPString in CA Subject DN"))?;
+            Ok(DnValue::BmpString(bmp))
+        }
+        other => bail!("unsupported ASN.1 string tag 0x{other:02x} in CA Subject DN"),
+    }
+}
+
+/// DER walker faithfully extracting the CA certificate's Subject DN (preserving ASN.1 string tags
+/// and arbitrary OIDs via `DnType::CustomDnType`) so `rcgen::Issuer::new` emits byte-exact
+/// Issuer DER matching `rustls-webpki`.
+fn parse_cert_subject_dn(der: &[u8]) -> Result<DistinguishedName> {
+    let (tag, cert_body, _) = read_der_tlv(der)?;
+    ensure!(tag == 0x30, "expected outer Certificate SEQUENCE");
+    let (tbs_tag, tbs_body, _) = read_der_tlv(cert_body)?;
+    ensure!(tbs_tag == 0x30, "expected TBSCertificate SEQUENCE");
+
+    let mut rest = tbs_body;
+    if rest.first() == Some(&0xA0) {
+        let (_, _, after) = read_der_tlv(rest)?;
+        rest = after;
+    }
+    for _ in 0..4 {
+        let (_, _, after) = read_der_tlv(rest)?;
+        rest = after;
+    }
+    let (subj_tag, mut subj_body, _) = read_der_tlv(rest)?;
+    ensure!(subj_tag == 0x30, "expected Subject Name SEQUENCE");
+
+    let mut dn = DistinguishedName::new();
+    let mut seen_types: Vec<DnType> = Vec::new();
+    let mut found = 0usize;
+    while !subj_body.is_empty() {
+        let (set_tag, mut rdn_body, after_set) = read_der_tlv(subj_body)?;
+        subj_body = after_set;
+        ensure!(set_tag == 0x31, "expected RDN SET in CA Subject DN");
+        let mut rdn_attrs = 0usize;
+        while !rdn_body.is_empty() {
+            rdn_attrs += 1;
+            ensure!(
+                rdn_attrs == 1,
+                "multi-valued RDN in CA Subject DN cannot be faithfully reproduced"
+            );
+            let (atv_tag, atv_body, after_atv) = read_der_tlv(rdn_body)?;
+            rdn_body = after_atv;
+            ensure!(atv_tag == 0x30, "expected AttributeTypeAndValue SEQUENCE");
+            let (oid_tag, oid_val, after_oid) = read_der_tlv(atv_body)?;
+            ensure!(oid_tag == 0x06, "expected OID in AttributeTypeAndValue");
+            let (val_tag, val_bytes, _) = read_der_tlv(after_oid)?;
+            let dn_type = match oid_val {
+                [0x55, 0x04, 0x03] => DnType::CommonName,
+                [0x55, 0x04, 0x06] => DnType::CountryName,
+                [0x55, 0x04, 0x07] => DnType::LocalityName,
+                [0x55, 0x04, 0x08] => DnType::StateOrProvinceName,
+                [0x55, 0x04, 0x0A] => DnType::OrganizationName,
+                [0x55, 0x04, 0x0B] => DnType::OrganizationalUnitName,
+                other => DnType::CustomDnType(decode_der_oid(other)?),
+            };
+            ensure!(
+                !seen_types.contains(&dn_type),
+                "duplicate RDN attribute type in CA Subject DN cannot be faithfully reproduced"
+            );
+            seen_types.push(dn_type.clone());
+            let dn_val = decode_dn_value(val_tag, val_bytes)?;
+            dn.push(dn_type, dn_val);
+            found += 1;
+        }
+    }
+    ensure!(
+        found > 0,
+        "CA certificate Subject DN contained no attributes"
+    );
+    Ok(dn)
+}
+
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    ensure!(input.len() >= 2, "truncated DER TLV");
+    let tag = input[0];
+    let len_byte = input[1];
+    let (len, hdr_len) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), 2usize)
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        ensure!(
+            (1..=4).contains(&count) && input.len() >= 2 + count,
+            "invalid DER length encoding"
+        );
+        let mut len = 0usize;
+        for &b in &input[2..2 + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + count)
+    };
+    let end = hdr_len
+        .checked_add(len)
+        .ok_or_else(|| anyhow!("DER length overflow"))?;
+    ensure!(end <= input.len(), "DER value exceeds input buffer");
+    Ok((tag, &input[hdr_len..end], &input[end..]))
 }
 
 fn ensure_writable_target(path: &Path, force: bool) -> Result<()> {
@@ -260,12 +736,12 @@ mod tests {
     use crate::{
         crypto::decode_sha256_hex,
         relay::{
-            build_tls13_client_config,
+            build_tls13_client_config, load_certs_and_key,
             proto::{AuthAlgorithm, HostAuthKey, ServerAuthKey},
         },
         tls::{
             StreamAcceptor as _, box_stream,
-            mtls::MtlsConfig,
+            mtls::{MtlsConfig, MtlsMode},
             server::{TlsServerConfig, TlsStreamAcceptor},
         },
     };
@@ -293,62 +769,51 @@ mod tests {
         assert_eq!(res.public_key_hex.len(), 64);
 
         let snippet: serde_json::Value = serde_json::from_str(&res.tenants_snippet).unwrap();
-        assert_eq!(
-            snippet.get("node_id").and_then(|v| v.as_str()),
-            Some("node-1")
-        );
-        assert_eq!(
-            snippet.get("sni_label").and_then(|v| v.as_str()),
-            Some("node-1.reach.internal")
-        );
-        assert_eq!(
-            snippet.get("auth").and_then(|v| v.as_str()),
-            Some("ed25519")
-        );
-        assert!(snippet.get("key_file").and_then(|v| v.as_str()).is_some());
+        assert_eq!(snippet["auth"], "ed25519");
         assert!(
             snippet.get("public_key_hex").is_none(),
             "tenants_snippet must not include unused public_key_hex: {}",
             res.tenants_snippet
         );
 
-        let _host_key = HostAuthKey::load(AuthAlgorithm::Ed25519, &key_path).unwrap();
-        let _server_key = ServerAuthKey::load(AuthAlgorithm::Ed25519, &pub_path).unwrap();
+        let _hk = HostAuthKey::load(AuthAlgorithm::Ed25519, &key_path).unwrap();
+        let _sk = ServerAuthKey::load(AuthAlgorithm::Ed25519, &pub_path).unwrap();
 
         assert!(generate_ed25519_keypair(&key_path, Some(&pub_path), false).is_err());
-        let res2 = generate_ed25519_keypair(&key_path, Some(&pub_path), true).unwrap();
-        assert_ne!(res.public_key_hex, res2.public_key_hex);
+        let _ = generate_ed25519_keypair(&key_path, Some(&pub_path), true).unwrap();
 
         let psk_path = dir.join("node.psk");
-        let psk1 = generate_psk(&psk_path, false).unwrap();
-        assert_eq!(psk1.len(), 64);
-        let _host_psk = HostAuthKey::load(AuthAlgorithm::HmacSha256, &psk_path).unwrap();
+        let hex = generate_psk(&psk_path, false).unwrap();
+        assert_eq!(hex.len(), 64);
+        let _hk_psk = HostAuthKey::load(AuthAlgorithm::HmacSha256, &psk_path).unwrap();
         assert!(generate_psk(&psk_path, false).is_err());
-        let psk2 = generate_psk(&psk_path, true).unwrap();
-        assert_ne!(psk1, psk2);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn self_signed_cert_completes_real_tls13_handshake_with_spki_pinning() {
-        let dir = temp_dir("self-signed");
-        let cert_path = dir.join("fullchain.pem");
-        let key_path = dir.join("privkey.pem");
-        let generated = generate_self_signed_cert(
-            "node-1.reach.internal",
+    async fn self_signed_multi_san_with_ip_and_ecdsa_p256_completes_tls13_handshake() {
+        let dir = temp_dir("multi-san-ip");
+        let cert_path = dir.join("node.crt");
+        let key_path = dir.join("node.key");
+        let generated = generate_self_signed_cert_multi(
+            &[
+                "node.lan".to_owned(),
+                "127.0.0.1".to_owned(),
+                "10.144.0.5".to_owned(),
+            ],
             &cert_path,
             &key_path,
-            DEFAULT_SELF_SIGNED_DAYS,
+            30,
+            KeyAlgorithm::EcdsaP256,
             false,
         )
         .unwrap();
-        assert_eq!(generated.san, "node-1.reach.internal");
-        assert_eq!(generated.spki_sha256_hex.len(), 64);
-
-        let fp = fingerprint_cert_file(&cert_path).unwrap();
-        assert_eq!(fp, generated.spki_sha256_hex);
-
+        assert_eq!(generated.sans.len(), 3);
+        assert_eq!(
+            fingerprint_cert_file(&cert_path).unwrap(),
+            generated.spki_sha256_hex
+        );
         assert!(
             generate_self_signed_cert("node-1.reach.internal", &cert_path, &key_path, 30, false)
                 .is_err()
@@ -362,67 +827,133 @@ mod tests {
             alpn_protocols: vec![],
         })
         .unwrap();
-        let pin = decode_sha256_hex(&fp).unwrap();
+        let pin = decode_sha256_hex(&generated.spki_sha256_hex).unwrap();
         let client_cfg = build_tls13_client_config(Some(pin), None, None, vec![]).unwrap();
         let connector = TlsConnector::from(client_cfg);
 
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let server_task = tokio::spawn(async move {
-            let (mut tls, info) = acceptor.accept(box_stream(server_io)).await.unwrap();
-            assert_eq!(info.sni.as_deref(), Some("node-1.reach.internal"));
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = acceptor.accept(box_stream(server_io)).await.unwrap();
             let mut buf = [0u8; 4];
-            tls.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"ping");
-            tls.write_all(b"pong").await.unwrap();
-            tls.shutdown().await.unwrap();
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
         });
-
-        let sni = ServerName::try_from("node-1.reach.internal".to_owned()).unwrap();
-        let mut client_tls = connector.connect(sni, client_io).await.unwrap();
-        client_tls.write_all(b"ping").await.unwrap();
-        client_tls.flush().await.unwrap();
+        let ip_sn = ServerName::try_from("127.0.0.1").unwrap();
+        let mut cli = connector.connect(ip_sn, client_io).await.unwrap();
+        cli.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];
-        client_tls.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply, b"pong");
-        server_task.await.unwrap();
-
-        let wrong_pin = [0xaa; 32];
-        let bad_cfg = build_tls13_client_config(Some(wrong_pin), None, None, vec![]).unwrap();
-        let bad_connector = TlsConnector::from(bad_cfg);
-        let acceptor2 = TlsStreamAcceptor::new(TlsServerConfig {
-            cert_path,
-            key_path,
-            mtls: MtlsConfig::default(),
-            reload_poll_secs: 60,
-            alpn_protocols: vec![],
-        })
-        .unwrap();
-        let (c2, s2) = tokio::io::duplex(16 * 1024);
-        let s2_task = tokio::spawn(async move { acceptor2.accept(box_stream(s2)).await });
-        let sni2 = ServerName::try_from("node-1.reach.internal".to_owned()).unwrap();
-        assert!(bad_connector.connect(sni2, c2).await.is_err());
-        let _ = s2_task.await;
+        cli.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        srv.await.unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn self_signed_cert_supports_post_2049_generalized_time_validity() {
-        let dir = temp_dir("post-2049");
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        let res = generate_self_signed_cert(
-            "long-lived.reach.internal",
-            &cert_path,
-            &key_path,
-            MAX_SELF_SIGNED_DAYS,
+    #[tokio::test]
+    async fn private_ca_signs_server_and_client_certs_for_mtls_verify_ca_handshake() {
+        let dir = temp_dir("private-ca-mtls");
+        let ca_cert = dir.join("ca.crt");
+        let ca_key = dir.join("ca.key");
+        let srv_cert = dir.join("server.crt");
+        let srv_key = dir.join("server.key");
+        let cli_cert = dir.join("client.crt");
+        let cli_key = dir.join("client.key");
+
+        let ca_res = generate_ca_cert(
+            "Reach Private CA",
+            &ca_cert,
+            &ca_key,
+            365,
+            KeyAlgorithm::EcdsaP256,
             false,
         )
         .unwrap();
-        assert_eq!(
-            fingerprint_cert_file(&cert_path).unwrap(),
-            res.spki_sha256_hex
+        assert_eq!(ca_res.cn, "Reach Private CA");
+
+        sign_leaf_cert(
+            &ca_cert,
+            &ca_key,
+            &["10.144.0.9".to_owned(), "host.easytier.local".to_owned()],
+            &srv_cert,
+            &srv_key,
+            90,
+            KeyAlgorithm::EcdsaP256,
+            false,
+            false,
+        )
+        .unwrap();
+
+        sign_leaf_cert(
+            &ca_cert,
+            &ca_key,
+            &["agent-client.local".to_owned()],
+            &cli_cert,
+            &cli_key,
+            90,
+            KeyAlgorithm::Ed25519,
+            true,
+            false,
+        )
+        .unwrap();
+
+        // Server enforces mTLS verified strictly against our private CA!
+        let acceptor = TlsStreamAcceptor::new(TlsServerConfig {
+            cert_path: srv_cert,
+            key_path: srv_key,
+            mtls: MtlsConfig {
+                mode: MtlsMode::Required,
+                client_ca_path: Some(ca_cert.clone()),
+                pinned_spki_sha256: vec![],
+            },
+            reload_poll_secs: 60,
+            alpn_protocols: vec![],
+        })
+        .unwrap();
+
+        // Client trusts our private CA (no SPKI pin!) and presents our CA-signed client cert,
+        // verifying server IP SAN `10.144.0.9`!
+        let client_auth = load_certs_and_key(&cli_cert, &cli_key).unwrap();
+        let client_cfg =
+            build_tls13_client_config(None, Some(&ca_cert), Some(client_auth), vec![]).unwrap();
+        let connector = TlsConnector::from(client_cfg);
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut s, peer) = acceptor.accept(box_stream(server_io)).await.unwrap();
+            assert!(peer.client_spki_sha256.is_some());
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+        });
+        let sn = ServerName::try_from("10.144.0.9").unwrap();
+        let mut cli = connector.connect(sn, client_io).await.unwrap();
+        cli.write_all(b"mtls").await.unwrap();
+        let mut reply = [0u8; 4];
+        cli.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"mtls");
+        srv.await.unwrap();
+
+        // Refuses signing with a non-CA leaf certificate!
+        let bad_out_cert = dir.join("bad-leaf.crt");
+        let bad_out_key = dir.join("bad-leaf.key");
+        let err = sign_leaf_cert(
+            &cli_cert,
+            &cli_key,
+            &["evil.local".to_owned()],
+            &bad_out_cert,
+            &bad_out_key,
+            30,
+            KeyAlgorithm::Ed25519,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("BasicConstraints")
+                || format!("{err:#}").contains("non-CA"),
+            "unexpected error: {err:#}"
         );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

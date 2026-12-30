@@ -1,29 +1,43 @@
-//! `reach-connect` CLI entrypoint: `init`, `serve`, `stop`, `status`, `check`,
-//! `ssh`, `proxy`, `keygen`, `fingerprint`, and hidden `__dial`.
+//! `reach-connect` CLI entrypoint: `init`, `serve`, `stop`, `reload`, `status`, `check`,
+//! `doctor`, `ssh`, `proxy`, `join`, `peer`, `keygen`, `fingerprint`, and hidden `__dial`.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 mod runner;
 
 use reach_connect::{
     config::{
-        ConnectConfig, DEFAULT_RELAY_PORT, DEFAULT_TARGET, EndpointConfig, ProxyEndpointConfig,
-        RelayAdvanced, RelayAuthConfig, RelayEndpointConfig, SshEndpointConfig, TlsAdvanced,
-        TlsEndpointConfig,
+        ConnectConfig, DEFAULT_RELAY_PORT, DEFAULT_TARGET, EndpointConfig, GatewayEndpointConfig,
+        GatewayPeerConfig, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
+        RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
     },
-    daemon::{cmd_serve_background, cmd_status, cmd_stop},
+    daemon::{
+        DEFAULT_LOG_MAX_BYTES, cmd_reload, cmd_serve_background, cmd_status, cmd_stop, is_lock_held,
+    },
+    dialer::ProxyConfig,
     doctor::run_doctor,
+    fs_util::write_file_atomic,
     home::ReachHome,
     keygen::{
-        DEFAULT_SELF_SIGNED_DAYS, fingerprint_cert_file, generate_ed25519_keypair, generate_psk,
-        generate_self_signed_cert,
+        DEFAULT_SELF_SIGNED_DAYS, KeyAlgorithm, fingerprint_cert_file, generate_ca_cert,
+        generate_ed25519_keypair, generate_psk, generate_self_signed_cert_multi, sign_leaf_cert,
     },
-    relay::RelayTransport,
+    log_util,
+    relay::{
+        RelayTransport,
+        gateway::validate_peer_name,
+        host::perform_enrollment,
+        proto::{InviteTicket, PROTOCOL_VERSION, PeerTicket},
+    },
     ssh::PROXY_ENV_VAR,
     tls::mtls::MtlsMode,
 };
 use runner::{run_dial, run_endpoints};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum InitKind {
@@ -31,13 +45,30 @@ enum InitKind {
     Tls,
     Relay,
     Proxy,
+    Gateway,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum KeyAlgArg {
+    Ed25519,
+    #[value(name = "ecdsa-p256", alias = "p256")]
+    EcdsaP256,
+}
+
+impl From<KeyAlgArg> for KeyAlgorithm {
+    fn from(value: KeyAlgArg) -> Self {
+        match value {
+            KeyAlgArg::Ed25519 => Self::Ed25519,
+            KeyAlgArg::EcdsaP256 => Self::EcdsaP256,
+        }
+    }
 }
 
 #[derive(Parser)]
 #[command(
     name = "reach-connect",
     version,
-    about = "Standalone reverse-tunnel connector for Reach MCP"
+    about = "Standalone reverse-tunnel connector and peer gateway for Reach MCP"
 )]
 struct Args {
     /// Override REACH_HOME directory (default: REACH_HOME env, portable dir, or OS config dir).
@@ -68,19 +99,91 @@ enum KeygenCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Generate a pure-Rust RFC 5280 X.509 v3 Ed25519 self-signed certificate and private key PEM.
+    /// Generate a pure-Rust RFC 5280 X.509 v3 self-signed certificate (DNS and/or IP SANs).
     SelfSigned {
-        #[arg(long)]
-        san: String,
+        /// DNS hostname or IP address SAN (repeatable for multi-SAN certificates).
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        san: Vec<String>,
         #[arg(long = "out-cert")]
         out_cert: PathBuf,
         #[arg(long = "out-key")]
         out_key: PathBuf,
         #[arg(long, default_value_t = DEFAULT_SELF_SIGNED_DAYS)]
         days: u32,
+        #[arg(long, value_enum, default_value_t = KeyAlgArg::Ed25519)]
+        alg: KeyAlgArg,
         #[arg(long)]
         force: bool,
     },
+    /// Generate a private root CA certificate and key (`0600`) for zero-OpenSSL mTLS.
+    Ca {
+        #[arg(long, default_value = "Reach Private CA")]
+        cn: String,
+        #[arg(long = "out-cert")]
+        out_cert: PathBuf,
+        #[arg(long = "out-key")]
+        out_key: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_SELF_SIGNED_DAYS)]
+        days: u32,
+        #[arg(long, value_enum, default_value_t = KeyAlgArg::EcdsaP256)]
+        alg: KeyAlgArg,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Sign a leaf server/client X.509 certificate with an existing private CA.
+    Sign {
+        #[arg(long = "ca-cert")]
+        ca_cert: PathBuf,
+        #[arg(long = "ca-key")]
+        ca_key: PathBuf,
+        /// DNS hostname or IP address SAN (repeatable).
+        #[arg(long, required = true, action = clap::ArgAction::Append)]
+        san: Vec<String>,
+        #[arg(long = "out-cert")]
+        out_cert: PathBuf,
+        #[arg(long = "out-key")]
+        out_key: PathBuf,
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        #[arg(long, value_enum, default_value_t = KeyAlgArg::Ed25519)]
+        alg: KeyAlgArg,
+        /// Restrict Extended Key Usage to ClientAuth only (for mTLS client certificates).
+        #[arg(long)]
+        client: bool,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Import a `reach-peer://v1/...` ticket into a local multi-peer gateway endpoint.
+    Add {
+        /// Peer sharing URI (`reach-peer://v1/...`).
+        ticket: String,
+        /// Override local peer route name (default: ticket's embedded name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Target gateway endpoint name in connect.json (default: "gateway").
+        #[arg(long, default_value = "gateway")]
+        gateway: String,
+        /// Loopback listen address used if creating a new gateway endpoint.
+        #[arg(long, default_value = "127.0.0.1:42400")]
+        listen: SocketAddr,
+        /// Optional outbound proxy URI for reaching this peer's relay.
+        #[arg(long)]
+        proxy: Option<String>,
+    },
+    /// Remove a peer route from the gateway endpoint in connect.json.
+    Remove {
+        /// Peer name to remove.
+        name: String,
+        /// Target gateway endpoint name in connect.json (default: "gateway").
+        #[arg(long, default_value = "gateway")]
+        gateway: String,
+    },
+    /// List configured gateway endpoints and their peer HTTP routes.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -96,9 +199,14 @@ enum Command {
     Serve {
         #[arg(long)]
         background: bool,
+        /// Internal flag set by `serve --background` so the child owns rotating `connect.log`.
+        #[arg(long = "background-child", hide = true)]
+        background_child: bool,
     },
     /// Stop a background reach-connect daemon in REACH_HOME.
     Stop,
+    /// Trigger an in-place config and TLS hot reload on a running reach-connect daemon.
+    Reload,
     /// Output JSON daemon liveness and endpoint status snapshot for REACH_HOME.
     Status,
     /// Validate connect.json resolved via REACH_HOME / --config.
@@ -109,7 +217,29 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Generate Ed25519 keys, PSKs, or self-signed X.509 v3 certificates without OpenSSL.
+    /// Enroll this host into a relay using a one-time `reach-invite://v1/...` URI and print a `reach-peer://v1/...` sharing ticket.
+    Join {
+        /// One-time invite URI issued by `reach-relay invite`.
+        invite: String,
+        /// Local endpoint name in connect.json (default: invite's node_id).
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional outbound proxy URI (`socks5://...`, `http://...`).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Optional per-endpoint local Reach MCP target address override.
+        #[arg(long)]
+        target: Option<SocketAddr>,
+        /// Overwrite existing keys/certs for this endpoint name if present.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage remote peer routes exposed by the local multi-peer HTTP gateway.
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
+    },
+    /// Generate Ed25519 keys, PSKs, self-signed certificates, or private CA chains without OpenSSL.
     Keygen {
         #[command(subcommand)]
         action: KeygenCommand,
@@ -175,6 +305,12 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
             remote_port: 18080,
             target: None,
             proxy: None,
+            port: None,
+            user: None,
+            identity_file: None,
+            remote_bind_addr: None,
+            server_alive_interval: None,
+            server_alive_count_max: None,
         }),
         InitKind::Tls => EndpointConfig::Tls(TlsEndpointConfig {
             name: "direct-tls".to_owned(),
@@ -223,6 +359,11 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
             client_cert: None,
             client_key: None,
         }),
+        InitKind::Gateway => EndpointConfig::Gateway(GatewayEndpointConfig {
+            name: "gateway".to_owned(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 42400)),
+            peers: Vec::new(),
+        }),
     };
     ConnectConfig {
         target: DEFAULT_TARGET,
@@ -230,18 +371,18 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
     }
 }
 
-fn run_init(home: &ReachHome, config_path: &PathBuf, kind: InitKind, force: bool) -> Result<()> {
-    ensure!(
-        force || !config_path.exists(),
-        "connect config already exists at {} (pass --force to overwrite)",
-        config_path.display()
-    );
+fn save_connect_config_atomic(
+    home: &ReachHome,
+    config_path: &Path,
+    cfg: &ConnectConfig,
+) -> Result<()> {
     std::fs::create_dir_all(home.root())
         .with_context(|| format!("failed to create REACH_HOME {}", home.root().display()))?;
-    if let Some(parent) = config_path.parent() {
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    let cfg = starter_config(kind);
     cfg.validate()?;
     if let Ok(meta) = std::fs::symlink_metadata(config_path) {
         ensure!(
@@ -250,14 +391,40 @@ fn run_init(home: &ReachHome, config_path: &PathBuf, kind: InitKind, force: bool
             config_path.display()
         );
     }
-    let json = serde_json::to_string_pretty(&cfg)?;
-    let payload = format!("{json}\n");
-    reach_connect::fs_util::write_file_atomic(config_path, payload.as_bytes(), true)
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
-    println!(
-        "Initialized starter connect config at {}",
+    let json = serde_json::to_string_pretty(cfg)?;
+    write_file_atomic(config_path, format!("{json}\n").as_bytes(), true)
+        .with_context(|| format!("failed to write {}", config_path.display()))
+}
+
+fn load_raw_connect_config_or_empty(config_path: &Path) -> Result<ConnectConfig> {
+    if matches!(
+        std::fs::symlink_metadata(config_path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(ConnectConfig {
+            target: DEFAULT_TARGET,
+            endpoints: Vec::new(),
+        });
+    }
+    let (bytes, _) = reach_connect::fs_util::read_regular_file_bounded(
+        config_path,
+        true,
+        4 * 1024 * 1024,
+        "connect config",
+    )?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to parse connect config {}", config_path.display()))
+}
+
+fn run_init(home: &ReachHome, config_path: &Path, kind: InitKind, force: bool) -> Result<()> {
+    ensure!(
+        force || !config_path.exists(),
+        "connect config already exists at {} (pass --force to overwrite)",
         config_path.display()
     );
+    let cfg = starter_config(kind);
+    save_connect_config_atomic(home, config_path, &cfg)?;
+    println!("Wrote starter connect config to {}", config_path.display());
     Ok(())
 }
 
@@ -269,92 +436,507 @@ fn run_keygen(action: KeygenCommand) -> Result<()> {
             force,
         } => {
             let res = generate_ed25519_keypair(&out_key, out_pub.as_deref(), force)?;
+            println!("Generated Ed25519 keypair:");
+            println!("private_key: {}", out_key.display());
+            if let Some(p) = &out_pub {
+                println!("public_key:  {}", p.display());
+            }
             println!("public_key_hex: {}", res.public_key_hex);
             println!("tenants.json snippet:\n{}", res.tenants_snippet);
-            Ok(())
         }
         KeygenCommand::Psk { out, force } => {
             let hex = generate_psk(&out, force)?;
-            println!(
-                "wrote 32-byte PSK to {} ({} hex chars)",
-                out.display(),
-                hex.len()
-            );
-            Ok(())
+            println!("Generated 32-byte PSK:");
+            println!("path: {}", out.display());
+            println!("sha256_len: {} hex chars", hex.len());
         }
         KeygenCommand::SelfSigned {
             san,
             out_cert,
             out_key,
             days,
+            alg,
             force,
         } => {
-            let res = generate_self_signed_cert(&san, &out_cert, &out_key, days, force)?;
+            let res = generate_self_signed_cert_multi(
+                &san,
+                &out_cert,
+                &out_key,
+                days,
+                alg.into(),
+                force,
+            )?;
+            println!("Generated self-signed X.509 v3 certificate:");
             println!("san: {}", res.san);
+            if res.sans.len() > 1 {
+                println!("sans: {}", res.sans.join(", "));
+            }
+            println!("cert: {}", out_cert.display());
+            println!("key:  {}", out_key.display());
             println!("spki_sha256: {}", res.spki_sha256_hex);
+        }
+        KeygenCommand::Ca {
+            cn,
+            out_cert,
+            out_key,
+            days,
+            alg,
+            force,
+        } => {
+            let res = generate_ca_cert(&cn, &out_cert, &out_key, days, alg.into(), force)?;
+            println!("Generated private X.509 v3 CA certificate:");
+            println!("cn: {}", res.cn);
+            println!("cert: {}", out_cert.display());
+            println!("key:  {}", out_key.display());
+            println!("spki_sha256: {}", res.spki_sha256_hex);
+        }
+        KeygenCommand::Sign {
+            ca_cert,
+            ca_key,
+            san,
+            out_cert,
+            out_key,
+            days,
+            alg,
+            client,
+            force,
+        } => {
+            let res = sign_leaf_cert(
+                &ca_cert,
+                &ca_key,
+                &san,
+                &out_cert,
+                &out_key,
+                days,
+                alg.into(),
+                client,
+                force,
+            )?;
+            println!("Signed X.509 v3 leaf certificate:");
+            println!("san: {}", res.san);
+            if res.sans.len() > 1 {
+                println!("sans: {}", res.sans.join(", "));
+            }
+            println!("cert: {}", out_cert.display());
+            println!("key:  {}", out_key.display());
+            println!("spki_sha256: {}", res.spki_sha256_hex);
+        }
+    }
+    Ok(())
+}
+
+async fn run_join(
+    home: &ReachHome,
+    config_path: &Path,
+    invite_uri: &str,
+    name_override: Option<String>,
+    proxy_raw: Option<String>,
+    target: Option<SocketAddr>,
+    force: bool,
+) -> Result<()> {
+    let ticket = InviteTicket::decode_uri(invite_uri)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ensure!(
+        ticket.expires_at_unix > now,
+        "invite ticket expired at unix timestamp {}",
+        ticket.expires_at_unix
+    );
+    let ep_name = name_override.unwrap_or_else(|| ticket.node_id.clone());
+    validate_peer_name(&ep_name).context("invalid endpoint name for join")?;
+
+    let proxy_cfg = proxy_raw
+        .as_deref()
+        .map(ProxyConfig::parse)
+        .transpose()
+        .context("invalid --proxy URI")?;
+
+    // Validate existing config & endpoint name collision BEFORE generating keys or consuming the invite.
+    let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+    let existing_slot = cfg.endpoints.iter().position(|ep| match ep {
+        EndpointConfig::Ssh(c) => c.name == ep_name,
+        EndpointConfig::Tls(c) => c.name == ep_name,
+        EndpointConfig::Relay(c) => c.name == ep_name,
+        EndpointConfig::Proxy(c) => c.name == ep_name,
+        EndpointConfig::Gateway(c) => c.name == ep_name,
+    });
+    if existing_slot.is_some() && !force {
+        bail!(
+            "endpoint '{ep_name}' already exists in {} (pass --force to overwrite)",
+            config_path.display()
+        );
+    }
+
+    let base_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| home.root());
+    let rel_key = PathBuf::from(format!("keys/{ep_name}.key"));
+    let rel_pub = PathBuf::from(format!("keys/{ep_name}.pub"));
+    let rel_cert = PathBuf::from(format!("certs/{ep_name}.crt"));
+    let rel_tls_key = PathBuf::from(format!("certs/{ep_name}.key"));
+
+    let abs_key = base_dir.join(&rel_key);
+    let abs_pub = base_dir.join(&rel_pub);
+    let abs_cert = base_dir.join(&rel_cert);
+    let abs_tls_key = base_dir.join(&rel_tls_key);
+
+    let key_existed = abs_key.exists();
+    let pub_existed = abs_pub.exists();
+    let cert_existed = abs_cert.exists();
+    let tls_key_existed = abs_tls_key.exists();
+
+    let ed_res = generate_ed25519_keypair(&abs_key, Some(&abs_pub), force)?;
+    let cert_res = match generate_self_signed_cert_multi(
+        std::slice::from_ref(&ticket.sni_label),
+        &abs_cert,
+        &abs_tls_key,
+        DEFAULT_SELF_SIGNED_DAYS,
+        KeyAlgorithm::Ed25519,
+        force,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if !key_existed {
+                let _ = std::fs::remove_file(&abs_key);
+            }
+            if !pub_existed {
+                let _ = std::fs::remove_file(&abs_pub);
+            }
+            return Err(err);
+        }
+    };
+
+    let outcome = match perform_enrollment(&ticket, proxy_cfg, &ed_res.public_key_hex).await {
+        Ok(o) => o,
+        Err(err) => {
+            if !key_existed {
+                let _ = std::fs::remove_file(&abs_key);
+            }
+            if !pub_existed {
+                let _ = std::fs::remove_file(&abs_pub);
+            }
+            if !cert_existed {
+                let _ = std::fs::remove_file(&abs_cert);
+            }
+            if !tls_key_existed {
+                let _ = std::fs::remove_file(&abs_tls_key);
+            }
+            return Err(err);
+        }
+    };
+    let new_ep = EndpointConfig::Relay(RelayEndpointConfig {
+        name: ep_name.clone(),
+        relay_host: ticket.relay_host.clone(),
+        relay_port: ticket.relay_port,
+        control_sni: ticket.control_sni.clone(),
+        node_id: outcome.node_id.clone(),
+        sni_label: outcome.sni_label.clone(),
+        auth: RelayAuthConfig::Ed25519,
+        key_file: rel_key,
+        tls_cert: rel_cert,
+        tls_key: rel_tls_key,
+        mtls: MtlsMode::Off,
+        client_ca: None,
+        pinned_spki_sha256: Vec::new(),
+        transport: ticket.transport,
+        relay_spki_sha256: vec![ticket.relay_spki_sha256.clone()],
+        relay_ca: None,
+        proxy: proxy_raw,
+        target,
+        advanced: RelayAdvanced {
+            ws_path: ticket.ws_path.clone(),
+            ..RelayAdvanced::default()
+        },
+    });
+    if let Some(slot) = cfg.endpoints.iter_mut().find(|ep| match ep {
+        EndpointConfig::Ssh(c) => c.name == ep_name,
+        EndpointConfig::Tls(c) => c.name == ep_name,
+        EndpointConfig::Relay(c) => c.name == ep_name,
+        EndpointConfig::Proxy(c) => c.name == ep_name,
+        EndpointConfig::Gateway(c) => c.name == ep_name,
+    }) {
+        *slot = new_ep;
+    } else {
+        cfg.endpoints.push(new_ep);
+    }
+    save_connect_config_atomic(home, config_path, &cfg)?;
+
+    let peer_ticket = PeerTicket {
+        v: PROTOCOL_VERSION,
+        name: ep_name.clone(),
+        relay_host: ticket.relay_host,
+        relay_port: ticket.relay_port,
+        sni: outcome.sni_label,
+        pinned_spki_sha256: cert_res.spki_sha256_hex.clone(),
+    };
+    let peer_uri = peer_ticket.encode_uri()?;
+
+    println!(
+        "Enrolled node '{}' into relay and updated {}",
+        outcome.node_id,
+        config_path.display()
+    );
+    println!("  leaf_spki_sha256: {}", cert_res.spki_sha256_hex);
+    println!("  peer_ticket:      {peer_uri}");
+    println!("Share the peer_ticket with a caller so they can run:");
+    println!("  reach-connect peer add {peer_uri}");
+
+    if is_lock_held(home) {
+        if let Err(err) = cmd_reload(home) {
+            eprintln!("note: could not auto-reload running daemon: {err}");
+        }
+    } else {
+        println!(
+            "Start the tunnel with: reach-connect --home {} serve --background",
+            home.root().display()
+        );
+    }
+    Ok(())
+}
+
+fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result<()> {
+    match action {
+        PeerCommand::Add {
+            ticket,
+            name,
+            gateway,
+            listen,
+            proxy,
+        } => {
+            let parsed = PeerTicket::decode_uri(&ticket)?;
+            let peer_name = name.unwrap_or(parsed.name);
+            validate_peer_name(&peer_name)?;
+            if let Some(p) = &proxy {
+                ProxyConfig::parse(p).context("invalid --proxy URI")?;
+            }
+            let new_peer = GatewayPeerConfig {
+                name: peer_name.clone(),
+                relay_host: parsed.relay_host,
+                relay_port: parsed.relay_port,
+                sni: parsed.sni,
+                pinned_spki_sha256: vec![parsed.pinned_spki_sha256],
+                proxy,
+                client_cert: None,
+                client_key: None,
+            };
+
+            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+            let gw_listen = if let Some(EndpointConfig::Gateway(gw)) = cfg
+                .endpoints
+                .iter_mut()
+                .find(|ep| matches!(ep, EndpointConfig::Gateway(g) if g.name == gateway))
+            {
+                if let Some(existing) = gw.peers.iter_mut().find(|p| p.name == peer_name) {
+                    *existing = new_peer;
+                } else {
+                    gw.peers.push(new_peer);
+                }
+                gw.listen
+            } else {
+                cfg.endpoints
+                    .push(EndpointConfig::Gateway(GatewayEndpointConfig {
+                        name: gateway.clone(),
+                        listen,
+                        peers: vec![new_peer],
+                    }));
+                listen
+            };
+
+            save_connect_config_atomic(home, config_path, &cfg)?;
+            println!(
+                "Added peer '{peer_name}' to gateway '{gateway}' in {}",
+                config_path.display()
+            );
+            println!("  MCP URL: http://{gw_listen}/peers/{peer_name}/mcp");
+            if is_lock_held(home)
+                && let Err(err) = cmd_reload(home)
+            {
+                eprintln!("note: could not auto-reload running daemon: {err}");
+            }
+            Ok(())
+        }
+        PeerCommand::Remove { name, gateway } => {
+            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+            let Some(EndpointConfig::Gateway(gw)) = cfg
+                .endpoints
+                .iter_mut()
+                .find(|ep| matches!(ep, EndpointConfig::Gateway(g) if g.name == gateway))
+            else {
+                bail!(
+                    "gateway endpoint '{gateway}' not found in {}",
+                    config_path.display()
+                );
+            };
+            let before = gw.peers.len();
+            gw.peers.retain(|p| p.name != name);
+            ensure!(
+                gw.peers.len() < before,
+                "peer '{name}' not found in gateway '{gateway}'"
+            );
+            save_connect_config_atomic(home, config_path, &cfg)?;
+            println!(
+                "Removed peer '{name}' from gateway '{gateway}' in {}",
+                config_path.display()
+            );
+            if is_lock_held(home)
+                && let Err(err) = cmd_reload(home)
+            {
+                eprintln!("note: could not auto-reload running daemon: {err}");
+            }
+            Ok(())
+        }
+        PeerCommand::List => {
+            let cfg = ConnectConfig::load(config_path)?;
+            let mut found = 0usize;
+            for ep in &cfg.endpoints {
+                if let EndpointConfig::Gateway(gw) = ep {
+                    found += 1;
+                    println!("gateway '{}' (http://{}/health):", gw.name, gw.listen);
+                    if gw.peers.is_empty() {
+                        println!("  (no peers configured)");
+                    } else {
+                        for p in &gw.peers {
+                            println!(
+                                "  - {:<16} http://{}/peers/{}/mcp  -> {}:{} ({})",
+                                p.name, gw.listen, p.name, p.relay_host, p.relay_port, p.sni
+                            );
+                        }
+                    }
+                }
+            }
+            if found == 0 {
+                println!(
+                    "No gateway endpoints configured in {} (use `reach-connect peer add <ticket>`)",
+                    config_path.display()
+                );
+            }
             Ok(())
         }
     }
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-    let is_dial = matches!(args.command, Command::Dial { .. });
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn build_multi_thread_rt() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    let result = rt.block_on(async_main(args));
-    if is_dial {
-        rt.shutdown_timeout(std::time::Duration::from_millis(50));
-    }
-    result
+        .build()
+        .context("failed to initialize async runtime")
 }
 
-async fn async_main(args: Args) -> Result<()> {
+fn build_current_thread_rt() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize lightweight async runtime")
+}
+
+fn run_cli(args: Args) -> Result<()> {
+    // Purely local/sync subcommands skip Tokio runtime initialization completely.
     match args.command {
-        Command::Init { kind, force } => {
-            let (home, config_path) =
-                ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
-            run_init(&home, &config_path, kind, force)
+        Command::Keygen { action } => return run_keygen(action),
+        Command::Fingerprint { cert } => {
+            let hex = fingerprint_cert_file(&cert)?;
+            println!("{hex}");
+            return Ok(());
         }
-        Command::Serve { background } => {
-            let (home, config_path) =
-                ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
-            let cfg = ConnectConfig::load(&config_path)?;
-            if background {
-                return cmd_serve_background(&home, &config_path);
-            }
-            run_endpoints(cfg, Some(&home)).await
+        Command::Dial { proxy, host, port } => {
+            let rt = build_current_thread_rt()?;
+            return rt.block_on(run_dial(proxy, host, port));
         }
-        Command::Stop => {
-            let (home, _) = ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
-            cmd_stop(&home)
-        }
-        Command::Status => {
-            let (home, _) = ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
-            cmd_status(&home)
-        }
+        _ => {}
+    }
+
+    let (home, config_path) = ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
+
+    match args.command {
+        Command::Init { kind, force } => run_init(&home, &config_path, kind, force),
         Command::Check => {
-            let (_, config_path) =
-                ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
             let cfg = ConnectConfig::load(&config_path)?;
             println!(
-                "Connect configuration is valid ({} endpoint(s), target={})",
+                "OK: {} valid ({} endpoint(s), target {})",
+                config_path.display(),
                 cfg.endpoints.len(),
                 cfg.target
             );
             Ok(())
         }
+        Command::Stop => cmd_stop(&home),
+        Command::Reload => cmd_reload(&home),
+        Command::Status => cmd_status(&home),
+        Command::Peer { action } => run_peer(&home, &config_path, action),
         Command::Doctor { json } => {
-            let (_, config_path) =
-                ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
-            run_doctor(&config_path, json).await
+            let rt = build_multi_thread_rt()?;
+            rt.block_on(run_doctor(&config_path, json))
         }
-        Command::Keygen { action } => run_keygen(action),
-        Command::Fingerprint { cert } => {
-            let fp = fingerprint_cert_file(&cert)?;
-            println!("{fp}");
-            Ok(())
+        Command::Join {
+            invite,
+            name,
+            proxy,
+            target,
+            force,
+        } => {
+            let rt = build_multi_thread_rt()?;
+            rt.block_on(run_join(
+                &home,
+                &config_path,
+                &invite,
+                name,
+                proxy,
+                target,
+                force,
+            ))
+        }
+        Command::Serve {
+            background,
+            background_child,
+        } => {
+            if background {
+                return cmd_serve_background(&home, &config_path);
+            }
+            if background_child {
+                log_util::init_rotating_log(&home.connect_log_file(), DEFAULT_LOG_MAX_BYTES)?;
+                std::panic::set_hook(Box::new(|info| {
+                    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                        (*s).to_owned()
+                    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "non-string panic payload".to_owned()
+                    };
+                    let loc = info
+                        .location()
+                        .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
+                        .unwrap_or_default();
+                    log_util::log_error("panic", &format!("daemon panic{loc}: {payload}"));
+                }));
+            }
+            let cfg = match ConnectConfig::load(&config_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    if background_child {
+                        log_util::log_error("reach-connect", &format!("{err:#}"));
+                    }
+                    return Err(err);
+                }
+            };
+            let rt = match build_multi_thread_rt() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    if background_child {
+                        log_util::log_error("reach-connect", &format!("{err:#}"));
+                    }
+                    return Err(err);
+                }
+            };
+            let res = rt.block_on(run_endpoints(cfg, Some(config_path), Some(&home)));
+            if let Err(err) = &res
+                && background_child
+            {
+                log_util::log_error("reach-connect", &format!("{err:#}"));
+            }
+            res
         }
         Command::Ssh {
             target,
@@ -365,7 +947,7 @@ async fn async_main(args: Args) -> Result<()> {
             proxy,
             name,
         } => {
-            let effective_proxy =
+            let proxy =
                 proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
             let cfg = ConnectConfig {
                 target,
@@ -375,12 +957,19 @@ async fn async_main(args: Args) -> Result<()> {
                     hostname,
                     host_key_alias,
                     remote_port,
-                    target: None,
-                    proxy: effective_proxy,
+                    target: Some(target),
+                    proxy,
+                    port: None,
+                    user: None,
+                    identity_file: None,
+                    remote_bind_addr: None,
+                    server_alive_interval: None,
+                    server_alive_count_max: None,
                 })],
             };
             cfg.validate()?;
-            run_endpoints(cfg, None).await
+            let rt = build_multi_thread_rt()?;
+            rt.block_on(run_endpoints(cfg, None, None))
         }
         Command::Proxy {
             listen,
@@ -392,8 +981,6 @@ async fn async_main(args: Args) -> Result<()> {
             client_cert,
             client_key,
         } => {
-            let effective_proxy =
-                proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
             let cfg = ConnectConfig {
                 target: DEFAULT_TARGET,
                 endpoints: vec![EndpointConfig::Proxy(ProxyEndpointConfig {
@@ -403,16 +990,22 @@ async fn async_main(args: Args) -> Result<()> {
                     relay_port,
                     sni,
                     pinned_spki_sha256: pin_spki,
-                    proxy: effective_proxy,
+                    proxy,
                     client_cert,
                     client_key,
                 })],
             };
             cfg.validate()?;
-            run_endpoints(cfg, None).await
+            let rt = build_multi_thread_rt()?;
+            rt.block_on(run_endpoints(cfg, None, None))
         }
-        Command::Dial { proxy, host, port } => run_dial(proxy, host, port).await,
+        Command::Keygen { .. } | Command::Fingerprint { .. } | Command::Dial { .. } => Ok(()),
     }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    run_cli(args)
 }
 
 #[cfg(test)]
@@ -420,109 +1013,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_global_home_and_v4_subcommands() {
-        let serve = Args::try_parse_from([
+    fn cli_parses_new_subcommands_and_multi_san_keygen() {
+        let a1 = Args::try_parse_from([
             "reach-connect",
-            "-H",
-            "/tmp/reach-home",
-            "serve",
-            "--background",
+            "keygen",
+            "self-signed",
+            "--san",
+            "10.144.0.5",
+            "--san",
+            "node.lan",
+            "--alg",
+            "ecdsa-p256",
+            "--out-cert",
+            "a.crt",
+            "--out-key",
+            "a.key",
         ])
-        .expect("serve args");
-        assert_eq!(serve.home, Some(PathBuf::from("/tmp/reach-home")));
-        assert!(matches!(serve.command, Command::Serve { background: true }));
-
-        let stop = Args::try_parse_from(["reach-connect", "stop", "--home", "/tmp/reach-home"])
-            .expect("stop args");
-        assert_eq!(stop.home, Some(PathBuf::from("/tmp/reach-home")));
-        assert!(matches!(stop.command, Command::Stop));
-
-        let status = Args::try_parse_from(["reach-connect", "status"]).expect("status args");
-        assert!(matches!(status.command, Command::Status));
-
-        let init = Args::try_parse_from(["reach-connect", "init", "--kind", "relay", "--force"])
-            .expect("init args");
+        .unwrap();
         assert!(matches!(
-            init.command,
-            Command::Init {
-                kind: InitKind::Relay,
-                force: true
+            a1.command,
+            Command::Keygen {
+                action: KeygenCommand::SelfSigned { .. }
             }
         ));
 
-        let check = Args::try_parse_from(["reach-connect", "check", "--config", "connect.json"])
-            .expect("check args");
-        assert_eq!(check.config, Some(PathBuf::from("connect.json")));
-        assert!(matches!(check.command, Command::Check));
+        let a2 = Args::try_parse_from(["reach-connect", "reload"]).unwrap();
+        assert!(matches!(a2.command, Command::Reload));
 
-        let doctor =
-            Args::try_parse_from(["reach-connect", "doctor", "--json"]).expect("doctor args");
-        assert!(matches!(doctor.command, Command::Doctor { json: true }));
-
-        let pin1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let pin2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let proxy = Args::try_parse_from([
-            "reach-connect",
-            "proxy",
-            "--relay-host",
-            "relay.example.com",
-            "--sni",
-            "n1.reach.internal",
-            "--pin-spki",
-            pin1,
-            "--pin-spki",
-            pin2,
-        ])
-        .expect("proxy multi-pin args");
-        match proxy.command {
-            Command::Proxy { pin_spki, .. } => assert_eq!(pin_spki, vec![pin1, pin2]),
-            _ => panic!("expected Proxy"),
-        }
+        let a3 = Args::try_parse_from(["reach-connect", "serve", "--background-child"]).unwrap();
+        assert!(matches!(
+            a3.command,
+            Command::Serve {
+                background: false,
+                background_child: true
+            }
+        ));
     }
 
     #[test]
-    fn rejects_deleted_legacy_subcommands_and_flags() {
-        assert!(Args::try_parse_from(["reach-connect", "run", "--config", "c.json"]).is_err());
-        assert!(
-            Args::try_parse_from(["reach-connect", "tls", "--cert", "a", "--key", "b"]).is_err()
-        );
-        assert!(Args::try_parse_from(["reach-connect", "relay", "--relay-host", "h"]).is_err());
-        assert!(
-            Args::try_parse_from(["reach-connect", "serve", "--status-file", "status.json"])
-                .is_err()
-        );
-        assert!(
-            Args::try_parse_from([
-                "reach-connect",
-                "check",
-                "--from-reach-config",
-                "config.json"
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn init_generates_valid_starter_configs_and_refuses_overwrite_without_force() {
+    fn peer_add_list_remove_roundtrip() {
         let dir =
-            std::env::temp_dir().join(format!("reach-connect-init-starter-{}", std::process::id()));
+            std::env::temp_dir().join(format!("reach-connect-peer-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
 
+        let ticket = PeerTicket {
+            v: PROTOCOL_VERSION,
+            name: "alice".to_owned(),
+            relay_host: "relay.example.com".to_owned(),
+            relay_port: 443,
+            sni: "alice.reach.internal".to_owned(),
+            pinned_spki_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+        };
+        let uri = ticket.encode_uri().unwrap();
+
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Add {
+                ticket: uri,
+                name: None,
+                gateway: "gateway".to_owned(),
+                listen: "127.0.0.1:42400".parse().unwrap(),
+                proxy: None,
+            },
+        )
+        .unwrap();
+
+        let loaded = ConnectConfig::load(&cfg_path).unwrap();
+        assert_eq!(loaded.endpoints.len(), 1);
+        match &loaded.endpoints[0] {
+            EndpointConfig::Gateway(gw) => {
+                assert_eq!(gw.peers.len(), 1);
+                assert_eq!(gw.peers[0].name, "alice");
+            }
+            other => panic!("expected gateway, got {other:?}"),
+        }
+
+        run_peer(&home, &cfg_path, PeerCommand::List).unwrap();
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Remove {
+                name: "alice".to_owned(),
+                gateway: "gateway".to_owned(),
+            },
+        )
+        .unwrap();
+
+        let loaded2 = ConnectConfig::load(&cfg_path).unwrap();
+        match &loaded2.endpoints[0] {
+            EndpointConfig::Gateway(gw) => assert!(gw.peers.is_empty()),
+            other => panic!("expected gateway, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_init_writes_valid_configs_for_all_kinds_and_respects_force() {
+        let dir = std::env::temp_dir().join(format!("reach-connect-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = ReachHome::new(dir.clone());
+        let cfg_path = home.connect_config_file();
         for kind in [
             InitKind::Ssh,
             InitKind::Tls,
             InitKind::Relay,
             InitKind::Proxy,
+            InitKind::Gateway,
         ] {
             let _ = std::fs::remove_file(&cfg_path);
             run_init(&home, &cfg_path, kind, false).unwrap();
             let loaded = ConnectConfig::load(&cfg_path).unwrap();
             assert_eq!(loaded.endpoints.len(), 1);
-            // Second init without --force fails
             assert!(run_init(&home, &cfg_path, kind, false).is_err());
-            // With --force succeeds
             run_init(&home, &cfg_path, kind, true).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);

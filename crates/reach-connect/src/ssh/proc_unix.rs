@@ -137,10 +137,11 @@ pub(super) async fn run_attempt(
         .map_err(|error| format!("could not start ssh: {error}"))?;
     let mut owner = GroupOwner::attach(&child);
 
+    let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel::<()>();
     let stderr_task = child
         .stderr
         .take()
-        .map(|err| tokio::spawn(drain_ssh_stderr(err)));
+        .map(|err| tokio::spawn(drain_ssh_stderr(err, Some(ready_tx))));
 
     let alive_mark = tokio::time::sleep(Duration::from_secs(SSH_ALIVE_MARK_SECS));
     tokio::pin!(alive_mark);
@@ -159,7 +160,10 @@ pub(super) async fn run_attempt(
         tokio::select! {
             wait_res = &mut wait_leader => {
                 if let Err(e) = wait_res {
-                    eprintln!("reach-connect: wait_leader_exited failed: {e}; terminating process group before child.wait()");
+                    crate::log_util::log_warn(
+                        "ssh",
+                        &format!("wait_leader_exited failed: {e}; terminating process group before child.wait()"),
+                    );
                 }
                 // Always terminate the process group BEFORE child.wait() reaps the leader PID
                 // to prevent signaling a recycled PGID.
@@ -167,6 +171,10 @@ pub(super) async fn run_attempt(
                 let result = child.wait().await;
                 owner.disarm();
                 break Some(result);
+            }
+            Ok(()) = &mut ready_rx, if !marked_connected => {
+                marked_connected = true;
+                status.set("connected", None, false);
             }
             _ = &mut alive_mark, if !marked_connected => {
                 marked_connected = true;

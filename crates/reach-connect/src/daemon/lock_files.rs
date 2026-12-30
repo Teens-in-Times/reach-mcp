@@ -153,6 +153,61 @@ pub fn check_and_consume_shutdown_request(req_path: &Path, expected_pid: u32) ->
     matched
 }
 
+/// Write a cross-platform reload request marker (`connect.reload.req`) for `pid`.
+pub fn write_reload_request(req_path: &Path, pid: u32) -> Result<()> {
+    let payload = format!("{pid}\n");
+    write_file_atomic(req_path, payload.as_bytes(), true)
+}
+
+/// Consume `connect.reload.req` if it exists and targets `expected_pid` (or is empty).
+pub fn check_and_consume_reload_request(req_path: &Path, expected_pid: u32) -> bool {
+    if fs::symlink_metadata(req_path).is_err() {
+        return false;
+    }
+    let Ok((buf, _)) =
+        read_regular_file_bounded(req_path, true, MAX_SHUTDOWN_REQ_BYTES, "reload request")
+    else {
+        return false;
+    };
+    let text = std::str::from_utf8(&buf).unwrap_or("").trim();
+    let matched = text.is_empty() || text.parse::<u32>().ok() == Some(expected_pid);
+    if matched {
+        let _ = fs::remove_file(req_path);
+    }
+    matched
+}
+
+/// Spawn a lightweight background watcher polling `connect.reload.req` (cross-platform) and
+/// notifying `reload_notify` whenever a reload is requested.
+pub fn spawn_reload_req_watcher(
+    req_path: PathBuf,
+    expected_pid: u32,
+    reload_notify: std::sync::Arc<tokio::sync::Notify>,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = ticker.tick() => {
+                    let path = req_path.clone();
+                    let triggered = tokio::task::spawn_blocking(move || {
+                        check_and_consume_reload_request(&path, expected_pid)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if triggered {
+                        reload_notify.notify_one();
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(windows)]
 pub fn spawn_shutdown_req_watcher(
     req_path: PathBuf,
@@ -224,6 +279,13 @@ mod tests {
         assert!(req.is_file(), "mismatched PID must not consume request");
         assert!(check_and_consume_shutdown_request(&req, 4242));
         assert!(!req.exists(), "matching PID must consume request");
+
+        let reload_req = home.connect_reload_req_file();
+        write_reload_request(&reload_req, 4242).unwrap();
+        assert!(!check_and_consume_reload_request(&reload_req, 1111));
+        assert!(reload_req.is_file());
+        assert!(check_and_consume_reload_request(&reload_req, 4242));
+        assert!(!reload_req.exists());
 
         let _ = fs::remove_dir_all(home.root());
     }

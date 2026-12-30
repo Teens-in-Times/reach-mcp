@@ -246,6 +246,126 @@ impl CertStore {
     }
 }
 
+/// Minimal DER walker extracting X.509 `TBSCertificate.validity.(notBefore, notAfter)` as Unix seconds.
+pub fn parse_cert_validity_unix(der: &[u8]) -> Option<(i64, i64)> {
+    let (cert_body, _) = der_read_tlv(der, 0x30)?;
+    let (tbs_body, _) = der_read_tlv(cert_body, 0x30)?;
+    let mut cur = tbs_body;
+    if cur.first() == Some(&0xA0) {
+        let (_, rest) = der_read_tlv(cur, 0xA0)?;
+        cur = rest;
+    }
+    let (_, cur) = der_read_tlv(cur, 0x02)?;
+    let (_, cur) = der_read_tlv(cur, 0x30)?;
+    let (_, cur) = der_read_tlv(cur, 0x30)?;
+    let (validity, _) = der_read_tlv(cur, 0x30)?;
+    let (not_before_bytes, rest) = der_read_time_tlv(validity)?;
+    let (not_after_bytes, _) = der_read_time_tlv(rest)?;
+    let not_before = parse_asn1_time_to_unix(not_before_bytes)?;
+    let not_after = parse_asn1_time_to_unix(not_after_bytes)?;
+    Some((not_before, not_after))
+}
+
+/// Convenience helper returning `TBSCertificate.validity.notAfter` as Unix seconds.
+pub fn parse_cert_not_after_unix(der: &[u8]) -> Option<i64> {
+    parse_cert_validity_unix(der).map(|(_, after)| after)
+}
+
+/// Read the leaf certificate's `notAfter` Unix timestamp from a PEM file path.
+pub fn cert_file_not_after_unix(cert_path: &Path) -> Option<u64> {
+    let (bytes, _) = read_canonical_file(cert_path).ok()?;
+    let certs = parse_pem_certs(&bytes).ok()?;
+    let leaf = certs.first()?;
+    let ts = parse_cert_not_after_unix(leaf.as_ref())?;
+    u64::try_from(ts).ok()
+}
+
+fn der_read_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
+    if *input.first()? != expected_tag {
+        return None;
+    }
+    let b1 = *input.get(1)?;
+    let (len, hdr_len) = if (b1 & 0x80) == 0 {
+        (usize::from(b1), 2usize)
+    } else {
+        let n_octets = usize::from(b1 & 0x7F);
+        if n_octets == 0 || n_octets > 4 || input.len() < 2 + n_octets {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + n_octets] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + n_octets)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if input.len() < end {
+        return None;
+    }
+    Some((&input[hdr_len..end], &input[end..]))
+}
+
+fn der_read_time_tlv(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    let tag = *input.first()?;
+    if tag != 0x17 && tag != 0x18 {
+        return None;
+    }
+    der_read_tlv(input, tag)
+}
+
+fn parse_asn1_time_to_unix(bytes: &[u8]) -> Option<i64> {
+    if !bytes.ends_with(b"Z")
+        || (bytes.len() != 13 && bytes.len() != 15)
+        || !bytes[..bytes.len() - 1].iter().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    let (year, rest) = if s.len() == 13 {
+        let yy: i64 = s.get(0..2)?.parse().ok()?;
+        let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        (y, s.get(2..12)?)
+    } else {
+        (s.get(0..4)?.parse().ok()?, s.get(4..14)?)
+    };
+    let month: i64 = rest.get(0..2)?.parse().ok()?;
+    let day: i64 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let min: i64 = rest.get(6..8)?.parse().ok()?;
+    let sec: i64 = rest.get(8..10)?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
 /// Compute the retry delay for a given consecutive reload failure count (`1`-indexed),
 /// following the `2s -> 5s -> 15s` schedule capped by `poll_interval`.
 pub fn retry_delay_for_failure(

@@ -140,6 +140,8 @@ pub(super) fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
 }
 
 #[cfg(not(windows))]
+pub(super) const SIGHUP: std::ffi::c_int = 1;
+#[cfg(not(windows))]
 pub(super) const SIGTERM: std::ffi::c_int = 15;
 #[cfg(not(windows))]
 pub(super) const SIGKILL: std::ffi::c_int = 9;
@@ -183,22 +185,43 @@ pub(super) fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "reach-connect".to_owned());
-    let ps_out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .context("failed to query running process via ps")?;
-    let comm = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
-    if comm.is_empty() {
-        return Ok(ProcessOwnership::NotRunning);
-    }
-    let base = Path::new(&comm)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| comm.clone());
-    let matches_comm = base == expected_name || base == "reach-connect";
-    let matches_cmdline = fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()
-        .is_some_and(|raw| {
+
+    // Fast path on Linux: inspect /proc/{pid} without spawning `ps`.
+    // Treat zombie processes ('Z' in /proc/{pid}/stat) as NotRunning, and treat /proc/{pid}/exe
+    // as authoritative whenever readable (preventing arg0/comm spoofing).
+    #[cfg(target_os = "linux")]
+    {
+        if !is_unix_pid_alive(pid) {
+            return Ok(ProcessOwnership::NotRunning);
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..))
+            && after_comm.trim_start().starts_with('Z')
+        {
+            return Ok(ProcessOwnership::NotRunning);
+        }
+        if let Ok(exe_path) = fs::read_link(format!("/proc/{pid}/exe")) {
+            let raw_name = exe_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let exe_name = raw_name.strip_suffix(" (deleted)").unwrap_or(&raw_name);
+            return if exe_name == expected_name || exe_name == "reach-connect" {
+                Ok(ProcessOwnership::Owned)
+            } else {
+                Ok(ProcessOwnership::OtherProgram)
+            };
+        }
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
+        if comm.is_none() && cmdline.is_none() && !is_unix_pid_alive(pid) {
+            return Ok(ProcessOwnership::NotRunning);
+        }
+        let comm_ok = comm.is_some_and(|raw| {
+            let name = raw.trim();
+            name == expected_name || name == "reach-connect"
+        });
+        let cmdline_ok = cmdline.is_some_and(|raw| {
             let first = raw.split(|&b| b == 0).next().unwrap_or_default();
             let arg0 = String::from_utf8_lossy(first);
             let exe = Path::new(arg0.as_ref())
@@ -207,10 +230,31 @@ pub(super) fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
                 .unwrap_or_default();
             exe == expected_name || exe == "reach-connect"
         });
-    if matches_comm || matches_cmdline {
-        Ok(ProcessOwnership::Owned)
-    } else {
-        Ok(ProcessOwnership::OtherProgram)
+        if comm_ok || cmdline_ok {
+            return Ok(ProcessOwnership::Owned);
+        }
+        return Ok(ProcessOwnership::OtherProgram);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ps_out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .context("failed to query running process via ps")?;
+        let comm = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
+        if comm.is_empty() {
+            return Ok(ProcessOwnership::NotRunning);
+        }
+        let base = Path::new(&comm)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| comm.clone());
+        if base == expected_name || base == "reach-connect" {
+            Ok(ProcessOwnership::Owned)
+        } else {
+            Ok(ProcessOwnership::OtherProgram)
+        }
     }
 }
 

@@ -20,6 +20,8 @@ struct RawConnectEndpoint {
     kind: String,
     state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
     #[serde(default)]
     reconnects: u64,
@@ -27,6 +29,20 @@ struct RawConnectEndpoint {
     connected_since_unix: Option<u64>,
     #[serde(default)]
     updated_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_streams: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_connections: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bytes_tx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bytes_rx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_expires_at_unix: Option<u64>,
 }
 
 #[derive(Deserialize)]

@@ -379,9 +379,10 @@ fn parse_ed25519_stdout(stdout: &str) -> (String, String) {
     let mut snippet_lines = Vec::new();
     let mut in_snippet = false;
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("public_key_hex:") {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("public_key_hex:") {
             public_key_hex = rest.trim().to_owned();
-        } else if line.trim_start().starts_with("tenants.json snippet:") {
+        } else if trimmed.starts_with("tenants.json snippet:") {
             in_snippet = true;
         } else if in_snippet {
             snippet_lines.push(line);
@@ -394,9 +395,10 @@ fn parse_self_signed_stdout(stdout: &str) -> (String, String) {
     let mut san = String::new();
     let mut spki_sha256 = String::new();
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("san:") {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("san:") {
             san = rest.trim().to_owned();
-        } else if let Some(rest) = line.strip_prefix("spki_sha256:") {
+        } else if let Some(rest) = trimmed.strip_prefix("spki_sha256:") {
             spki_sha256 = rest.trim().to_owned();
         }
     }
@@ -613,5 +615,31 @@ mod tests {
         let (s500, b500) = classify_connect_error("check", io_err, true);
         assert_eq!(s500, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!b500.0["error"].as_str().unwrap().contains("/opt/reach"));
+    }
+
+    #[test]
+    fn keygen_stdout_parsers_accept_unindented_and_indented_output() {
+        let ed_unindented = "Generated Ed25519 keypair:\nprivate_key: a.key\npublic_key:  a.pub\npublic_key_hex: deadbeef\ntenants.json snippet:\n{\n  \"node_id\": \"n1\"\n}\n";
+        let (hex1, snip1) = parse_ed25519_stdout(ed_unindented);
+        assert_eq!(hex1, "deadbeef");
+        assert!(snip1.contains("\"node_id\""));
+
+        let ed_indented =
+            "Generated Ed25519 keypair:\n  public_key_hex: cafebabe\n  tenants.json snippet:\n{}\n";
+        let (hex2, snip2) = parse_ed25519_stdout(ed_indented);
+        assert_eq!(hex2, "cafebabe");
+        assert_eq!(snip2, "{}");
+
+        let cert_unindented = "Generated self-signed X.509 v3 certificate:\nsan: host.local\ncert: a.crt\nkey:  a.key\nspki_sha256: 01234567\n";
+        assert_eq!(
+            parse_self_signed_stdout(cert_unindented),
+            ("host.local".to_owned(), "01234567".to_owned())
+        );
+
+        let cert_indented = "Generated self-signed X.509 v3 certificate:\n  san: peer.local\n  spki_sha256: 89abcdef\n";
+        assert_eq!(
+            parse_self_signed_stdout(cert_indented),
+            ("peer.local".to_owned(), "89abcdef".to_owned())
+        );
     }
 }

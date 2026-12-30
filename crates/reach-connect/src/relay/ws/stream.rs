@@ -1,4 +1,5 @@
-//! RFC 6455 WebSocket stream adapter (`AsyncRead` / `AsyncWrite`) and keepalive state.
+//! RFC 6455 WebSocket stream adapter (`AsyncRead` / `AsyncWrite`), write coalescing,
+//! multi-frame read draining, and keepalive + RTT measurement state.
 
 use std::{
     io,
@@ -22,9 +23,11 @@ use super::frame::{
 
 const MAX_WS_WRITE_CHUNK: usize = 64 * 1024;
 const MAX_WS_WR_BUF: usize = MAX_WS_WRITE_CHUNK + 64 * 1024;
+const RTT_UNSET: u64 = u64::MAX;
+const MAX_SANE_RTT_MS: u64 = 300_000;
 
 /// Monotonic millisecond clock immune to NTP wall-clock jumps.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let origin = START.get_or_init(Instant::now);
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -33,14 +36,16 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub struct WsKeepaliveState {
     last_pong_ms: AtomicU64,
+    last_rtt_ms: AtomicU64,
     ping_due: AtomicBool,
     read_waker: Mutex<Option<Waker>>,
 }
 
 impl WsKeepaliveState {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             last_pong_ms: AtomicU64::new(now_ms()),
+            last_rtt_ms: AtomicU64::new(RTT_UNSET),
             ping_due: AtomicBool::new(false),
             read_waker: Mutex::new(None),
         })
@@ -57,16 +62,31 @@ impl WsKeepaliveState {
         self.last_pong_ms.store(now_ms(), Ordering::Release);
     }
 
+    pub fn last_alive_ms(&self) -> u64 {
+        self.last_pong_ms.load(Ordering::Acquire)
+    }
+
+    pub fn record_rtt_ms(&self, rtt_ms: u64) {
+        if rtt_ms <= MAX_SANE_RTT_MS {
+            self.last_rtt_ms.store(rtt_ms, Ordering::Release);
+        }
+    }
+
+    pub fn last_rtt_ms(&self) -> Option<u64> {
+        let v = self.last_rtt_ms.load(Ordering::Acquire);
+        (v != RTT_UNSET).then_some(v)
+    }
+
     pub fn idle_duration(&self) -> Duration {
         let last = self.last_pong_ms.load(Ordering::Acquire);
         Duration::from_millis(now_ms().saturating_sub(last))
     }
 
-    fn take_ping_due(&self) -> bool {
+    pub(crate) fn take_ping_due(&self) -> bool {
         self.ping_due.swap(false, Ordering::AcqRel)
     }
 
-    fn register_waker(&self, waker: &Waker) {
+    pub(crate) fn register_waker(&self, waker: &Waker) {
         let mut slot = lock_or_recover(&self.read_waker);
         if slot.as_ref().is_none_or(|w| !w.will_wake(waker)) {
             *slot = Some(waker.clone());
@@ -142,7 +162,8 @@ impl<S> WsStream<S> {
         }
         if self.pending_ping {
             self.pending_ping = false;
-            self.queue_frame(OP_PING, &[])?;
+            let ts = now_ms().to_be_bytes();
+            self.queue_frame(OP_PING, &ts)?;
         }
         if let Some(code) = self.pending_close.take() {
             self.queue_frame(OP_CLOSE, &code)?;
@@ -154,6 +175,31 @@ impl<S> WsStream<S> {
         let Some(hdr) = parse_frame_header(self.rd.raw.as_slice(), self.role)? else {
             return Ok(false);
         };
+        let payload_len = hdr.total_len - hdr.hdr_len;
+        if hdr.opcode >= 0x8 && (!hdr.fin || payload_len > 125) {
+            return Err(invalid_data("invalid WebSocket control frame"));
+        }
+        if !matches!(
+            hdr.opcode,
+            OP_BINARY | OP_CONT | OP_PING | OP_PONG | OP_CLOSE
+        ) {
+            return Err(invalid_data("unsupported WebSocket opcode"));
+        }
+        if hdr.opcode == OP_BINARY && self.rd.in_fragmented_binary {
+            return Err(invalid_data("unexpected new binary frame during fragment"));
+        }
+        if hdr.opcode == OP_CONT && !self.rd.in_fragmented_binary {
+            return Err(invalid_data("unexpected continuation frame"));
+        }
+        if hdr.opcode == OP_CLOSE && payload_len == 1 {
+            return Err(invalid_data("invalid 1-byte WebSocket close payload"));
+        }
+        if hdr.opcode == OP_CLOSE && self.rd.in_fragmented_binary {
+            return Err(invalid_data(
+                "unexpected WebSocket close frame during fragmented binary message",
+            ));
+        }
+
         if let Some(mask) = hdr.mask {
             xor_mask_in_place(
                 &mut self.rd.raw.as_mut_slice()[hdr.hdr_len..hdr.total_len],
@@ -162,9 +208,6 @@ impl<S> WsStream<S> {
         }
 
         let payload = &self.rd.raw.as_slice()[hdr.hdr_len..hdr.total_len];
-        if hdr.opcode >= 0x8 && (!hdr.fin || payload.len() > 125) {
-            return Err(invalid_data("invalid WebSocket control frame"));
-        }
 
         let mut refresh_keepalive = true;
         match hdr.opcode {
@@ -208,10 +251,25 @@ impl<S> WsStream<S> {
                     self.pending_pong = Some(payload.to_vec());
                 }
             }
-            OP_PONG => {}
+            OP_PONG => {
+                if payload.len() == 8 {
+                    let sent_ms = u64::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                        payload[6], payload[7],
+                    ]);
+                    if let Some(rtt) = now_ms().checked_sub(sent_ms) {
+                        self.keepalive.record_rtt_ms(rtt);
+                    }
+                }
+            }
             OP_CLOSE => {
                 if payload.len() == 1 {
                     return Err(invalid_data("invalid 1-byte WebSocket close payload"));
+                }
+                if self.rd.in_fragmented_binary {
+                    return Err(invalid_data(
+                        "unexpected WebSocket close frame during fragmented binary message",
+                    ));
                 }
                 refresh_keepalive = false;
                 self.rd.eof = true;
@@ -219,17 +277,10 @@ impl<S> WsStream<S> {
                     self.close_sent = true;
                     self.pending_close = Some(1000u16.to_be_bytes());
                 }
-                if self.rd.in_fragmented_binary {
-                    self.rd.raw.advance(hdr.total_len);
-                    return Err(invalid_data(
-                        "unexpected WebSocket close frame during fragmented binary message",
-                    ));
-                }
             }
             _ => return Err(invalid_data("unsupported WebSocket opcode")),
         }
 
-        // Only refresh keepalive on non-close frames so `OP_CLOSE` never masks a closing stream as alive.
         if refresh_keepalive {
             self.keepalive.mark_alive();
         }
@@ -239,7 +290,9 @@ impl<S> WsStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> WsStream<S> {
-    fn poll_flush_wr(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Drain buffered write bytes (and queued control frames when idle) to `self.inner`
+    /// without forcing a transport-level `poll_flush`.
+    fn poll_drain_wr(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             while !self.wr.is_empty() {
                 match Pin::new(&mut self.inner).poll_write(cx, self.wr.as_slice()) {
@@ -260,9 +313,15 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                 self.encode_pending_control_if_idle()?;
                 continue;
             }
-            break;
+            return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_flush_wr(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_drain_wr(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+            other => other,
+        }
     }
 }
 
@@ -279,6 +338,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         }
         if !this.wr.is_empty() || this.has_pending_control() {
             let _ = this.poll_flush_wr(cx)?;
+        }
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
         loop {
             if !this.rd.app.is_empty() {
@@ -302,12 +364,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 };
             }
             let filled_before = buf.filled().len();
-            if this.try_parse_next_frame(Some(buf))? {
+            let mut parsed_any = false;
+            // Batch-drain multiple small complete frames already buffered in `rd.raw`
+            // into `buf` in a single `poll_read` call, without ever returning `Err`
+            // after having already advanced `buf`.
+            while buf.remaining() > 0 && this.rd.app.is_empty() && !this.rd.eof {
+                match this.try_parse_next_frame(Some(buf)) {
+                    Ok(true) => parsed_any = true,
+                    Ok(false) => break,
+                    Err(e) => {
+                        if buf.filled().len() > filled_before {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+            if parsed_any {
+                if buf.filled().len() > filled_before {
+                    if (!this.wr.is_empty() || this.has_pending_control()) && !this.rd.eof {
+                        let _ = this.poll_flush_wr(cx);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 if (!this.wr.is_empty() || this.has_pending_control()) && !this.rd.eof {
                     let _ = this.poll_flush_wr(cx)?;
-                }
-                if buf.filled().len() > filled_before {
-                    return Poll::Ready(Ok(()));
                 }
                 continue;
             }
@@ -345,26 +426,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if !this.wr.is_empty() || this.has_pending_control() {
-            match this.poll_flush_wr(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
         if this.close_sent {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "WebSocket stream already closed",
             )));
         }
-        let chunk = data.len().min(MAX_WS_WRITE_CHUNK);
+        if this.keepalive.take_ping_due() {
+            this.pending_ping = true;
+        }
+        // Coalesce small writes strictly below `MAX_WS_WRITE_CHUNK` (< `MAX_WS_WR_BUF`)
+        // so full-duplex `poll_read` backpressure can never deadlock against `poll_write`,
+        // and drain to idle first whenever a control frame (Ping/Pong) is waiting.
+        let need_drain = this.wr.as_slice().len() >= MAX_WS_WRITE_CHUNK
+            || (!this.wr.is_empty() && this.has_pending_control());
+        if need_drain {
+            match this.poll_drain_wr(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if this.wr.as_slice().len() >= MAX_WS_WRITE_CHUNK
+                        || (!this.wr.is_empty() && this.has_pending_control())
+                    {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+        if this.wr.is_empty() && this.has_pending_control() {
+            this.encode_pending_control_if_idle()?;
+        }
+        let cur_wr = this.wr.as_slice().len();
+        let avail = if cur_wr == 0 {
+            MAX_WS_WRITE_CHUNK
+        } else {
+            MAX_WS_WRITE_CHUNK.saturating_sub(cur_wr)
+        };
+        if avail == 0 {
+            return Poll::Pending;
+        }
+        let chunk = data.len().min(avail);
         this.queue_frame(OP_BINARY, &data[..chunk])?;
-        let _ = this.poll_flush_wr(cx)?;
+        // Push buffered bytes to the transport opportunistically without forcing `poll_flush`.
+        let _ = this.poll_drain_wr(cx)?;
         Poll::Ready(Ok(chunk))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.keepalive.take_ping_due() && !self.close_sent {
+            self.pending_ping = true;
+        }
         self.poll_flush_wr(cx)
     }
 

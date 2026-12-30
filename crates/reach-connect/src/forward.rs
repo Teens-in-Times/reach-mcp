@@ -1,7 +1,16 @@
-//! Generic L4 bidirectional byte forwarding with graceful cancellation.
+//! Generic L4 bidirectional byte forwarding with graceful cancellation and live byte metering.
 
 use anyhow::Result;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 /// Hard upper bound on concurrent `yamux` streams per relay tunnel (tightened for 2 MiB BDP windows).
@@ -50,6 +59,69 @@ pub fn hardened_yamux_config(max_streams: usize) -> yamux::Config {
 }
 
 const FORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
+
+/// Zero-overhead stream wrapper that atomically meters live read (`rx`) and write (`tx`) bytes.
+pub struct MeteredStream<S> {
+    inner: S,
+    rx_bytes: Arc<AtomicU64>,
+    tx_bytes: Arc<AtomicU64>,
+}
+
+impl<S> MeteredStream<S> {
+    pub fn new(inner: S, rx_bytes: Arc<AtomicU64>, tx_bytes: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            rx_bytes,
+            tx_bytes,
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.rx_bytes.fetch_add(delta as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Copy bytes bidirectionally between `a` and `b` until EOF, I/O error, or cancellation.
 /// Returns `(a_to_b_bytes, b_to_a_bytes)`.
@@ -150,13 +222,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn forwards_bidirectional_bytes_cleanly() {
-        let (mut a_local, mut a_peer) = tokio::io::duplex(1024);
+    async fn forwards_bidirectional_bytes_cleanly_and_meters_live() {
+        let (mut a_local, a_peer) = tokio::io::duplex(1024);
         let (mut b_local, mut b_peer) = tokio::io::duplex(1024);
+        let rx = Arc::new(AtomicU64::new(0));
+        let tx = Arc::new(AtomicU64::new(0));
+        let mut metered_a = MeteredStream::new(a_peer, Arc::clone(&rx), Arc::clone(&tx));
         let stop = CancellationToken::new();
         let stop_clone = stop.clone();
         let fwd = tokio::spawn(async move {
-            copy_bidirectional_with_cancel(&mut a_peer, &mut b_peer, &stop_clone).await
+            copy_bidirectional_with_cancel(&mut metered_a, &mut b_peer, &stop_clone).await
         });
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -165,14 +240,17 @@ mod tests {
         b_local.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
 
-        b_local.write_all(b"pong").await.unwrap();
-        a_local.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"pong");
+        b_local.write_all(b"pong!").await.unwrap();
+        let mut buf5 = [0u8; 5];
+        a_local.read_exact(&mut buf5).await.unwrap();
+        assert_eq!(&buf5, b"pong!");
 
         drop(a_local);
         drop(b_local);
         let (ab, ba) = fwd.await.unwrap().unwrap();
-        assert_eq!((ab, ba), (4, 4));
+        assert_eq!((ab, ba), (4, 5));
+        assert_eq!(rx.load(Ordering::Relaxed), 4);
+        assert_eq!(tx.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -213,7 +291,6 @@ mod tests {
         stdout_reader.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, b"SSH-2.0-test\r\n");
 
-        // Must not deadlock waiting for `_stdin_writer` to close.
         let (_, out_bytes) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
             .expect("copy_split_stdio must exit promptly on remote EOF even when stdin is open")

@@ -182,6 +182,19 @@ impl TlsStreamAcceptor {
         &self.cert_store
     }
 
+    /// Return the configured periodic reload polling interval.
+    pub fn reload_poll_interval(&self) -> Duration {
+        Duration::from_secs(self.cfg.reload_poll_secs)
+    }
+
+    /// Return the configured leaf certificate's `notAfter` Unix timestamp (seconds), if parseable.
+    pub fn leaf_cert_not_after_unix(&self) -> Option<u64> {
+        let key = self.cert_store.current_key();
+        let leaf = key.cert.first()?;
+        let ts = crate::tls::cert::parse_cert_not_after_unix(leaf.as_ref())?;
+        u64::try_from(ts).ok()
+    }
+
     /// Check server cert/key and optional client CA file for canonical-path or SHA-256 changes.
     ///
     /// Executes disk reads, SHA-256 hashing, PEM parsing, and `rustls::ServerConfig` construction
@@ -261,9 +274,32 @@ impl TlsStreamAcceptor {
         poll_interval: Duration,
         stop: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_reloader_with_trigger(poll_interval, None, stop)
+    }
+
+    /// Spawn a background hot-reload watcher with an explicit polling interval and an optional
+    /// cross-platform `Notify` wakeup trigger (wired to `connect.reload.req` / `SIGHUP`).
+    pub fn spawn_reloader_with_trigger(
+        self: &Arc<Self>,
+        poll_interval: Duration,
+        trigger: Option<Arc<tokio::sync::Notify>>,
+        stop: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        self.spawn_reloader_with_trigger_and_status(poll_interval, trigger, None, stop)
+    }
+
+    /// Spawn a background hot-reload watcher with optional `Notify` trigger and live `ConnectStatus`
+    /// expiry telemetry refresh (`cert_expires_at_unix`).
+    pub fn spawn_reloader_with_trigger_and_status(
+        self: &Arc<Self>,
+        poll_interval: Duration,
+        trigger: Option<Arc<tokio::sync::Notify>>,
+        status: Option<crate::status::ConnectStatus>,
+        stop: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let acceptor = Arc::clone(self);
         tokio::spawn(async move {
-            run_reloader_loop(acceptor, poll_interval, stop).await;
+            run_reloader_loop(acceptor, poll_interval, trigger, status, stop).await;
         })
     }
 }
@@ -290,13 +326,27 @@ async fn wait_reload_signal() {
     std::future::pending::<()>().await;
 }
 
+async fn wait_notify_opt(trigger: Option<&Arc<tokio::sync::Notify>>) {
+    match trigger {
+        Some(n) => n.notified().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn run_reloader_loop(
     acceptor: Arc<TlsStreamAcceptor>,
     poll_interval: Duration,
+    trigger: Option<Arc<tokio::sync::Notify>>,
+    status: Option<crate::status::ConnectStatus>,
     stop: CancellationToken,
 ) {
+    // Only register an independent SIGHUP watcher when no supervisor `trigger` owns SIGHUP.
     #[cfg(unix)]
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    let mut sighup = if trigger.is_none() {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok()
+    } else {
+        None
+    };
 
     let mut consecutive_failures = 0usize;
     loop {
@@ -310,6 +360,7 @@ async fn run_reloader_loop(
         let triggered = tokio::select! {
             biased;
             _ = stop.cancelled() => false,
+            _ = wait_notify_opt(trigger.as_ref()) => true,
             _ = tokio::time::sleep(wait_dur) => true,
             _ = wait_reload_signal(sighup.as_mut()) => true,
         };
@@ -318,6 +369,7 @@ async fn run_reloader_loop(
         let triggered = tokio::select! {
             biased;
             _ = stop.cancelled() => false,
+            _ = wait_notify_opt(trigger.as_ref()) => true,
             _ = tokio::time::sleep(wait_dur) => true,
             _ = wait_reload_signal() => true,
         };
@@ -329,21 +381,27 @@ async fn run_reloader_loop(
         let acc = Arc::clone(&acceptor);
         let outcome = tokio::task::spawn_blocking(move || acc.reload_if_changed()).await;
         match outcome {
-            Ok(Ok(_reloaded)) => {
+            Ok(Ok(reloaded)) => {
                 consecutive_failures = 0;
+                if reloaded {
+                    if let Some(st) = &status {
+                        st.set_cert_expires_at(acceptor.leaf_cert_not_after_unix());
+                    }
+                    crate::log_util::log_info("tls", "reloaded TLS server certificate / client CA");
+                }
             }
             Ok(Err(err)) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                let safe = crate::sanitize::sanitize_tunnel_error(&err.to_string());
-                eprintln!(
-                    "reach-connect tls: certificate reload failed (keeping active cert): {safe}"
+                crate::log_util::log_warn(
+                    "tls",
+                    &format!("certificate reload failed (keeping active cert): {err}"),
                 );
             }
             Err(join_err) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                let safe = crate::sanitize::sanitize_tunnel_error(&join_err.to_string());
-                eprintln!(
-                    "reach-connect tls: certificate reload task failed (keeping active cert): {safe}"
+                crate::log_util::log_warn(
+                    "tls",
+                    &format!("certificate reload task failed (keeping active cert): {join_err}"),
                 );
             }
         }

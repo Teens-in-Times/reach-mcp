@@ -1,26 +1,42 @@
 //! Read-only diagnostic checks for `reach-connect doctor [--json]`.
 //!
-//! Reuses `Dialer`, `build_tls13_client_config_multi`, and `fingerprint_cert_file`
+//! Runs endpoint probes concurrently, verifies cert+key cryptographic match, `notBefore`/expiry
+//! windows, relay auth keys, mTLS client credentials, gateway peers, and local target reachability
 //! without mutating config, certificates, or daemon state.
 
 use crate::{
-    config::{ConnectConfig, EndpointConfig},
-    crypto::decode_sha256_hex,
+    config::{ConnectConfig, EndpointConfig, GatewayEndpointConfig},
+    crypto::{decode_sha256_hex, hex_encode},
     dialer::{Dialer, OutboundDialer, ProxyConfig},
-    keygen::fingerprint_cert_file,
-    relay::{RELAY_ALPN, RelayTransport, build_tls13_client_config_multi},
-    tls::cert::{parse_pem_certs, read_canonical_file},
+    relay::{
+        RELAY_ALPN, RelayTransport, build_tls13_client_config_multi, load_certs_and_key,
+        proto::HostAuthKey,
+    },
+    tls::{
+        cert::{
+            parse_cert_validity_unix, parse_pem_certs, parse_pem_private_key, read_canonical_file,
+        },
+        ring_crypto_provider, spki_sha256_from_cert_der,
+    },
 };
-use anyhow::Result;
-use rustls_pki_types::ServerName;
+use anyhow::{Result, bail};
+use rustls::sign::CertifiedKey;
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde::Serialize;
 use std::{
+    net::SocketAddr,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    task::JoinSet,
 };
 use tokio_rustls::TlsConnector;
 
 const DOCTOR_TIMEOUT: Duration = Duration::from_secs(5);
+const CERT_WARN_DAYS: u64 = 14;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckItem {
@@ -43,130 +59,33 @@ pub struct DoctorReport {
     pub config_path: String,
     pub ssh_available: bool,
     pub ssh_version: Option<String>,
+    pub target_check: CheckItem,
     pub endpoints: Vec<EndpointReport>,
 }
 
-/// Run read-only diagnostics against `config_path` and return a structured report.
+/// Run read-only diagnostics concurrently against `config_path` and return a structured report.
 pub async fn collect_doctor_report(config_path: &Path) -> Result<DoctorReport> {
     let cfg = ConnectConfig::load(config_path)?;
-    let (ssh_available, ssh_version) = probe_ssh_binary().await;
-    let mut endpoints = Vec::with_capacity(cfg.endpoints.len());
+    let ((ssh_available, ssh_version), target_check) =
+        tokio::join!(probe_ssh_binary(), probe_local_target(cfg.target));
 
-    for ep in &cfg.endpoints {
-        let report = match ep {
-            EndpointConfig::Ssh(ssh) => {
-                let mut checks = vec![CheckItem {
-                    name: "ssh_binary".to_owned(),
-                    ok: ssh_available,
-                    detail: ssh_version
-                        .clone()
-                        .unwrap_or_else(|| "ssh binary not found on PATH".to_owned()),
-                }];
-                if let Some(proxy_raw) = &ssh.proxy {
-                    checks.push(probe_proxy_uri(proxy_raw).await);
-                }
-                EndpointReport {
-                    name: ssh.name.clone(),
-                    kind: "ssh".to_owned(),
-                    ok: checks.iter().all(|c| c.ok),
-                    checks,
-                }
-            }
-            EndpointConfig::Tls(tls) => {
-                let checks = vec![probe_local_cert(&tls.cert)];
-                EndpointReport {
-                    name: tls.name.clone(),
-                    kind: "tls".to_owned(),
-                    ok: checks.iter().all(|c| c.ok),
-                    checks,
-                }
-            }
-            EndpointConfig::Relay(relay) => {
-                let mut checks = vec![probe_local_cert(&relay.tls_cert)];
-                if let Some(proxy_raw) = &relay.proxy {
-                    checks.push(probe_proxy_uri(proxy_raw).await);
-                }
-                let pins = relay
-                    .relay_spki_sha256
-                    .iter()
-                    .map(|p| decode_sha256_hex(p))
-                    .collect::<Result<Vec<_>>>();
-                let alpn = match relay.transport {
-                    RelayTransport::Wss => vec![b"http/1.1".to_vec()],
-                    RelayTransport::TlsAlpn => vec![RELAY_ALPN.to_vec()],
-                };
-                match pins {
-                    Ok(pins) => {
-                        checks.push(
-                            probe_relay_tls(
-                                &relay.relay_host,
-                                relay.relay_port,
-                                &relay.control_sni,
-                                &pins,
-                                relay.relay_ca.as_deref(),
-                                relay.proxy.as_deref(),
-                                alpn,
-                            )
-                            .await,
-                        );
-                    }
-                    Err(e) => checks.push(CheckItem {
-                        name: "relay_tls".to_owned(),
-                        ok: false,
-                        detail: format!("invalid relay_spki_sha256: {e}"),
-                    }),
-                }
-                EndpointReport {
-                    name: relay.name.clone(),
-                    kind: "relay".to_owned(),
-                    ok: checks.iter().all(|c| c.ok),
-                    checks,
-                }
-            }
-            EndpointConfig::Proxy(proxy) => {
-                let mut checks = Vec::new();
-                if let Some(proxy_raw) = &proxy.proxy {
-                    checks.push(probe_proxy_uri(proxy_raw).await);
-                }
-                if let Some(cert) = &proxy.client_cert {
-                    checks.push(probe_local_cert(cert));
-                }
-                let pins = proxy
-                    .pinned_spki_sha256
-                    .iter()
-                    .map(|p| decode_sha256_hex(p))
-                    .collect::<Result<Vec<_>>>();
-                match pins {
-                    Ok(pins) => {
-                        checks.push(
-                            probe_relay_tls(
-                                &proxy.relay_host,
-                                proxy.relay_port,
-                                &proxy.sni,
-                                &pins,
-                                None,
-                                proxy.proxy.as_deref(),
-                                Vec::new(),
-                            )
-                            .await,
-                        );
-                    }
-                    Err(e) => checks.push(CheckItem {
-                        name: "relay_tls".to_owned(),
-                        ok: false,
-                        detail: format!("invalid pinned_spki_sha256: {e}"),
-                    }),
-                }
-                EndpointReport {
-                    name: proxy.name.clone(),
-                    kind: "proxy".to_owned(),
-                    ok: checks.iter().all(|c| c.ok),
-                    checks,
-                }
-            }
-        };
-        endpoints.push(report);
+    let mut set: JoinSet<(usize, EndpointReport)> = JoinSet::new();
+    for (idx, ep) in cfg.endpoints.into_iter().enumerate() {
+        let ssh_ver = ssh_version.clone();
+        set.spawn(async move {
+            let rep = check_endpoint(ep, ssh_available, ssh_ver).await;
+            (idx, rep)
+        });
     }
+
+    let mut indexed = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(pair) = joined {
+            indexed.push(pair);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let endpoints: Vec<EndpointReport> = indexed.into_iter().map(|(_, rep)| rep).collect();
 
     let ok = endpoints.iter().all(|e| e.ok);
     Ok(DoctorReport {
@@ -174,51 +93,300 @@ pub async fn collect_doctor_report(config_path: &Path) -> Result<DoctorReport> {
         config_path: config_path.display().to_string(),
         ssh_available,
         ssh_version,
+        target_check,
         endpoints,
     })
 }
 
-/// Print `reach-connect doctor` output in human-readable text or JSON.
+async fn check_endpoint(
+    ep: EndpointConfig,
+    ssh_available: bool,
+    ssh_version: Option<String>,
+) -> EndpointReport {
+    match ep {
+        EndpointConfig::Ssh(ssh) => {
+            let mut checks = vec![CheckItem {
+                name: "ssh_binary".to_owned(),
+                ok: ssh_available,
+                detail: ssh_version.unwrap_or_else(|| "ssh binary not found on PATH".to_owned()),
+            }];
+            if let Some(id_file) = &ssh.identity_file {
+                checks.push(probe_readable_file("identity_file", id_file));
+            }
+            if let Some(proxy_raw) = &ssh.proxy {
+                checks.push(probe_proxy_uri(proxy_raw).await);
+            }
+            EndpointReport {
+                name: ssh.name,
+                kind: "ssh".to_owned(),
+                ok: checks.iter().all(|c| c.ok),
+                checks,
+            }
+        }
+        EndpointConfig::Tls(tls) => {
+            let mut checks = vec![probe_local_cert_and_key(&tls.cert, &tls.key)];
+            if let Some(ca) = &tls.client_ca {
+                checks.push(probe_local_ca_bundle("client_ca", ca));
+            }
+            EndpointReport {
+                name: tls.name,
+                kind: "tls".to_owned(),
+                ok: checks.iter().all(|c| c.ok),
+                checks,
+            }
+        }
+        EndpointConfig::Relay(relay) => {
+            let mut checks = vec![
+                probe_local_cert_and_key(&relay.tls_cert, &relay.tls_key),
+                probe_auth_key(relay.auth.into(), &relay.key_file),
+            ];
+            if let Some(ca) = &relay.client_ca {
+                checks.push(probe_local_ca_bundle("client_ca", ca));
+            }
+            if let Some(proxy_raw) = &relay.proxy {
+                checks.push(probe_proxy_uri(proxy_raw).await);
+            }
+            let pins = relay
+                .relay_spki_sha256
+                .iter()
+                .map(|p| decode_sha256_hex(p))
+                .collect::<Result<Vec<_>>>();
+            let alpn = match relay.transport {
+                RelayTransport::Wss => vec![b"http/1.1".to_vec()],
+                RelayTransport::TlsAlpn => vec![RELAY_ALPN.to_vec()],
+            };
+            match pins {
+                Ok(pins) => {
+                    checks.push(
+                        probe_relay_tls(
+                            "relay_tls",
+                            &relay.relay_host,
+                            relay.relay_port,
+                            &relay.control_sni,
+                            &pins,
+                            relay.relay_ca.as_deref(),
+                            None,
+                            relay.proxy.as_deref(),
+                            alpn,
+                        )
+                        .await,
+                    );
+                }
+                Err(e) => checks.push(CheckItem {
+                    name: "relay_tls".to_owned(),
+                    ok: false,
+                    detail: format!("invalid relay_spki_sha256: {e}"),
+                }),
+            }
+            EndpointReport {
+                name: relay.name,
+                kind: "relay".to_owned(),
+                ok: checks.iter().all(|c| c.ok),
+                checks,
+            }
+        }
+        EndpointConfig::Proxy(proxy) => {
+            let mut checks = Vec::new();
+            if let Some(proxy_raw) = &proxy.proxy {
+                checks.push(probe_proxy_uri(proxy_raw).await);
+            }
+            let client_auth = match (&proxy.client_cert, &proxy.client_key) {
+                (Some(cert), Some(key)) => {
+                    checks.push(probe_local_cert_and_key(cert, key));
+                    Some((cert.as_path(), key.as_path()))
+                }
+                _ => None,
+            };
+            let pins = proxy
+                .pinned_spki_sha256
+                .iter()
+                .map(|p| decode_sha256_hex(p))
+                .collect::<Result<Vec<_>>>();
+            match pins {
+                Ok(pins) => {
+                    checks.push(
+                        probe_relay_tls(
+                            "relay_tls",
+                            &proxy.relay_host,
+                            proxy.relay_port,
+                            &proxy.sni,
+                            &pins,
+                            None,
+                            client_auth,
+                            proxy.proxy.as_deref(),
+                            Vec::new(),
+                        )
+                        .await,
+                    );
+                }
+                Err(e) => checks.push(CheckItem {
+                    name: "relay_tls".to_owned(),
+                    ok: false,
+                    detail: format!("invalid pinned_spki_sha256: {e}"),
+                }),
+            }
+            EndpointReport {
+                name: proxy.name,
+                kind: "proxy".to_owned(),
+                ok: checks.iter().all(|c| c.ok),
+                checks,
+            }
+        }
+        EndpointConfig::Gateway(gw) => check_gateway_endpoint(gw).await,
+    }
+}
+
+async fn check_gateway_endpoint(gw: GatewayEndpointConfig) -> EndpointReport {
+    let mut checks = Vec::new();
+    if gw.peers.is_empty() {
+        checks.push(CheckItem {
+            name: "peers".to_owned(),
+            ok: true,
+            detail: format!("no peers configured yet (listening on {})", gw.listen),
+        });
+    }
+    let mut set: JoinSet<(usize, Vec<CheckItem>)> = JoinSet::new();
+    for (idx, peer) in gw.peers.into_iter().enumerate() {
+        set.spawn(async move {
+            let mut peer_checks = Vec::new();
+            if let Some(proxy_raw) = &peer.proxy {
+                let mut item = probe_proxy_uri(proxy_raw).await;
+                item.name = format!("peer:{}:proxy", peer.name);
+                peer_checks.push(item);
+            }
+            let client_auth = match (&peer.client_cert, &peer.client_key) {
+                (Some(cert), Some(key)) => {
+                    let mut item = probe_local_cert_and_key(cert, key);
+                    item.name = format!("peer:{}:client_cert", peer.name);
+                    peer_checks.push(item);
+                    Some((cert.as_path(), key.as_path()))
+                }
+                _ => None,
+            };
+            let pins = peer
+                .pinned_spki_sha256
+                .iter()
+                .map(|p| decode_sha256_hex(p))
+                .collect::<Result<Vec<_>>>();
+            let tls_name = format!("peer:{}:tls", peer.name);
+            match pins {
+                Ok(pins) => {
+                    peer_checks.push(
+                        probe_relay_tls(
+                            &tls_name,
+                            &peer.relay_host,
+                            peer.relay_port,
+                            &peer.sni,
+                            &pins,
+                            None,
+                            client_auth,
+                            peer.proxy.as_deref(),
+                            Vec::new(),
+                        )
+                        .await,
+                    );
+                }
+                Err(e) => peer_checks.push(CheckItem {
+                    name: tls_name,
+                    ok: false,
+                    detail: format!("invalid pinned_spki_sha256: {e}"),
+                }),
+            }
+            (idx, peer_checks)
+        });
+    }
+    let mut indexed = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(pair) = joined {
+            indexed.push(pair);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    for (_, mut items) in indexed {
+        checks.append(&mut items);
+    }
+    EndpointReport {
+        name: gw.name,
+        kind: "gateway".to_owned(),
+        ok: checks.iter().all(|c| c.ok),
+        checks,
+    }
+}
+
+/// Print diagnostics for `reach-connect doctor [--json]` and return `Err` when any endpoint fails.
 pub async fn run_doctor(config_path: &Path, json: bool) -> Result<()> {
     let report = collect_doctor_report(config_path).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-    println!(
-        "reach-connect doctor: {} (config={})",
-        if report.ok { "OK" } else { "ISSUES FOUND" },
-        report.config_path
-    );
-    println!(
-        "  ssh: {} ({})",
-        if report.ssh_available {
-            "ok"
-        } else {
-            "missing"
-        },
-        report.ssh_version.as_deref().unwrap_or("not found")
-    );
-    for ep in &report.endpoints {
+    } else {
         println!(
-            "  endpoint '{}' [{}]: {}",
-            ep.name,
-            ep.kind,
-            if ep.ok { "OK" } else { "FAIL" }
+            "reach-connect doctor: {}",
+            if report.ok { "OK" } else { "FAILED" }
         );
-        for c in &ep.checks {
+        println!("  config: {}", report.config_path);
+        println!(
+            "  ssh: {}",
+            report
+                .ssh_version
+                .as_deref()
+                .unwrap_or("not available on PATH")
+        );
+        println!(
+            "  local target: [{}] {}",
+            if report.target_check.ok { "ok" } else { "warn" },
+            report.target_check.detail
+        );
+        for ep in &report.endpoints {
             println!(
-                "    - {}: {} ({})",
-                c.name,
-                if c.ok { "ok" } else { "fail" },
-                c.detail
+                "  endpoint {} ({}): {}",
+                ep.name,
+                ep.kind,
+                if ep.ok { "OK" } else { "FAIL" }
             );
+            for c in &ep.checks {
+                println!(
+                    "    - {}: [{}] {}",
+                    c.name,
+                    if c.ok { "ok" } else { "fail" },
+                    c.detail
+                );
+            }
         }
+    }
+    if !report.ok {
+        bail!("doctor reported one or more failing endpoint checks");
     }
     Ok(())
 }
 
+async fn probe_local_target(target: SocketAddr) -> CheckItem {
+    match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(target)).await {
+        Ok(Ok(_)) => CheckItem {
+            name: "local_target".to_owned(),
+            ok: true,
+            detail: format!("local MCP target reachable at {target}"),
+        },
+        Ok(Err(e)) => CheckItem {
+            name: "local_target".to_owned(),
+            ok: false,
+            detail: format!("local MCP target {target} not listening yet ({e})"),
+        },
+        Err(_) => CheckItem {
+            name: "local_target".to_owned(),
+            ok: false,
+            detail: format!("local MCP target {target} timed out"),
+        },
+    }
+}
+
 async fn probe_ssh_binary() -> (bool, Option<String>) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new(crate::ssh::resolve_windows_ssh_exe());
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.arg("-V").kill_on_drop(true);
     match tokio::time::timeout(DOCTOR_TIMEOUT, cmd.output()).await {
@@ -234,6 +402,36 @@ async fn probe_ssh_binary() -> (bool, Option<String>) {
             (out.status.success() || line.is_some(), line)
         }
         _ => (false, None),
+    }
+}
+
+fn probe_readable_file(name: &str, path: &Path) -> CheckItem {
+    match read_canonical_file(path) {
+        Ok((bytes, _)) => CheckItem {
+            name: name.to_owned(),
+            ok: !bytes.is_empty(),
+            detail: format!("readable ({} bytes)", bytes.len()),
+        },
+        Err(e) => CheckItem {
+            name: name.to_owned(),
+            ok: false,
+            detail: format!("cannot read '{}': {e}", path.display()),
+        },
+    }
+}
+
+fn probe_auth_key(alg: crate::relay::proto::AuthAlgorithm, path: &Path) -> CheckItem {
+    match HostAuthKey::load(alg, path) {
+        Ok(_) => CheckItem {
+            name: "auth_key".to_owned(),
+            ok: true,
+            detail: format!("valid relay auth key '{}'", path.display()),
+        },
+        Err(e) => CheckItem {
+            name: "auth_key".to_owned(),
+            ok: false,
+            detail: format!("invalid relay auth key '{}': {e}", path.display()),
+        },
     }
 }
 
@@ -269,12 +467,15 @@ async fn probe_proxy_uri(proxy_raw: &str) -> CheckItem {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn probe_relay_tls(
+    check_name: &str,
     relay_host: &str,
     relay_port: u16,
     sni: &str,
     pins: &[[u8; 32]],
     ca_path: Option<&Path>,
+    client_auth: Option<(&Path, &Path)>,
     proxy_raw: Option<&str>,
     alpn: Vec<Vec<u8>>,
 ) -> CheckItem {
@@ -282,17 +483,30 @@ async fn probe_relay_tls(
         Ok(p) => p,
         Err(e) => {
             return CheckItem {
-                name: "relay_tls".to_owned(),
+                name: check_name.to_owned(),
                 ok: false,
                 detail: format!("invalid proxy URI: {e}"),
             };
         }
     };
-    let tls_cfg = match build_tls13_client_config_multi(pins, ca_path, None, alpn) {
+    let client_pair = match client_auth {
+        Some((cert, key)) => match load_certs_and_key(cert, key) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                return CheckItem {
+                    name: check_name.to_owned(),
+                    ok: false,
+                    detail: format!("failed to load mTLS client cert/key: {e}"),
+                };
+            }
+        },
+        None => None,
+    };
+    let tls_cfg = match build_tls13_client_config_multi(pins, ca_path, client_pair, alpn) {
         Ok(c) => c,
         Err(e) => {
             return CheckItem {
-                name: "relay_tls".to_owned(),
+                name: check_name.to_owned(),
                 ok: false,
                 detail: format!("failed to build TLS config: {e}"),
             };
@@ -302,7 +516,7 @@ async fn probe_relay_tls(
         Ok(n) => n,
         Err(_) => {
             return CheckItem {
-                name: "relay_tls".to_owned(),
+                name: check_name.to_owned(),
                 ok: false,
                 detail: format!("invalid SNI '{sni}'"),
             };
@@ -314,188 +528,268 @@ async fn probe_relay_tls(
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return CheckItem {
-                name: "relay_tls".to_owned(),
+                name: check_name.to_owned(),
                 ok: false,
                 detail: format!("dial {relay_host}:{relay_port} failed: {e}"),
             };
         }
         Err(_) => {
             return CheckItem {
-                name: "relay_tls".to_owned(),
+                name: check_name.to_owned(),
                 ok: false,
                 detail: format!("dial {relay_host}:{relay_port} timed out"),
             };
         }
     };
     let connector = TlsConnector::from(tls_cfg);
+    let hs_start = std::time::Instant::now();
     match tokio::time::timeout(DOCTOR_TIMEOUT, connector.connect(server_name, tcp)).await {
-        Ok(Ok(_)) => CheckItem {
-            name: "relay_tls".to_owned(),
-            ok: true,
-            detail: format!(
-                "TLS 1.3 handshake and pin/CA check succeeded for {relay_host}:{relay_port}"
-            ),
-        },
+        Ok(Ok(mut tls)) => {
+            // In TLS 1.3, the client finishes before reading the server's post-handshake mTLS
+            // rejection alert (`certificate_required` / `bad_certificate`). Flush our Finished
+            // flight and wait at least 2x handshake RTT (bounded to [300ms, 2s]) so high-RTT
+            // cross-border mTLS rejections are reliably detected.
+            let handshake_rtt = hs_start.elapsed();
+            let alert_wait = Duration::from_millis(300)
+                .max(handshake_rtt.saturating_mul(2))
+                .min(Duration::from_secs(2));
+            let _ = tls.flush().await;
+            let mut probe = [0u8; 1];
+            match tokio::time::timeout(alert_wait, tls.read(&mut probe)).await {
+                Ok(Err(e))
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return CheckItem {
+                        name: check_name.to_owned(),
+                        ok: false,
+                        detail: format!("TLS 1.3 post-handshake server alert: {e}"),
+                    };
+                }
+                _ => {}
+            }
+            CheckItem {
+                name: check_name.to_owned(),
+                ok: true,
+                detail: format!(
+                    "TLS 1.3 handshake and pin/CA check succeeded for {relay_host}:{relay_port}"
+                ),
+            }
+        }
         Ok(Err(e)) => CheckItem {
-            name: "relay_tls".to_owned(),
+            name: check_name.to_owned(),
             ok: false,
             detail: format!("TLS 1.3 handshake/pin failed: {e}"),
         },
         Err(_) => CheckItem {
-            name: "relay_tls".to_owned(),
+            name: check_name.to_owned(),
             ok: false,
-            detail: "TLS 1.3 handshake timed out".to_owned(),
+            detail: format!("TLS 1.3 handshake timed out for {relay_host}:{relay_port}"),
         },
     }
 }
 
+#[cfg(test)]
 fn probe_local_cert(cert_path: &Path) -> CheckItem {
-    let fp = match fingerprint_cert_file(cert_path) {
-        Ok(f) => f,
+    probe_local_cert_once("local_cert", cert_path).0
+}
+
+fn probe_local_cert_once(
+    name: &str,
+    cert_path: &Path,
+) -> (CheckItem, Option<Vec<CertificateDer<'static>>>) {
+    let (bytes, _) = match read_canonical_file(cert_path) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("cannot read '{}': {e}", cert_path.display()),
+                },
+                None,
+            );
+        }
+    };
+    let certs = match parse_pem_certs(&bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("cannot parse PEM '{}': {e}", cert_path.display()),
+                },
+                None,
+            );
+        }
+    };
+    let Some(leaf) = certs.first() else {
+        return (
+            CheckItem {
+                name: name.to_owned(),
+                ok: false,
+                detail: "certificate file contained no leaf certificate".to_owned(),
+            },
+            None,
+        );
+    };
+    let spki = match spki_sha256_from_cert_der(leaf) {
+        Ok(digest) => hex_encode(&digest),
+        Err(e) => {
+            return (
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("invalid certificate '{}': {e}", cert_path.display()),
+                },
+                None,
+            );
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let item = match parse_cert_validity_unix(leaf.as_ref()) {
+        Some((not_before, not_after)) => {
+            if now < not_before {
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("spki={spki} NOT YET VALID (not_before_unix={not_before})"),
+                }
+            } else if not_after <= now {
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("spki={spki} EXPIRED (not_after_unix={not_after})"),
+                }
+            } else {
+                let days = u64::try_from((not_after - now) / 86_400).unwrap_or(0);
+                let warn = if days < CERT_WARN_DAYS {
+                    " warning=expires_soon"
+                } else {
+                    ""
+                };
+                CheckItem {
+                    name: name.to_owned(),
+                    ok: true,
+                    detail: format!("spki={spki} expires_in_days={days}{warn}"),
+                }
+            }
+        }
+        None => CheckItem {
+            name: name.to_owned(),
+            ok: true,
+            detail: format!("spki={spki} (expiry parse unavailable)"),
+        },
+    };
+    (item, Some(certs))
+}
+
+fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
+    let (bytes, _) = match read_canonical_file(cert_path) {
+        Ok(v) => v,
         Err(e) => {
             return CheckItem {
-                name: "local_cert".to_owned(),
+                name: name.to_owned(),
                 ok: false,
-                detail: format!("failed to read cert '{}': {e}", cert_path.display()),
+                detail: format!("cannot read '{}': {e}", cert_path.display()),
             };
         }
     };
-    let short_fp = fp.get(..12).unwrap_or(&fp);
-    let expiry = read_canonical_file(cert_path)
+    let certs = match parse_pem_certs(&bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return CheckItem {
+                name: name.to_owned(),
+                ok: false,
+                detail: format!("cannot parse PEM '{}': {e}", cert_path.display()),
+            };
+        }
+    };
+    if certs.is_empty() {
+        return CheckItem {
+            name: name.to_owned(),
+            ok: false,
+            detail: "CA bundle contained no certificates".to_owned(),
+        };
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|(bytes, _)| parse_pem_certs(&bytes).ok())
-        .and_then(|certs| certs.into_iter().next())
-        .and_then(|cert| parse_cert_not_after_unix(cert.as_ref()))
-        .map(|not_after| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (not_after > now, (not_after - now) / 86_400)
-        });
-    match expiry {
-        Some((valid, days)) => CheckItem {
-            name: "local_cert".to_owned(),
-            ok: valid,
-            detail: format!("spki={short_fp}..., expires_in_days={days}"),
-        },
-        None => CheckItem {
-            name: "local_cert".to_owned(),
-            ok: true,
-            detail: format!("spki={short_fp}..., expiry=unknown"),
-        },
-    }
-}
-
-/// Minimal DER walker extracting X.509 `TBSCertificate.validity.notAfter` as Unix seconds.
-pub(crate) fn parse_cert_not_after_unix(der: &[u8]) -> Option<i64> {
-    let (cert_body, _) = read_tlv(der, 0x30)?;
-    let (tbs_body, _) = read_tlv(cert_body, 0x30)?;
-    let mut cur = tbs_body;
-    // Optional explicit [0] version tag
-    if cur.first() == Some(&0xA0) {
-        let (_, rest) = read_tlv(cur, 0xA0)?;
-        cur = rest;
-    }
-    // serialNumber (INTEGER)
-    let (_, cur) = read_tlv(cur, 0x02)?;
-    // signature (AlgorithmIdentifier SEQUENCE)
-    let (_, cur) = read_tlv(cur, 0x30)?;
-    // issuer (Name SEQUENCE)
-    let (_, cur) = read_tlv(cur, 0x30)?;
-    // validity (SEQUENCE { notBefore, notAfter })
-    let (validity, _) = read_tlv(cur, 0x30)?;
-    // Skip notBefore (UTCTime 0x17 or GeneralizedTime 0x18)
-    let (_, rest) = read_time_tlv(validity)?;
-    let (not_after_bytes, _) = read_time_tlv(rest)?;
-    parse_asn1_time_to_unix(not_after_bytes)
-}
-
-fn read_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
-    if *input.first()? != expected_tag {
-        return None;
-    }
-    let b1 = *input.get(1)?;
-    let (len, hdr_len) = if (b1 & 0x80) == 0 {
-        (usize::from(b1), 2usize)
-    } else {
-        let n_octets = usize::from(b1 & 0x7F);
-        if n_octets == 0 || n_octets > 4 || input.len() < 2 + n_octets {
-            return None;
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let mut min_days: Option<u64> = None;
+    for (idx, cert) in certs.iter().enumerate() {
+        if let Err(e) = spki_sha256_from_cert_der(cert) {
+            return CheckItem {
+                name: name.to_owned(),
+                ok: false,
+                detail: format!("CA cert #{idx} invalid: {e}"),
+            };
         }
-        let mut len = 0usize;
-        for &b in &input[2..2 + n_octets] {
-            len = (len << 8) | usize::from(b);
-        }
-        (len, 2 + n_octets)
-    };
-    let end = hdr_len.checked_add(len)?;
-    if input.len() < end {
-        return None;
-    }
-    Some((&input[hdr_len..end], &input[end..]))
-}
-
-fn read_time_tlv(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    let tag = *input.first()?;
-    if tag != 0x17 && tag != 0x18 {
-        return None;
-    }
-    read_tlv(input, tag)
-}
-
-fn parse_asn1_time_to_unix(bytes: &[u8]) -> Option<i64> {
-    if !bytes.ends_with(b"Z")
-        || (bytes.len() != 13 && bytes.len() != 15)
-        || !bytes[..bytes.len() - 1].iter().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let s = std::str::from_utf8(bytes).ok()?;
-    let (year, rest) = if s.len() == 13 {
-        let yy: i64 = s.get(0..2)?.parse().ok()?;
-        let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-        (y, s.get(2..12)?)
-    } else {
-        (s.get(0..4)?.parse().ok()?, s.get(4..14)?)
-    };
-    let month: i64 = rest.get(0..2)?.parse().ok()?;
-    let day: i64 = rest.get(2..4)?.parse().ok()?;
-    let hour: i64 = rest.get(4..6)?.parse().ok()?;
-    let min: i64 = rest.get(6..8)?.parse().ok()?;
-    let sec: i64 = rest.get(8..10)?.parse().ok()?;
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day)?;
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
+        if let Some((not_before, not_after)) = parse_cert_validity_unix(cert.as_ref()) {
+            if now < not_before {
+                return CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("CA cert #{idx} NOT YET VALID (not_before_unix={not_before})"),
+                };
             }
+            if not_after <= now {
+                return CheckItem {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: format!("CA cert #{idx} EXPIRED (not_after_unix={not_after})"),
+                };
+            }
+            let days = u64::try_from((not_after - now) / 86_400).unwrap_or(0);
+            min_days = Some(min_days.map_or(days, |prev| prev.min(days)));
         }
-        _ => return None,
-    };
-    if !(1..=max_day).contains(&day) {
-        return None;
     }
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    let expiry = match min_days {
+        Some(days) if days < CERT_WARN_DAYS => {
+            format!("min_expires_in_days={days} warning=expires_soon")
+        }
+        Some(days) => format!("min_expires_in_days={days}"),
+        None => "(expiry parse unavailable)".to_owned(),
+    };
+    CheckItem {
+        name: name.to_owned(),
+        ok: true,
+        detail: format!("ca_certs={} {expiry}", certs.len()),
+    }
+}
+
+fn probe_local_cert_and_key(cert_path: &Path, key_path: &Path) -> CheckItem {
+    let (mut item, certs) = probe_local_cert_once("local_cert", cert_path);
+    let Some(certs) = certs else {
+        return item;
+    };
+    if !item.ok {
+        return item;
+    }
+    let key_check = (|| -> Result<()> {
+        let (key_bytes, _) = read_canonical_file(key_path)?;
+        let key = parse_pem_private_key(&key_bytes)?;
+        let ck = CertifiedKey::from_der(certs, key, &ring_crypto_provider())
+            .map_err(|e| anyhow::anyhow!("cert/key pair invalid: {e}"))?;
+        ck.keys_match()
+            .map_err(|_| anyhow::anyhow!("private key does not match leaf certificate"))?;
+        Ok(())
+    })();
+    if let Err(err) = key_check {
+        item.ok = false;
+        item.detail = format!("{} | key_check_failed={err}", item.detail);
+    }
+    item
 }
 
 #[cfg(test)]
@@ -504,13 +798,17 @@ mod tests {
     use crate::keygen::generate_self_signed_cert;
 
     #[test]
-    fn probe_local_cert_reports_positive_expiry_countdown() {
+    fn probe_local_cert_reports_positive_expiry_countdown_and_detects_key_mismatch() {
         let dir = std::env::temp_dir().join(format!("reach-doctor-cert-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
+        let other_cert = dir.join("other.pem");
+        let other_key = dir.join("other.key");
         generate_self_signed_cert("doctor.reach.internal", &cert, &key, 30, true).unwrap();
+        generate_self_signed_cert("other.reach.internal", &other_cert, &other_key, 30, true)
+            .unwrap();
 
         let item = probe_local_cert(&cert);
         assert!(item.ok, "fresh 30-day cert must be ok: {}", item.detail);
@@ -520,6 +818,16 @@ mod tests {
             "unexpected expiry detail: {}",
             item.detail
         );
+
+        assert!(probe_local_cert_and_key(&cert, &key).ok);
+        let mismatch = probe_local_cert_and_key(&cert, &other_key);
+        assert!(
+            !mismatch.ok,
+            "mismatched key must fail: {}",
+            mismatch.detail
+        );
+        assert!(mismatch.detail.contains("key_check_failed"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -551,6 +859,11 @@ mod tests {
         assert_eq!(json["endpoints"][0]["name"], "tls-ep");
         assert_eq!(json["endpoints"][0]["checks"][0]["name"], "local_cert");
         assert_eq!(json["endpoints"][0]["checks"][0]["ok"], true);
+        assert!(
+            report.endpoints[0].checks[0]
+                .detail
+                .contains("warning=expires_soon")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

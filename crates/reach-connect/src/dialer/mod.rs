@@ -1,4 +1,5 @@
-//! Outbound TCP dialers: direct, SOCKS5 (RFC 1928/1929), and HTTP CONNECT (mihomo-compatible).
+//! Outbound TCP dialers: direct (RFC 8305 Happy Eyeballs), SOCKS5 (RFC 1928/1929),
+//! and HTTP CONNECT (mihomo-compatible).
 
 mod http_connect;
 mod proxy;
@@ -11,7 +12,7 @@ pub use http_connect::HttpConnectDialer;
 pub use proxy::{ProxyAuth, ProxyConfig, ProxyScheme};
 pub use socks5::Socks5Dialer;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{future::Future, net::Ipv6Addr, time::Duration};
 use tokio::net::TcpStream;
 
@@ -63,20 +64,14 @@ pub trait OutboundDialer: Send + Sync {
     fn dial(&self, host: &str, port: u16) -> impl Future<Output = Result<TcpStream>> + Send;
 }
 
-/// Direct TCP dialer without an intermediate proxy.
+/// Direct TCP dialer without an intermediate proxy, using RFC 8305 Happy Eyeballs.
 #[derive(Clone, Debug, Default)]
 pub struct DirectDialer;
 
 impl OutboundDialer for DirectDialer {
     async fn dial(&self, host: &str, port: u16) -> Result<TcpStream> {
         validate_target(host, port)?;
-        let addr = format_host_port(host, port);
-        let stream = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&addr))
-            .await
-            .context("direct dial timed out")?
-            .with_context(|| format!("direct dial failed for {addr}"))?;
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        crate::net_util::happy_eyeballs_connect(host, port, DIAL_TIMEOUT).await
     }
 }
 

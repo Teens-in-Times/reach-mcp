@@ -1,13 +1,18 @@
 //! Validation and runtime config conversions for `reach-connect` v4 endpoints.
 
 use super::endpoints::{
-    MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayEndpointConfig, SshEndpointConfig,
-    TlsEndpointConfig,
+    GatewayEndpointConfig, GatewayPeerConfig, MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig,
+    RelayEndpointConfig, SshEndpointConfig, TlsEndpointConfig,
 };
 use crate::{
     crypto::decode_sha256_hex,
     dialer::ProxyConfig,
-    relay::{host::RelayHostConfig, proxy::ProxyClientConfig, server::sni::validate_sni_hostname},
+    relay::{
+        gateway::{GatewayConfig, GatewayPeer, validate_peer_name},
+        host::RelayHostConfig,
+        proxy::ProxyClientConfig,
+        server::sni::validate_sni_hostname,
+    },
     sanitize::is_safe_ssh_token,
     tls::{
         cert::MIN_RELOAD_POLL_SECS,
@@ -66,6 +71,67 @@ impl SshEndpointConfig {
         if let Some(proxy_raw) = &self.proxy {
             ProxyConfig::parse(proxy_raw)
                 .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
+        }
+        if let Some(port) = self.port {
+            ensure!(
+                port > 0,
+                "endpoint '{}': ssh port must be positive",
+                self.name
+            );
+        }
+        if let Some(user) = &self.user {
+            ensure!(
+                is_safe_ssh_token(user),
+                "endpoint '{}': user must be non-empty without whitespace, control chars, or leading '-'",
+                self.name
+            );
+        }
+        if let Some(id_file) = &self.identity_file {
+            let raw = id_file.to_string_lossy();
+            ensure!(
+                !id_file.as_os_str().is_empty() && !raw.chars().any(|c| c.is_control()),
+                "endpoint '{}': identity_file must be non-empty without control characters",
+                self.name
+            );
+        }
+        if let Some(bind) = &self.remote_bind_addr {
+            let valid_bind = bind == "*"
+                || bind.parse::<std::net::IpAddr>().is_ok()
+                || (is_safe_ssh_token(bind)
+                    && bind.len() <= 253
+                    && bind.is_ascii()
+                    && !bind.contains(':')
+                    && !bind.contains('[')
+                    && !bind.contains(']')
+                    && !bind.contains('/')
+                    && bind.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    }));
+            ensure!(
+                valid_bind,
+                "endpoint '{}': remote_bind_addr must be '*', an IP address, or a valid hostname",
+                self.name
+            );
+        }
+        if let Some(interval) = self.server_alive_interval {
+            ensure!(
+                (5..=300).contains(&interval),
+                "endpoint '{}': server_alive_interval must be between 5 and 300 seconds",
+                self.name
+            );
+        }
+        if let Some(count) = self.server_alive_count_max {
+            ensure!(
+                (1..=20).contains(&count),
+                "endpoint '{}': server_alive_count_max must be between 1 and 20",
+                self.name
+            );
         }
         Ok(())
     }
@@ -374,6 +440,136 @@ impl ProxyEndpointConfig {
             proxy,
             client_cert: self.client_cert.clone(),
             client_key: self.client_key.clone(),
+        })
+    }
+}
+
+impl GatewayPeerConfig {
+    pub fn validate(&self, endpoint_name: &str) -> Result<()> {
+        validate_peer_name(&self.name)
+            .with_context(|| format!("endpoint '{endpoint_name}': invalid gateway peer name"))?;
+        validate_host_field(endpoint_name, "peer relay_host", &self.relay_host)?;
+        ensure!(
+            self.relay_port > 0,
+            "endpoint '{endpoint_name}', peer '{}': relay_port must be positive",
+            self.name
+        );
+        validate_sni_hostname(&self.sni).with_context(|| {
+            format!(
+                "endpoint '{endpoint_name}', peer '{}': invalid sni",
+                self.name
+            )
+        })?;
+        ensure!(
+            !self.pinned_spki_sha256.is_empty(),
+            "endpoint '{endpoint_name}', peer '{}': pinned_spki_sha256 must not be empty",
+            self.name
+        );
+        for pin in &self.pinned_spki_sha256 {
+            decode_sha256_hex(pin).with_context(|| {
+                format!(
+                    "endpoint '{endpoint_name}', peer '{}': invalid pinned_spki_sha256",
+                    self.name
+                )
+            })?;
+        }
+        if let Some(proxy_raw) = &self.proxy {
+            ProxyConfig::parse(proxy_raw).with_context(|| {
+                format!(
+                    "endpoint '{endpoint_name}', peer '{}': invalid proxy URI",
+                    self.name
+                )
+            })?;
+        }
+        match (&self.client_cert, &self.client_key) {
+            (Some(cert), Some(key)) => {
+                ensure!(
+                    !cert.as_os_str().is_empty() && !key.as_os_str().is_empty(),
+                    "endpoint '{endpoint_name}', peer '{}': client_cert and client_key must be non-empty",
+                    self.name
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!(
+                "endpoint '{endpoint_name}', peer '{}': client_cert and client_key must be set together",
+                self.name
+            ),
+        }
+        Ok(())
+    }
+
+    pub fn to_gateway_peer(&self, endpoint_name: &str) -> Result<GatewayPeer> {
+        let proxy = self
+            .proxy
+            .as_deref()
+            .map(ProxyConfig::parse)
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "endpoint '{endpoint_name}', peer '{}': invalid proxy URI",
+                    self.name
+                )
+            })?;
+        let pinned_spki_sha256 = self
+            .pinned_spki_sha256
+            .iter()
+            .map(|p| decode_sha256_hex(p))
+            .collect::<Result<Vec<_>>>()
+            .with_context(|| {
+                format!(
+                    "endpoint '{endpoint_name}', peer '{}': invalid pinned_spki_sha256",
+                    self.name
+                )
+            })?;
+        Ok(GatewayPeer {
+            name: self.name.clone(),
+            relay_host: self.relay_host.clone(),
+            relay_port: self.relay_port,
+            sni: self.sni.clone(),
+            pinned_spki_sha256,
+            proxy,
+            client_cert: self.client_cert.clone(),
+            client_key: self.client_key.clone(),
+        })
+    }
+}
+
+impl GatewayEndpointConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_endpoint_name(&self.name)?;
+        ensure!(
+            self.listen.ip().is_loopback(),
+            "endpoint '{}': gateway listen ({}) must be a loopback address (127.0.0.1 or ::1)",
+            self.name,
+            self.listen
+        );
+        ensure!(
+            self.listen.port() > 0,
+            "endpoint '{}': listen port must be positive",
+            self.name
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for peer in &self.peers {
+            peer.validate(&self.name)?;
+            ensure!(
+                seen.insert(peer.name.as_str()),
+                "endpoint '{}': duplicate gateway peer name '{}'",
+                self.name,
+                peer.name
+            );
+        }
+        Ok(())
+    }
+
+    pub fn to_gateway_config(&self) -> Result<GatewayConfig> {
+        let peers = self
+            .peers
+            .iter()
+            .map(|p| p.to_gateway_peer(&self.name))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GatewayConfig {
+            listen: self.listen,
+            peers,
         })
     }
 }

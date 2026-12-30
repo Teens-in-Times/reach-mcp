@@ -16,6 +16,7 @@ mod tests;
 use std::time::Duration;
 
 pub use handshake::{client_handshake, server_handshake};
+pub(crate) use stream::now_ms;
 pub use stream::{WsKeepaliveState, WsStream};
 
 pub const MAX_WS_HEADER_BYTES: usize = 8 * 1024;

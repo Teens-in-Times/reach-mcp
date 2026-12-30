@@ -1,8 +1,12 @@
-//! Connector endpoint status snapshots and jittered exponential backoff.
+//! Connector endpoint status snapshots, lock-free atomic telemetry metrics,
+//! and jittered exponential backoff.
 
 use crate::sanitize::{classify_tunnel_error, sanitize_tunnel_error};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
@@ -10,6 +14,8 @@ use tokio::sync::Notify;
 pub const TUNNEL_BACKOFF_MAX_SECS: u64 = 60;
 pub const TUNNEL_STABLE_SECS: u64 = 60;
 pub const TUNNEL_JITTER_MAX_PCT: u64 = 25;
+
+const RTT_UNSET: u64 = u64::MAX;
 
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
@@ -36,11 +42,58 @@ pub struct EndpointSnapshot {
     pub connected_since_unix: Option<u64>,
     pub updated_at_unix: u64,
     pub updated_ms: u64,
+    pub active_streams: u64,
+    pub total_connections: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_expires_at_unix: Option<u64>,
+}
+
+/// Lock-free hot-path traffic & health telemetry counters shared per endpoint.
+pub struct EndpointMetrics {
+    pub active_streams: AtomicU64,
+    pub total_connections: AtomicU64,
+    pub bytes_tx: Arc<AtomicU64>,
+    pub bytes_rx: Arc<AtomicU64>,
+    pub rtt_ms: AtomicU64,
+    pub current_epoch: AtomicU64,
+    pub cert_expires_at_unix: AtomicU64,
+}
+
+impl Default for EndpointMetrics {
+    fn default() -> Self {
+        Self {
+            active_streams: AtomicU64::new(0),
+            total_connections: AtomicU64::new(0),
+            bytes_tx: Arc::new(AtomicU64::new(0)),
+            bytes_rx: Arc::new(AtomicU64::new(0)),
+            rtt_ms: AtomicU64::new(RTT_UNSET),
+            current_epoch: AtomicU64::new(0),
+            cert_expires_at_unix: AtomicU64::new(0),
+        }
+    }
+}
+
+/// RAII guard tracking an active proxied connection / yamux stream.
+pub struct ActiveStreamGuard {
+    metrics: Arc<EndpointMetrics>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.metrics.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
 pub struct ConnectStatus {
     inner: Arc<Mutex<EndpointSnapshot>>,
+    metrics: Arc<EndpointMetrics>,
     notify: Option<Arc<Notify>>,
 }
 
@@ -64,13 +117,79 @@ impl ConnectStatus {
                 connected_since_unix: None,
                 updated_at_unix: now_unix(),
                 updated_ms: now_ms(),
+                active_streams: 0,
+                total_connections: 0,
+                bytes_tx: 0,
+                bytes_rx: 0,
+                rtt_ms: None,
+                current_epoch: None,
+                cert_expires_at_unix: None,
             })),
+            metrics: Arc::new(EndpointMetrics::default()),
             notify,
         }
     }
 
+    pub fn metrics(&self) -> &Arc<EndpointMetrics> {
+        &self.metrics
+    }
+
+    /// Increment active & total connection counters and return an RAII guard that decrements
+    /// `active_streams` on drop.
+    pub fn enter_stream(&self) -> ActiveStreamGuard {
+        self.metrics
+            .total_connections
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics.active_streams.fetch_add(1, Ordering::Relaxed);
+        ActiveStreamGuard {
+            metrics: Arc::clone(&self.metrics),
+        }
+    }
+
+    pub fn record_rtt_ms(&self, rtt_ms: u64) {
+        self.metrics.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+    }
+
+    pub fn clear_rtt(&self) {
+        self.metrics.rtt_ms.store(RTT_UNSET, Ordering::Relaxed);
+    }
+
+    pub fn set_epoch(&self, epoch: u64) {
+        self.metrics.current_epoch.store(epoch, Ordering::Relaxed);
+    }
+
+    pub fn set_cert_expires_at(&self, unix_secs: Option<u64>) {
+        self.metrics
+            .cert_expires_at_unix
+            .store(unix_secs.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn record_error_without_state_change(&self, raw_error: String) {
+        {
+            let mut s = crate::sync_util::lock_or_recover(&self.inner);
+            s.last_error_kind = Some(classify_tunnel_error(&raw_error));
+            s.last_error = Some(sanitize_tunnel_error(&raw_error));
+            s.updated_at_unix = now_unix();
+            s.updated_ms = now_ms();
+        }
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+    }
+
     pub fn snapshot(&self) -> EndpointSnapshot {
-        crate::sync_util::lock_or_recover(&self.inner).clone()
+        let mut snap = crate::sync_util::lock_or_recover(&self.inner).clone();
+        snap.active_streams = self.metrics.active_streams.load(Ordering::Relaxed);
+        snap.total_connections = self.metrics.total_connections.load(Ordering::Relaxed);
+        snap.bytes_tx = self.metrics.bytes_tx.load(Ordering::Relaxed);
+        snap.bytes_rx = self.metrics.bytes_rx.load(Ordering::Relaxed);
+        let rtt = self.metrics.rtt_ms.load(Ordering::Relaxed);
+        snap.rtt_ms = (rtt != RTT_UNSET).then_some(rtt);
+        let ep = self.metrics.current_epoch.load(Ordering::Relaxed);
+        snap.current_epoch = (ep > 0).then_some(ep);
+        let exp = self.metrics.cert_expires_at_unix.load(Ordering::Relaxed);
+        snap.cert_expires_at_unix = (exp > 0).then_some(exp);
+        snap
     }
 
     pub fn set(&self, state: &'static str, last_error: Option<String>, bump_attempt: bool) {
@@ -165,13 +284,27 @@ mod tests {
     }
 
     #[test]
-    fn status_sanitizes_and_clears_on_connected() {
+    fn status_sanitizes_clears_and_tracks_atomic_metrics() {
         let raw = "Identity file /home/alice/.ssh/id_ed25519 rejected for alice@prod.example.com";
         let status = ConnectStatus::new("primary", true);
         status.set("reconnecting", Some(raw.to_string()), true);
+        status.record_rtt_ms(42);
+        status.set_epoch(7);
+        status.set_cert_expires_at(Some(1_900_000_000));
+        let g = status.enter_stream();
+        status.metrics().bytes_tx.fetch_add(128, Ordering::Relaxed);
+        status.metrics().bytes_rx.fetch_add(256, Ordering::Relaxed);
+
         let snap = status.snapshot();
         assert_eq!(snap.name, "primary");
         assert_eq!(snap.attempts, 1);
+        assert_eq!(snap.active_streams, 1);
+        assert_eq!(snap.total_connections, 1);
+        assert_eq!(snap.bytes_tx, 128);
+        assert_eq!(snap.bytes_rx, 256);
+        assert_eq!(snap.rtt_ms, Some(42));
+        assert_eq!(snap.current_epoch, Some(7));
+        assert_eq!(snap.cert_expires_at_unix, Some(1_900_000_000));
         assert_eq!(snap.connected_since_unix, None);
         assert_eq!(snap.last_error_kind, Some("other"));
         assert_eq!(
@@ -179,8 +312,11 @@ mod tests {
             Some(sanitize_tunnel_error(raw).as_str())
         );
 
+        drop(g);
         status.set("connected", None, false);
         let snap = status.snapshot();
+        assert_eq!(snap.active_streams, 0);
+        assert_eq!(snap.total_connections, 1);
         assert!(snap.connected_since_unix.is_some());
         assert_eq!(snap.last_error_kind, None);
         assert_eq!(snap.last_error, None);

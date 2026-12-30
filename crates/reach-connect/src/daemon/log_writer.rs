@@ -1,131 +1,10 @@
-//! In-process size-based rotating append-only log writer (`connect.log` + `connect.log.1`).
-//! Rejects symlinks and rotates at runtime when the active log reaches `max_bytes`.
+//! Re-exports of the size-based rotating append-only log writer (`connect.log` + `connect.log.1`)
+//! backed by `crate::log_util` plus daemon event banner helper.
 
-use anyhow::{Context, Result, ensure};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+pub use crate::log_util::{DEFAULT_LOG_MAX_BYTES, RotatingLogWriter, open_rotating_log_append};
 
-pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
-
-pub(crate) use crate::fs_util::rename_with_retry;
-
-fn backup_log_path(path: &Path) -> PathBuf {
-    let mut backup = path.as_os_str().to_os_string();
-    backup.push(".1");
-    PathBuf::from(backup)
-}
-
-/// Rotate `path` -> `path.1` when `>= max_bytes`, then open in append mode (`0600` on Unix).
-/// Never truncates existing crash logs on startup and refuses symlinks.
-pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "refusing to follow symlink for log '{}'",
-            path.display()
-        );
-        if meta.is_file() && meta.len() >= max_bytes {
-            let backup_path = backup_log_path(path);
-            let _ = fs::remove_file(&backup_path);
-            let _ = rename_with_retry(path, &backup_path);
-        }
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create log directory '{}'", parent.display()))?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let (file, _) =
-        crate::fs_util::open_regular_file_checked(path, &mut opts, true, true, "rotating log")?;
-    Ok(file)
-}
-
-/// In-process rotating log writer that tracks written bytes and rotates `path` -> `path.1`
-/// at runtime when the next write would exceed `max_bytes`.
-pub struct RotatingLogWriter {
-    path: PathBuf,
-    max_bytes: u64,
-    file: File,
-    len: u64,
-}
-
-impl RotatingLogWriter {
-    pub fn open(path: impl Into<PathBuf>, max_bytes: u64) -> Result<Self> {
-        let path = path.into();
-        let file = open_rotating_log_append(&path, max_bytes)?;
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        Ok(Self {
-            path,
-            max_bytes,
-            file,
-            len,
-        })
-    }
-
-    pub fn write_line(&mut self, line: &str) -> io::Result<()> {
-        let needs_nl = !line.ends_with('\n');
-        let needed = (line.len() as u64).saturating_add(u64::from(needs_nl));
-        if self.should_rotate(needed) {
-            self.rotate()?;
-        }
-        self.file.write_all(line.as_bytes())?;
-        if needs_nl {
-            self.file.write_all(b"\n")?;
-        }
-        self.len = self.len.saturating_add(needed);
-        Ok(())
-    }
-
-    fn should_rotate(&self, incoming: u64) -> bool {
-        self.max_bytes > 0 && self.len > 0 && self.len.saturating_add(incoming) > self.max_bytes
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        let _ = self.file.flush();
-        let backup_path = backup_log_path(&self.path);
-        match fs::remove_file(&backup_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        match rename_with_retry(&self.path, &backup_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let next =
-            open_rotating_log_append(&self.path, self.max_bytes).map_err(io::Error::other)?;
-        self.file = next;
-        self.len = 0;
-        Ok(())
-    }
-}
-
-impl Write for RotatingLogWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.should_rotate(buf.len() as u64) {
-            self.rotate()?;
-        }
-        let written = self.file.write(buf)?;
-        self.len = self.len.saturating_add(written as u64);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
+use std::io::Write as _;
+use std::path::Path;
 
 /// Best-effort helper to append an internal daemon event line using `RotatingLogWriter`.
 pub fn append_daemon_log_line(log_path: &Path, line: &str) {
@@ -138,6 +17,8 @@ pub fn append_daemon_log_line(log_path: &Path, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static LOG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -176,7 +57,7 @@ mod tests {
             let mut f = open_rotating_log_append(&log, 64).unwrap();
             writeln!(f, "after-rotate").unwrap();
         }
-        assert!(backup_log_path(&log).is_file());
+        assert!(dir.join("connect.log.1").is_file());
         let rotated = fs::read_to_string(&log).unwrap();
         assert!(rotated.contains("after-rotate") && !rotated.contains("line-one"));
         let _ = fs::remove_dir_all(&dir);
@@ -192,7 +73,7 @@ mod tests {
         writer.write_line("third-entry").unwrap();
         writer.flush().unwrap();
 
-        let backup = fs::read_to_string(backup_log_path(&log)).unwrap();
+        let backup = fs::read_to_string(dir.join("connect.log.1")).unwrap();
         let active = fs::read_to_string(&log).unwrap();
         assert!(
             backup.contains("first-entry-1234567890"),
