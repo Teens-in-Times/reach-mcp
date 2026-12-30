@@ -713,7 +713,7 @@ fn edit_not_found_recovery_snippet_bounded_with_sha_and_line_prefix_guard() {
         err.recovery
     );
     assert!(
-        err.recovery.contains("lines 12-"),
+        err.recovery.contains("lines 7-"),
         "recovery missing 1-based line range: {}",
         err.recovery
     );

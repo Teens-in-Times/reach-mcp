@@ -38,6 +38,10 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
         Some(
             "\nTip: tools.read().text includes \"1: \" line numbers and truncates large files; call tools.read({ path, raw: true }) to read complete unnumbered JSON, or use entry.json() / entry.raw_text only when not truncated.",
         )
+    } else if err.contains("SyntaxError") && err.contains("Octal escape") {
+        Some(
+            "\nTip: Backslash-digit sequences (e.g. Windows paths like \\04) fail in JS template strings; pass multi-line scripts or Windows paths via Exec({ inputs: { ... } }) and read INPUTS.<key>.",
+        )
     } else if !err.contains("process.exit()")
         && !err.contains("call `exit()`")
         && !err.contains("call exit")
@@ -61,6 +65,7 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
 
 pub(in crate::code_mode) fn has_sandbox_tip(error_text: &str) -> bool {
     error_text.contains("\nTip: tools.read().text includes ")
+        || error_text.contains("\nTip: Backslash-digit sequences (e.g. Windows paths like \\04)")
         || error_text.contains(
             "\nTip: Only process.cwd() and process.platform are available in the sandbox;",
         )
@@ -218,4 +223,21 @@ pub(in crate::code_mode) fn parse_image_object_with<E>(
         None
     };
     parse_image_fields(None, data, mime_type, mime_type_camel).map_err(map_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn augment_sandbox_error_adds_inputs_tip_for_octal_escape_in_template_strings() {
+        let raw = "SyntaxError: Octal escape sequences are not allowed in template strings.\n  at line 3:12"
+            .to_owned();
+        let augmented = augment_sandbox_error(raw);
+        assert!(
+            augmented.contains("INPUTS.<key>") && augmented.contains("Exec({ inputs:"),
+            "{augmented}"
+        );
+        assert!(has_sandbox_tip(&augmented));
+    }
 }

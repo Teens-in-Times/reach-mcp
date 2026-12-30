@@ -4,8 +4,8 @@ use super::{
     large_stream::read_file_streaming,
     media,
     path_spec::{
-        CacheCtx, FileSliceOpts, PathSpec, ReadBudgets, ReadOpts, project_wire_entry,
-        resolve_range, split_path_spec, validate_opts,
+        CacheCtx, FileSliceOpts, PathSpec, RAW_OUTPUT_BUDGET, ReadBudgets, ReadOpts,
+        is_auto_full_json_path, project_wire_entry, resolve_range, split_path_spec, validate_opts,
     },
     snapshot_read::read_file_from_snapshot,
     views::{read_file_multi_range, read_file_outline, read_file_symbol},
@@ -229,6 +229,9 @@ fn dispatch_read(
         && matches!(spec, PathSpec::Plain)
         && !opts.raw
         && !opts.metadata_only;
+    if auto_full_medium && is_auto_full_json_path(path) {
+        budgets.output = budgets.output.max(RAW_OUTPUT_BUDGET);
+    }
     let slice = FileSliceOpts {
         offset,
         limit,
@@ -300,11 +303,20 @@ pub fn read_one_with_cache(
         })
         .map_err(|mut err| {
             if err.code == Code::NotFound && err.message == "File not found" {
+                let clean_target = crate::util::clean_path(&path);
+                let clean_cwd = crate::util::clean_path(cwd);
                 err.message = format!(
                     "File not found: {} (cwd={})",
-                    crate::util::clean_path(&path).display(),
-                    crate::util::clean_path(cwd).display()
+                    clean_target.display(),
+                    clean_cwd.display()
                 );
+                if let Some(existing) =
+                    detect_double_prefix_existing(&clean_cwd, &clean_target, policy)
+                {
+                    err.recovery = format!(
+                        "Did you double-prefix the path? Existing path: {existing} (note: tools.glob() returns cwd-relative paths)."
+                    );
+                }
             }
             err
         });
@@ -312,4 +324,71 @@ pub fn read_one_with_cache(
     let mut entry = res?;
     project_wire_entry(&mut entry, &wire_cwd, &path);
     Ok(entry)
+}
+
+/// Detect accidental double-prefixed relative paths (e.g. `crates/a/crates/a/Cargo.toml` caused
+/// by joining `dir + m.path` on `tools.glob({ path: dir })` results) and verify the deduplicated
+/// candidate passes `Policy::check_canonical` BEFORE testing existence (zero policy oracle).
+fn detect_double_prefix_existing(
+    clean_cwd: &Path,
+    clean_target: &Path,
+    policy: &Policy,
+) -> Option<String> {
+    use std::path::{Component, PathBuf};
+
+    let (base, rel) = match clean_target.strip_prefix(clean_cwd) {
+        Ok(r) => (clean_cwd.to_path_buf(), r),
+        Err(_) => return None,
+    };
+    let comps: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os),
+            _ => None,
+        })
+        .collect();
+    if comps.len() < 2 {
+        return None;
+    }
+
+    let eq_seg = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| -> bool {
+        if cfg!(windows) {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        } else {
+            a == b
+        }
+    };
+
+    // Try longest contiguous repeated prefix slice first (e.g. `crates/reach-connect` repeated).
+    let max_k = comps.len() / 2;
+    for k in (1..=max_k).rev() {
+        for i in 0..=(comps.len() - 2 * k) {
+            let repeated = (0..k).all(|off| eq_seg(comps[i + off], comps[i + k + off]));
+            if !repeated {
+                continue;
+            }
+            let mut dedup_rel = PathBuf::new();
+            for (idx, seg) in comps.iter().enumerate() {
+                if idx < i + k || idx >= i + 2 * k {
+                    dedup_rel.push(seg);
+                }
+            }
+            let candidate = base.join(&dedup_rel);
+            if let Ok(canon) = policy.check_canonical(&candidate)
+                && canon.exists()
+            {
+                let display = dedup_rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Some(display);
+            }
+        }
+    }
+    None
 }

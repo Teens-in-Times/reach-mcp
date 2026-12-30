@@ -50,6 +50,7 @@ pub use schema::{
     render_tool_description_with_env, render_tool_description_with_env_and_mode,
     render_wait_description, render_wait_description_for_surface,
 };
+pub(crate) use types::BYTES_PER_TOKEN;
 pub use types::{
     CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry,
     InputsArg, WaitArgs,

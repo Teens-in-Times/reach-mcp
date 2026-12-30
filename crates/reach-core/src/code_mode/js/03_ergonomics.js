@@ -124,7 +124,7 @@
             try {
               return jsonParse(raw);
             } catch (e) {
-              if (own(this, "truncated") === true) {
+              if (own(this, "truncated") === true || own(this, "long_lines_truncated") === true) {
                 const emsg = e && typeof e === "object" ? own(e, "message") : undefined;
                 const msg = typeof emsg === "string" ? emsg : NativeString(e);
                 throw new NativeSyntaxError(

@@ -541,3 +541,152 @@ async fn antigravity_profile_survives_256_credential_churn_via_lru_eviction() {
         big_txt.len()
     );
 }
+
+#[tokio::test]
+async fn antigravity_profile_survives_server_restart_without_reinitialize() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let mut f = fixture_with_host_deadline(240, Some(policy));
+
+    // 1. Initialize client `f.a` as Antigravity (stateless HTTP mode).
+    init_client(&f, &f.a, "antigravity", None).await;
+    let home = crate::ReachHome::new(f.root.path().join(".reach_home"));
+    let profiles_file = home.state_dir().join("client-profiles.json");
+    assert!(
+        profiles_file.exists(),
+        "expected client-profiles.json to be persisted after initialize"
+    );
+
+    // 2. Simulate full server restart/upgrade: construct a brand-new `Hand` + `http::router`
+    // pointing at the exact same `REACH_HOME` and drop the old router. Do NOT call `initialize`.
+    let mut config = Config::for_home(&home, f.root.path().to_path_buf());
+    config.listen = "127.0.0.1:1".parse().unwrap();
+    config.admin_listen = None;
+    config.advanced.requests_per_minute = 240;
+    let new_hand = Hand::open(config).unwrap();
+    f.app = crate::http::router(new_hand, CancellationToken::new())
+        .layer(axum::Extension(HostDeadlineOverride(Some(policy))));
+
+    // 3. Verify `f.a` STILL enforces the Antigravity host-deadline yield clamp after restart!
+    let started = Instant::now();
+    let clamped = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"text("after-restart"); await sleep(950); text("late");"#,
+            "yield_ms": 240000
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let clamped_txt = result_text(&clamped);
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "Antigravity deadline clamp lost after server restart! elapsed={elapsed:?}, out={clamped_txt}"
+    );
+    assert!(clamped_txt.contains("NOT FINISHED"), "{clamped_txt}");
+    let cell_id = yielded_cell_id(&clamped);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+
+    // 4. Verify `f.a` ALSO still enforces the 2,200-token / 9,200 B Antigravity wire cap!
+    let big = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"
+                let s = "";
+                for (let i = 0; i < 600; i++) {
+                    s += `D:\\pv-studio\\axium_crisis\\output\\frame_${String(i).padStart(5, "0")}.png\n`;
+                }
+                text(s);
+            "#
+        }),
+    )
+    .await;
+    let big_txt = result_text(&big);
+    let body_after_header = big_txt
+        .split_once("\nOutput:\n")
+        .map_or(big_txt, |(_, body)| body.trim_end_matches('\n'));
+    assert!(
+        body_after_header.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES,
+        "expected <= 8,800 raw body bytes after restart, got {}",
+        body_after_header.len()
+    );
+    assert!(
+        crate::code_mode::output::json_escaped_len(body_after_header)
+            <= crate::code_mode::output::ANTIGRAVITY_MAX_WIRE_BYTES,
+        "expected <= 9,200 JSON-escaped body wire bytes after restart, got {}",
+        crate::code_mode::output::json_escaped_len(body_after_header)
+    );
+    assert!(
+        big_txt.len() < 10_240,
+        "expected full envelope under 10 KiB CLI truncation cliff, got {} bytes",
+        big_txt.len()
+    );
+}
+
+#[tokio::test]
+async fn antigravity_wait_proc_respects_wire_cap_without_explicit_max_output_tokens() {
+    let f = fixture(240);
+    init_client(&f, &f.a, "antigravity", None).await;
+
+    // Spawn a piped process that emits >16 KB of Windows-path-heavy progress lines (like Blender
+    // `Saved: D:\...\frame_NNNNN.png`), then wait via outer `Wait` WITHOUT `max_output_tokens`.
+    #[cfg(windows)]
+    let open_code = r#"
+        const p = await tools.proc_open({
+            argv: [
+                "cmd.exe",
+                "/c",
+                "for /L %i in (1,1,240) do @echo 00:01.000 render ^| Saved: 'D:\\pv-studio\\axium_crisis\\output\\v3_work\\t02_v3_polish\\frames_960x540_15fps\\frame_000%i.png'"
+            ],
+            pty: false
+        });
+        return p.id;
+    "#;
+    #[cfg(not(windows))]
+    let open_code = r#"
+        const p = await tools.proc_open({
+            argv: [
+                "sh",
+                "-c",
+                "i=1; while [ $i -le 240 ]; do printf '00:01.000 render | Saved: D:\\\\pv-studio\\\\axium_crisis\\\\output\\\\v3_work\\\\t02_v3_polish\\\\frames_960x540_15fps\\\\frame_%05d.png\\n' $i; i=$((i+1)); done"
+            ],
+            pty: false
+        });
+        return p.id;
+    "#;
+
+    let opened = tool(&f, &f.a, "Exec", json!({ "code": open_code })).await;
+    let proc_id = result_text(&opened)
+        .lines()
+        .find_map(|l| {
+            let trimmed = l.trim().trim_matches('"');
+            trimmed.starts_with("p_").then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| panic!("expected proc_id, got: {}", result_text(&opened)));
+
+    // Wait WITHOUT explicit `max_output_tokens`: Antigravity 2,200-token / 9,200 B cap MUST hold.
+    let waited = tool(&f, &f.a, "Wait", json!({ "id": proc_id, "wait_ms": 5000 })).await;
+    let wait_txt = result_text(&waited);
+    assert!(
+        wait_txt.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES,
+        "Wait(p_*) exceeded Antigravity 8,800 B raw cap: {} bytes",
+        wait_txt.len()
+    );
+    assert!(
+        crate::code_mode::output::json_escaped_len(wait_txt)
+            <= crate::code_mode::output::ANTIGRAVITY_MAX_WIRE_BYTES,
+        "Wait(p_*) exceeded Antigravity 9,200 B wire cap: {} bytes",
+        crate::code_mode::output::json_escaped_len(wait_txt)
+    );
+    assert!(
+        wait_txt.contains(&proc_id),
+        "missing proc header: {wait_txt}"
+    );
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": proc_id })).await;
+}

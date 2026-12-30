@@ -99,6 +99,126 @@ pub(super) fn render_reply_outcome(
     )
 }
 
+fn resolve_wait_max_tokens(p: &Principal, server_default: usize, explicit: Option<usize>) -> usize {
+    let effective_default = p.effective_max_output_tokens(server_default);
+    p.cap_explicit_max_output_tokens(explicit)
+        .unwrap_or(effective_default)
+        .clamp(
+            crate::types::MIN_MAX_OUTPUT_TOKENS,
+            crate::types::MAX_MAX_OUTPUT_TOKENS,
+        )
+}
+
+/// Bound outer `Wait` / deadline-notice text to both the raw token-byte budget (`max_tokens * 4`)
+/// and, when in the conservative Antigravity tier (`<= 8,800 B`), the JSON-escaped wire cap
+/// (`<= 9,200 B`). Preserves both header and latest tail progress for non-PTY streams while
+/// guaranteeing any trailing host-deadline notice fits intact inside the budget.
+fn bound_wait_text(
+    text: String,
+    max_tokens: usize,
+    is_pty: bool,
+    trailing_notice: Option<&str>,
+) -> String {
+    use crate::code_mode::output::{
+        json_escaped_len, trim_utf8_fence_safe_to_dual_budget, truncate_head_tail,
+        wire_cap_for_raw_budget,
+    };
+
+    let raw_max_bytes = max_tokens.saturating_mul(crate::code_mode::BYTES_PER_TOKEN);
+    let wire_cap = wire_cap_for_raw_budget(raw_max_bytes);
+    let notice_suffix = trailing_notice
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("\n{n}"))
+        .unwrap_or_default();
+    let notice_raw = notice_suffix.len();
+    let notice_wire = json_escaped_len(&notice_suffix);
+
+    let body_raw_budget = raw_max_bytes.saturating_sub(notice_raw);
+    let body_wire_budget = wire_cap.map(|w| w.saturating_sub(notice_wire));
+
+    let fits_raw = text.len() <= body_raw_budget;
+    let fits_wire = body_wire_budget.is_none_or(|w| json_escaped_len(&text) <= w);
+    if fits_raw && fits_wire {
+        if notice_suffix.is_empty() {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len() + notice_suffix.len());
+        out.push_str(&text);
+        out.push_str(&notice_suffix);
+        return out;
+    }
+
+    let trimmed = if is_pty {
+        const PTY_SUFFIX: &str =
+            "\n[truncated to max_output_tokens; use proc_read({ id, start_row }) for full screen]";
+        let suffix_raw = PTY_SUFFIX.len();
+        let suffix_wire = json_escaped_len(PTY_SUFFIX);
+        let can_fit_suffix =
+            body_raw_budget > suffix_raw && body_wire_budget.is_none_or(|w| w > suffix_wire);
+        if can_fit_suffix {
+            let avail_raw = body_raw_budget.saturating_sub(suffix_raw);
+            let avail_wire = body_wire_budget
+                .map(|w| w.saturating_sub(suffix_wire))
+                .unwrap_or(usize::MAX);
+            let mut body = trim_utf8_fence_safe_to_dual_budget(&text, avail_raw, avail_wire);
+            body.push_str(PTY_SUFFIX);
+            body
+        } else {
+            trim_utf8_fence_safe_to_dual_budget(
+                &text,
+                body_raw_budget,
+                body_wire_budget.unwrap_or(usize::MAX),
+            )
+        }
+    } else {
+        // Non-PTY stream / listing: prefer Head+Tail so the `[p_*]` header AND newest tail
+        // lines survive truncation, converging cleanly under the JSON-escaped wire cap.
+        let mut target = body_raw_budget;
+        let mut cand = truncate_head_tail(&text, target, None);
+        if let Some(wire_limit) = body_wire_budget {
+            for _ in 0..4 {
+                let wire_len = json_escaped_len(&cand);
+                if cand.len() <= body_raw_budget && wire_len <= wire_limit {
+                    break;
+                }
+                if wire_len == 0 || target <= 128 {
+                    break;
+                }
+                let scaled = target
+                    .saturating_mul(wire_limit)
+                    .checked_div(wire_len)
+                    .unwrap_or(0)
+                    .saturating_sub(64);
+                let next_target = scaled.min(target.saturating_sub(64));
+                if next_target == 0 {
+                    break;
+                }
+                target = next_target;
+                cand = truncate_head_tail(&text, target, None);
+            }
+            if cand.len() > body_raw_budget || json_escaped_len(&cand) > wire_limit {
+                cand = trim_utf8_fence_safe_to_dual_budget(&cand, body_raw_budget, wire_limit);
+            }
+        } else if cand.len() > body_raw_budget {
+            cand = trim_utf8_fence_safe_to_dual_budget(&cand, body_raw_budget, usize::MAX);
+        }
+        cand
+    };
+
+    if notice_suffix.is_empty() {
+        trimmed
+    } else {
+        let mut out = String::with_capacity(trimmed.len() + notice_suffix.len());
+        out.push_str(&trimmed);
+        out.push_str(&notice_suffix);
+        out
+    }
+}
+
+fn append_deadline_notice_bounded(text: String, max_tokens: usize, notice: &str) -> String {
+    bound_wait_text(text, max_tokens, false, Some(notice))
+}
+
 impl Hand {
     pub(super) fn decode_outer_op(
         &self,
@@ -217,6 +337,11 @@ impl Hand {
                 } else {
                     requested_yield_ms
                 };
+                let exec_effective_tokens = resolve_wait_max_tokens(
+                    p,
+                    self.config.advanced.default_max_output_tokens,
+                    args.max_output_tokens,
+                );
                 tokio::select! {
                     res = self.code_mode.execute_with_grace_and_deadline(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe, host_max_wait_ms) => {
                         res.map(|c| {
@@ -230,8 +355,8 @@ impl Hand {
                             let cell_id = c.cell_id.clone();
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
-                                text.push('\n');
-                                text.push_str(&policy.format_not_finished_notice(&cell_id));
+                                let notice = policy.format_not_finished_notice(&cell_id);
+                                text = append_deadline_notice_bounded(text, exec_effective_tokens, &notice);
                             }
                             (text, is_err, media)
                         })
@@ -254,7 +379,18 @@ impl Hand {
                 } else {
                     Vec::new()
                 };
-                Ok((crate::format::wait_list(&cells, &procs), false, Vec::new()))
+                let effective_tokens = resolve_wait_max_tokens(
+                    p,
+                    self.config.advanced.default_max_output_tokens,
+                    None,
+                );
+                let rendered = bound_wait_text(
+                    crate::format::wait_list(&cells, &procs),
+                    effective_tokens,
+                    false,
+                    None,
+                );
+                Ok((rendered, false, Vec::new()))
             }
             OuterOp::WaitCell {
                 id,
@@ -262,6 +398,11 @@ impl Hand {
                 max_output_tokens,
             } => {
                 let requested_wait_ms = wait_ms.unwrap_or(crate::code_mode::DEFAULT_YIELD_TIME_MS);
+                let wait_effective_tokens = resolve_wait_max_tokens(
+                    p,
+                    self.config.advanced.default_max_output_tokens,
+                    max_output_tokens,
+                );
                 tokio::select! {
                     res = self.code_mode.wait_cell_with_deadline(p, &id, wait_ms, max_output_tokens, host_max_wait_ms) => {
                         res.map(|c| {
@@ -275,8 +416,8 @@ impl Hand {
                             let cell_id = c.cell_id.clone();
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
-                                text.push('\n');
-                                text.push_str(&policy.format_not_finished_notice(&cell_id));
+                                let notice = policy.format_not_finished_notice(&cell_id);
+                                text = append_deadline_notice_bounded(text, wait_effective_tokens, &notice);
                             }
                             (text, is_err, media)
                         })
@@ -313,13 +454,19 @@ impl Hand {
                         }
                         (w, _) => w,
                     };
-                    let max_stream_bytes = max_output_tokens.map(|toks| {
-                        let clamped = toks.clamp(
-                            crate::types::MIN_MAX_OUTPUT_TOKENS,
-                            crate::types::MAX_MAX_OUTPUT_TOKENS,
-                        );
-                        clamped.saturating_mul(4).saturating_sub(256).max(64)
-                    });
+                    let effective_tokens = resolve_wait_max_tokens(
+                        p,
+                        self.config.advanced.default_max_output_tokens,
+                        max_output_tokens,
+                    );
+                    let raw_budget_bytes =
+                        effective_tokens.saturating_mul(crate::code_mode::BYTES_PER_TOKEN);
+                    // Paginate non-PTY stream reads at the effective budget when an explicit cap
+                    // or conservative host profile (e.g. Antigravity 2,200 tokens) applies, so
+                    // Wait returns clean cursor-tracked chunks instead of overshooting 10 KiB.
+                    let max_stream_bytes = (max_output_tokens.is_some()
+                        || effective_tokens < crate::types::DEFAULT_MAX_OUTPUT_TOKENS)
+                        .then(|| raw_budget_bytes.saturating_sub(512).max(64));
                     let proc_wait_started = Instant::now();
                     self.terminals
                         .wait_proc_cancellable_with_match(
@@ -336,40 +483,26 @@ impl Hand {
                             let is_pty = r.terminal.pty;
                             let still_active = r.terminal.state.active();
                             let proc_id = r.terminal.proc_id();
-                            let (mut text, is_error, images) = render_reply_outcome(
+                            let (text, is_error, images) = render_reply_outcome(
                                 crate::results::Reply::ProcRead(Box::new(r)),
                                 self.audit.telemetry(),
                             );
-                            if let Some(toks) = max_output_tokens {
-                                let clamped = toks.clamp(
-                                    crate::types::MIN_MAX_OUTPUT_TOKENS,
-                                    crate::types::MAX_MAX_OUTPUT_TOKENS,
-                                );
-                                let max_bytes = clamped.saturating_mul(4);
-                                if text.len() > max_bytes {
-                                    let mut end = max_bytes;
-                                    while end > 0 && !text.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    text.truncate(end);
-                                    if is_pty {
-                                        text.push_str(
-                                            "\n[truncated to max_output_tokens; use proc_read({ id, start_row }) for full screen]",
-                                        );
-                                    } else {
-                                        text.push_str("\n[truncated to max_output_tokens]");
-                                    }
-                                }
-                            }
-                            if let Some(policy) = host_deadline
+                            let deadline_notice = if let Some(policy) = host_deadline
                                 && let Some(cap) = host_max_wait_ms
                                 && wait_ms.is_some_and(|w| w >= cap)
                                 && still_active
                                 && waited_ms.saturating_add(25) >= cap
                             {
-                                text.push('\n');
-                                text.push_str(&policy.format_proc_not_finished_notice(&proc_id));
-                            }
+                                Some(policy.format_proc_not_finished_notice(&proc_id))
+                            } else {
+                                None
+                            };
+                            let text = bound_wait_text(
+                                text,
+                                effective_tokens,
+                                is_pty,
+                                deadline_notice.as_deref(),
+                            );
                             (text, is_error, images)
                         })
                 }
@@ -436,5 +569,62 @@ impl Hand {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_mode::output::{
+        ANTIGRAVITY_CONSERVATIVE_RAW_BYTES, ANTIGRAVITY_MAX_WIRE_BYTES, json_escaped_len,
+    };
+
+    #[test]
+    fn bound_wait_text_enforces_antigravity_raw_and_wire_caps_and_keeps_tail() {
+        let mut raw = String::from("[p_10295c running cursor=0/25000]\n");
+        for i in 1..=300 {
+            raw.push_str(&format!(
+                "05:{:02}.100 render | Saved: 'D:\\pv-studio\\axium_crisis\\output\\v3_work\\frame_{i:05}.png'\n",
+                i % 60
+            ));
+        }
+        let notice = r#"NOT FINISHED (paused before host 180s call deadline): process p_10295c is still running. Call Wait({ id: "p_10295c" })."#;
+        let out = bound_wait_text(raw, 2_200, false, Some(notice));
+        assert!(
+            out.len() <= ANTIGRAVITY_CONSERVATIVE_RAW_BYTES,
+            "raw len={} > 8800",
+            out.len()
+        );
+        assert!(
+            json_escaped_len(&out) <= ANTIGRAVITY_MAX_WIRE_BYTES,
+            "wire len={} > 9200",
+            json_escaped_len(&out)
+        );
+        assert!(out.starts_with("[p_10295c running"), "{out}");
+        assert!(
+            out.contains("frame_00300.png"),
+            "Head+Tail should preserve latest frame in tail: {out}"
+        );
+        assert!(
+            out.ends_with(notice),
+            "deadline notice must stay intact: {out}"
+        );
+    }
+
+    #[test]
+    fn bound_wait_text_pty_preserves_screen_hint_within_wire_cap() {
+        let mut screen = String::from("[p_abcdef running pty]\n");
+        for i in 0..200 {
+            screen.push_str(&format!(
+                "row_{i:03}: \"C:\\\\Users\\\\dev\\\\project\\\\file_{i}.rs\"\n"
+            ));
+        }
+        let out = bound_wait_text(screen, 2_200, true, None);
+        assert!(out.len() <= ANTIGRAVITY_CONSERVATIVE_RAW_BYTES);
+        assert!(json_escaped_len(&out) <= ANTIGRAVITY_MAX_WIRE_BYTES);
+        assert!(
+            out.contains("use proc_read({ id, start_row }) for full screen"),
+            "{out}"
+        );
     }
 }

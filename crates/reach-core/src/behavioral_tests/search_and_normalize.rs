@@ -590,6 +590,23 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
         old_err.recovery
     );
 
+    let overwrite_err = h
+        .call_err(
+            &full,
+            "Write",
+            json!({ "path": "sub/other.txt", "content": "x", "overwrite": true }),
+        )
+        .await;
+    assert_eq!(overwrite_err.code, Code::InvalidArguments);
+    assert!(
+        overwrite_err
+            .recovery
+            .contains("OCC instead of `overwrite`")
+            && overwrite_err.recovery.contains("expected_sha256"),
+        "unexpected recovery for `overwrite`: {}",
+        overwrite_err.recovery
+    );
+
     // 5. Upper-bound clamps succeed (`limit=5000`, `depth=10`) while lower-bound illegals fail (`limit=0`, `depth=0`, `context=-1`).
     let clamped_read = h
         .hand

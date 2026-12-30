@@ -15,7 +15,24 @@ pub(super) const RAW_OUTPUT_BUDGET: usize = 512 * 1024;
 
 pub(super) const AUTO_FULL_MAX_LINES: usize = 800;
 pub(super) const AUTO_FULL_MAX_BYTES: usize = 16_384;
+/// Pretty-printed `.json` files frequently exceed `AUTO_FULL_MAX_LINES` / `AUTO_FULL_MAX_BYTES`
+/// while remaining small enough to read whole; truncating JSON mid-object breaks `.json()` parsing.
+pub(super) const AUTO_FULL_JSON_MAX_BYTES: usize = 256 * 1024;
 const MAX_MULTI_RANGE_SEGMENTS: usize = 64;
+
+pub(super) fn is_auto_full_json_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+pub(super) fn should_auto_full_read(path: &Path, total_lines: usize, total_bytes: usize) -> bool {
+    if is_auto_full_json_path(path) {
+        total_bytes <= AUTO_FULL_JSON_MAX_BYTES
+    } else {
+        total_lines <= AUTO_FULL_MAX_LINES && total_bytes <= AUTO_FULL_MAX_BYTES
+    }
+}
 const MAX_OUTLINE_REGEX_SIZE: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]

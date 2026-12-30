@@ -374,7 +374,7 @@ pub(crate) fn trim_utf8_fence_safe_to_bytes(s: &str, max_bytes: usize) -> String
 
 /// Trim `s` so that both `out.len() <= max_bytes` and `json_escaped_len(&out) <= max_wire_bytes`
 /// hold on a valid UTF-8 boundary, guaranteeing zero unclosed or mutated Markdown code fences.
-pub(super) fn trim_utf8_fence_safe_to_dual_budget(
+pub(crate) fn trim_utf8_fence_safe_to_dual_budget(
     s: &str,
     max_bytes: usize,
     max_wire_bytes: usize,

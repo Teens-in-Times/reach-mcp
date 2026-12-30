@@ -28,7 +28,9 @@ pub(crate) use spill_query::{SpillDecodedCache, SpillQueryOpts, query_stored_cac
 pub(crate) use wire_fence::{
     ANTIGRAVITY_CONSERVATIVE_RAW_BYTES, ANTIGRAVITY_MAX_WIRE_BYTES, FenceTracker,
 };
-pub(crate) use wire_fence::{json_escaped_len, wire_cap_for_raw_budget};
+pub(crate) use wire_fence::{
+    json_escaped_len, trim_utf8_fence_safe_to_dual_budget, wire_cap_for_raw_budget,
+};
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = MAX_CELL_TEXT_BYTES;
 pub(crate) const MAX_SERVER_DIAGNOSTIC_BYTES: usize = 64 * 1024;

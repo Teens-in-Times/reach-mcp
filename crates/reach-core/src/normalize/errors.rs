@@ -13,6 +13,16 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
     };
 
     let bad_lower = bad.to_ascii_lowercase();
+    if OperationKind::from_name(op_name) == Some(OperationKind::Write) && bad_lower == "overwrite" {
+        failure.recovery = match lookup_full_ts_signature(op_name) {
+            Some(sig) => format!(
+                "tools.write uses OCC instead of `overwrite`: read the file first (auto-caches SHA-256) or pass `expected_sha256` from the conflict error. Signature: tools.{sig}"
+            ),
+            None => "tools.write uses OCC instead of `overwrite`: read the file first (auto-caches SHA-256) or pass `expected_sha256` from the conflict error.".to_string(),
+        };
+        return failure;
+    }
+
     let best = candidates
         .iter()
         .copied()

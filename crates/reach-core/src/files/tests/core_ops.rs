@@ -302,6 +302,124 @@ fn v041_read_singular_path_dir_tree_depth_and_edit_tolerance_and_diagnostics() {
 }
 
 #[test]
+fn read_auto_full_json_up_to_256k_and_double_prefix_not_found_hint_respects_policy() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // 1. Pretty-printed `.json` with 1,200 lines (~45 KiB, > 800 lines & > 16 KiB) MUST auto-read
+    // completely without requiring `raw: true`, preventing the `tools.read().json()` truncation spiral.
+    let mut entries = Vec::with_capacity(400);
+    for i in 0..400 {
+        entries.push(serde_json::json!({
+            "id": format!("scene_{i:04}"),
+            "start": i as f64 * 1.5,
+            "end": (i + 1) as f64 * 1.5
+        }));
+    }
+    let pretty_json =
+        serde_json::to_string_pretty(&serde_json::json!({ "scenes": entries })).unwrap();
+    assert!(pretty_json.lines().count() > 1_000);
+    assert!(pretty_json.len() > 20_000 && pretty_json.len() < 256 * 1024);
+    fs::write(d.path().join("timeline.json"), &pretty_json).unwrap();
+
+    let r_json: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "timeline.json" })).unwrap();
+    let ReadEntry::Text(tf) = read_one(d.path(), &r_json, &policy).unwrap() else {
+        panic!("expected TextFile for timeline.json");
+    };
+    assert!(
+        !tf.truncated,
+        "pretty JSON <= 256 KiB should not be truncated"
+    );
+    assert!(tf.next_offset.is_none());
+    // Strip "N: " line numbers and confirm valid JSON parses cleanly.
+    let unnumbered: String = tf
+        .text
+        .lines()
+        .map(|l| l.split_once(": ").map_or(l, |(_, rest)| rest))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed: serde_json::Value = serde_json::from_str(&unnumbered).expect("complete JSON");
+    assert_eq!(parsed["scenes"].as_array().unwrap().len(), 400);
+
+    // 2. `.json` > 256 KiB still falls back to normal paginated truncation (bounded memory).
+    let huge_json = format!(
+        "{{\n{}\n\"tail\": true\n}}\n",
+        (0..9_000)
+            .map(|i| format!("  \"k_{i:05}\": \"value_payload_0123456789abcdef\","))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(huge_json.len() > 256 * 1024);
+    fs::write(d.path().join("huge.json"), &huge_json).unwrap();
+    let r_huge: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "huge.json" })).unwrap();
+    let ReadEntry::Text(tf_huge) = read_one(d.path(), &r_huge, &policy).unwrap() else {
+        panic!("expected TextFile for huge.json");
+    };
+    assert!(tf_huge.truncated, "JSON > 256 KiB must still paginate");
+
+    // 3. Double-prefixed path `crates/reach-connect/crates/reach-connect/Cargo.toml` suggests the
+    // existing deduplicated path.
+    fs::create_dir_all(d.path().join("crates/reach-connect")).unwrap();
+    fs::write(
+        d.path().join("crates/reach-connect/Cargo.toml"),
+        "[package]\n",
+    )
+    .unwrap();
+    let r_dup: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "crates/reach-connect/crates/reach-connect/Cargo.toml"
+    }))
+    .unwrap();
+    let err = read_one(d.path(), &r_dup, &policy).unwrap_err();
+    assert_eq!(err.code, Code::NotFound);
+    assert!(
+        err.recovery
+            .contains("Existing path: crates/reach-connect/Cargo.toml"),
+        "expected double-prefix hint, got: {}",
+        err.recovery
+    );
+
+    // 4. Security: if the deduplicated path lies inside a denied directory, do NOT leak existence!
+    fs::create_dir_all(d.path().join("secret/sub")).unwrap();
+    fs::write(d.path().join("secret/sub/token.txt"), "top-secret").unwrap();
+    let mut cfg = crate::Config::for_home(
+        &crate::ReachHome::new(d.path().join(".home")),
+        d.path().to_path_buf(),
+    );
+    cfg.protected_paths.push(d.path().join("secret"));
+    let base = crate::policy::BasePolicy::new(&cfg).unwrap();
+    let p = crate::auth::Principal {
+        credential_id: "c1".into(),
+        id: "u1".into(),
+        scopes: vec!["*".into()],
+        path_mode: crate::types::PathMode::All,
+        roots: Vec::new(),
+        denied_paths: Vec::new(),
+        default_cwd: None,
+        prompt_mode: None,
+        tool_surface: None,
+        max_output_tokens: None,
+        request_prompt_mode: None,
+        request_tool_surface: None,
+        request_default_cwd: None,
+        request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
+    };
+    let restricted = Policy::with_base(&base, &cfg, &p).unwrap();
+    let r_denied_dup: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "public/secret/sub/secret/sub/token.txt"
+    }))
+    .unwrap();
+    let denied_err = read_one(d.path(), &r_denied_dup, &restricted).unwrap_err();
+    assert!(
+        !denied_err.recovery.contains("Did you double-prefix"),
+        "must not leak protected path existence: {}",
+        denied_err.recovery
+    );
+}
+
+#[test]
 fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     let d = tempfile::tempdir().unwrap();
     let policy = Policy::unrestricted_for_test(d.path());

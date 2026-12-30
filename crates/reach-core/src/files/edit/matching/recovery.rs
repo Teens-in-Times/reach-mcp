@@ -514,33 +514,105 @@ impl<'a> AnchorWindowScanner<'a> {
         needle_line_count: usize,
         max_snippet_bytes: usize,
     ) -> ClosestSegment {
-        let start = best_line.saturating_sub(3);
-        let end = (best_line + needle_line_count + 4).min(lines.len());
-        let mut snippet = String::new();
-        let mut last_line_no = start + 1;
-        for (idx, sp) in lines[start..end].iter().enumerate() {
-            let line_no = start + idx + 1;
-            let (shown, _) = truncate_chars_cow(sp.body.trim_end_matches('\r'), 160);
-            let entry = if snippet.is_empty() {
-                format!("{line_no}: {shown}")
+        // Format the matched core first so tight byte caps never starve `best_line`, then expand
+        // symmetrically up to ±8 surrounding lines within `max_snippet_bytes` (default 2,400 B)
+        // so callers see enclosing block anchors without an extra round-trip `read`.
+        const CONTEXT_BEFORE: usize = 8;
+        const CONTEXT_AFTER: usize = 8;
+
+        let fmt_line = |idx: usize| -> String {
+            let line_no = idx + 1;
+            let (shown, _) = truncate_chars_cow(lines[idx].body.trim_end_matches('\r'), 160);
+            format!("{line_no}: {shown}")
+        };
+
+        let core_start = best_line.min(lines.len().saturating_sub(1));
+        let core_target_end = (core_start + needle_line_count.max(1)).min(lines.len());
+
+        let mut core_entries: Vec<String> = Vec::with_capacity(core_target_end - core_start);
+        let mut used_bytes = 0usize;
+        for idx in core_start..core_target_end {
+            let entry = fmt_line(idx);
+            let add_len = if core_entries.is_empty() {
+                entry.len()
             } else {
-                format!("\n{line_no}: {shown}")
+                1 + entry.len()
             };
-            if snippet.len().saturating_add(entry.len()) <= max_snippet_bytes {
-                snippet.push_str(&entry);
-                last_line_no = line_no;
+            if used_bytes.saturating_add(add_len) <= max_snippet_bytes {
+                used_bytes = used_bytes.saturating_add(add_len);
+                core_entries.push(entry);
             } else {
-                if snippet.is_empty() {
-                    push_utf8_bounded(&mut snippet, &entry, max_snippet_bytes);
-                    last_line_no = line_no;
+                if core_entries.is_empty() {
+                    let mut bounded = String::new();
+                    push_utf8_bounded(&mut bounded, &entry, max_snippet_bytes);
+                    used_bytes = bounded.len();
+                    core_entries.push(bounded);
                 }
                 break;
             }
         }
+        let core_end = core_start + core_entries.len();
+
+        let min_start = core_start.saturating_sub(CONTEXT_BEFORE);
+        let max_end = (core_target_end + CONTEXT_AFTER).min(lines.len());
+        let mut before_entries: Vec<String> = Vec::new();
+        let mut after_entries: Vec<String> = Vec::new();
+
+        // Only expand surrounding context if the full core fit cleanly inside `max_snippet_bytes`.
+        if core_end == core_target_end {
+            let mut cur_before = core_start;
+            let mut cur_after = core_end;
+            let mut progress = true;
+            while progress && (cur_before > min_start || cur_after < max_end) {
+                progress = false;
+                if cur_before > min_start {
+                    let cand_idx = cur_before - 1;
+                    let entry = fmt_line(cand_idx);
+                    let add_len = 1 + entry.len();
+                    if used_bytes.saturating_add(add_len) <= max_snippet_bytes {
+                        used_bytes = used_bytes.saturating_add(add_len);
+                        before_entries.push(entry);
+                        cur_before = cand_idx;
+                        progress = true;
+                    } else {
+                        cur_before = min_start;
+                    }
+                }
+                if cur_after < max_end {
+                    let cand_idx = cur_after;
+                    let entry = fmt_line(cand_idx);
+                    let add_len = 1 + entry.len();
+                    if used_bytes.saturating_add(add_len) <= max_snippet_bytes {
+                        used_bytes = used_bytes.saturating_add(add_len);
+                        after_entries.push(entry);
+                        cur_after += 1;
+                        progress = true;
+                    } else {
+                        cur_after = max_end;
+                    }
+                }
+            }
+        }
+
+        let start_idx = core_start.saturating_sub(before_entries.len());
+        let end_idx = core_end + after_entries.len();
+        let mut snippet = String::with_capacity(used_bytes);
+        for entry in before_entries
+            .iter()
+            .rev()
+            .chain(core_entries.iter())
+            .chain(after_entries.iter())
+        {
+            if !snippet.is_empty() {
+                snippet.push('\n');
+            }
+            snippet.push_str(entry);
+        }
+
         ClosestSegment {
             best_line,
-            start_line: start + 1,
-            end_line: last_line_no,
+            start_line: start_idx + 1,
+            end_line: end_idx.max(start_idx + 1),
             snippet,
         }
     }
@@ -733,6 +805,45 @@ mod tests {
         .expect("CJK anchor should locate line 3750");
         assert_eq!(seg.best_line, 3750);
         assert!(seg.snippet.contains("核心订单结算状态机"));
+    }
+
+    #[test]
+    fn build_snippet_expands_context_up_to_8_lines_and_centers_core_under_tight_budget() {
+        let mut content = String::new();
+        for i in 1..=30 {
+            if i == 15 {
+                content.push_str("fn target_anchor_block() { let answer = 42; }\n");
+            } else {
+                content.push_str(&format!("fn neighbor_{i:02}() {{ let v = {i}; }}\n"));
+            }
+        }
+        let full = find_closest_segment(
+            &content,
+            "fn target_anchor_block() { let answer = 99; }",
+            MAX_RECOVERY_SNIPPET_BYTES,
+        )
+        .expect("should match line 15");
+        assert_eq!(full.best_line, 14);
+        assert_eq!(full.start_line, 7);
+        assert_eq!(full.end_line, 23);
+        assert!(full.snippet.contains("7: fn neighbor_07"));
+        assert!(full.snippet.contains("23: fn neighbor_23"));
+        assert!(full.snippet.len() <= MAX_RECOVERY_SNIPPET_BYTES);
+
+        // Under a tight 120-byte budget, `best_line` must STILL be included (never starved by
+        // preceding lines) and total bytes must remain strictly <= 120.
+        let tight = find_closest_segment(
+            &content,
+            "fn target_anchor_block() { let answer = 99; }",
+            120,
+        )
+        .expect("tight budget should still match");
+        assert!(
+            tight.snippet.contains("target_anchor_block"),
+            "{}",
+            tight.snippet
+        );
+        assert!(tight.snippet.len() <= 120, "len={}", tight.snippet.len());
     }
 
     #[test]

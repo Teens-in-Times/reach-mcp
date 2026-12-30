@@ -8,7 +8,7 @@ use super::{
         FormattedLines, LineBufferFormatter, MAX_LINE_CHARS, format_borrowed_tail,
         strip_line_ending,
     },
-    path_spec::{AUTO_FULL_MAX_BYTES, AUTO_FULL_MAX_LINES, CacheCtx, FileSliceOpts},
+    path_spec::{CacheCtx, FileSliceOpts, should_auto_full_read},
     views::try_build_cached_diff,
 };
 use crate::{
@@ -213,10 +213,7 @@ pub(super) fn read_non_utf8_decoded(
     }
 
     let mut effective_slice = slice;
-    if effective_slice.auto_full_medium
-        && total_lines <= AUTO_FULL_MAX_LINES
-        && total_bytes <= AUTO_FULL_MAX_BYTES
-    {
+    if effective_slice.auto_full_medium && should_auto_full_read(path, total_lines, total_bytes) {
         effective_slice.limit = effective_slice.limit.max(total_lines);
     }
     let sliced = slice_indexed_lines(
@@ -342,10 +339,7 @@ pub(super) fn read_file_from_snapshot(
     }
 
     let mut effective_slice = slice;
-    if effective_slice.auto_full_medium
-        && total_lines <= AUTO_FULL_MAX_LINES
-        && total_bytes <= AUTO_FULL_MAX_BYTES
-    {
+    if effective_slice.auto_full_medium && should_auto_full_read(path, total_lines, total_bytes) {
         effective_slice.limit = effective_slice.limit.max(total_lines);
     }
     let sliced = slice_snapshot_lines(&snap, body_text, effective_slice, *budget);

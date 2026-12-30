@@ -1,3 +1,4 @@
+use super::client_profiles::{ClientProfile, ClientProfileStore};
 use super::deadline::HostDeadlinePolicy;
 use super::overrides::{
     RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface,
@@ -7,51 +8,16 @@ use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
-use std::{
-    borrow::Cow,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
-
-pub(super) const MAX_CLIENT_PROFILES: usize = 256;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ClientProfile {
-    pub(super) max_output_tokens: Option<usize>,
-    pub(super) is_antigravity: bool,
-}
-
-/// Bounded per-credential LRU cache (`capacity = 256`) unifying `client_output_defaults`
-/// and `client_antigravity_flags`. Evicts only the least-recently-used `credential_id` when full
-/// instead of `map.clear()`, preserving active Antigravity host-deadline and token-cap profiles.
-pub(super) struct BoundedClientProfiles(hashlink::LruCache<String, ClientProfile>);
-
-impl BoundedClientProfiles {
-    pub(super) fn new() -> Self {
-        Self::with_capacity(MAX_CLIENT_PROFILES)
-    }
-
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self(hashlink::LruCache::new(capacity.max(1)))
-    }
-
-    pub(super) fn upsert(&mut self, credential_id: String, profile: ClientProfile) {
-        self.0.insert(credential_id, profile);
-    }
-
-    pub(super) fn get_and_touch(&mut self, credential_id: &str) -> Option<ClientProfile> {
-        self.0.get(credential_id).copied()
-    }
-}
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 pub(super) struct McpServer {
     hand: Hand,
-    client_profiles: Arc<Mutex<BoundedClientProfiles>>,
+    client_profiles: ClientProfileStore,
 }
 
 impl McpServer {
-    pub(super) fn new(hand: Hand, client_profiles: Arc<Mutex<BoundedClientProfiles>>) -> Self {
+    pub(super) fn new(hand: Hand, client_profiles: ClientProfileStore) -> Self {
         Self {
             hand,
             client_profiles,
@@ -167,19 +133,15 @@ impl ServerHandler for McpServer {
             &request.client_info.name,
             request.client_info.title.as_deref(),
         );
-        {
-            let mut profiles = self
-                .client_profiles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            profiles.upsert(
+        self.client_profiles
+            .upsert_and_persist(
                 p.credential_id.clone(),
                 ClientProfile {
                     max_output_tokens: client_cap,
                     is_antigravity: is_agy,
                 },
-            );
-        }
+            )
+            .await;
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
@@ -251,20 +213,12 @@ impl ServerHandler for McpServer {
             .is_none_or(|pi| pi.client_info == Implementation::default());
         let is_antigravity = if !peer_is_default {
             // Touch LRU entry for active stateful session so new credential churn cannot evict it.
-            let _ = self
-                .client_profiles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_and_touch(&p.credential_id);
+            let _ = self.client_profiles.get_and_touch(&p.credential_id);
             ctx.peer.peer_info().is_some_and(|pi| {
                 is_antigravity_client(&pi.client_info.name, pi.client_info.title.as_deref())
             })
         } else {
-            let cached = self
-                .client_profiles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_and_touch(&p.credential_id);
+            let cached = self.client_profiles.get_and_touch(&p.credential_id);
             if let Some(profile) = cached {
                 p.client_default_max_output_tokens = profile.max_output_tokens;
                 profile.is_antigravity
@@ -387,36 +341,5 @@ impl ServerHandler for McpServer {
         let mut result = CallToolResult::success(blocks);
         result.is_error = Some(error);
         Ok(result.into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_client_profiles_evicts_only_lru_and_preserves_touched_entries() {
-        let mut lru = BoundedClientProfiles::with_capacity(3);
-        let agy = ClientProfile {
-            max_output_tokens: Some(2_200),
-            is_antigravity: true,
-        };
-        let other = ClientProfile {
-            max_output_tokens: None,
-            is_antigravity: false,
-        };
-        lru.upsert("cred-agy".into(), agy);
-        lru.upsert("cred-1".into(), other);
-        lru.upsert("cred-2".into(), other);
-
-        // Touch `cred-agy` so `cred-1` becomes the oldest entry.
-        assert_eq!(lru.get_and_touch("cred-agy"), Some(agy));
-
-        // Inserting `cred-3` evicts `cred-1` ONLY (never clears the whole map).
-        lru.upsert("cred-3".into(), other);
-        assert_eq!(lru.get_and_touch("cred-1"), None);
-        assert_eq!(lru.get_and_touch("cred-agy"), Some(agy));
-        assert_eq!(lru.get_and_touch("cred-2"), Some(other));
-        assert_eq!(lru.get_and_touch("cred-3"), Some(other));
     }
 }

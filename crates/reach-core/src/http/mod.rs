@@ -13,6 +13,7 @@
 //! - `progress`: Periodic MCP progress notification keepalives during long calls.
 //! - `transfer`: `/files` and `/transfer/{ticket}` HTTP upload/download handlers.
 
+mod client_profiles;
 mod deadline;
 mod mcp_handler;
 mod middleware;
@@ -21,9 +22,10 @@ mod overrides;
 mod progress;
 mod transfer;
 
+use client_profiles::ClientProfileStore;
 #[cfg(test)]
 pub(crate) use deadline::{HostDeadlineOverride, HostDeadlinePolicy};
-use mcp_handler::{BoundedClientProfiles, McpServer};
+use mcp_handler::McpServer;
 use middleware::{Guard, authenticate, compress_json_response};
 #[cfg(test)]
 pub(crate) use overrides::percent_decode_utf8;
@@ -34,10 +36,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::json;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub fn router(hand: Hand, stop: CancellationToken) -> Router {
@@ -52,9 +51,9 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
     // middleware across every route before requests reach `/mcp`.
     let hand_for_files = hand.clone();
     let hand_for_ticket = hand.clone();
-    let profiles = Arc::new(Mutex::new(BoundedClientProfiles::new()));
+    let profiles = ClientProfileStore::open(hand.config.state_dir.join("client-profiles.json"));
     let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(McpServer::new(hand.clone(), Arc::clone(&profiles))),
+        move || Ok(McpServer::new(hand.clone(), profiles.clone())),
         Default::default(),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

@@ -28,7 +28,7 @@ pub(super) const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 32;
 pub(super) const MAX_INFLIGHT_TOOLS_PER_CELL: usize = 8;
 pub(super) const MAX_STORE_BUCKETS_GLOBAL: usize = 16;
 pub(super) const MAX_IMAGES_PER_RESPONSE: usize = 8;
-pub(super) const BYTES_PER_TOKEN: usize = 4;
+pub(crate) const BYTES_PER_TOKEN: usize = 4;
 pub(super) const REPLY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CELL_MISSING_RECOVERY: &str =
     "Only active yielded cells owned by your principal can be accessed.";
