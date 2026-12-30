@@ -289,12 +289,15 @@ fn der_read_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
         (usize::from(b1), 2usize)
     } else {
         let n_octets = usize::from(b1 & 0x7F);
-        if n_octets == 0 || n_octets > 4 || input.len() < 2 + n_octets {
+        if n_octets == 0 || n_octets > 4 || input.len() < 2 + n_octets || input[2] == 0 {
             return None;
         }
         let mut len = 0usize;
         for &b in &input[2..2 + n_octets] {
             len = (len << 8) | usize::from(b);
+        }
+        if len < 128 {
+            return None;
         }
         (len, 2 + n_octets)
     };
@@ -333,7 +336,7 @@ fn parse_asn1_time_to_unix(bytes: &[u8]) -> Option<i64> {
     let hour: i64 = rest.get(4..6)?.parse().ok()?;
     let min: i64 = rest.get(6..8)?.parse().ok()?;
     let sec: i64 = rest.get(8..10)?.parse().ok()?;
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
         return None;
     }
     let days = days_from_civil(year, month, day)?;

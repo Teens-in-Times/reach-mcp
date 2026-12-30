@@ -22,7 +22,6 @@ use super::frame::{
 };
 
 const MAX_WS_WRITE_CHUNK: usize = 64 * 1024;
-const MAX_WS_WR_BUF: usize = MAX_WS_WRITE_CHUNK + 64 * 1024;
 const RTT_UNSET: u64 = u64::MAX;
 const MAX_SANE_RTT_MS: u64 = 300_000;
 
@@ -357,12 +356,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
-            if this.wr.as_slice().len() >= MAX_WS_WR_BUF {
-                return match this.poll_flush_wr(cx)? {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(()) => continue,
-                };
-            }
             let filled_before = buf.filled().len();
             let mut parsed_any = false;
             // Batch-drain multiple small complete frames already buffered in `rd.raw`
@@ -408,6 +401,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                             )));
                         }
                         this.rd.eof = true;
+                        if !this.wr.is_empty() || this.has_pending_control() {
+                            let _ = this.poll_flush_wr(cx);
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     this.rd.raw.commit_read(n);
@@ -431,6 +427,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 io::ErrorKind::BrokenPipe,
                 "WebSocket stream already closed",
             )));
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
         }
         if this.keepalive.take_ping_due() {
             this.pending_ping = true;

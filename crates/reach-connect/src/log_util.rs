@@ -40,7 +40,10 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
         );
         if meta.is_file() && meta.len() >= max_bytes {
             let backup_path = backup_log_path(path);
-            let _ = fs::remove_file(&backup_path);
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(&backup_path);
+            }
             let _ = rename_with_retry(path, &backup_path);
         }
     }
@@ -147,11 +150,14 @@ impl RotatingLogWriter {
             drop(f);
         }
         let backup_path = backup_log_path(&self.path);
+        #[cfg(windows)]
         let removed_ok = match fs::remove_file(&backup_path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
+        #[cfg(not(windows))]
+        let removed_ok = true;
         let renamed_ok = removed_ok
             && match rename_with_retry(&self.path, &backup_path) {
                 Ok(()) => true,

@@ -45,7 +45,9 @@ use crate::{
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize = 256;
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const GATEWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Runtime target definition for one peer reachable through the multi-peer gateway.
@@ -377,9 +379,12 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
     let mut has_origin = false;
     let mut has_transfer_encoding = false;
     let mut content_length: Option<u64> = None;
+    let mut upgrade_seen = false;
     let mut upgrade_websocket = false;
     let mut connection_has_upgrade = false;
     let mut has_ws_key = false;
+    let mut ws_version_seen = false;
+    let mut ws_version_valid = true;
     let mut connection_nominated: HashSet<String> = HashSet::new();
     let mut raw_headers: Vec<(String, &str)> = Vec::new();
 
@@ -425,8 +430,13 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                         "Transfer-Encoding forbidden in HTTP/1.0".to_owned(),
                     );
                 }
+                if has_transfer_encoding || !val_trimmed.eq_ignore_ascii_case("chunked") {
+                    return ParsedGatewayRequest::BadRequest(
+                        "unsupported or duplicate Transfer-Encoding header".to_owned(),
+                    );
+                }
                 has_transfer_encoding = true;
-                raw_headers.push((lower, line));
+                raw_headers.push((lower, "Transfer-Encoding: chunked"));
             }
             "content-length" => {
                 for part in val_trimmed.split(',') {
@@ -478,14 +488,26 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                 }
             }
             "upgrade" => {
-                if val_trimmed.eq_ignore_ascii_case("websocket") {
-                    upgrade_websocket = true;
+                if !upgrade_seen {
+                    upgrade_seen = true;
+                    upgrade_websocket = val_trimmed.eq_ignore_ascii_case("websocket");
+                } else {
+                    upgrade_websocket = false;
                 }
                 raw_headers.push((lower, line));
             }
             "sec-websocket-key" => {
                 if !val_trimmed.is_empty() {
                     has_ws_key = true;
+                }
+                raw_headers.push((lower, line));
+            }
+            "sec-websocket-version" => {
+                if !ws_version_seen && val_trimmed == "13" {
+                    ws_version_seen = true;
+                } else {
+                    ws_version_seen = true;
+                    ws_version_valid = false;
                 }
                 raw_headers.push((lower, line));
             }
@@ -547,12 +569,13 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         None => sub_path,
     };
 
-    // Only permit WebSocket Upgrade when strictly valid RFC 6455 GET + Upgrade: websocket + key.
+    // Only permit WebSocket Upgrade when strictly valid RFC 6455 GET + single Upgrade: websocket + key (+ version 13 if supplied).
     let allow_ws_upgrade = method == "GET"
         && version == "HTTP/1.1"
         && upgrade_websocket
         && connection_has_upgrade
-        && has_ws_key;
+        && has_ws_key
+        && ws_version_valid;
 
     let mut out = String::with_capacity(head_bytes.len() + 64);
     out.push_str(method);
@@ -572,7 +595,7 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         if lower == "upgrade" && !allow_ws_upgrade {
             continue;
         }
-        if lower == "keep-alive" {
+        if lower == "keep-alive" || lower == "te" {
             continue;
         }
         if lower == "content-length" {
@@ -619,8 +642,10 @@ async fn write_http_json_response(
             body_json.len()
         )
     };
-    stream.write_all(resp.as_bytes()).await?;
-    let _ = stream.shutdown().await;
+    tokio::time::timeout(LOCAL_WRITE_TIMEOUT, stream.write_all(resp.as_bytes()))
+        .await
+        .context("timed out writing local gateway HTTP response")??;
+    let _ = tokio::time::timeout(LOCAL_WRITE_TIMEOUT, stream.shutdown()).await;
     Ok(())
 }
 
@@ -656,9 +681,12 @@ async fn read_request_head(
             .await;
             return Ok(None);
         }
+        let max_chunk = (MAX_REQUEST_HEAD_BYTES + 4)
+            .saturating_sub(buf.len())
+            .min(tmp.len());
         let n = tokio::select! {
             _ = stop.cancelled() => return Ok(None),
-            res = tokio::time::timeout_at(deadline, local.read(&mut tmp)) => match res {
+            res = tokio::time::timeout_at(deadline, local.read(&mut tmp[..max_chunk])) => match res {
                 Ok(Ok(n)) => n,
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {
@@ -765,7 +793,8 @@ async fn handle_gateway_conn(
                 .map_err(|_| anyhow::anyhow!("invalid routing SNI for peer '{peer_name}'"))?;
             let connector = peer
                 .tls_cache
-                .get_connector(&format!("gateway/{peer_name}"));
+                .get_connector(&format!("gateway/{peer_name}"))
+                .await;
             let tls_res = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
                 res = tokio::time::timeout(
@@ -799,12 +828,42 @@ async fn handle_gateway_conn(
                 }
             };
 
-            // Forward rewritten request head + any already-read body bytes, then splice full-duplex.
-            tls.write_all(&rewritten_head).await?;
-            if !body_tail.is_empty() {
-                tls.write_all(&body_tail).await?;
+            // Forward rewritten request head + any already-read body bytes with bounded timeout + stop select.
+            let write_res = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                res = tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, async {
+                    tls.write_all(&rewritten_head).await?;
+                    if !body_tail.is_empty() {
+                        tls.write_all(&body_tail).await?;
+                    }
+                    tls.flush().await
+                }) => res,
+            };
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = write_http_json_response(
+                        &mut local,
+                        "502 Bad Gateway",
+                        r#"{"error":"failed writing request head to upstream peer"}"#,
+                        false,
+                    )
+                    .await;
+                    return Err(err).with_context(|| {
+                        format!("gateway peer '{peer_name}' upstream request write failed")
+                    });
+                }
+                Err(_) => {
+                    let _ = write_http_json_response(
+                        &mut local,
+                        "504 Gateway Timeout",
+                        r#"{"error":"timed out writing request head to upstream peer"}"#,
+                        false,
+                    )
+                    .await;
+                    bail!("gateway peer '{peer_name}' upstream request write timed out");
+                }
             }
-            tls.flush().await?;
             if let Some(st) = &status {
                 let metrics = st.metrics();
                 metrics.bytes_tx.fetch_add(
@@ -941,6 +1000,27 @@ Content-Length: 2\r\n\r\n";
         let text = String::from_utf8(rewritten_head).unwrap();
         assert!(text.contains("\r\nConnection: close\r\n"));
         assert!(!text.contains("Upgrade:"));
+
+        // Unsupported or duplicate Transfer-Encoding must be rejected
+        assert!(matches!(
+            parse_and_rewrite_request_head(
+                b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+            ),
+            ParsedGatewayRequest::BadRequest(_)
+        ));
+        // Duplicate Upgrade headers or non-13 Sec-WebSocket-Version must NOT enable Connection: Upgrade
+        for bad_ws in [
+            "GET /peers/bob/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc=\r\n\r\n",
+            "GET /peers/bob/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc=\r\nSec-WebSocket-Version: 8\r\n\r\n",
+        ] {
+            let ParsedGatewayRequest::Forward { rewritten_head, .. } =
+                parse_and_rewrite_request_head(bad_ws.as_bytes())
+            else {
+                panic!("expected Forward");
+            };
+            let s = String::from_utf8(rewritten_head).unwrap();
+            assert!(s.contains("\r\nConnection: close\r\n"), "got: {s}");
+        }
     }
 
     #[test]

@@ -557,11 +557,23 @@ async fn probe_relay_tls(
             let mut probe = [0u8; 1];
             match tokio::time::timeout(alert_wait, tls.read(&mut probe)).await {
                 Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return CheckItem {
+                        name: check_name.to_owned(),
+                        ok: false,
+                        detail: format!(
+                            "connection reset immediately after TLS 1.3 handshake: {e}"
+                        ),
+                    };
+                }
+                Ok(Err(e))
                     if !matches!(
                         e.kind(),
-                        std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
                     ) =>
                 {
                     return CheckItem {

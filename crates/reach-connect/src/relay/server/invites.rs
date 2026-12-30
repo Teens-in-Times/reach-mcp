@@ -136,11 +136,19 @@ pub fn validate_invite_node_id(node_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InviteFileHint {
+    modified: Option<SystemTime>,
+    len: u64,
+    max_active_expires_at_unix: Option<u64>,
+}
+
 /// Thread-safe, cross-process-locked on-disk invite & node enrollment store bound to `(invites.json, nodes.json)`.
 pub struct InviteStore {
     invites_path: PathBuf,
     nodes_path: PathBuf,
     io_lock: Mutex<()>,
+    hint: Mutex<Option<InviteFileHint>>,
 }
 
 impl InviteStore {
@@ -149,6 +157,7 @@ impl InviteStore {
             invites_path: invites_path.into(),
             nodes_path: nodes_path.into(),
             io_lock: Mutex::new(()),
+            hint: Mutex::new(None),
         }
     }
 
@@ -167,10 +176,49 @@ impl InviteStore {
         &self.nodes_path
     }
 
-    /// Lightweight metadata check so unauthenticated `EnrollFrame`s skip `spawn_blocking`
-    /// completely when this relay has never minted any invites.
+    /// Lightweight metadata check for `invites.json` presence.
     pub fn has_invites_file(&self) -> bool {
         fs::symlink_metadata(&self.invites_path).is_ok()
+    }
+
+    /// O(1) fast-reject gate for unauthenticated `EnrollFrame`s: avoids `spawn_blocking`,
+    /// `.relay-state.lock` contention, and JSON disk reads whenever `invites.json` is absent
+    /// or unchanged on disk with zero unconsumed, non-expired invites remaining.
+    pub fn may_have_active_invites(&self) -> bool {
+        let Ok(meta) = fs::symlink_metadata(&self.invites_path) else {
+            *lock_or_recover(&self.hint) = None;
+            return false;
+        };
+        let modified = meta.modified().ok();
+        let len = meta.len();
+        let guard = lock_or_recover(&self.hint);
+        if let Some(cached) = *guard
+            && cached.modified == modified
+            && cached.len == len
+        {
+            return cached
+                .max_active_expires_at_unix
+                .is_some_and(|max_exp| max_exp > now_unix());
+        }
+        true
+    }
+
+    fn refresh_hint_from_loaded(&self, inv_file: &InviteFile, now: u64) {
+        let max_active_expires_at_unix = inv_file
+            .invites
+            .iter()
+            .filter(|r| r.consumed_at_unix.is_none() && r.expires_at_unix > now)
+            .map(|r| r.expires_at_unix)
+            .max();
+        if let Ok(meta) = fs::symlink_metadata(&self.invites_path) {
+            *lock_or_recover(&self.hint) = Some(InviteFileHint {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                max_active_expires_at_unix,
+            });
+        } else {
+            *lock_or_recover(&self.hint) = None;
+        }
     }
 
     pub fn create_invite(
@@ -223,6 +271,7 @@ impl InviteStore {
             consumed_at_unix: None,
         });
         save_invite_file(&self.invites_path, &inv_file)?;
+        self.refresh_hint_from_loaded(&inv_file, now);
         Ok((token_hex, sni_label, expires_at_unix))
     }
 
@@ -257,6 +306,7 @@ impl InviteStore {
             }
         }
         let Some(idx) = matched_idx else {
+            self.refresh_hint_from_loaded(&inv_file, now);
             bail!("invalid, expired, or already-used invite token");
         };
 
@@ -270,12 +320,10 @@ impl InviteStore {
         let base_dir = self.nodes_path.parent().unwrap_or_else(|| Path::new("."));
         let pub_rel = format!("enrolled-keys/{}.pub", frame.node_id.to_ascii_lowercase());
         let pub_path = base_dir.join(&pub_rel);
+        let pub_existed = fs::symlink_metadata(&pub_path).is_ok();
         let pub_content = format!("{}\n", hex_encode(&pub_bytes));
         write_file_atomic(&pub_path, pub_content.as_bytes(), true)
             .with_context(|| format!("failed to write enrolled key '{}'", pub_path.display()))?;
-
-        inv_file.invites[idx].consumed_at_unix = Some(now);
-        save_invite_file(&self.invites_path, &inv_file)?;
 
         nodes.nodes.push(serde_json::json!({
             "node_id": frame.node_id,
@@ -283,7 +331,16 @@ impl InviteStore {
             "auth": "ed25519",
             "key_file": pub_rel,
         }));
-        save_mutable_nodes(&self.nodes_path, &nodes)?;
+        if let Err(err) = save_mutable_nodes(&self.nodes_path, &nodes) {
+            if !pub_existed {
+                let _ = fs::remove_file(&pub_path);
+            }
+            return Err(err);
+        }
+
+        inv_file.invites[idx].consumed_at_unix = Some(now);
+        save_invite_file(&self.invites_path, &inv_file)?;
+        self.refresh_hint_from_loaded(&inv_file, now);
 
         Ok((frame.node_id.clone(), sni_label))
     }
@@ -299,15 +356,10 @@ impl InviteStore {
         let mut removed_node = false;
         if fs::symlink_metadata(&self.nodes_path).is_ok() {
             let mut nodes = load_mutable_nodes(&self.nodes_path)?;
-            let before = nodes.nodes.len();
-            nodes.nodes.retain(|entry| {
-                entry
-                    .get("node_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|existing| !existing.eq_ignore_ascii_case(node_id))
-            });
-            if nodes.nodes.len() < before {
+            let removed_entries = retain_without_node(&mut nodes, node_id);
+            if !removed_entries.is_empty() {
                 save_mutable_nodes(&self.nodes_path, &nodes)?;
+                cleanup_enrolled_key_files(&self.nodes_path, &removed_entries);
                 removed_node = true;
             }
         }
@@ -323,6 +375,7 @@ impl InviteStore {
                 save_invite_file(&self.invites_path, &inv_file)?;
                 removed_invite = true;
             }
+            self.refresh_hint_from_loaded(&inv_file, now_unix());
         }
 
         Ok((removed_node, removed_invite))
@@ -333,18 +386,46 @@ pub fn revoke_node_in_file(nodes_path: &Path, node_id: &str) -> Result<bool> {
     validate_invite_node_id(node_id)?;
     let _file_lock = CrossProcessStateLock::acquire(nodes_path)?;
     let mut nodes = load_mutable_nodes(nodes_path)?;
-    let before = nodes.nodes.len();
-    nodes.nodes.retain(|entry| {
-        entry
-            .get("node_id")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|existing| !existing.eq_ignore_ascii_case(node_id))
-    });
-    if nodes.nodes.len() == before {
+    let removed_entries = retain_without_node(&mut nodes, node_id);
+    if removed_entries.is_empty() {
         return Ok(false);
     }
     save_mutable_nodes(nodes_path, &nodes)?;
+    cleanup_enrolled_key_files(nodes_path, &removed_entries);
     Ok(true)
+}
+
+fn retain_without_node(nodes: &mut MutableNodesFile, node_id: &str) -> Vec<serde_json::Value> {
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(nodes.nodes.len());
+    for entry in nodes.nodes.drain(..) {
+        let matches = entry
+            .get("node_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(node_id));
+        if matches {
+            removed.push(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+    nodes.nodes = kept;
+    removed
+}
+
+fn cleanup_enrolled_key_files(nodes_path: &Path, removed_entries: &[serde_json::Value]) {
+    let base_dir = nodes_path.parent().unwrap_or_else(|| Path::new("."));
+    for entry in removed_entries {
+        if let Some(kf) = entry.get("key_file").and_then(serde_json::Value::as_str)
+            && let Some(file_name) = kf.strip_prefix("enrolled-keys/")
+            && !file_name.is_empty()
+            && !file_name.contains(['/', '\\'])
+            && file_name != "."
+            && file_name != ".."
+        {
+            let _ = fs::remove_file(base_dir.join("enrolled-keys").join(file_name));
+        }
+    }
 }
 
 fn node_or_sni_exists(nodes: &MutableNodesFile, node_id: &str, sni_label: &str) -> bool {
@@ -475,15 +556,24 @@ mod tests {
             sni_label: "alice.reach.internal".to_owned(),
             public_key_hex: pub_hex,
         };
+        assert!(store.may_have_active_invites());
         let (id, enrolled_sni) = store.consume_and_enroll(&frame).unwrap();
         assert_eq!(id, "alice");
         assert_eq!(enrolled_sni, "alice.reach.internal");
+        // Once the sole invite is consumed, in-memory hint must fast-reject without disk reads!
+        assert!(!store.may_have_active_invites());
         assert!(store.consume_and_enroll(&frame).is_err());
 
+        let enrolled_pub = dir.join("enrolled-keys").join("alice.pub");
+        assert!(enrolled_pub.is_file());
         let reg = NodeRegistry::load_file(&nodes_path).unwrap();
         assert!(reg.contains_sni("alice.reach.internal"));
 
         assert!(revoke_node_in_file(&nodes_path, "ALICE").unwrap());
+        assert!(
+            !enrolled_pub.exists(),
+            "revoking an enrolled node must clean up its enrolled-keys/<node>.pub file"
+        );
         assert!(!revoke_node_in_file(&nodes_path, "alice").unwrap());
         let reg2 = NodeRegistry::load_file(&nodes_path).unwrap();
         assert!(!reg2.contains_sni("alice.reach.internal"));

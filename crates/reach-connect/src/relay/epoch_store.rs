@@ -18,7 +18,7 @@ use std::{
 const MAX_EPOCHS_FILE_BYTES: u64 = 64 * 1024;
 const MAX_STORED_KEYS: usize = 256;
 
-/// Thread-safe, atomically-persisted map of `(control_sni|node_id|sni_label) -> last_accepted_epoch`.
+/// Thread-safe, atomically-persisted map of length-prefixed `(control_sni, node_id, sni_label)` -> `last_accepted_epoch`.
 pub struct EpochStore {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, u64>>,
@@ -34,16 +34,30 @@ impl EpochStore {
         }
     }
 
+    /// Injective length-prefixed tuple encoding immune to `|` delimiter collisions.
     pub fn key(control_sni: &str, node_id: &str, sni_label: &str) -> String {
+        format!(
+            "{}:{control_sni}|{}:{node_id}|{sni_label}",
+            control_sni.len(),
+            node_id.len()
+        )
+    }
+
+    fn legacy_key(control_sni: &str, node_id: &str, sni_label: &str) -> String {
         format!("{control_sni}|{node_id}|{sni_label}")
     }
 
     pub fn get(&self, control_sni: &str, node_id: &str, sni_label: &str) -> u64 {
         let k = Self::key(control_sni, node_id, sni_label);
-        lock_or_recover(&self.entries).get(&k).copied().unwrap_or(0)
+        let map = lock_or_recover(&self.entries);
+        map.get(&k)
+            .or_else(|| map.get(&Self::legacy_key(control_sni, node_id, sni_label)))
+            .copied()
+            .unwrap_or(0)
     }
 
-    /// Record `epoch` iff it strictly advances the stored value, then atomically persist to disk.
+    /// Record `epoch` iff it strictly advances the stored value, then atomically persist to disk
+    /// while holding the store lock so concurrent callers cannot regress on-disk state.
     pub fn record(
         &self,
         control_sni: &str,
@@ -55,28 +69,43 @@ impl EpochStore {
             return Ok(());
         }
         let k = Self::key(control_sni, node_id, sni_label);
-        let snapshot = {
-            let mut map = lock_or_recover(&self.entries);
-            let cur = map.get(&k).copied().unwrap_or(0);
-            if epoch <= cur {
-                return Ok(());
+        let legacy = Self::legacy_key(control_sni, node_id, sni_label);
+        let mut map = lock_or_recover(&self.entries);
+        let cur = map
+            .get(&k)
+            .copied()
+            .unwrap_or(0)
+            .max(map.get(&legacy).copied().unwrap_or(0));
+        if epoch <= cur {
+            return Ok(());
+        }
+        map.remove(&legacy);
+        if !map.contains_key(&k) && map.len() >= MAX_STORED_KEYS {
+            evict_lowest(&mut map, Some(&k));
+        }
+        map.insert(k.clone(), epoch);
+
+        let mut bytes =
+            serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
+        while (bytes.len() as u64) > MAX_EPOCHS_FILE_BYTES && map.len() > 1 {
+            if !evict_lowest(&mut map, Some(&k)) {
+                break;
             }
-            if !map.contains_key(&k) && map.len() >= MAX_STORED_KEYS {
-                // Evict lowest-epoch entry to keep file strictly bounded.
-                if let Some(evict_key) = map
-                    .iter()
-                    .min_by_key(|(_, v)| **v)
-                    .map(|(ek, _)| ek.clone())
-                {
-                    map.remove(&evict_key);
-                }
-            }
-            map.insert(k, epoch);
-            map.clone()
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&snapshot).context("failed to serialize relay epochs")?;
+            bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
+        }
         write_file_atomic(&self.path, &bytes, true)
+    }
+}
+
+fn evict_lowest(map: &mut BTreeMap<String, u64>, keep_key: Option<&str>) -> bool {
+    let evict_key = map
+        .iter()
+        .filter(|(ek, _)| Some(ek.as_str()) != keep_key)
+        .min_by_key(|(_, v)| **v)
+        .map(|(ek, _)| ek.clone());
+    match evict_key {
+        Some(ek) => map.remove(&ek).is_some(),
+        None => false,
     }
 }
 
@@ -100,7 +129,7 @@ mod tests {
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn epoch_store_persists_monotonically_and_reloads() {
+    fn epoch_store_persists_monotonically_reloads_and_avoids_key_collisions() {
         let dir = std::env::temp_dir().join(format!(
             "reach-epoch-store-{}-{}",
             std::process::id(),
@@ -108,6 +137,11 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("relay-epochs.json");
+
+        assert_ne!(
+            EpochStore::key("a|b", "c", "s"),
+            EpochStore::key("a", "b|c", "s")
+        );
 
         let store = EpochStore::open(&path);
         assert_eq!(store.get("ctrl.test", "n1", "n1.test"), 0);

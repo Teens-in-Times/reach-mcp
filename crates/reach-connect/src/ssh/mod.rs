@@ -65,11 +65,12 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 /// Anchored to OpenSSH's own line prefixes to prevent pre-auth server `Banner` spoofing.
 pub(crate) fn is_ssh_ready_marker(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
-    if lower.starts_with("debug1:") {
-        lower.contains("remote forward success")
-            || lower.contains("all remote forwarding requests processed")
+    if let Some(rest) = lower.strip_prefix("debug1:") {
+        let msg = rest.trim_start();
+        msg.starts_with("remote forward success for:")
+            || msg == "all remote forwarding requests processed"
     } else {
-        lower.starts_with("allocated port ")
+        lower.starts_with("allocated port ") && lower.contains(" for remote forward to ")
     }
 }
 

@@ -30,6 +30,7 @@ use crate::{
     },
     status::ConnectStatus,
     sync_util::lock_or_recover,
+    tls::cert::{parse_pem_certs, parse_pem_private_key, read_canonical_file},
 };
 
 pub const DEFAULT_PROXY_MAX_CONNECTIONS: usize = 256;
@@ -51,8 +52,10 @@ pub struct ProxyClientConfig {
 
 /// Hot-reloading inner TLS 1.3 client connector keyed by optional mTLS cert+key SHA-256 hashes.
 ///
-/// Throttles filesystem stat/hash checks to at most once per `CLIENT_CERT_REFRESH_INTERVAL` (5s)
-/// so high-concurrency mTLS connections do not repeatedly hash PEM files on async worker threads.
+/// Throttles filesystem stat/hash checks to at most one single-flight `spawn_blocking` refresh
+/// per `CLIENT_CERT_REFRESH_INTERVAL` (5s), reading each PEM file at most once per refresh and
+/// guarding updates with a monotonic `generation` counter so neither Tokio worker threads block
+/// on disk I/O nor delayed reloads overwrite newer certificates.
 pub(crate) struct CachedClientTlsConnector {
     pins: Vec<[u8; 32]>,
     client_cert: Option<PathBuf>,
@@ -60,10 +63,14 @@ pub(crate) struct CachedClientTlsConnector {
     state: Mutex<CachedClientState>,
 }
 
+type ClientCertFingerprints = ([u8; 32], [u8; 32]);
+
 struct CachedClientState {
     connector: TlsConnector,
-    fingerprints: Option<([u8; 32], [u8; 32])>,
+    fingerprints: Option<ClientCertFingerprints>,
     last_checked: std::time::Instant,
+    refreshing: bool,
+    generation: u64,
 }
 
 impl CachedClientTlsConnector {
@@ -93,67 +100,131 @@ impl CachedClientTlsConnector {
                 connector: TlsConnector::from(tls_cfg),
                 fingerprints,
                 last_checked: std::time::Instant::now(),
+                refreshing: false,
+                generation: 0,
             }),
         })
     }
 
-    pub(crate) fn get_connector(&self, label: &str) -> TlsConnector {
-        let Some((cert_path, key_path)) =
-            self.client_cert.as_deref().zip(self.client_key.as_deref())
+    pub(crate) async fn get_connector(self: &Arc<Self>, label: &str) -> TlsConnector {
+        let Some((cert_path, key_path)) = self.client_cert.as_ref().zip(self.client_key.as_ref())
         else {
             return lock_or_recover(&self.state).connector.clone();
         };
         let now = std::time::Instant::now();
-        let (cached_connector, cached_fps) = {
+        let (cached_connector, cached_fps, expected_gen) = {
             let mut guard = lock_or_recover(&self.state);
-            if now.saturating_duration_since(guard.last_checked) < CLIENT_CERT_REFRESH_INTERVAL {
+            if guard.refreshing
+                || now.saturating_duration_since(guard.last_checked) < CLIENT_CERT_REFRESH_INTERVAL
+            {
                 return guard.connector.clone();
             }
+            guard.refreshing = true;
             guard.last_checked = now;
-            (guard.connector.clone(), guard.fingerprints)
+            (
+                guard.connector.clone(),
+                guard.fingerprints,
+                guard.generation,
+            )
         };
-        let Some(new_fps) = read_cert_key_fingerprints(cert_path, key_path) else {
-            return cached_connector;
-        };
-        if cached_fps == Some(new_fps) {
-            return cached_connector;
-        }
-        match load_certs_and_key_with_fingerprints(cert_path, key_path).and_then(
-            |(certs, key, cfp, kfp)| {
-                let cfg =
-                    build_tls13_client_config_multi(&self.pins, None, Some((certs, key)), vec![])?;
-                Ok((TlsConnector::from(cfg), (cfp, kfp)))
-            },
-        ) {
-            Ok((new_conn, fps)) => {
+
+        let this = Arc::clone(self);
+        let cert_path = cert_path.clone();
+        let key_path = key_path.clone();
+        let label_owned = label.to_owned();
+        // Perform the single-pass disk read, hash check, PEM parse, and state commit inside
+        // `spawn_blocking` so `refreshing` is always cleared even if the caller task cancels.
+        match tokio::task::spawn_blocking(move || {
+            this.refresh_blocking(
+                &cert_path,
+                &key_path,
+                cached_fps,
+                expected_gen,
+                &label_owned,
+            )
+        })
+        .await
+        {
+            Ok(Some(updated)) => updated,
+            Ok(None) | Err(_) => {
+                // Ensure `refreshing` is cleared if `spawn_blocking` panicked.
                 let mut guard = lock_or_recover(&self.state);
-                guard.connector = new_conn.clone();
-                guard.fingerprints = Some(fps);
-                guard.last_checked = std::time::Instant::now();
-                log_util::log_info(
-                    label,
-                    &format!(
-                        "hot-reloaded mTLS client certificate '{}'",
-                        cert_path.display()
-                    ),
-                );
-                new_conn
+                if guard.generation == expected_gen {
+                    guard.refreshing = false;
+                }
+                cached_connector
+            }
+        }
+    }
+
+    fn refresh_blocking(
+        &self,
+        cert_path: &Path,
+        key_path: &Path,
+        cached_fps: Option<ClientCertFingerprints>,
+        expected_gen: u64,
+        label: &str,
+    ) -> Option<TlsConnector> {
+        let outcome =
+            reload_client_connector_single_pass(&self.pins, cert_path, key_path, cached_fps);
+        let mut guard = lock_or_recover(&self.state);
+        if guard.generation == expected_gen {
+            guard.refreshing = false;
+            guard.last_checked = std::time::Instant::now();
+        }
+        match outcome {
+            Ok(None) => None,
+            Ok(Some((new_conn, fps))) => {
+                if guard.generation == expected_gen {
+                    guard.connector = new_conn.clone();
+                    guard.fingerprints = Some(fps);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    drop(guard);
+                    log_util::log_info(
+                        label,
+                        &format!(
+                            "hot-reloaded mTLS client certificate '{}'",
+                            cert_path.display()
+                        ),
+                    );
+                    Some(new_conn)
+                } else {
+                    Some(guard.connector.clone())
+                }
             }
             Err(err) => {
+                let current = guard.connector.clone();
+                drop(guard);
                 log_util::log_warn(
                     label,
                     &format!("keeping previous mTLS client cert after reload failure: {err}"),
                 );
-                cached_connector
+                Some(current)
             }
         }
     }
 }
 
-fn read_cert_key_fingerprints(cert_path: &Path, key_path: &Path) -> Option<([u8; 32], [u8; 32])> {
-    let (_, cfp) = crate::tls::cert::read_canonical_file(cert_path).ok()?;
-    let (_, kfp) = crate::tls::cert::read_canonical_file(key_path).ok()?;
-    Some((cfp.sha256, kfp.sha256))
+fn reload_client_connector_single_pass(
+    pins: &[[u8; 32]],
+    cert_path: &Path,
+    key_path: &Path,
+    cached_fps: Option<ClientCertFingerprints>,
+) -> Result<Option<(TlsConnector, ClientCertFingerprints)>> {
+    let (cert_bytes, cert_fp) = read_canonical_file(cert_path)
+        .with_context(|| format!("failed to read certificate PEM '{}'", cert_path.display()))?;
+    let (key_bytes, key_fp) = read_canonical_file(key_path)
+        .with_context(|| format!("failed to read private key PEM '{}'", key_path.display()))?;
+    let new_fps = (cert_fp.sha256, key_fp.sha256);
+    if cached_fps == Some(new_fps) {
+        return Ok(None);
+    }
+    let certs = parse_pem_certs(&cert_bytes)
+        .with_context(|| format!("failed to parse certificate PEM '{}'", cert_path.display()))?;
+    let key = parse_pem_private_key(&key_bytes)
+        .with_context(|| format!("failed to parse private key PEM '{}'", key_path.display()))?;
+    let cfg = build_tls13_client_config_multi(pins, None, Some((certs, key)), vec![])?;
+    Ok(Some((TlsConnector::from(cfg), new_fps)))
 }
 
 /// Run the Mode B loopback proxy listening on `cfg.listen` until `stop` is cancelled.
@@ -300,7 +371,7 @@ async fn handle_proxy_conn(
     configure_tcp_stream(&remote_tcp);
     let server_name = ServerName::try_from(cfg.sni.clone())
         .map_err(|_| anyhow::anyhow!("invalid proxy routing SNI"))?;
-    let connector = tls_cache.get_connector("proxy");
+    let connector = tls_cache.get_connector("proxy").await;
     let tls = tokio::select! {
         _ = stop.cancelled() => return Ok(()),
         res = tokio::time::timeout(PROXY_CONNECT_TIMEOUT, connector.connect(server_name, remote_tcp)) => {

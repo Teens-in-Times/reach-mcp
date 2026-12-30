@@ -39,6 +39,9 @@ const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// open+RST churn across high-RTT WAN links (where permits return on Relay before remote close
 /// frames and spawned Host tasks finish `on_drop_stream`) cannot trip `TooManyStreams`.
 const MIN_YAMUX_CLOSE_SLACK_STREAMS: usize = 256;
+/// Hard ceiling on aggregate per-tunnel `yamux` connection receive window (`128 MiB`), floored at
+/// `yamux_streams * 256 KiB` so high `window_per_stream` settings cannot balloon to 600+ MiB/tunnel.
+const MAX_YAMUX_CONN_WINDOW: usize = 128 * 1024 * 1024;
 
 fn mux_yamux_config(max_streams: usize, window_per_stream: usize) -> (usize, yamux::Config) {
     let clamped_streams = clamp_yamux_streams(max_streams);
@@ -48,10 +51,12 @@ fn mux_yamux_config(max_streams: usize, window_per_stream: usize) -> (usize, yam
     let yamux_streams = clamped_streams.saturating_add(close_slack);
     let clamped_window = clamp_yamux_window_per_stream(window_per_stream);
     // `yamux 0.14` requires `max_connection_receive_window >= max_num_streams * 256 KiB`;
-    // budget full BDP window for active semaphore slots and minimal 256 KiB credit for teardown slack.
-    let conn_window = clamped_streams
+    // cap aggregate per-tunnel credit at `MAX_YAMUX_CONN_WINDOW` while preserving `yamux`'s floor.
+    let yamux_floor = yamux_streams.saturating_mul(MIN_YAMUX_WINDOW_PER_STREAM);
+    let desired_window = clamped_streams
         .saturating_mul(clamped_window)
         .saturating_add(close_slack.saturating_mul(MIN_YAMUX_WINDOW_PER_STREAM));
+    let conn_window = desired_window.min(MAX_YAMUX_CONN_WINDOW).max(yamux_floor);
     let mut cfg = yamux::Config::default();
     cfg.set_max_connection_receive_window(None);
     cfg.set_max_num_streams(yamux_streams);
@@ -107,8 +112,7 @@ impl AsyncWrite for MuxStream {
 }
 
 struct OpenRequest {
-    tx: oneshot::Sender<io::Result<MuxStream>>,
-    permit: OwnedSemaphorePermit,
+    tx: oneshot::Sender<io::Result<yamux::Stream>>,
 }
 
 /// Cloneable handle used by the relay router to open outbound `yamux` streams on a node tunnel.
@@ -154,14 +158,16 @@ impl MuxHandle {
 
     async fn open_with_permit(&self, permit: OwnedSemaphorePermit) -> Result<MuxStream> {
         let (tx, rx) = oneshot::channel();
+        // Hold `permit` on the caller stack across `rx.await` rather than moving it into `open_tx`
+        // so timed-out/cancelled callers release their concurrency slot immediately on drop.
         self.open_tx
-            .send(OpenRequest { tx, permit })
+            .send(OpenRequest { tx })
             .await
             .map_err(|_| anyhow!("mux session closed"))?;
-        let stream = rx
+        let raw_stream = rx
             .await
             .map_err(|_| anyhow!("mux session closed before opening stream"))??;
-        Ok(stream)
+        Ok(MuxStream::new(raw_stream, Some(permit)))
     }
 }
 
@@ -245,9 +251,9 @@ where
                         } else {
                             match conn.poll_new_outbound(cx) {
                                 Poll::Ready(Ok(s)) => {
-                                    opened_task.fetch_add(1, Ordering::Relaxed);
-                                    let wrapped = MuxStream::new(s, Some(req.permit));
-                                    let _ = req.tx.send(Ok(wrapped));
+                                    if req.tx.send(Ok(s)).is_ok() {
+                                        opened_task.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     progressed = true;
                                 }
                                 Poll::Ready(Err(e)) => {
@@ -440,19 +446,21 @@ mod tests {
             .await
         });
 
-        // Enqueue 5 already-cancelled open requests (dropped receivers).
+        let (_cfg_streams, max_cfg) = mux_yamux_config(128, 4 * 1024 * 1024);
+        let _ = max_cfg;
+
+        // Enqueue 5 already-cancelled open requests (dropped receivers); permits are never
+        // trapped inside queued OpenRequests!
         for _ in 0..5 {
             let (tx, rx) = oneshot::channel();
             drop(rx);
-            let permit = Arc::clone(&mux_handle.stream_sem)
-                .try_acquire_owned()
-                .expect("permit");
             mux_handle
                 .open_tx
-                .send(OpenRequest { tx, permit })
+                .send(OpenRequest { tx })
                 .await
                 .expect("send cancelled req");
         }
+        assert_eq!(mux_handle.stream_sem.available_permits(), 8);
 
         // Open one live stream; none of the cancelled requests should have opened ghost streams.
         let mut s1 = mux_handle.open_stream().await.expect("open_stream");

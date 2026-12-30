@@ -576,8 +576,11 @@ fn resolve_revoke_paths(args: &Args) -> Result<(PathBuf, PathBuf, Option<PathBuf
     Ok((nodes, invites, args.config.clone()))
 }
 
-fn resolve_relay_reload_req_path(config_path: Option<&Path>, nodes_path: &Path) -> Option<PathBuf> {
-    ReachHome::resolve(None, config_path.or(Some(nodes_path)))
+fn resolve_relay_reload_req_path(
+    _config_path: Option<&Path>,
+    nodes_path: &Path,
+) -> Option<PathBuf> {
+    ReachHome::resolve(None, Some(nodes_path))
         .ok()
         .map(|(h, _)| h.relay_reload_req_file())
 }
@@ -598,6 +601,14 @@ fn run_revoke(
     );
     if removed_node && let Some(req) = resolve_relay_reload_req_path(config_path, nodes_path) {
         let _ = write_file_atomic(&req, b"1\n", true);
+        if let Some(cfg) = config_path
+            && let Ok((cfg_home, _)) = ReachHome::resolve(None, Some(cfg))
+        {
+            let alt_req = cfg_home.relay_reload_req_file();
+            if alt_req != req {
+                let _ = write_file_atomic(&alt_req, b"1\n", true);
+            }
+        }
     }
     match (removed_node, removed_invite) {
         (true, true) => println!(
@@ -627,7 +638,8 @@ fn run_status(admin_addr: SocketAddr) -> Result<()> {
         })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    let req = format!("GET /metrics HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
     let mut resp = Vec::new();
     stream
         .take(MAX_ADMIN_STATUS_RESPONSE_BYTES + 1)

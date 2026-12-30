@@ -583,10 +583,10 @@ async fn run_join(
     let abs_cert = base_dir.join(&rel_cert);
     let abs_tls_key = base_dir.join(&rel_tls_key);
 
-    let key_existed = abs_key.exists();
-    let pub_existed = abs_pub.exists();
-    let cert_existed = abs_cert.exists();
-    let tls_key_existed = abs_tls_key.exists();
+    let key_existed = std::fs::symlink_metadata(&abs_key).is_ok();
+    let pub_existed = std::fs::symlink_metadata(&abs_pub).is_ok();
+    let cert_existed = std::fs::symlink_metadata(&abs_cert).is_ok();
+    let tls_key_existed = std::fs::symlink_metadata(&abs_tls_key).is_ok();
 
     let ed_res = generate_ed25519_keypair(&abs_key, Some(&abs_pub), force)?;
     let cert_res = match generate_self_signed_cert_multi(
@@ -662,7 +662,16 @@ async fn run_join(
     } else {
         cfg.endpoints.push(new_ep);
     }
-    save_connect_config_atomic(home, config_path, &cfg)?;
+    save_connect_config_atomic(home, config_path, &cfg).with_context(|| {
+        format!(
+            "relay invite was already consumed for node '{}' ({}); enrolled credentials were preserved at '{}', '{}', and '{}'",
+            outcome.node_id,
+            outcome.sni_label,
+            abs_key.display(),
+            abs_cert.display(),
+            abs_tls_key.display()
+        )
+    })?;
 
     let peer_ticket = PeerTicket {
         v: PROTOCOL_VERSION,

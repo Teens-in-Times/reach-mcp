@@ -64,6 +64,13 @@ async fn wait_leader_exited(pid: u32) -> std::io::Result<()> {
     .map_err(std::io::Error::other)?
 }
 
+const HAS_WAITID_WNOWAIT: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+));
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -71,10 +78,7 @@ async fn wait_leader_exited(pid: u32) -> std::io::Result<()> {
     target_os = "ios"
 )))]
 async fn wait_leader_exited(_pid: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "waitid(WNOWAIT) not configured for this Unix target",
-    ))
+    std::future::pending().await
 }
 
 struct GroupOwner {
@@ -149,7 +153,9 @@ pub(super) async fn run_attempt(
     let mut ready_open = true;
     let leader_pid = owner.pgid();
     let wait_leader = async {
-        if let Some(pid) = leader_pid {
+        if !HAS_WAITID_WNOWAIT {
+            std::future::pending::<std::io::Result<()>>().await
+        } else if let Some(pid) = leader_pid {
             wait_leader_exited(pid).await
         } else {
             Err(std::io::Error::other("missing process group id"))
@@ -159,7 +165,7 @@ pub(super) async fn run_attempt(
 
     let exited = loop {
         tokio::select! {
-            wait_res = &mut wait_leader => {
+            wait_res = &mut wait_leader, if HAS_WAITID_WNOWAIT => {
                 if let Err(e) = wait_res {
                     crate::log_util::log_warn(
                         "ssh",
@@ -170,6 +176,10 @@ pub(super) async fn run_attempt(
                 // to prevent signaling a recycled PGID.
                 owner.terminate();
                 let result = child.wait().await;
+                owner.disarm();
+                break Some(result);
+            }
+            result = child.wait(), if !HAS_WAITID_WNOWAIT => {
                 owner.disarm();
                 break Some(result);
             }

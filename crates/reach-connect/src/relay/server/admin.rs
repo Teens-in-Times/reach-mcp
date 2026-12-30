@@ -121,28 +121,51 @@ async fn handle_admin_conn(
     };
     let mut lines = req_str.split("\r\n");
     let first_line = lines.next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
+    let mut parts = first_line.split(' ');
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
+    let mut syntax_ok = parts.next().is_none()
+        && !method.is_empty()
+        && path.starts_with('/')
+        && matches!(version, "HTTP/1.1" | "HTTP/1.0");
 
     let mut host_count = 0usize;
     let mut host_valid = false;
     let mut has_origin = false;
     for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower == "host" {
-                host_count += 1;
-                host_valid = is_loopback_host_header(val);
-            } else if lower == "origin" {
-                has_origin = true;
-            }
+        if line.is_empty() {
+            syntax_ok = false;
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            syntax_ok = false;
+            break;
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            syntax_ok = false;
+            break;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "host" {
+            host_count += 1;
+            host_valid = is_loopback_host_header(val);
+        } else if lower == "origin" {
+            has_origin = true;
         }
     }
 
     let mut head_only = false;
-    let (status, body) = if has_origin || (host_count > 0 && !host_valid) {
+    let (status, body) = if !syntax_ok {
+        (
+            "400 Bad Request",
+            r#"{"error":"malformed HTTP request"}"#.to_owned(),
+        )
+    } else if has_origin || (host_count > 0 && !host_valid) {
         (
             "403 Forbidden",
             r#"{"error":"forbidden host or origin"}"#.to_owned(),

@@ -352,6 +352,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for KeepaliveStream<S> {
                             )));
                         }
                         this.rd_eof = true;
+                        if !this.wr_is_empty() || this.has_pending_control() {
+                            let _ = this.poll_flush_wr(cx);
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     this.rd_end += n;
@@ -369,6 +372,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for KeepaliveStream<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let this = &mut *self;
         if this.keepalive.take_ping_due() {
             this.pending_ping = true;
@@ -470,9 +476,11 @@ pub fn spawn_keepalive_monitor(
                     }
 
                     // Detect OS sleep/suspend resume via monotonic/wall-clock jump.
+                    // Only arm `fast_probe` when none is already active so repeated VM scheduling
+                    // stalls or clock jumps cannot extend `deadline` forever past `WS_PONG_TIMEOUT`.
                     let woke_from_sleep = mono_dt > WAKE_TICK_INTERVAL + SLEEP_JUMP_THRESHOLD
                         || wall_dt > mono_dt.saturating_add(SLEEP_JUMP_THRESHOLD);
-                    if woke_from_sleep {
+                    if woke_from_sleep && fast_probe.is_none() {
                         crate::log_util::log_info(
                             "keepalive",
                             "detected system sleep/wake clock jump; probing tunnel health immediately",

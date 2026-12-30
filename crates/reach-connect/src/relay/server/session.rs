@@ -388,8 +388,8 @@ where
         return;
     };
 
-    // Fast-reject before spawning blocking disk I/O if this relay has no invites file at all.
-    if !store.has_invites_file() {
+    // Fast-reject in memory before spawning blocking disk/lock I/O when no active invites exist.
+    if !store.may_have_active_invites() {
         rt.metrics.enroll_failures.fetch_add(1, Ordering::Relaxed);
         let _ = tokio::time::timeout(
             CONTROL_HANDSHAKE_TIMEOUT,
@@ -410,17 +410,46 @@ where
         Ok(Ok((node_id, sni_label))) => {
             let reg = Arc::clone(&rt.registry);
             let reload_res = tokio::task::spawn_blocking(move || reg.reload_if_changed()).await;
-            match reload_res {
-                Ok(Ok(true)) => rt.metrics.mark_reloaded(),
-                Ok(Ok(false)) => {}
-                Ok(Err(err)) => log_util::log_warn(
-                    "reach-relay",
-                    &format!("post-enroll nodes.json reload failed for '{node_id}': {err}"),
-                ),
-                Err(err) => log_util::log_warn(
-                    "reach-relay",
-                    &format!("post-enroll nodes.json reload worker error for '{node_id}': {err}"),
-                ),
+            let reload_ok = match reload_res {
+                Ok(Ok(changed)) => {
+                    if changed {
+                        rt.metrics.mark_reloaded();
+                    }
+                    rt.registry.nodes_file().is_none()
+                        || rt.registry.snapshot().contains_sni(&sni_label)
+                }
+                Ok(Err(err)) => {
+                    log_util::log_warn(
+                        "reach-relay",
+                        &format!("post-enroll nodes.json reload failed for '{node_id}': {err}"),
+                    );
+                    false
+                }
+                Err(err) => {
+                    log_util::log_warn(
+                        "reach-relay",
+                        &format!(
+                            "post-enroll nodes.json reload worker error for '{node_id}': {err}"
+                        ),
+                    );
+                    false
+                }
+            };
+            if !reload_ok {
+                rt.metrics.enroll_failures.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::time::timeout(
+                    CONTROL_HANDSHAKE_TIMEOUT,
+                    write_frame(
+                        stream,
+                        &EnrollResult::EnrollErr {
+                            code: 500,
+                            message: "node persisted on relay but live registry reload failed"
+                                .to_owned(),
+                        },
+                    ),
+                )
+                .await;
+                return;
             }
             rt.metrics.enroll_successes.fetch_add(1, Ordering::Relaxed);
             log_util::log_info(
@@ -622,6 +651,7 @@ where
             ws_keepalive,
         );
         let _ = mux_task.await;
+        session_stop.cancel();
         Ok(())
     }
 }

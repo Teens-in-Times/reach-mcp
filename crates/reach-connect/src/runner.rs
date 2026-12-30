@@ -24,7 +24,7 @@ use reach_connect::{
     status::ConnectStatus,
     status_file::{StatusRegistry, spawn_status_writer, write_status_snapshot_atomic},
     tls::{
-        listener::{prepare_tls_endpoint, run_prepared_tls_endpoint_with_trigger},
+        listener::{bind_dual_stack_listener, run_prepared_tls_endpoint_with_trigger},
         server::TlsStreamAcceptor,
     },
 };
@@ -109,14 +109,48 @@ fn effective_endpoint_target(
     }
 }
 
-async fn prepare_endpoint(
+enum ValidatedEndpoint {
+    Ssh {
+        name: String,
+        cfg: reach_connect::config::SshEndpointConfig,
+        target: SocketAddr,
+        ep_cfg: EndpointConfig,
+    },
+    Tls {
+        name: String,
+        acceptor: Arc<TlsStreamAcceptor>,
+        listener_cfg: reach_connect::tls::listener::TlsListenerConfig,
+        target: SocketAddr,
+        ep_cfg: EndpointConfig,
+    },
+    Relay {
+        name: String,
+        relay_cfg: reach_connect::relay::host::RelayHostConfig,
+        acceptor: Arc<TlsStreamAcceptor>,
+        target: SocketAddr,
+        ep_cfg: EndpointConfig,
+    },
+    Proxy {
+        name: String,
+        proxy_cfg: reach_connect::relay::proxy::ProxyClientConfig,
+        ep_cfg: EndpointConfig,
+    },
+    Gateway {
+        name: String,
+        listen: SocketAddr,
+        table: GatewayPeerTable,
+        ep_cfg: EndpointConfig,
+    },
+}
+
+fn prevalidate_endpoint_sync(
     ep: EndpointConfig,
     default_target: SocketAddr,
-) -> Result<PreparedEndpoint> {
+) -> Result<ValidatedEndpoint> {
     match ep.clone() {
         EndpointConfig::Ssh(ssh) => {
             let target = ssh.effective_target(default_target);
-            Ok(PreparedEndpoint::Ssh {
+            Ok(ValidatedEndpoint::Ssh {
                 name: ssh.name.clone(),
                 cfg: ssh,
                 target,
@@ -126,14 +160,22 @@ async fn prepare_endpoint(
         EndpointConfig::Tls(tls) => {
             let name = tls.name.clone();
             let target = tls.effective_target(default_target);
-            let prepared = prepare_tls_endpoint(
-                tls.to_server_config(),
-                tls.to_listener_config(default_target),
-            )
-            .with_context(|| format!("failed to initialize TLS endpoint '{name}'"))?;
-            Ok(PreparedEndpoint::Tls {
+            let server_cfg = tls.to_server_config();
+            let listener_cfg = tls.to_listener_config(default_target);
+            server_cfg
+                .validate()
+                .with_context(|| format!("invalid TLS server config for '{name}'"))?;
+            listener_cfg
+                .validate()
+                .with_context(|| format!("invalid TLS listener config for '{name}'"))?;
+            let acceptor = Arc::new(
+                TlsStreamAcceptor::new(server_cfg)
+                    .with_context(|| format!("failed to initialize TLS endpoint '{name}'"))?,
+            );
+            Ok(ValidatedEndpoint::Tls {
                 name,
-                prepared,
+                acceptor,
+                listener_cfg,
                 target,
                 ep_cfg: ep,
             })
@@ -148,7 +190,7 @@ async fn prepare_endpoint(
                 TlsStreamAcceptor::new(relay.to_server_config())
                     .with_context(|| format!("failed to initialize relay TLS for '{name}'"))?,
             );
-            Ok(PreparedEndpoint::Relay {
+            Ok(ValidatedEndpoint::Relay {
                 name,
                 relay_cfg,
                 acceptor,
@@ -164,6 +206,93 @@ async fn prepare_endpoint(
                     format!("failed to load proxy mTLS client cert/key for '{name}'")
                 })?;
             }
+            Ok(ValidatedEndpoint::Proxy {
+                name,
+                proxy_cfg,
+                ep_cfg: ep,
+            })
+        }
+        EndpointConfig::Gateway(gw) => {
+            let name = gw.name.clone();
+            let gw_cfg = gw.to_gateway_config()?;
+            anyhow::ensure!(
+                gw_cfg.listen.ip().is_loopback(),
+                "gateway endpoint '{name}' listen ({}) must be a loopback address",
+                gw_cfg.listen
+            );
+            let table = GatewayPeerTable::new(&gw_cfg.peers)
+                .with_context(|| format!("failed to initialize gateway peers for '{name}'"))?;
+            Ok(ValidatedEndpoint::Gateway {
+                name,
+                listen: gw_cfg.listen,
+                table,
+                ep_cfg: ep,
+            })
+        }
+    }
+}
+
+async fn prevalidate_endpoint(
+    ep: EndpointConfig,
+    default_target: SocketAddr,
+) -> Result<ValidatedEndpoint> {
+    tokio::task::spawn_blocking(move || prevalidate_endpoint_sync(ep, default_target))
+        .await
+        .context("endpoint validation task panicked")?
+}
+
+async fn bind_validated_endpoint(validated: ValidatedEndpoint) -> Result<PreparedEndpoint> {
+    match validated {
+        ValidatedEndpoint::Ssh {
+            name,
+            cfg,
+            target,
+            ep_cfg,
+        } => Ok(PreparedEndpoint::Ssh {
+            name,
+            cfg,
+            target,
+            ep_cfg,
+        }),
+        ValidatedEndpoint::Tls {
+            name,
+            acceptor,
+            listener_cfg,
+            target,
+            ep_cfg,
+        } => {
+            let listener = bind_dual_stack_listener(listener_cfg.listen, listener_cfg.ipv6_only)
+                .with_context(|| {
+                    format!(
+                        "failed to bind TLS endpoint '{name}' on {}",
+                        listener_cfg.listen
+                    )
+                })?;
+            Ok(PreparedEndpoint::Tls {
+                name,
+                prepared: (listener, acceptor, listener_cfg),
+                target,
+                ep_cfg,
+            })
+        }
+        ValidatedEndpoint::Relay {
+            name,
+            relay_cfg,
+            acceptor,
+            target,
+            ep_cfg,
+        } => Ok(PreparedEndpoint::Relay {
+            name,
+            relay_cfg,
+            acceptor,
+            target,
+            ep_cfg,
+        }),
+        ValidatedEndpoint::Proxy {
+            name,
+            proxy_cfg,
+            ep_cfg,
+        } => {
             let listener = tokio::net::TcpListener::bind(proxy_cfg.listen)
                 .await
                 .with_context(|| {
@@ -176,30 +305,34 @@ async fn prepare_endpoint(
                 name,
                 listener,
                 proxy_cfg,
-                ep_cfg: ep,
+                ep_cfg,
             })
         }
-        EndpointConfig::Gateway(gw) => {
-            let name = gw.name.clone();
-            let gw_cfg = gw.to_gateway_config()?;
-            let table = GatewayPeerTable::new(&gw_cfg.peers)
-                .with_context(|| format!("failed to initialize gateway peers for '{name}'"))?;
-            let listener = tokio::net::TcpListener::bind(gw_cfg.listen)
+        ValidatedEndpoint::Gateway {
+            name,
+            listen,
+            table,
+            ep_cfg,
+        } => {
+            let listener = tokio::net::TcpListener::bind(listen)
                 .await
-                .with_context(|| {
-                    format!(
-                        "failed to bind gateway endpoint '{name}' on {}",
-                        gw_cfg.listen
-                    )
-                })?;
+                .with_context(|| format!("failed to bind gateway endpoint '{name}' on {listen}"))?;
             Ok(PreparedEndpoint::Gateway {
                 name,
                 listener,
                 table,
-                ep_cfg: ep,
+                ep_cfg,
             })
         }
     }
+}
+
+async fn prepare_endpoint(
+    ep: EndpointConfig,
+    default_target: SocketAddr,
+) -> Result<PreparedEndpoint> {
+    let validated = prevalidate_endpoint(ep, default_target).await?;
+    bind_validated_endpoint(validated).await
 }
 
 fn spawn_prepared_endpoint(
@@ -423,18 +556,18 @@ async fn apply_incremental_reload(
         }
     };
 
-    registry.set_target(new_cfg.target.to_string());
-
     let mut desired_by_name: HashMap<String, EndpointConfig> = HashMap::new();
     for ep in new_cfg.endpoints {
         desired_by_name.insert(endpoint_name(&ep).to_owned(), ep);
     }
 
-    // 3. Identify endpoints to remove or restart (skip untouched & in-place gateway peer swaps).
+    // 3. Identify untouched & in-place-swappable endpoints, and pre-validate all changed/added
+    //    endpoints BEFORE tearing down live endpoints so invalid certs/keys never cause downtime.
     let mut to_stop = Vec::new();
     let mut rollback_candidates: HashMap<String, (EndpointConfig, Option<SocketAddr>)> =
         HashMap::new();
     let mut kept_names = HashSet::new();
+    let mut prevalidated: HashMap<String, ValidatedEndpoint> = HashMap::new();
     let existing_names: Vec<String> = running.keys().cloned().collect();
 
     for name in existing_names {
@@ -482,25 +615,56 @@ async fn apply_incremental_reload(
                 }
             }
         }
-        if let Some(old) = running.remove(&name) {
-            rollback_candidates.insert(name.clone(), (old.config.clone(), old.effective_target));
-            to_stop.push((name, old));
+        match prevalidate_endpoint(new_ep.clone(), new_cfg.target).await {
+            Ok(valid) => {
+                prevalidated.insert(name.clone(), valid);
+                if let Some(old) = running.remove(&name) {
+                    rollback_candidates
+                        .insert(name.clone(), (old.config.clone(), old.effective_target));
+                    to_stop.push((name, old));
+                }
+            }
+            Err(err) => {
+                log_util::log_warn(
+                    "runner",
+                    &format!(
+                        "reload pre-validation failed for endpoint '{name}' (keeping running endpoint active): {err}"
+                    ),
+                );
+                kept_names.insert(name);
+            }
         }
     }
 
-    // Stop removed/changed endpoints BEFORE starting replacements so bound ports are freed first.
+    for (name, new_ep) in &desired_by_name {
+        if kept_names.contains(name) || prevalidated.contains_key(name) {
+            continue;
+        }
+        match prevalidate_endpoint(new_ep.clone(), new_cfg.target).await {
+            Ok(valid) => {
+                prevalidated.insert(name.clone(), valid);
+            }
+            Err(err) => {
+                log_util::log_warn(
+                    "runner",
+                    &format!("failed to validate new endpoint '{name}' during reload: {err}"),
+                );
+            }
+        }
+    }
+
+    registry.set_target(new_cfg.target.to_string());
+
+    // Stop removed/validated-replacement endpoints BEFORE binding replacements so ports are freed first.
     for (name, old_ep) in to_stop {
         log_util::log_info("runner", &format!("stopping endpoint '{name}' for reload"));
         stop_running_endpoint(old_ep).await;
         registry.unregister(&name);
     }
 
-    // 4. Prepare and spawn newly added or changed endpoints (rolling back modified ones on error).
-    for (name, new_ep) in desired_by_name {
-        if kept_names.contains(&name) {
-            continue;
-        }
-        match prepare_endpoint(new_ep, new_cfg.target).await {
+    // 4. Bind and spawn pre-validated newly added or changed endpoints (rolling back on bind error).
+    for (name, valid_ep) in prevalidated {
+        match bind_validated_endpoint(valid_ep).await {
             Ok(prepared) => {
                 let (ep_name, run_ep) =
                     spawn_prepared_endpoint(prepared, registry, epoch_store.clone(), parent_stop);
@@ -626,12 +790,12 @@ pub(crate) async fn run_endpoints(
 
     loop {
         #[cfg(unix)]
-        let (trigger_reload, from_sighup) = tokio::select! {
+        let trigger_reload = tokio::select! {
             biased;
-            _ = &mut shutdown_fut => (false, false),
-            _ = stop.cancelled() => (false, false),
-            _ = wait_sighup(sighup.as_mut()) => (true, true),
-            _ = reload_notify.notified() => (true, false),
+            _ = &mut shutdown_fut => false,
+            _ = stop.cancelled() => false,
+            _ = wait_sighup(sighup.as_mut()) => true,
+            _ = reload_notify.notified() => true,
         };
         #[cfg(not(unix))]
         let trigger_reload = tokio::select! {
@@ -645,12 +809,18 @@ pub(crate) async fn run_endpoints(
             break;
         }
         #[cfg(unix)]
-        if from_sighup && let Some(req_path) = reload_req_path.clone() {
+        if let Some(req_path) = reload_req_path.clone() {
             let pid = std::process::id();
             let _ = tokio::task::spawn_blocking(move || {
                 reach_connect::daemon::check_and_consume_reload_request(&req_path, pid);
             })
             .await;
+        }
+        // Coalesce simultaneous SIGHUP + connect.reload.req watcher permit into a single reload pass.
+        tokio::select! {
+            biased;
+            _ = reload_notify.notified() => {}
+            _ = std::future::ready(()) => {}
         }
         if let Some(cfg_path) = &config_path {
             apply_incremental_reload(

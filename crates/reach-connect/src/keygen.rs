@@ -104,10 +104,16 @@ pub fn generate_ed25519_keypair(
         .map_err(|_| anyhow!("failed to parse generated Ed25519 PKCS#8 keypair"))?;
     let public_key_hex = hex_encode(kp.public_key().as_ref());
 
+    let key_existed = fs::symlink_metadata(out_key).is_ok();
     write_file_checked(out_key, pkcs8.as_ref(), force, true)?;
     if let Some(pub_path) = out_pub {
         let content = format!("{public_key_hex}\n");
-        write_file_checked(pub_path, content.as_bytes(), force, false)?;
+        if let Err(err) = write_file_checked(pub_path, content.as_bytes(), force, false) {
+            if !key_existed {
+                let _ = fs::remove_file(out_key);
+            }
+            return Err(err);
+        }
     }
 
     let tenants_snippet = serde_json::to_string_pretty(&serde_json::json!({
@@ -199,8 +205,13 @@ pub fn generate_self_signed_cert_multi(
         .context("self-check failed on generated X.509 certificate")?;
     let spki_sha256_hex = hex_encode(&spki);
 
-    write_file_checked(out_cert, cert.pem().as_bytes(), force, false)?;
-    write_file_checked(out_key, key_pair.serialize_pem().as_bytes(), force, true)?;
+    write_cert_and_key_pair(
+        out_cert,
+        cert.pem().as_bytes(),
+        out_key,
+        key_pair.serialize_pem().as_bytes(),
+        force,
+    )?;
 
     Ok(SelfSignedCertResult {
         san: primary_cn,
@@ -254,8 +265,13 @@ pub fn generate_ca_cert(
     let spki = spki_sha256_from_cert_der(cert.der())
         .context("self-check failed on generated CA certificate")?;
 
-    write_file_checked(out_cert, cert.pem().as_bytes(), force, false)?;
-    write_file_checked(out_key, key_pair.serialize_pem().as_bytes(), force, true)?;
+    write_cert_and_key_pair(
+        out_cert,
+        cert.pem().as_bytes(),
+        out_key,
+        key_pair.serialize_pem().as_bytes(),
+        force,
+    )?;
 
     Ok(CaCertResult {
         cn: cn_trimmed.to_owned(),
@@ -353,8 +369,13 @@ pub fn sign_leaf_cert(
     let spki = spki_sha256_from_cert_der(cert.der())
         .context("self-check failed on signed leaf certificate")?;
 
-    write_file_checked(out_cert, cert.pem().as_bytes(), force, false)?;
-    write_file_checked(out_key, leaf_key.serialize_pem().as_bytes(), force, true)?;
+    write_cert_and_key_pair(
+        out_cert,
+        cert.pem().as_bytes(),
+        out_key,
+        leaf_key.serialize_pem().as_bytes(),
+        force,
+    )?;
 
     Ok(SelfSignedCertResult {
         san: primary_cn,
@@ -527,20 +548,40 @@ fn verify_cert_is_ca_and_extract_ski(der: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(ski)
 }
 
+/// Decode a DER OBJECT IDENTIFIER body per ITU-T X.690 §8.19 (supporting multi-byte first
+/// subidentifiers such as `2.999.*`, rejecting non-minimal leading `0x80` octets, and detecting
+/// `u64` arc overflow instead of silently shifting high bits out).
 fn decode_der_oid(bytes: &[u8]) -> Result<Vec<u64>> {
     ensure!(!bytes.is_empty(), "empty DER OID");
-    let first = u64::from(bytes[0]);
-    let mut arcs = vec![(first / 40).min(2), first - (first / 40).min(2) * 40];
-    let mut acc = 0u64;
+    let mut arcs = Vec::new();
+    let mut acc = 0u128;
     let mut in_arc = false;
-    for &b in &bytes[1..] {
-        acc = acc
-            .checked_shl(7)
-            .ok_or_else(|| anyhow!("DER OID arc overflow"))?
-            | u64::from(b & 0x7F);
+    let mut is_first = true;
+    for &b in bytes {
+        if !in_arc && b == 0x80 {
+            bail!("non-minimal leading 0x80 in DER OID subidentifier");
+        }
+        ensure!(acc >> 121 == 0, "DER OID arc overflow");
+        acc = (acc << 7) | u128::from(b & 0x7F);
         in_arc = true;
         if b & 0x80 == 0 {
-            arcs.push(acc);
+            if is_first {
+                let (arc0, arc1_raw) = if acc < 40 {
+                    (0u64, acc)
+                } else if acc < 80 {
+                    (1u64, acc - 40)
+                } else {
+                    (2u64, acc - 80)
+                };
+                let arc1 =
+                    u64::try_from(arc1_raw).map_err(|_| anyhow!("DER OID arc exceeds u64"))?;
+                arcs.push(arc0);
+                arcs.push(arc1);
+                is_first = false;
+            } else {
+                let arc = u64::try_from(acc).map_err(|_| anyhow!("DER OID arc exceeds u64"))?;
+                arcs.push(arc);
+            }
             acc = 0;
             in_arc = false;
         }
@@ -647,7 +688,11 @@ fn parse_cert_subject_dn(der: &[u8]) -> Result<DistinguishedName> {
             ensure!(atv_tag == 0x30, "expected AttributeTypeAndValue SEQUENCE");
             let (oid_tag, oid_val, after_oid) = read_der_tlv(atv_body)?;
             ensure!(oid_tag == 0x06, "expected OID in AttributeTypeAndValue");
-            let (val_tag, val_bytes, _) = read_der_tlv(after_oid)?;
+            let (val_tag, val_bytes, after_val) = read_der_tlv(after_oid)?;
+            ensure!(
+                after_val.is_empty(),
+                "unexpected trailing bytes in AttributeTypeAndValue"
+            );
             let dn_type = match oid_val {
                 [0x55, 0x04, 0x03] => DnType::CommonName,
                 [0x55, 0x04, 0x06] => DnType::CountryName,
@@ -683,13 +728,14 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     } else {
         let count = usize::from(len_byte & 0x7F);
         ensure!(
-            (1..=4).contains(&count) && input.len() >= 2 + count,
-            "invalid DER length encoding"
+            (1..=4).contains(&count) && input.len() >= 2 + count && input[2] != 0,
+            "invalid or non-minimal DER length encoding"
         );
         let mut len = 0usize;
         for &b in &input[2..2 + count] {
             len = (len << 8) | usize::from(b);
         }
+        ensure!(len >= 128, "non-minimal DER long-form length");
         (len, 2 + count)
     };
     let end = hdr_len
@@ -709,6 +755,24 @@ fn ensure_writable_target(path: &Path, force: bool) -> Result<()> {
             "refusing to overwrite existing file '{}' (pass --force to overwrite)",
             path.display()
         );
+    }
+    Ok(())
+}
+
+fn write_cert_and_key_pair(
+    out_cert: &Path,
+    cert_pem: &[u8],
+    out_key: &Path,
+    key_pem: &[u8],
+    force: bool,
+) -> Result<()> {
+    let cert_existed = fs::symlink_metadata(out_cert).is_ok();
+    write_file_checked(out_cert, cert_pem, force, false)?;
+    if let Err(err) = write_file_checked(out_key, key_pem, force, true) {
+        if !cert_existed {
+            let _ = fs::remove_file(out_cert);
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -778,6 +842,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn decode_der_oid_handles_multibyte_first_arc_and_rejects_overflow_or_nonminimal() {
+        // 2.5.4.3 -> [0x55, 0x04, 0x03]
+        assert_eq!(
+            decode_der_oid(&[0x55, 0x04, 0x03]).unwrap(),
+            vec![2, 5, 4, 3]
+        );
+        // Multi-byte first subidentifier: 2.100.3 -> first = 80 + 100 = 180 = (1 << 7) | 52 -> [0x81, 0x34, 0x03]
+        assert_eq!(
+            decode_der_oid(&[0x81, 0x34, 0x03]).unwrap(),
+            vec![2, 100, 3]
+        );
+        // Max u64 subsequent arc: 2^64 - 1 = 10 base-128 bytes: [0x81, 0xFF x 8, 0x7F]
+        let max_u64_oid = [
+            0x55, 0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+        ];
+        assert_eq!(decode_der_oid(&max_u64_oid).unwrap(), vec![2, 5, u64::MAX]);
+        // > u64::MAX arc MUST fail instead of silently truncating via checked_shl(7)!
+        let overflow_oid = [
+            0x55, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        assert!(decode_der_oid(&overflow_oid).is_err());
+        // Leading 0x80 non-minimal subidentifier MUST fail.
+        assert!(decode_der_oid(&[0x80, 0x55, 0x01]).is_err());
+        assert!(decode_der_oid(&[0x55, 0x80, 0x01]).is_err());
     }
 
     #[test]
@@ -974,12 +1065,13 @@ mod tests {
             "unexpected error: {err:#}"
         );
 
-        // External-style CA with custom 20-byte SKI + multi-RDN Subject DN preserves exact AKI == SKI!
+        // External-style CA with custom 20-byte SKI + multi-byte first OID arc (2.999.1) preserves exact Issuer DN & AKI == SKI!
         let ext_ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ext_ca_params = CertificateParams::default();
         let mut ext_dn = DistinguishedName::new();
         ext_dn.push(DnType::CountryName, "HK");
         ext_dn.push(DnType::OrganizationName, "Reach Lab");
+        ext_dn.push(DnType::CustomDnType(vec![2, 999, 1]), "multibyte-arc");
         ext_dn.push(DnType::CommonName, "External Custom SKI CA");
         ext_ca_params.distinguished_name = ext_dn;
         let custom_ski = vec![0x42u8; 20];
@@ -1015,6 +1107,27 @@ mod tests {
                 .any(|w| w == expected_aki_field.as_slice()),
             "signed leaf AKI must match external CA's custom SKI"
         );
+        // Verify rustls-webpki validates the signed leaf against the custom-OID CA!
+        let ext_client_cfg =
+            build_tls13_client_config(None, Some(&ext_ca_cert_path), None, vec![]).unwrap();
+        let ext_acceptor =
+            TlsStreamAcceptor::new(TlsServerConfig::new(&ext_leaf_cert, &ext_leaf_key)).unwrap();
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let s_task = tokio::spawn(async move {
+            let (mut s, _) = ext_acceptor.accept(box_stream(s_io)).await.unwrap();
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let mut c_tls = TlsConnector::from(ext_client_cfg)
+            .connect(ServerName::try_from("ext.reach.internal").unwrap(), c_io)
+            .await
+            .unwrap();
+        c_tls.write_all(b"ok").await.unwrap();
+        let mut r = [0u8; 2];
+        c_tls.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ok");
+        s_task.await.unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

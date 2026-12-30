@@ -40,6 +40,18 @@ impl IpNet {
     }
 }
 
+fn ipv4_net_with_prefix(v4: Ipv4Addr, prefix: u32) -> IpNet {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX.checked_shl(32 - prefix).unwrap_or(0)
+    };
+    IpNet::V4 {
+        network: u32::from(v4) & mask,
+        mask,
+    }
+}
+
 impl FromStr for IpNet {
     type Err = anyhow::Error;
 
@@ -54,27 +66,26 @@ impl FromStr for IpNet {
                 let prefix: u32 = prefix_str
                     .parse()
                     .with_context(|| format!("invalid prefix length in CIDR '{trimmed}'"))?;
-                match ip.to_canonical() {
+                match ip {
                     IpAddr::V4(v4) => {
                         ensure!(
                             prefix <= 32,
                             "IPv4 CIDR prefix must be 0..=32 in '{trimmed}'"
                         );
-                        let mask = if prefix == 0 {
-                            0
-                        } else {
-                            u32::MAX.checked_shl(32 - prefix).unwrap_or(0)
-                        };
-                        Ok(Self::V4 {
-                            network: u32::from(v4) & mask,
-                            mask,
-                        })
+                        Ok(ipv4_net_with_prefix(v4, prefix))
                     }
                     IpAddr::V6(v6) => {
                         ensure!(
                             prefix <= 128,
                             "IPv6 CIDR prefix must be 0..=128 in '{trimmed}'"
                         );
+                        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                            ensure!(
+                                prefix >= 96,
+                                "IPv4-mapped IPv6 CIDR '{trimmed}' requires prefix 96..=128"
+                            );
+                            return Ok(ipv4_net_with_prefix(mapped_v4, prefix - 96));
+                        }
                         let mask = if prefix == 0 {
                             0
                         } else {
@@ -158,6 +169,10 @@ async fn parse_proxy_v2_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Pr
         version == 0x2,
         "unsupported PROXY protocol version {version}"
     );
+    ensure!(
+        matches!(command, 0x0 | 0x1),
+        "unsupported PROXY v2 command 0x{command:x}"
+    );
 
     let fam_proto = header[13];
     let family = fam_proto >> 4;
@@ -166,11 +181,29 @@ async fn parse_proxy_v2_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Pr
         matches!(proto, 0x0..=0x2),
         "unsupported PROXY v2 transport protocol 0x{proto:x}"
     );
+    if command == 0x1 {
+        ensure!(
+            matches!(family, 0x0..=0x3),
+            "unsupported PROXY v2 address family 0x{family:x}"
+        );
+    }
+
     let addr_len = usize::from(u16::from_be_bytes([header[14], header[15]]));
     ensure!(
         addr_len <= MAX_PROXY_V2_ADDR_LEN,
         "PROXY protocol v2 address block {addr_len} exceeds {MAX_PROXY_V2_ADDR_LEN} bytes"
     );
+    if command == 0x1 && family == 0x1 {
+        ensure!(
+            addr_len >= 12,
+            "PROXY v2 IPv4 payload too short ({addr_len} bytes)"
+        );
+    } else if command == 0x1 && family == 0x2 {
+        ensure!(
+            addr_len >= 36,
+            "PROXY v2 IPv6 payload too short ({addr_len} bytes)"
+        );
+    }
 
     let mut payload = vec![0u8; addr_len];
     if addr_len > 0 {
@@ -178,29 +211,14 @@ async fn parse_proxy_v2_inner<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Pr
     }
 
     match command {
-        // LOCAL (e.g., load balancer health check)
         0x0 => Ok(ProxyV2Result::Local),
-        // PROXY
         0x1 => match family {
-            // AF_UNSPEC or AF_UNIX
             0x0 | 0x3 => Ok(ProxyV2Result::Unspec),
-            // AF_INET: 4B src + 4B dst + 2B src_port + 2B dst_port (+ optional TLVs)
             0x1 => {
-                ensure!(
-                    payload.len() >= 12,
-                    "PROXY v2 IPv4 payload too short ({} bytes)",
-                    payload.len()
-                );
                 let src = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
                 Ok(ProxyV2Result::Proxy(IpAddr::V4(src)))
             }
-            // AF_INET6: 16B src + 16B dst + 2B src_port + 2B dst_port (+ optional TLVs)
             0x2 => {
-                ensure!(
-                    payload.len() >= 36,
-                    "PROXY v2 IPv6 payload too short ({} bytes)",
-                    payload.len()
-                );
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&payload[..16]);
                 Ok(ProxyV2Result::Proxy(IpAddr::V6(Ipv6Addr::from(octets))))
@@ -228,6 +246,21 @@ mod tests {
         assert!(net.contains("10.255.0.1".parse().unwrap()));
         assert!(!net.contains("192.168.1.1".parse().unwrap()));
         assert!("10.0.0.0/33".parse::<IpNet>().is_err());
+
+        // Valid IPv4-mapped IPv6 CIDRs translate prefix 96..=128 -> IPv4 0..=32.
+        let mapped_8: IpNet = "::ffff:10.0.0.0/104".parse().unwrap();
+        assert!(mapped_8.contains("10.42.0.1".parse().unwrap()));
+        assert!(mapped_8.contains("::ffff:10.42.0.1".parse().unwrap()));
+        assert!(!mapped_8.contains("192.168.1.1".parse().unwrap()));
+
+        let mapped_host: IpNet = "::ffff:127.0.0.1/128".parse().unwrap();
+        assert!(mapped_host.contains("127.0.0.1".parse().unwrap()));
+        assert!(!mapped_host.contains("127.0.0.2".parse().unwrap()));
+
+        // Prefix < 96 on an IPv4-mapped IPv6 address must be rejected instead of widening to IPv4 /8!
+        assert!("::ffff:10.0.0.0/8".parse::<IpNet>().is_err());
+        assert!("::ffff:10.0.0.0/95".parse::<IpNet>().is_err());
+        assert!("::ffff:10.0.0.0/129".parse::<IpNet>().is_err());
     }
 
     #[tokio::test]
@@ -286,7 +319,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_invalid_signature_bad_proto_and_oversized_payload() {
+    async fn rejects_invalid_signature_bad_cmd_family_proto_and_oversized_payload() {
         let (mut w, mut r) = tokio::io::duplex(64);
         w.write_all(&[0x16u8; 16]).await.unwrap();
         assert!(parse_proxy_v2_header(&mut r).await.is_err());
@@ -304,8 +337,25 @@ mod tests {
         bad_proto.push(0x21);
         bad_proto.push(0x1F); // invalid transport protocol nibble 0xF
         bad_proto.extend_from_slice(&12u16.to_be_bytes());
-        bad_proto.extend_from_slice(&[0u8; 12]);
         w3.write_all(&bad_proto).await.unwrap();
         assert!(parse_proxy_v2_header(&mut r3).await.is_err());
+
+        // Invalid command nibble 0x2 must fail immediately on 16-byte header without waiting for payload.
+        let (mut w4, mut r4) = tokio::io::duplex(64);
+        let mut bad_cmd = Vec::from(PROXY_V2_SIG);
+        bad_cmd.push(0x22);
+        bad_cmd.push(0x11);
+        bad_cmd.extend_from_slice(&512u16.to_be_bytes());
+        w4.write_all(&bad_cmd).await.unwrap();
+        assert!(parse_proxy_v2_header(&mut r4).await.is_err());
+
+        // Invalid family nibble 0x4 must fail immediately on 16-byte header without waiting for payload.
+        let (mut w5, mut r5) = tokio::io::duplex(64);
+        let mut bad_fam = Vec::from(PROXY_V2_SIG);
+        bad_fam.push(0x21);
+        bad_fam.push(0x41);
+        bad_fam.extend_from_slice(&512u16.to_be_bytes());
+        w5.write_all(&bad_fam).await.unwrap();
+        assert!(parse_proxy_v2_header(&mut r5).await.is_err());
     }
 }
