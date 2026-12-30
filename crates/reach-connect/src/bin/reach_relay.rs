@@ -599,23 +599,41 @@ fn run_revoke(
         nodes_path.display(),
         invites_path.display()
     );
+    let mut reload_triggered = false;
     if removed_node && let Some(req) = resolve_relay_reload_req_path(config_path, nodes_path) {
-        let _ = write_file_atomic(&req, b"1\n", true);
+        match write_file_atomic(&req, b"1\n", true) {
+            Ok(()) => reload_triggered = true,
+            Err(err) => eprintln!(
+                "warning: failed to write reload marker {}: {err}",
+                req.display()
+            ),
+        }
         if let Some(cfg) = config_path
             && let Ok((cfg_home, _)) = ReachHome::resolve(None, Some(cfg))
         {
             let alt_req = cfg_home.relay_reload_req_file();
             if alt_req != req {
-                let _ = write_file_atomic(&alt_req, b"1\n", true);
+                match write_file_atomic(&alt_req, b"1\n", true) {
+                    Ok(()) => reload_triggered = true,
+                    Err(err) => eprintln!(
+                        "warning: failed to write reload marker {}: {err}",
+                        alt_req.display()
+                    ),
+                }
             }
         }
     }
+    let reload_note = if reload_triggered {
+        "reload marker triggered"
+    } else {
+        "reload marker NOT written; relay will apply on next poll/SIGHUP"
+    };
     match (removed_node, removed_invite) {
-        (true, true) => println!(
-            "Revoked enrolled node and pending invite for '{node_id}' (reload marker triggered)"
-        ),
+        (true, true) => {
+            println!("Revoked enrolled node and pending invite for '{node_id}' ({reload_note})")
+        }
         (true, false) => println!(
-            "Revoked node '{node_id}' from {} (reload marker triggered)",
+            "Revoked node '{node_id}' from {} ({reload_note})",
             nodes_path.display()
         ),
         (false, true) => println!(

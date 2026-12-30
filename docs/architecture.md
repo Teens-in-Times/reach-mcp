@@ -271,8 +271,8 @@ aliases, and non-enumerable `.ok` / `.content` / `.lines` / `.exitCode` /
 
 `reach` binds strictly to loopback addresses. All remote transport, proxy
 dialing, TLS termination, and relay multiplexing live in the zero-mutual-dep
-`crates/reach-connect` crate (`ring`-only cryptography; zero `aws-lc-*`,
-`native-tls`, `ed25519-dalek`, `hmac`, `sha2`, `sha1`, `v8`, `axum`, or `rmcp`):
+`crates/reach-connect` crate (`ring`-backed TLS; zero `reach-core`, `v8`,
+`tree-sitter*`, `portable-pty`, `vt100`, `rmcp`, `aws-lc-*`, `native-tls`, or `rustls-pemfile`):
 
 - **Five unified modes (`connect.json`)**: concurrent `ssh` (supervised
   `ssh -R` with process-tree isolation), `tls` (`tls-direct` TLS 1.3 with
@@ -367,7 +367,7 @@ Enforced statically via `syn` AST inspection in
 ### Automated fitness & CI gates
 
 - **`crates/reach-core/tests/arch_fitness.rs`**:
-  - `PROD_LINE_BUDGET = 1200` (`LEGACY_LINE_WHITELIST = &[]`) for every
+  - `PROD_LINE_BUDGET = 1600` (`LEGACY_LINE_WHITELIST = &[]`) for every
     production `.rs` file in both crates (before top-level `#[cfg(test)] mod`)
     and every `crates/reach-core/src/code_mode/js/*.js`, `web/js/*.js`, and
     `web/css/*.css` file.

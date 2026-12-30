@@ -16,7 +16,7 @@ use reach_connect::{
     },
     dialer::ProxyConfig,
     doctor::run_doctor,
-    fs_util::write_file_atomic,
+    fs_util::{rename_with_retry, write_file_atomic},
     home::ReachHome,
     keygen::{
         DEFAULT_SELF_SIGNED_DAYS, KeyAlgorithm, fingerprint_cert_file, generate_ca_cert,
@@ -28,6 +28,7 @@ use reach_connect::{
         gateway::validate_peer_name,
         host::perform_enrollment,
         proto::{InviteTicket, PROTOCOL_VERSION, PeerTicket},
+        server::invites::validate_invite_node_id,
     },
     ssh::PROXY_ENV_VAR,
     tls::mtls::MtlsMode,
@@ -525,6 +526,27 @@ fn run_keygen(action: KeygenCommand) -> Result<()> {
     Ok(())
 }
 
+fn ensure_join_target_writable(path: &Path, force: bool) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to overwrite symlink {}",
+            path.display()
+        );
+        ensure!(
+            !meta.is_dir(),
+            "refusing to overwrite directory {}",
+            path.display()
+        );
+        ensure!(
+            force,
+            "credential file already exists at {} (pass --force to overwrite)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 async fn run_join(
     home: &ReachHome,
     config_path: &Path,
@@ -546,6 +568,7 @@ async fn run_join(
     );
     let ep_name = name_override.unwrap_or_else(|| ticket.node_id.clone());
     validate_peer_name(&ep_name).context("invalid endpoint name for join")?;
+    validate_invite_node_id(&ep_name).context("endpoint name is not a safe credential filename")?;
 
     let proxy_cfg = proxy_raw
         .as_deref()
@@ -583,50 +606,75 @@ async fn run_join(
     let abs_cert = base_dir.join(&rel_cert);
     let abs_tls_key = base_dir.join(&rel_tls_key);
 
-    let key_existed = std::fs::symlink_metadata(&abs_key).is_ok();
-    let pub_existed = std::fs::symlink_metadata(&abs_pub).is_ok();
-    let cert_existed = std::fs::symlink_metadata(&abs_cert).is_ok();
-    let tls_key_existed = std::fs::symlink_metadata(&abs_tls_key).is_ok();
+    // Pre-validate final credential paths BEFORE staging or consuming the remote invite.
+    for dst in [&abs_key, &abs_pub, &abs_cert, &abs_tls_key] {
+        ensure_join_target_writable(dst, force)?;
+    }
 
-    let ed_res = generate_ed25519_keypair(&abs_key, Some(&abs_pub), force)?;
-    let cert_res = match generate_self_signed_cert_multi(
+    // Generate credentials into same-directory staged temp files so a failed `join --force`
+    // enrollment NEVER clobbers existing live keys or certificates on disk.
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staged_key = base_dir.join(format!("keys/.{ep_name}.join.{pid}.{nonce}.key"));
+    let staged_pub = base_dir.join(format!("keys/.{ep_name}.join.{pid}.{nonce}.pub"));
+    let staged_cert = base_dir.join(format!("certs/.{ep_name}.join.{pid}.{nonce}.crt"));
+    let staged_tls_key = base_dir.join(format!("certs/.{ep_name}.join.{pid}.{nonce}.key"));
+
+    struct StagedJoinGuard {
+        paths: [PathBuf; 4],
+        committed: bool,
+    }
+    impl Drop for StagedJoinGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                for p in &self.paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+    let mut staged_guard = StagedJoinGuard {
+        paths: [
+            staged_key.clone(),
+            staged_pub.clone(),
+            staged_cert.clone(),
+            staged_tls_key.clone(),
+        ],
+        committed: false,
+    };
+
+    let ed_res = generate_ed25519_keypair(&staged_key, Some(&staged_pub), true)?;
+    let cert_res = generate_self_signed_cert_multi(
         std::slice::from_ref(&ticket.sni_label),
-        &abs_cert,
-        &abs_tls_key,
+        &staged_cert,
+        &staged_tls_key,
         DEFAULT_SELF_SIGNED_DAYS,
         KeyAlgorithm::Ed25519,
-        force,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            if !key_existed {
-                let _ = std::fs::remove_file(&abs_key);
-            }
-            if !pub_existed {
-                let _ = std::fs::remove_file(&abs_pub);
-            }
-            return Err(err);
-        }
-    };
+        true,
+    )?;
 
-    let outcome = match perform_enrollment(&ticket, proxy_cfg, &ed_res.public_key_hex).await {
-        Ok(o) => o,
-        Err(err) => {
-            if !key_existed {
-                let _ = std::fs::remove_file(&abs_key);
-            }
-            if !pub_existed {
-                let _ = std::fs::remove_file(&abs_pub);
-            }
-            if !cert_existed {
-                let _ = std::fs::remove_file(&abs_cert);
-            }
-            if !tls_key_existed {
-                let _ = std::fs::remove_file(&abs_tls_key);
-            }
-            return Err(err);
-        }
-    };
+    let outcome = perform_enrollment(&ticket, proxy_cfg, &ed_res.public_key_hex).await?;
+
+    // Enrollment succeeded on the relay: atomically promote staged credentials into place.
+    for (staged, dst) in [
+        (&staged_key, &abs_key),
+        (&staged_pub, &abs_pub),
+        (&staged_cert, &abs_cert),
+        (&staged_tls_key, &abs_tls_key),
+    ] {
+        ensure_join_target_writable(dst, true)?;
+        rename_with_retry(staged, dst).with_context(|| {
+            format!(
+                "relay invite was consumed for '{}' but promoting credential to '{}' failed",
+                outcome.node_id,
+                dst.display()
+            )
+        })?;
+    }
+    staged_guard.committed = true;
     let new_ep = EndpointConfig::Relay(RelayEndpointConfig {
         name: ep_name.clone(),
         relay_host: ticket.relay_host.clone(),
@@ -1164,6 +1212,95 @@ mod tests {
         std::os::unix::fs::symlink(&target, &sym_path).unwrap();
         let err = run_init(&home, &sym_path, InitKind::Ssh, true).expect_err("must refuse symlink");
         assert!(err.to_string().contains("symlink"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_force_failure_preserves_existing_credentials_and_rejects_reserved_names() {
+        let dir =
+            std::env::temp_dir().join(format!("reach-connect-join-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = ReachHome::new(dir.clone());
+        let cfg_path = home.connect_config_file();
+        let keys_dir = dir.join("keys");
+        let certs_dir = dir.join("certs");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::create_dir_all(&certs_dir).unwrap();
+
+        let live_key = keys_dir.join("alice.key");
+        let live_pub = keys_dir.join("alice.pub");
+        let live_cert = certs_dir.join("alice.crt");
+        let live_tls_key = certs_dir.join("alice.key");
+        std::fs::write(&live_key, b"OLD_AUTH_KEY").unwrap();
+        std::fs::write(&live_pub, b"OLD_AUTH_PUB").unwrap();
+        std::fs::write(&live_cert, b"OLD_TLS_CERT").unwrap();
+        std::fs::write(&live_tls_key, b"OLD_TLS_KEY").unwrap();
+
+        // Reserve and immediately release a loopback port so enrollment deterministically fails.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ticket = InviteTicket {
+            v: PROTOCOL_VERSION,
+            relay_host: "127.0.0.1".to_owned(),
+            relay_port: closed_port,
+            control_sni: "ctrl.relay.test".to_owned(),
+            relay_spki_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            transport: RelayTransport::Wss,
+            ws_path: "/_reach_relay/ws".to_owned(),
+            node_id: "alice".to_owned(),
+            sni_label: "alice.reach.internal".to_owned(),
+            invite_token: "deadbeef".to_owned(),
+            expires_at_unix: now + 300,
+        };
+        let uri = ticket.encode_uri().unwrap();
+
+        // 1. Windows reserved device names & trailing dot must be rejected before any I/O.
+        for bad_name in ["NUL", "con", "COM1", "alice."] {
+            let err = run_join(
+                &home,
+                &cfg_path,
+                &uri,
+                Some(bad_name.to_owned()),
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect_err("reserved/unsafe join name must fail");
+            assert!(
+                !format!("{err:#}").is_empty(),
+                "expected clear error for {bad_name}"
+            );
+        }
+
+        // 2. Failed `join --force` must NOT clobber existing live credentials or leave temp files.
+        let err = run_join(&home, &cfg_path, &uri, None, None, None, true)
+            .await
+            .expect_err("enrollment against closed port must fail");
+        assert!(!format!("{err:#}").is_empty());
+        assert_eq!(std::fs::read(&live_key).unwrap(), b"OLD_AUTH_KEY");
+        assert_eq!(std::fs::read(&live_pub).unwrap(), b"OLD_AUTH_PUB");
+        assert_eq!(std::fs::read(&live_cert).unwrap(), b"OLD_TLS_CERT");
+        assert_eq!(std::fs::read(&live_tls_key).unwrap(), b"OLD_TLS_KEY");
+        for entry in std::fs::read_dir(&keys_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".join."), "leftover staged key file: {name}");
+        }
+        for entry in std::fs::read_dir(&certs_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".join."),
+                "leftover staged cert file: {name}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

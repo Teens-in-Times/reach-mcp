@@ -307,6 +307,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for KeepaliveStream<S> {
                 if this.rd_app_pos >= this.rd_app.len() {
                     this.rd_app.clear();
                     this.rd_app_pos = 0;
+                    if this.rd_app.capacity() > 128 * 1024 {
+                        this.rd_app.shrink_to(64 * 1024);
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }

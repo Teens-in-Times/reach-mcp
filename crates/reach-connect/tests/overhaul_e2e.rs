@@ -1011,3 +1011,117 @@ async fn blind_client_stream_flood_fails_fast_without_killing_host_session() {
     let _ = relay_task.await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn in_flight_auth_handshake_revoked_before_auth_frame_is_rejected() {
+    use reach_connect::relay::proto::{
+        AuthResult, ChallengeFrame, HostAuthKey, build_auth_frame, read_frame, write_frame,
+    };
+    use rustls_pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    let dir = temp_dir("inflight-revoke");
+    let relay_cert = dir.join("relay.crt");
+    let relay_key = dir.join("relay.key");
+    let node_key = dir.join("alice.key");
+    let node_pub = dir.join("alice.pub");
+    let nodes_file = dir.join("nodes.json");
+
+    let relay_cert_res =
+        generate_self_signed_cert("ctrl.rev.test", &relay_cert, &relay_key, 30, true).unwrap();
+    generate_ed25519_keypair(&node_key, Some(&node_pub), true).unwrap();
+    fs::write(
+        &nodes_file,
+        serde_json::to_vec(&serde_json::json!({
+            "nodes": [{
+                "node_id": "alice",
+                "sni_label": "alice.rev.internal",
+                "auth": "ed25519",
+                "key_file": node_pub
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let mut tls_cfg = TlsServerConfig::new(&relay_cert, &relay_key);
+    tls_cfg.alpn_protocols = vec![RELAY_ALPN.to_vec()];
+    let tls_acceptor = Arc::new(TlsStreamAcceptor::new(tls_cfg).unwrap());
+    let registry = Arc::new(ReloadableRegistry::load_file(&nodes_file).unwrap());
+    let metrics = Arc::new(RelayMetrics::new());
+    let relay_stop = CancellationToken::new();
+
+    let relay_task = tokio::spawn(run_relay_server_with_reloader_and_extras(
+        relay_listener,
+        HotReloadRelayParams {
+            control_sni: "ctrl.rev.test".to_owned(),
+            tls_acceptor,
+            registry: Arc::clone(&registry),
+            transport: RelayTransport::TlsAlpn,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+            max_streams_per_node: 16,
+            yamux_window_bytes: None,
+            limits: RelayLimits::new(RelayLimitsConfig::default()),
+            reload_poll_interval: Duration::from_secs(60),
+            reload_req_file: None,
+        },
+        RelayServerExtras {
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            invites: None,
+            metrics: Some(Arc::clone(&metrics)),
+            admin_listen: None,
+        },
+        relay_stop.clone(),
+    ));
+
+    // 1. Connect control TLS and read ChallengeFrame while alice is still registered.
+    let relay_pin = decode_sha256_hex(&relay_cert_res.spki_sha256_hex).unwrap();
+    let client_tls =
+        build_tls13_client_config_multi(&[relay_pin], None, None, vec![RELAY_ALPN.to_vec()])
+            .unwrap();
+    let connector = TlsConnector::from(client_tls);
+    let tcp = TcpStream::connect(relay_addr).await.unwrap();
+    let sn = ServerName::try_from("ctrl.rev.test".to_owned()).unwrap();
+    let mut tls = connector.connect(sn, tcp).await.unwrap();
+    let challenge: ChallengeFrame = read_frame(&mut tls).await.unwrap();
+
+    // 2. Revoke alice and reload registry BEFORE alice sends AuthFrame!
+    assert!(revoke_node_in_file(&nodes_file, "alice").unwrap());
+    assert!(registry.reload_if_changed().unwrap());
+
+    // 3. Alice sends a validly signed AuthFrame; relay MUST reject using the latest registry!
+    let auth_key = HostAuthKey::load(AuthAlgorithm::Ed25519, &node_key).unwrap();
+    let server_nonce = reach_connect::crypto::decode_sha256_hex(&challenge.server_nonce).unwrap();
+    let client_nonce = [0x42u8; 32];
+    let auth = build_auth_frame(
+        "ctrl.rev.test",
+        "alice",
+        "alice.rev.internal",
+        1,
+        &server_nonce,
+        &client_nonce,
+        &auth_key,
+    )
+    .unwrap();
+    write_frame(&mut tls, &auth).await.unwrap();
+    let reply: AuthResult = read_frame(&mut tls).await.unwrap();
+    assert!(
+        matches!(
+            reply,
+            AuthResult::AuthErr {
+                code: 401 | 403,
+                ..
+            }
+        ),
+        "in-flight handshake revoked before AuthFrame must fail closed, got: {reply:?}"
+    );
+    assert_eq!(metrics.active_node_count(), 0);
+    assert_eq!(metrics.auth_successes.load(Ordering::Relaxed), 0);
+
+    relay_stop.cancel();
+    let _ = relay_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}

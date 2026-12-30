@@ -182,7 +182,10 @@ pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+    let is_valid_port = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok()
+    };
+    if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((inside, after)) = rest.split_once(']') else {
             return false;
         };
@@ -190,20 +193,26 @@ pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
             let Some(port_str) = after.strip_prefix(':') else {
                 return false;
             };
-            if port_str.parse::<u16>().is_err() {
+            if !is_valid_port(port_str) {
                 return false;
             }
         }
-        inside
-    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
-        if port_str.parse::<u16>().is_err() {
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host_part = if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if !is_valid_port(port_str) {
             return false;
         }
         h
     } else {
         trimmed
     };
-    host_part.eq_ignore_ascii_case("localhost") || host_part == "127.0.0.1" || host_part == "::1"
+    host_part.eq_ignore_ascii_case("localhost")
+        || host_part
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_http_token_char(b: u8) -> bool {
@@ -1218,5 +1227,31 @@ Content-Length: 2\r\n\r\n";
         let _ = gw_task.await;
         let _ = backend_task.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_loopback_ips_and_rejects_signed_ports_or_bracketed_v4() {
+        for ok in [
+            "localhost",
+            "LOCALHOST:42400",
+            "127.0.0.1",
+            "127.0.0.1:42400",
+            "127.0.0.2:8080",
+            "[::1]",
+            "[::1]:42400",
+        ] {
+            assert!(is_loopback_host_header(ok), "expected loopback host: {ok}");
+        }
+        for bad in [
+            "",
+            "127.0.0.1:+80",
+            "[::1]:+443",
+            "[127.0.0.1]:8080",
+            "::1",
+            "evil.example.com:42400",
+            "10.0.0.1:42400",
+        ] {
+            assert!(!is_loopback_host_header(bad), "must reject host: {bad}");
+        }
     }
 }

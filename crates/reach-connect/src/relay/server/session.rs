@@ -27,7 +27,6 @@ use crate::{
             PROTOCOL_VERSION, read_frame, write_frame,
         },
         server::{
-            auth::NodeRegistry,
             invites::InviteStore,
             limits::RelayLimits,
             metrics::RelayMetrics,
@@ -214,7 +213,6 @@ async fn handle_connection(
         let tls_acceptor = rt.tls_source.current();
         let tls = tokio::time::timeout(CONTROL_HANDSHAKE_TIMEOUT, tls_acceptor.accept(prefixed))
             .await??;
-        let registry_snapshot = rt.registry.snapshot();
         match rt.transport {
             RelayTransport::Wss => {
                 let ws = tokio::time::timeout(
@@ -228,7 +226,6 @@ async fn handle_connection(
                 let res = handle_control_session(
                     ws,
                     rt,
-                    registry_snapshot,
                     router,
                     preauth_permit,
                     Some(ka),
@@ -245,7 +242,6 @@ async fn handle_connection(
                 return handle_control_session(
                     tls,
                     rt,
-                    registry_snapshot,
                     router,
                     preauth_permit,
                     None,
@@ -299,14 +295,11 @@ async fn handle_connection(
         Arc::clone(&rt.metrics.bytes_rx),
         Arc::clone(&rt.metrics.bytes_tx),
     );
-    let fwd_stop = stop.child_token();
     tokio::select! {
-        res = copy_bidirectional_with_cancel(&mut tcp, &mut metered_mux, &fwd_stop) => {
+        res = copy_bidirectional_with_cancel(&mut tcp, &mut metered_mux, &stop) => {
             let _ = res;
         }
-        _ = active_stop.cancelled() => {
-            fwd_stop.cancel();
-        }
+        _ = active_stop.cancelled() => {}
     }
     Ok(())
 }
@@ -315,7 +308,6 @@ async fn handle_connection(
 async fn handle_control_session<S>(
     mut stream: S,
     rt: Arc<RelayRuntime>,
-    registry_snapshot: Arc<NodeRegistry>,
     router: RelayRouter,
     preauth_permit: OwnedSemaphorePermit,
     ws_keepalive: Option<Arc<WsKeepaliveState>>,
@@ -354,7 +346,6 @@ where
             handle_auth_session(
                 stream,
                 rt,
-                registry_snapshot,
                 router,
                 preauth_permit,
                 ws_keepalive,
@@ -498,7 +489,6 @@ where
 async fn handle_auth_session<S>(
     mut stream: S,
     rt: Arc<RelayRuntime>,
-    registry_snapshot: Arc<NodeRegistry>,
     router: RelayRouter,
     preauth_permit: OwnedSemaphorePermit,
     ws_keepalive: Option<Arc<WsKeepaliveState>>,
@@ -510,6 +500,8 @@ async fn handle_auth_session<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    // Capture the freshest registry snapshot right after reading AuthFrame (never before WS/frame I/O).
+    let registry_snapshot = rt.registry.snapshot();
     let sni_label = match registry_snapshot.authenticate(&rt.control_sni, server_nonce, &auth) {
         Ok(sni) => sni,
         Err((code, msg)) => {
@@ -576,6 +568,27 @@ where
         sni_label: &sni_label,
         epoch: auth.next_epoch,
     };
+
+    // Close the revoke-vs-auth TOCTOU window: now that our epoch slot + `session_stop` are visible
+    // to `disconnect_and_prune_unregistered`, re-check the live registry before emitting `AuthOk`.
+    // Any revoke reload running before `try_reserve_epoch` is caught by `!contains_sni`; any reload
+    // running after `try_reserve_epoch` cancels `session_stop` and evicts our router slot.
+    if !rt.registry.snapshot().contains_sni(&sni_label) || session_stop.is_cancelled() {
+        rt.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::time::timeout(
+            CONTROL_HANDSHAKE_TIMEOUT,
+            write_frame(
+                &mut stream,
+                &AuthResult::AuthErr {
+                    code: 403,
+                    message: "node has been revoked".to_owned(),
+                    current_epoch: None,
+                },
+            ),
+        )
+        .await;
+        return Ok(());
+    }
 
     let negotiate_ka_v1 = allow_ka_v1 && auth.caps.iter().any(|c| c == CAP_KEEPALIVE_V1);
     let ok_caps = if negotiate_ka_v1 {

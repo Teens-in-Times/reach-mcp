@@ -21,6 +21,7 @@ fn now_unix() -> u64 {
 
 #[derive(Clone)]
 struct ActiveNodeRecord {
+    session_id: u64,
     node_id: String,
     sni_label: String,
     epoch: u64,
@@ -85,6 +86,7 @@ pub struct RelayMetrics {
     pub dos_preauth_drops: AtomicU64,
     pub dos_stream_drops: AtomicU64,
     last_reload_unix: AtomicU64,
+    next_session_id: AtomicU64,
     active_nodes: Mutex<HashMap<String, ActiveNodeRecord>>,
 }
 
@@ -112,6 +114,7 @@ impl RelayMetrics {
             dos_preauth_drops: AtomicU64::new(0),
             dos_stream_drops: AtomicU64::new(0),
             last_reload_unix: AtomicU64::new(0),
+            next_session_id: AtomicU64::new(1),
             active_nodes: Mutex::new(HashMap::new()),
         }
     }
@@ -138,12 +141,14 @@ impl RelayMetrics {
         epoch: u64,
         keepalive: Option<Arc<WsKeepaliveState>>,
     ) -> NodeSessionMetricsGuard {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let mut map = lock_or_recover(&self.active_nodes);
         let should_insert = map.get(&sni_label).is_none_or(|cur| epoch >= cur.epoch);
         if should_insert {
             map.insert(
                 sni_label.clone(),
                 ActiveNodeRecord {
+                    session_id,
                     node_id,
                     sni_label: sni_label.clone(),
                     epoch,
@@ -157,7 +162,7 @@ impl RelayMetrics {
         NodeSessionMetricsGuard {
             metrics: Arc::clone(self),
             sni_label,
-            epoch,
+            session_id,
             active: should_insert,
         }
     }
@@ -227,7 +232,7 @@ impl RelayMetrics {
 pub struct NodeSessionMetricsGuard {
     metrics: Arc<RelayMetrics>,
     sni_label: String,
-    epoch: u64,
+    session_id: u64,
     active: bool,
 }
 
@@ -239,7 +244,7 @@ impl Drop for NodeSessionMetricsGuard {
         let mut map = lock_or_recover(&self.metrics.active_nodes);
         if map
             .get(&self.sni_label)
-            .is_some_and(|rec| rec.epoch == self.epoch)
+            .is_some_and(|rec| rec.session_id == self.session_id)
         {
             map.remove(&self.sni_label);
         }
@@ -259,5 +264,41 @@ impl Drop for ForwardedStreamGuard {
         if let Some(node) = &self.node_active {
             node.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_epoch_reconnect_guard_drop_does_not_remove_newer_session() {
+        let metrics = Arc::new(RelayMetrics::new());
+        let g1 = metrics.register_node_session(
+            "alice".to_owned(),
+            "alice.reach.internal".to_owned(),
+            1,
+            None,
+        );
+        assert_eq!(metrics.active_node_count(), 1);
+
+        // Simulate rapid revoke -> re-enroll at epoch 1 before old session finishes draining.
+        let g2 = metrics.register_node_session(
+            "alice".to_owned(),
+            "alice.reach.internal".to_owned(),
+            1,
+            None,
+        );
+        assert_eq!(metrics.active_node_count(), 1);
+
+        drop(g1);
+        assert_eq!(
+            metrics.active_node_count(),
+            1,
+            "dropping older epoch=1 guard must not erase newer epoch=1 session metrics"
+        );
+
+        drop(g2);
+        assert_eq!(metrics.active_node_count(), 0);
     }
 }

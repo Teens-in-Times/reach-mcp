@@ -9,9 +9,9 @@ Standalone Rust MCP execution plane (Layout A) split into two strictly decoupled
 
 Enforced by `crates/reach-core/tests/arch_fitness.rs`, `catalog::tests`, and `code_mode/wire_ts_contract_tests.rs`:
 
-1. **1,200-Line Budget (`PROD_LINE_BUDGET = 1200`, `LEGACY_LINE_WHITELIST = &[]`)**: applies to every production `.rs` file in both crates (before top-level `#[cfg(test)] mod`) **and** every `crates/reach-core/src/code_mode/js/*.js` (and `web/{js,css}/*`) file (all lines including comments).
+1. **1,600-Line Budget (`PROD_LINE_BUDGET = 1600`, `LEGACY_LINE_WHITELIST = &[]`)**: applies to every production `.rs` file in both crates (before top-level `#[cfg(test)] mod`) **and** every `crates/reach-core/src/code_mode/js/*.js` (and `web/{js,css}/*`) file (all lines including comments).
 2. **Zero Production `.unwrap()`**: `.unwrap()` and `.unwrap_unchecked(` are forbidden in all non-test `.rs` items across both crates.
-3. **Crate Decoupling & Dependency Bans**: `reach-core` never depends on `reach-connect`. `reach-connect` never depends on `reach-core`, `reach-mcp`, `v8`, `tree-sitter*`, `portable-pty`, `vt100`, `axum`, `rmcp`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, `rustls-pemfile`, `ed25519-dalek`, `hmac`, `sha2`, or `sha1`.
+3. **Crate Decoupling & Dependency Bans**: `reach-core` never depends on `reach-connect`. `reach-connect` never depends on `reach-core`, `reach-mcp`, `v8`, `tree-sitter*`, `portable-pty`, `vt100`, `rmcp`, `aws-lc-rs`, `aws-lc-sys`, `native-tls`, or `rustls-pemfile`.
 4. **Acyclic Top-Level Module DAGs** (strictly ordered low → high; never import rightward/upward):
    - `reach-core` (`lib.rs`):
      - **T0**: `error`, `util`, `sleep` → `types`, `image`, `media`, `transfer` → `operation` (`OperationKind` SSOT), `outline`, `windows_pty` (forbidden: `engine`, `code_mode`, `jobs`, `http`)
