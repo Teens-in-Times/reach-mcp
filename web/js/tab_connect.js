@@ -150,6 +150,7 @@ function buildKeygenSection(actions, binAvail) {
     "primary",
     async () => {
       if (runBtn.disabled) return;
+      const epoch = store.authEpoch;
       runBtn.dataset.busy = "1";
       runBtn.disabled = true;
       try {
@@ -159,11 +160,11 @@ function buildKeygenSection(actions, binAvail) {
           body.days = Number(daysInput.value || 3650);
         }
         const res = await actions.onKeygen?.(body);
-        if (!res) return;
+        if (!res || epoch !== store.authEpoch) return;
         kg.lastResult = res;
         renderKeygenResult(res);
       } catch (err) {
-        showToast(err.message || t("生成失败"), "err");
+        if (epoch === store.authEpoch) showToast(err.message || t("生成失败"), "err");
       } finally {
         delete runBtn.dataset.busy;
         const liveAvail = runBtn.dataset.binAvail !== undefined ? runBtn.dataset.binAvail === "1" : Boolean(binAvail);

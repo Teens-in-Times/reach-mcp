@@ -63,6 +63,14 @@ function cloneEndpointDraft(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+let activeEndpointRerender = null;
+
+export function rerenderOpenEndpointModal() {
+  if ($("endpoint-dialog")?.open && typeof activeEndpointRerender === "function") {
+    activeEndpointRerender();
+  }
+}
+
 export function openEndpointModal(index, existing, onSaveEndpoint) {
   const form = $("endpoint-form");
   if (!form) return;
@@ -214,12 +222,16 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       );
     }
 
+    const prevAdvOpen = Boolean(
+      (form.children || []).find((c) => c?.tagName === "DETAILS")?.open,
+    );
     const advAccordion = el(
       "details",
       "accordion",
       el("summary", {}, t("高级字段 (advanced / optional)")),
       el("div", "form-grid", ...advFields),
     );
+    if (prevAdvOpen) advAccordion.open = true;
     submitBtn = el("button", { type: "submit", class: "primary" }, t("应用端点"));
 
     form.replaceChildren(
@@ -233,6 +245,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       ),
     );
   }
+  activeEndpointRerender = renderFields;
 
   let submitBtn = null;
   form.onsubmit = async (e) => {

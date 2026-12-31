@@ -92,6 +92,36 @@ const SECURITY_HEADERS = {
   "cache-control": "no-store",
 };
 
+const UPSTREAM_LOOPBACK_ORIGINS = [
+  `http://127.0.0.1:${BACKEND_PORT}`,
+  `http://localhost:${BACKEND_PORT}`,
+  `http://[::1]:${BACKEND_PORT}`,
+];
+
+export function rewriteProxyResponseHeaders(upHeaders = {}) {
+  const outHeaders = {};
+  for (const [k, v] of Object.entries(upHeaders)) {
+    outHeaders[k.toLowerCase()] = v;
+  }
+  for (const [secKey, secVal] of Object.entries(SECURITY_HEADERS)) {
+    if (secKey === "cache-control") continue;
+    if (outHeaders[secKey] === undefined) {
+      outHeaders[secKey] = secVal;
+    }
+  }
+  if (typeof outHeaders.location === "string") {
+    const loc = outHeaders.location;
+    const lowerLoc = loc.toLowerCase();
+    for (const upOrigin of UPSTREAM_LOOPBACK_ORIGINS) {
+      if (lowerLoc === upOrigin || lowerLoc.startsWith(`${upOrigin}/`) || lowerLoc.startsWith(`${upOrigin}?`) || lowerLoc.startsWith(`${upOrigin}#`)) {
+        outHeaders.location = `http://127.0.0.1:${DEV_PORT}${loc.slice(upOrigin.length)}`;
+        break;
+      }
+    }
+  }
+  return outHeaders;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function runBin(binArgs, { quiet = true } = {}) {
@@ -195,11 +225,15 @@ export function resolveStatic(pathname, labWebDir = LAB_WEB) {
   if (pathname === "/" || pathname === "/index.html") {
     const file = path.join(labWebDir, "index.html");
     try {
-      if (!fs.statSync(file).isFile()) return null;
+      const realBase = fs.realpathSync(labWebDir);
+      const realFile = fs.realpathSync(file);
+      if (!realFile.startsWith(`${realBase}${path.sep}`) || !fs.statSync(realFile).isFile()) {
+        return null;
+      }
+      return { file: realFile, type: "text/html; charset=utf-8", html: true };
     } catch {
       return null;
     }
-    return { file, type: "text/html; charset=utf-8", html: true };
   }
   const match = /^\/web\/(js|css)\/([A-Za-z0-9._-]+)$/.exec(pathname);
   if (!match) return null;
@@ -209,14 +243,18 @@ export function resolveStatic(pathname, labWebDir = LAB_WEB) {
   const file = path.resolve(baseDir, name);
   if (!file.startsWith(`${baseDir}${path.sep}`)) return null;
   try {
-    if (!fs.statSync(file).isFile()) return null;
+    const realBase = fs.realpathSync(baseDir);
+    const realFile = fs.realpathSync(file);
+    if (!realFile.startsWith(`${realBase}${path.sep}`) || !fs.statSync(realFile).isFile()) {
+      return null;
+    }
+    return {
+      file: realFile,
+      type: kind === "js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
+    };
   } catch {
     return null;
   }
-  return {
-    file,
-    type: kind === "js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
-  };
 }
 
 const LIVE_CLIENT = `(() => {
@@ -226,10 +264,11 @@ const LIVE_CLIENT = `(() => {
     try { msg = JSON.parse(event.data); } catch { return; }
     if (msg.type === "css" && msg.name) {
       for (const link of [...document.querySelectorAll('link[rel="stylesheet"]')]) {
-        const href = link.getAttribute("href") || "";
-        if (!href.endsWith("/web/css/" + msg.name)) continue;
+        const rawHref = link.getAttribute("href") || "";
+        const baseHref = rawHref.split("?")[0];
+        if (!baseHref.endsWith("/web/css/" + msg.name)) continue;
         const next = link.cloneNode();
-        next.href = href + "?v=" + Date.now();
+        next.href = baseHref + "?v=" + Date.now();
         next.onload = () => link.remove();
         next.onerror = () => next.remove();
         link.parentNode.insertBefore(next, link.nextSibling);
@@ -333,6 +372,7 @@ const server = http.createServer((req, res) => {
     res.write(": connected\n\n");
     sseClients.add(res);
     req.on("close", () => sseClients.delete(res));
+    res.on("error", () => sseClients.delete(res));
     return;
   }
 
@@ -389,10 +429,7 @@ const server = http.createServer((req, res) => {
       upRes.on("error", (err) => {
         if (!res.writableEnded) res.destroy(err);
       });
-      const outHeaders = { ...upRes.headers };
-      if (typeof outHeaders.location === "string") {
-        outHeaders.location = outHeaders.location.replace(UPSTREAM_ORIGIN, `http://127.0.0.1:${DEV_PORT}`);
-      }
+      const outHeaders = rewriteProxyResponseHeaders(upRes.headers);
       res.writeHead(upRes.statusCode || 502, outHeaders);
       upRes.pipe(res);
     },

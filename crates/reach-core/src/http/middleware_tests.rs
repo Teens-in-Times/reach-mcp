@@ -339,3 +339,28 @@ fn reject_sets_security_headers_and_preserves_www_authenticate() {
     );
     assert_eq!(r429.headers().get(header::RETRY_AFTER).unwrap(), "1");
 }
+
+#[test]
+fn sharded_auth_rate_limiter_respects_custom_window_retry_after_and_strict_global_cap() {
+    let limiter = ShardedAuthRateLimiter::new();
+    let t0 = Instant::now();
+    let window = Duration::from_secs(120);
+
+    assert_eq!(limiter.check("cred-a", t0, window, 1), None);
+    assert_eq!(
+        limiter.check("cred-a", t0 + Duration::from_secs(30), window, 1),
+        Some(90),
+        "Retry-After must reflect configured window rather than hardcoded 60s"
+    );
+
+    // Fill global cap across distinct credentials; total_len() must never exceed MAX_AUTH_RATE_BUCKETS (4096).
+    for i in 0..5500 {
+        let _ = limiter.check(&format!("flood-cred-{i}"), t0, window, 10);
+    }
+    assert!(
+        limiter.total_len() <= MAX_AUTH_RATE_BUCKETS,
+        "global bucket count {} exceeded cap {}",
+        limiter.total_len(),
+        MAX_AUTH_RATE_BUCKETS
+    );
+}

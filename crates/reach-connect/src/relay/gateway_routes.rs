@@ -575,6 +575,7 @@ pub(super) async fn dial_peer_routes(
     let mut last_timed_out = false;
     let mut last_tls_error = false;
     let mut last_err: Option<anyhow::Error> = None;
+    let mut hard_tls_err: Option<anyhow::Error> = None;
 
     for idx in order {
         let route = &routes[idx];
@@ -592,11 +593,22 @@ pub(super) async fn dial_peer_routes(
                 err,
             } => {
                 lock_or_recover(&route.health).record_failure(&format!("{err:#}"));
+                if tls_error && !timed_out && hard_tls_err.is_none() {
+                    hard_tls_err = Some(anyhow!("{err:#}"));
+                }
                 last_timed_out = timed_out;
                 last_tls_error = tls_error;
                 last_err = Some(err);
             }
         }
+    }
+
+    if let Some(tls_err) = hard_tls_err {
+        return RouteDialOutcome::Failed {
+            timed_out: false,
+            tls_error: true,
+            err: tls_err,
+        };
     }
 
     RouteDialOutcome::Failed {
@@ -751,4 +763,66 @@ pub(super) fn peer_route_snapshots(
         .or_else(|| snaps.iter().find(|s| s.healthy))
         .map(|s| s.label.clone());
     (active, snaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dial_peer_routes_preserves_hard_tls_failure_across_subsequent_route_failure() {
+        // Primary TLS route sends plain non-TLS bytes and closes (triggering immediate TLS record/pin error),
+        // while secondary local route points to an unbound loopback port (connection refused, non-TLS error).
+        let fake_tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_tls_addr = fake_tls.local_addr().unwrap();
+        let fake_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = fake_tls.accept().await {
+                use tokio::io::AsyncWriteExt as _;
+                let _ = sock.write_all(b"NOT_TLS_SERVER_HELLO\r\n").await;
+            }
+        });
+
+        let dead_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_probe.local_addr().unwrap();
+        drop(dead_probe);
+
+        let raw_routes = [
+            GatewayRoute::Tls {
+                label: Some("primary-tls".to_owned()),
+                host: "127.0.0.1".to_owned(),
+                port: fake_tls_addr.port(),
+                sni: "desk.reach.internal".to_owned(),
+                pinned_spki_sha256: vec![[0x11; 32]],
+                proxy: None,
+                client_cert: None,
+                client_key: None,
+                connect_timeout_ms: Some(1_000),
+            },
+            GatewayRoute::Local {
+                label: Some("fallback-dead".to_owned()),
+                target: dead_addr,
+                connect_timeout_ms: Some(300),
+            },
+        ];
+        let prepared_routes: Vec<PreparedRoute> = raw_routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| PreparedRoute::from_route_with_prev("desk", i, r, true, None).unwrap())
+            .collect();
+        let stop = CancellationToken::new();
+        match dial_peer_routes("desk", &prepared_routes, &stop).await {
+            RouteDialOutcome::Failed {
+                timed_out,
+                tls_error,
+                err,
+            } => {
+                assert!(
+                    tls_error && !timed_out,
+                    "hard TLS error on primary route must not be masked by fallback failure: timed_out={timed_out}, tls_error={tls_error}, err={err:#}"
+                );
+            }
+            _ => panic!("expected RouteDialOutcome::Failed"),
+        }
+        let _ = fake_task.await;
+    }
 }

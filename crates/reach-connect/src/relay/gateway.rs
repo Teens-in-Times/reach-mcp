@@ -901,7 +901,7 @@ async fn read_request_head(
                     local,
                     "431 Request Header Fields Too Large",
                     r#"{"error":"request header exceeds 64 KiB"}"#,
-                    false,
+                    buf.starts_with(b"HEAD "),
                 )
                 .await;
                 return Ok(None);
@@ -914,7 +914,7 @@ async fn read_request_head(
                 local,
                 "431 Request Header Fields Too Large",
                 r#"{"error":"request header exceeds 64 KiB"}"#,
-                false,
+                buf.starts_with(b"HEAD "),
             )
             .await;
             return Ok(None);
@@ -932,7 +932,7 @@ async fn read_request_head(
                         local,
                         "408 Request Timeout",
                         r#"{"error":"timed out reading HTTP request headers"}"#,
-                        false,
+                        buf.starts_with(b"HEAD "),
                     )
                     .await;
                     return Ok(None);
@@ -2105,6 +2105,20 @@ Content-Length: 2\r\n\r\n";
         assert!(
             r502.ends_with("\r\n\r\n"),
             "HEAD 502 must omit body: {r502}"
+        );
+
+        // 5. HEAD pre-parse 431 Request Header Fields Too Large (> 64 KiB)
+        let mut huge_head = b"HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ".to_vec();
+        huge_head.extend(std::iter::repeat_n(b'a', 66 * 1024));
+        huge_head.extend_from_slice(b"\r\n\r\n");
+        let r431 = send_raw(gw_addr, &huge_head).await;
+        assert!(
+            r431.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "got: {r431}"
+        );
+        assert!(
+            r431.ends_with("\r\n\r\n"),
+            "HEAD 431 must omit body: {r431}"
         );
 
         gw_stop.cancel();

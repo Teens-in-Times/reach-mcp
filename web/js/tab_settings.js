@@ -82,12 +82,18 @@ function buildConfigCard(actions) {
     );
   }
 
+  let saveInFlight = false;
+  const saveBtn = el("button", { id: "cfg-save-btn", type: "submit", class: "primary" }, t("保存 config.json"));
   const form = el(
     "form",
     {
       id: "config-form",
       onSubmit: async (e) => {
         e.preventDefault();
+        if (saveInFlight || saveBtn.disabled) return;
+        const epoch = store.authEpoch;
+        saveInFlight = true;
+        saveBtn.disabled = true;
         const payload = serializeConfigForm({
           listen: listenEl.value,
           admin_listen: adminEl.value,
@@ -108,13 +114,17 @@ function buildConfigCard(actions) {
         });
         try {
           const res = await actions.onSaveConfig?.(payload);
-          if (res?.restart_required) {
+          if (epoch !== store.authEpoch || !res) return;
+          if (res.restart_required) {
             showToast(t("配置已保存（变更：{fields}），请重启生效", { fields: (res.changed_fields || []).join(", ") }), "ok");
           } else {
             showToast(t("配置已保存（无字段变更）"), "ok");
           }
         } catch (err) {
-          showToast(err.message || t("保存配置失败"), "err");
+          if (epoch === store.authEpoch) showToast(err.message || t("保存配置失败"), "err");
+        } finally {
+          saveInFlight = false;
+          saveBtn.disabled = false;
         }
       },
     },
@@ -162,7 +172,7 @@ function buildConfigCard(actions) {
       "div",
       "dialog-foot",
       statusWrap,
-      el("button", { id: "cfg-save-btn", type: "submit", class: "primary" }, t("保存 config.json")),
+      saveBtn,
     ),
   );
   const markDirty = () => { form.dataset.dirty = "1"; };
@@ -202,14 +212,23 @@ function buildUpgradeStatusSummary(actions) {
     pills.append(pill(t("最近{op}：{phase}{target}{mode}", { op: opLbl, phase: up.phase, target, mode }), upgradePhaseTone(up.phase)));
   }
   if (st.rollback_available && slot) {
+    const rbBtn = button(
+      t("回滚至 v{v}", { v: slot.from_version }),
+      "quiet btn-sm",
+      async () => {
+        if (rbBtn.disabled || store.restarting || store.upgrading) return;
+        rbBtn.disabled = true;
+        try {
+          await actions.onRollbackCore?.({ core_only: Boolean($("upgrade-core-only")?.checked ?? true) });
+        } finally {
+          rbBtn.disabled = Boolean(store.upgrading || store.state?.upgrade_active);
+        }
+      },
+      { id: "upgrade-rollback-btn", disabled: busy },
+    );
     pills.append(
       pill(t("可回滚至 v{v}{coreOnly}", { v: slot.from_version, coreOnly: slot.core_only ? " (core-only)" : "" }), "warn"),
-      button(
-        t("回滚至 v{v}", { v: slot.from_version }),
-        "quiet btn-sm",
-        () => actions.onRollbackCore?.({ core_only: Boolean($("upgrade-core-only")?.checked ?? true) }),
-        { id: "upgrade-rollback-btn", disabled: busy },
-      ),
+      rbBtn,
     );
   }
   const nodes = [pills];
@@ -231,16 +250,23 @@ function buildUpgradeCard(actions) {
     type: "checkbox",
     checked: true,
   });
+  const submitBtn = el("button", { id: "upgrade-submit-btn", type: "submit", class: "primary", disabled: busy }, t("执行版本升级"));
   const form = el(
     "form",
     {
       id: "upgrade-form",
       onSubmit: async (e) => {
         e.preventDefault();
+        if (submitBtn.disabled || store.restarting || store.upgrading) return;
+        submitBtn.disabled = true;
         const version = String(verEl.value || "").trim();
         const payload = { core_only: Boolean(coreOnlyEl.checked) };
         if (version) payload.version = version;
-        await actions.onUpgradeCore?.(payload);
+        try {
+          await actions.onUpgradeCore?.(payload);
+        } finally {
+          submitBtn.disabled = Boolean(store.upgrading || store.state?.upgrade_active);
+        }
       },
     },
     buildUpgradeStatusSummary(actions),
@@ -258,7 +284,7 @@ function buildUpgradeCard(actions) {
       "div",
       "dialog-foot",
       el("span", "muted", t("两阶段安全升级：先在线下载校验并预检新版二进制，再由独立进程原子切换并自动验证 /health。")),
-      el("button", { id: "upgrade-submit-btn", type: "submit", class: "primary", disabled: busy }, t("执行版本升级")),
+      submitBtn,
     ),
   );
   return sectionCard(

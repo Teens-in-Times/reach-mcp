@@ -27,6 +27,14 @@ export function buildIssuePayload(formData) {
   return payload;
 }
 
+let activeTokenDialogRerender = null;
+
+export function rerenderOpenTokenDialog() {
+  if ($("token-dialog")?.open && typeof activeTokenDialogRerender === "function") {
+    activeTokenDialogRerender();
+  }
+}
+
 export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", isFresh = false } = {}) {
   const body = $("token-dialog-body");
   if (!body) return;
@@ -35,64 +43,69 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
   let hdrMode = mode || "auto";
   let hdrSurface = surface || "auto";
 
-  const codePre = el("pre", { id: "mcp-config-output", class: "code-block" });
-  const fileHint = el("span", { id: "mcp-config-filename", class: "mono" });
-  const updateSnippet = () => {
-    const out = generateMcpConfig(activeClient, { url: customUrl, token: token || "<YOUR_TOKEN>", mode: hdrMode, surface: hdrSurface });
-    fileHint.textContent = t("目标文件：{filename}", { filename: out.filename });
-    codePre.textContent = out.content;
-  };
+  const renderDialogBody = () => {
+    const codePre = el("pre", { id: "mcp-config-output", class: "code-block" });
+    const fileHint = el("span", { id: "mcp-config-filename", class: "mono" });
+    const updateSnippet = () => {
+      const out = generateMcpConfig(activeClient, { url: customUrl, token: token || "<YOUR_TOKEN>", mode: hdrMode, surface: hdrSurface });
+      fileHint.textContent = t("目标文件：{filename}", { filename: out.filename });
+      codePre.textContent = out.content;
+    };
 
-  const segButtons = MCP_CLIENTS.map((c) =>
-    el("button", {
-      type: "button", class: "seg-btn", "data-mcp-client": c.id, "aria-pressed": String(c.id === activeClient),
-      onClick: () => {
-        activeClient = c.id;
-        for (const b of segButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-mcp-client") === activeClient));
-        updateSnippet();
-      },
-    }, c.label),
-  );
+    const segButtons = MCP_CLIENTS.map((c) =>
+      el("button", {
+        type: "button", class: "seg-btn", "data-mcp-client": c.id, "aria-pressed": String(c.id === activeClient),
+        onClick: () => {
+          activeClient = c.id;
+          for (const b of segButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-mcp-client") === activeClient));
+          updateSnippet();
+        },
+      }, c.label),
+    );
 
-  const urlInput = el("input", {
-    id: "mcp-custom-url", type: "url", value: customUrl, placeholder: "https://your-reverse-proxy.example.com/mcp",
-    onInput: (e) => { customUrl = e.target.value; updateSnippet(); },
-  });
-  const makeSelect = (id, opts, current, onChange) =>
-    el("select", { id, onChange }, ...opts.map(([v, lbl]) => el("option", { value: v, selected: current === v }, lbl)));
+    const urlInput = el("input", {
+      id: "mcp-custom-url", type: "url", value: customUrl, placeholder: "https://your-reverse-proxy.example.com/mcp",
+      onInput: (e) => { customUrl = e.target.value; updateSnippet(); },
+    });
+    const makeSelect = (id, opts, current, onChange) =>
+      el("select", { id, onChange }, ...opts.map(([v, lbl]) => el("option", { value: v, selected: current === v }, lbl)));
 
-  const modeSelect = makeSelect("mcp-header-mode", [["auto", t("不附带 X-Reach-Mode")], ["code", "code"], ["remote", "remote"]], hdrMode, (e) => { hdrMode = e.target.value; updateSnippet(); });
-  const surfaceSelect = makeSelect("mcp-header-surface", [["auto", t("不附带 X-Reach-Surface")], ["split", t("split (4 工具)")], ["unified", t("unified (3 工具)")]], hdrSurface, (e) => { hdrSurface = e.target.value; updateSnippet(); });
+    const modeSelect = makeSelect("mcp-header-mode", [["auto", t("不附带 X-Reach-Mode")], ["code", "code"], ["remote", "remote"]], hdrMode, (e) => { hdrMode = e.target.value; updateSnippet(); });
+    const surfaceSelect = makeSelect("mcp-header-surface", [["auto", t("不附带 X-Reach-Surface")], ["split", t("split (4 工具)")], ["unified", t("unified (3 工具)")]], hdrSurface, (e) => { hdrSurface = e.target.value; updateSnippet(); });
 
-  const nodes = [];
-  if (isFresh && token) {
-    nodes.push(
-      el("div", "stack",
-        el("span", "meta-label", t("一次性明文 Token（关闭弹窗后无法再次查看）")),
-        el("div", "spotlight-box fresh-token",
-          el("code", { id: "issued-raw-token", class: "spotlight-code" }, token),
-          button(t("复制 Token"), "primary btn-sm", () => copyText(token, t("已复制明文 Token")), { iconName: "copy" }),
+    const nodes = [];
+    if (isFresh && token) {
+      nodes.push(
+        el("div", "stack",
+          el("span", "meta-label", t("一次性明文 Token（关闭弹窗后无法再次查看）")),
+          el("div", "spotlight-box fresh-token",
+            el("code", { id: "issued-raw-token", class: "spotlight-code" }, token),
+            button(t("复制 Token"), "primary btn-sm", () => copyText(token, t("已复制明文 Token")), { iconName: "copy" }),
+          ),
         ),
+      );
+    }
+    nodes.push(
+      el("div", "seg-bar", ...segButtons),
+      el("div", "form-grid",
+        el("div", "field full", el("label", { for: "mcp-custom-url" }, t("MCP 入口地址（可替换为反代或隧道地址）")), urlInput),
+        el("div", "field", el("label", { for: "mcp-header-mode" }, t("可选 X-Reach-Mode 请求头")), modeSelect),
+        el("div", "field", el("label", { for: "mcp-header-surface" }, t("可选 X-Reach-Surface 请求头")), surfaceSelect),
+      ),
+      el("div", "code-frame",
+        el("div", "code-frame-head",
+          fileHint,
+          button(t("一键复制配置"), "term-btn", () => copyText(codePre.textContent, t("已复制客户端配置")), { id: "mcp-config-copy-btn", iconName: "copy" }),
+        ),
+        codePre,
       ),
     );
-  }
-  nodes.push(
-    el("div", "seg-bar", ...segButtons),
-    el("div", "form-grid",
-      el("div", "field full", el("label", { for: "mcp-custom-url" }, t("MCP 入口地址（可替换为反代或隧道地址）")), urlInput),
-      el("div", "field", el("label", { for: "mcp-header-mode" }, t("可选 X-Reach-Mode 请求头")), modeSelect),
-      el("div", "field", el("label", { for: "mcp-header-surface" }, t("可选 X-Reach-Surface 请求头")), surfaceSelect),
-    ),
-    el("div", "code-frame",
-      el("div", "code-frame-head",
-        fileHint,
-        button(t("一键复制配置"), "term-btn", () => copyText(codePre.textContent, t("已复制客户端配置")), { id: "mcp-config-copy-btn", iconName: "copy" }),
-      ),
-      codePre,
-    ),
-  );
-  body.replaceChildren(...nodes);
-  updateSnippet();
+    body.replaceChildren(...nodes);
+    updateSnippet();
+  };
+
+  activeTokenDialogRerender = renderDialogBody;
+  renderDialogBody();
   openDialog("token-dialog");
 }
 
@@ -250,14 +263,16 @@ export function bindCredentialDialogs(actions = {}) {
       ttl_seconds: $("issue-ttl")?.value, path_mode: $("issue-path-mode")?.value, paths: $("issue-paths")?.value,
       default_cwd: $("issue-default-cwd")?.value, mode: $("issue-mode")?.value, surface: $("issue-surface")?.value, max_output_tokens: $("issue-max-output-tokens")?.value,
     });
+    const epoch = store.authEpoch;
     try {
       const res = await actions.onIssue?.(payload);
+      if (epoch !== store.authEpoch) return;
       closeDialog("issue-dialog");
       $("issue-form")?.reset();
       if ($("issue-paths-wrap")) $("issue-paths-wrap").hidden = true;
       if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
     } catch (err) {
-      showToast(err.message || t("签发失败"), "err");
+      if (epoch === store.authEpoch) showToast(err.message || t("签发失败"), "err");
     } finally {
       issueInFlight = false;
       if (submitBtn) submitBtn.disabled = false;
@@ -269,6 +284,7 @@ export function bindCredentialDialogs(actions = {}) {
     e.preventDefault();
     const submitBtn = $("policy-submit") || $("policy-form")?.querySelector?.('button[type="submit"]');
     if (policyInFlight || submitBtn?.disabled) return;
+    const epoch = store.authEpoch;
     policyInFlight = true;
     if (submitBtn) submitBtn.disabled = true;
     const id = $("policy-cred-id")?.value;
@@ -285,10 +301,11 @@ export function bindCredentialDialogs(actions = {}) {
     if (pm === "deny") payload.denied_paths = paths;
     try {
       await actions.onUpdatePolicy?.(id, payload);
+      if (epoch !== store.authEpoch) return;
       closeDialog("policy-dialog");
       showToast(t("已更新密钥策略"), "ok");
     } catch (err) {
-      showToast(err.message || t("更新策略失败"), "err");
+      if (epoch === store.authEpoch) showToast(err.message || t("更新策略失败"), "err");
     } finally {
       policyInFlight = false;
       if (submitBtn) submitBtn.disabled = false;

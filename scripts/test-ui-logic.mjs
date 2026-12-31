@@ -1406,3 +1406,103 @@ test("tab_credentials blocks duplicate concurrent submits on #issue-form and #po
   assert.ok(okApp && okApp.file.endsWith(path.join("js", "app.js")));
   assert.deepEqual(htmlSinks, []);
 });
+
+test("R2 hardening: authEpoch blocks stale mutating callbacks after logout, settings/lifecycle guard double-submit, open modals re-localize, and ui-dev hardens proxy headers", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  for (const id of ["issue-form", "issue-submit", "issue-label", "token-dialog", "token-dialog-body"]) {
+    if (!byId.has(id)) document.createElement(id.endsWith("-form") ? "form" : "div").setAttribute("id", id);
+  }
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store, clearClientSession } = await importWebModule("state.js");
+  const { actions, handleCoreRestart, switchLocale } = await importWebModule("app.js");
+  const { openEndpointModal } = await importWebModule("connect_editor.js");
+  const { bindCredentialDialogs, openMcpTemplateDialog } = await importWebModule("tab_credentials.js");
+  const { renderSettingsTab } = await importWebModule("tab_settings.js");
+
+  setLocale("zh");
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+  store.state = { listen: "127.0.0.1:42373", boot_id: "b1", version: "0.4.10", clients: [] };
+
+  // 1. #issue-form submit resolved AFTER clearClientSession() must NOT open #token-dialog over locked screen!
+  let resolveSlowIssue;
+  bindCredentialDialogs({
+    onIssue: () => new Promise((r) => { resolveSlowIssue = r; }),
+  });
+  const slowIssuePromise = byId.get("issue-form").submit();
+  clearClientSession();
+  resolveSlowIssue({ token: "reach_secret_should_not_open", mode: "auto", surface: "auto" });
+  await slowIssuePromise;
+  assert.equal(byId.get("token-dialog").open, false, "stale onIssue after logout must never open #token-dialog");
+
+  // 2. Re-login, test #config-form double-submit suppression and handleCoreRestart re-entrancy guard
+  store.session = "c".repeat(64);
+  store.csrf = "d".repeat(64);
+  store.activeTab = "settings";
+  store.state = { listen: "127.0.0.1:42373", boot_id: "b1", version: "0.4.10", clients: [] };
+  store.configData = { listen: "127.0.0.1:42373", admin_listen: "127.0.0.1:42374", advanced: {} };
+
+  let saveCfgCalls = 0;
+  let resolveSaveCfg;
+  renderSettingsTab({
+    onSaveConfig: () => {
+      saveCfgCalls += 1;
+      return new Promise((r) => { resolveSaveCfg = r; });
+    },
+  });
+  const pCfg1 = byId.get("config-form").submit();
+  assert.equal(byId.get("cfg-save-btn").disabled, true);
+  const pCfg2 = byId.get("config-form").submit();
+  assert.equal(saveCfgCalls, 1, "concurrent #config-form submit must be suppressed");
+  // Simulate logout mid-save: restartPending must NOT be mutated
+  clearClientSession();
+  resolveSaveCfg({ restart_required: true, changed_fields: ["listen"] });
+  await Promise.all([pCfg1, pCfg2]);
+  assert.equal(store.restartPending, false, "stale config save after logout must not mutate restartPending");
+  assert.equal(byId.get("cfg-save-btn").disabled, false);
+
+  // Lifecycle re-entrancy: handleCoreRestart returns false immediately while store.restarting is true
+  store.restarting = true;
+  let restartFetchCalls = 0;
+  const skippedRestart = await handleCoreRestart({
+    fetchFn: async () => {
+      restartFetchCalls += 1;
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
+    },
+  });
+  assert.equal(skippedRestart, false);
+  assert.equal(restartFetchCalls, 0);
+  store.restarting = false;
+
+  // 3. Open #endpoint-dialog & #token-dialog dynamically re-localize on switchLocale("en") while preserving input
+  store.session = "e".repeat(64);
+  store.csrf = "f".repeat(64);
+  store.state = { listen: "127.0.0.1:42373", clients: [] };
+  openEndpointModal(-1, { kind: "gateway", name: "my-gw", listen: "127.0.0.1:42400", peers: [] }, () => {});
+  byId.get("endpoint-field-name").input("my-gw-edited");
+  openMcpTemplateDialog({ token: "tok_abc", isFresh: true });
+  assert.ok(byId.get("token-dialog-body").textContent.includes("一次性明文 Token"));
+
+  switchLocale("en");
+  assert.equal(byId.get("endpoint-field-name").value, "my-gw-edited");
+  assert.ok(byId.get("endpoint-form").textContent.includes("Apply endpoint"));
+  assert.ok(byId.get("token-dialog-body").textContent.includes("One-time plaintext Token"));
+  setLocale("zh");
+
+  // 4. ui-dev rewriteProxyResponseHeaders backfills missing security headers and rewrites case-insensitive loopback Location
+  const uiDevUrl = pathToFileURL(path.join(ROOT_DIR, "scripts", "ui-dev.mjs")).href;
+  const { DEV_PORT, rewriteProxyResponseHeaders } = await import(uiDevUrl);
+  const rewritten = rewriteProxyResponseHeaders({
+    Location: "HTTP://LOCALHOST:46174/api/state?x=1",
+    "content-type": "application/json",
+  });
+  assert.equal(rewritten.location, `http://127.0.0.1:${DEV_PORT}/api/state?x=1`);
+  assert.equal(rewritten["x-frame-options"], "DENY");
+  assert.equal(rewritten["x-content-type-options"], "nosniff");
+  assert.ok(rewritten["content-security-policy"].includes("default-src 'self'"));
+  assert.ok(Boolean(actions));
+  assert.deepEqual(htmlSinks, []);
+});

@@ -32,6 +32,7 @@ struct EpochStoreInner {
     path: PathBuf,
     state: Mutex<EpochState>,
     persist_seq: Mutex<u64>,
+    async_persist_gate: tokio::sync::Mutex<()>,
     persisted_seq_hint: AtomicU64,
 }
 
@@ -175,6 +176,7 @@ impl EpochStore {
                     seq: 0,
                 }),
                 persist_seq: Mutex::new(0),
+                async_persist_gate: tokio::sync::Mutex::new(()),
                 persisted_seq_hint: AtomicU64::new(0),
             }),
         }
@@ -223,6 +225,20 @@ impl EpochStore {
         self.inner.flush_to_seq(seq)
     }
 
+    async fn flush_to_seq_async(&self, seq: u64) -> Result<()> {
+        if self.inner.persisted_seq_hint.load(Ordering::Acquire) >= seq {
+            return Ok(());
+        }
+        let _gate = self.inner.async_persist_gate.lock().await;
+        if self.inner.persisted_seq_hint.load(Ordering::Acquire) >= seq {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.flush_to_seq(seq))
+            .await
+            .context("epoch store blocking persistence task panicked")?
+    }
+
     /// Async variant of [`Self::record`] offloading atomic disk persistence to `spawn_blocking`.
     pub async fn record_async(
         &self,
@@ -237,10 +253,7 @@ impl EpochStore {
         else {
             return Ok(());
         };
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || inner.flush_to_seq(seq))
-            .await
-            .context("epoch store blocking persistence task panicked")?
+        self.flush_to_seq_async(seq).await
     }
 
     /// Resynchronize the stored epoch hint to an authenticated `reach-relay` `409` `current_epoch`
@@ -276,10 +289,7 @@ impl EpochStore {
         else {
             return Ok(());
         };
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || inner.flush_to_seq(seq))
-            .await
-            .context("epoch store blocking resync task panicked")?
+        self.flush_to_seq_async(seq).await
     }
 }
 

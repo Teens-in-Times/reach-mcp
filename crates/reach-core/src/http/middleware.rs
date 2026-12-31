@@ -152,20 +152,20 @@ impl ShardedAuthRateLimiter {
             // Zero-allocation fast hit path via `&str` lookup.
             if let Some(bucket) = shard.buckets.get_mut(credential_id) {
                 prune_window(bucket, now, window);
-                return check_window_slot(bucket, now, limit);
+                return check_window_slot(bucket, now, window, limit);
             }
             if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP {
                 // Local shard is still at capacity immediately after sweeping itself;
                 // sweeping other shards cannot free capacity here.
-                return Some(60);
+                return Some(window.as_secs().max(1));
             }
-            if self.total_buckets.load(Ordering::Relaxed) < MAX_AUTH_RATE_BUCKETS {
-                let mut hits = VecDeque::new();
-                let res = check_window_slot(&mut hits, now, limit);
-                if !hits.is_empty() {
-                    shard.buckets.insert(credential_id.to_owned(), hits);
-                    self.total_buckets.fetch_add(1, Ordering::Relaxed);
-                }
+            let mut hits = VecDeque::new();
+            let res = check_window_slot(&mut hits, now, window, limit);
+            if hits.is_empty() {
+                return res;
+            }
+            if self.try_reserve_global_bucket() {
+                shard.buckets.insert(credential_id.to_owned(), hits);
                 return res;
             }
         }
@@ -176,20 +176,38 @@ impl ShardedAuthRateLimiter {
         let mut shard = crate::util::lock_or_recover(&self.shards[idx]);
         if let Some(bucket) = shard.buckets.get_mut(credential_id) {
             prune_window(bucket, now, window);
-            return check_window_slot(bucket, now, limit);
+            return check_window_slot(bucket, now, window, limit);
         }
-        if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP
-            || self.total_buckets.load(Ordering::Relaxed) >= MAX_AUTH_RATE_BUCKETS
-        {
-            return Some(60);
+        if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP {
+            return Some(window.as_secs().max(1));
         }
         let mut hits = VecDeque::new();
-        let res = check_window_slot(&mut hits, now, limit);
-        if !hits.is_empty() {
-            shard.buckets.insert(credential_id.to_owned(), hits);
-            self.total_buckets.fetch_add(1, Ordering::Relaxed);
+        let res = check_window_slot(&mut hits, now, window, limit);
+        if hits.is_empty() {
+            return res;
         }
+        if !self.try_reserve_global_bucket() {
+            return Some(window.as_secs().max(1));
+        }
+        shard.buckets.insert(credential_id.to_owned(), hits);
         res
+    }
+
+    fn try_reserve_global_bucket(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.total_buckets.load(Ordering::Relaxed);
+        while cur < MAX_AUTH_RATE_BUCKETS {
+            match self.total_buckets.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -233,11 +251,20 @@ fn prune_window(bucket: &mut VecDeque<Instant>, now: Instant, window: Duration) 
     }
 }
 
-fn check_window_slot(bucket: &mut VecDeque<Instant>, now: Instant, limit: usize) -> Option<u64> {
+fn check_window_slot(
+    bucket: &mut VecDeque<Instant>,
+    now: Instant,
+    window: Duration,
+    limit: usize,
+) -> Option<u64> {
     if bucket.len() >= limit {
         let retry_after = bucket
             .front()
-            .map(|oldest| 60u64.saturating_sub(now.saturating_duration_since(*oldest).as_secs()))
+            .map(|oldest| {
+                window
+                    .as_secs()
+                    .saturating_sub(now.saturating_duration_since(*oldest).as_secs())
+            })
             .unwrap_or(1)
             .max(1);
         return Some(retry_after);
@@ -270,7 +297,7 @@ impl IpRateLimiter {
         let key = crate::util::normalize_rate_limit_ip(ip);
         if let Some(bucket) = self.buckets.get_mut(&key) {
             prune_window(&mut bucket.hits, now, window);
-            return check_window_slot(&mut bucket.hits, now, limit);
+            return check_window_slot(&mut bucket.hits, now, window, limit);
         }
         if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS {
             self.buckets.retain(|_, b| {
@@ -281,10 +308,10 @@ impl IpRateLimiter {
         // Fail closed when all 256 buckets are still active within the window so
         // distributed/multi-source floods cannot evict active abusers and reset quotas.
         if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS {
-            return Some(60);
+            return Some(window.as_secs().max(1));
         }
         let mut hits = VecDeque::new();
-        let res = check_window_slot(&mut hits, now, limit);
+        let res = check_window_slot(&mut hits, now, window, limit);
         self.buckets.insert(key, IpBucket { hits });
         res
     }

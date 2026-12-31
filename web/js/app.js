@@ -4,8 +4,9 @@ import { $, closeDialog, copyText, el, showToast } from "./dom.js";
 import { applyStaticI18n, getLocale, initLocale, setLocale, t } from "./i18n.js";
 import { icon } from "./icons.js";
 import { TABS, TAB_META, clearClientSession, formatClockTime, getEffectiveTheme, initTheme, isEndpointOnline, parseTabFromHash, store, toggleTheme } from "./state.js";
+import { rerenderOpenEndpointModal } from "./connect_editor.js";
 import { renderConnectTab } from "./tab_connect.js";
-import { bindCredentialDialogs, openMcpTemplateDialog, renderCredentialsTab } from "./tab_credentials.js";
+import { bindCredentialDialogs, openMcpTemplateDialog, renderCredentialsTab, rerenderOpenTokenDialog } from "./tab_credentials.js";
 import { renderOverviewTab } from "./tab_overview.js";
 import { renderRuntimeTab } from "./tab_runtime.js";
 import { renderSettingsTab } from "./tab_settings.js";
@@ -197,6 +198,8 @@ export function switchLocale(locale) {
   if (store.session && store.state) {
     renderActiveTab({ force: true });
     restoreViewState(snap);
+    rerenderOpenEndpointModal();
+    rerenderOpenTokenDialog();
   }
 }
 
@@ -323,15 +326,21 @@ function refreshCurrentView() {
 }
 
 export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
+  if (store.restarting || store.upgrading) return false;
   try {
     await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
     clearClientSession();
     updateRestartBanner();
     setWorkspaceVisible(false, { key: "Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。" });
-  } catch (err) { showToast(err.message || t("重启失败"), "err"); }
+    return true;
+  } catch (err) {
+    showToast(err.message || t("重启失败"), "err");
+    return false;
+  }
 }
 
 export async function handleCoreUpgrade(payload = { core_only: true }, { maxAttempts = 60, delayMs = 1000, fetchFn = globalThis.fetch } = {}) {
+  if (store.restarting || store.upgrading) return false;
   try {
     const res = await triggerCoreUpgradeAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
     const ver = res.nextVersion ? ` v${res.nextVersion}` : "";
@@ -355,6 +364,7 @@ export async function handleCoreUpgrade(payload = { core_only: true }, { maxAtte
 }
 
 export async function handleCoreRollback(payload = { core_only: true }, { maxAttempts = 40, delayMs = 800, fetchFn = globalThis.fetch } = {}) {
+  if (store.restarting || store.upgrading) return false;
   try {
     const { health } = await triggerCoreRollbackAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
     const ver = health?.version ? ` v${health.version}` : "";
@@ -370,15 +380,20 @@ export async function handleCoreRollback(payload = { core_only: true }, { maxAtt
 }
 
 async function postAndReload(url, okMsg, alsoConnect = false) {
+  const epoch = store.authEpoch;
   try {
     const res = await apiRequest(url, { method: "POST", body: {} });
+    if (epoch !== store.authEpoch) return null;
     if (okMsg) showToast(okMsg, "ok");
     await (alsoConnect ? Promise.all([loadState(), loadConnectData()]) : loadState());
-    return res;
-  } catch (err) { showToast(err.message || t("操作失败"), "err"); return null; }
+    return epoch === store.authEpoch ? res : null;
+  } catch (err) {
+    if (epoch === store.authEpoch) handleAuthError(err, t("操作失败"));
+    return null;
+  }
 }
 
-const actions = {
+export const actions = {
   onSelectTab: (tab) => selectTab(tab),
   onRefresh: () => refreshCurrentView(),
   onOpenMcpTemplate: (opts) => openMcpTemplateDialog(opts),
@@ -386,15 +401,33 @@ const actions = {
   onUpgradeCore: (payload) => handleCoreUpgrade(payload),
   onRollbackCore: (payload) => handleCoreRollback(payload),
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, t("reach-connect {action} 已执行", { action }), true),
-  onSaveConnectConfig: async (cfg) => { await apiRequest("/api/connect/config", { method: "PUT", body: cfg }); await Promise.all([loadState(), loadConnectData()]); },
+  onSaveConnectConfig: async (cfg) => {
+    const epoch = store.authEpoch;
+    await apiRequest("/api/connect/config", { method: "PUT", body: cfg });
+    if (epoch !== store.authEpoch) return;
+    await Promise.all([loadState(), loadConnectData()]);
+  },
   onKeygen: (body) => apiRequest("/api/connect/keygen", { method: "POST", body }),
-  onIssue: async (payload) => { const res = await apiRequest("/api/credentials", { method: "POST", body: payload }); await loadState(); return res; },
+  onIssue: async (payload) => {
+    const epoch = store.authEpoch;
+    const res = await apiRequest("/api/credentials", { method: "POST", body: payload });
+    if (epoch !== store.authEpoch) return null;
+    await loadState();
+    return epoch === store.authEpoch ? res : null;
+  },
   onRotate: async (id) => {
+    const epoch = store.authEpoch;
     const res = await postAndReload(`/api/credentials/${encodeURIComponent(id)}/rotate`, t("密钥已轮换"));
-    if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
+    if (epoch !== store.authEpoch || !res?.token) return;
+    openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
   },
   onRevoke: (id) => postAndReload(`/api/credentials/${encodeURIComponent(id)}/revoke`, t("密钥已吊销")),
-  onUpdatePolicy: async (id, payload) => { await apiRequest(`/api/credentials/${encodeURIComponent(id)}/roots`, { method: "PUT", body: payload }); await loadState(); },
+  onUpdatePolicy: async (id, payload) => {
+    const epoch = store.authEpoch;
+    await apiRequest(`/api/credentials/${encodeURIComponent(id)}/roots`, { method: "PUT", body: payload });
+    if (epoch !== store.authEpoch) return;
+    await loadState();
+  },
   onCancelTask: (id) => postAndReload(`/api/tasks/${encodeURIComponent(id)}/cancel`, t("已取消任务")),
   onCloseTerminal: (id) => postAndReload(`/api/terminals/${encodeURIComponent(id)}/close`, t("已关闭终端")),
   onRollbackChanges: async (payload) => {
@@ -407,21 +440,32 @@ const actions = {
       if (epoch !== store.authEpoch) return;
       showToast(t("已回退 {n} 个文件", { n: (res.restored_files || []).length }), "ok");
       await Promise.all([loadState(), loadRecentChanges()]);
-    } catch (err) { if (epoch === store.authEpoch) showToast(err.message || t("回退失败"), "err"); }
+    } catch (err) { if (epoch === store.authEpoch) handleAuthError(err, t("回退失败")); }
     finally { if (epoch === store.authEpoch) { store.rollbackInFlight = false; if (store.activeTab === "runtime") renderActiveTab({ fromPoll: true }); } }
   },
   onLoadLogs: (opts) => loadLogs(opts),
   onReloadConfig: () => loadConfigData({ force: true }),
   onSaveConfig: async (cfg) => {
+    const epoch = store.authEpoch;
     const res = await apiRequest("/api/config", { method: "PUT", body: cfg });
+    if (epoch !== store.authEpoch) return null;
     if (res.restart_required) { store.restartPending = true; store.restartChangedFields = Array.isArray(res.changed_fields) ? res.changed_fields : []; updateRestartBanner(); }
     await loadConfigData({ force: true });
-    return res;
+    return epoch === store.authEpoch ? res : null;
   },
   onRefreshMetrics: () => loadMetrics(),
   onResetMetrics: async () => {
-    try { metricsSeq += 1; const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} }); store.metrics = res.metrics || null; renderActiveTab({ fromPoll: true }); showToast(t("指标已重置"), "ok"); }
-    catch (err) { showToast(err.message || t("重置指标失败"), "err"); }
+    const epoch = store.authEpoch;
+    try {
+      metricsSeq += 1;
+      const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} });
+      if (epoch !== store.authEpoch) return;
+      store.metrics = res.metrics || null;
+      renderActiveTab({ fromPoll: true });
+      showToast(t("指标已重置"), "ok");
+    } catch (err) {
+      if (epoch === store.authEpoch) handleAuthError(err, t("重置指标失败"));
+    }
   },
 };
 

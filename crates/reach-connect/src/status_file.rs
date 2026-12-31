@@ -233,13 +233,19 @@ pub fn spawn_status_writer(
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        let mut flushed_seq = registry.change_seq.load(Ordering::Acquire);
+        let initial_seq = registry.change_seq.load(Ordering::Acquire);
         let initial_snap = registry.snapshot(false);
         let initial_path = path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = write_status_snapshot_atomic(&initial_path, &initial_snap);
+        let initial_ok = tokio::task::spawn_blocking(move || {
+            write_status_snapshot_atomic(&initial_path, &initial_snap).is_ok()
         })
-        .await;
+        .await
+        .unwrap_or(false);
+        let mut flushed_seq = if initial_ok {
+            initial_seq
+        } else {
+            initial_seq.wrapping_sub(1)
+        };
 
         let mut pending_error_deadline: Option<tokio::time::Instant> = None;
         loop {
@@ -280,13 +286,15 @@ pub fn spawn_status_writer(
                 }
             }
 
-            flushed_seq = registry.change_seq.load(Ordering::Acquire);
+            let candidate_seq = registry.change_seq.load(Ordering::Acquire);
             let snap = registry.snapshot(false);
             let p = path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = write_status_snapshot_atomic(&p, &snap);
-            })
-            .await;
+            if tokio::task::spawn_blocking(move || write_status_snapshot_atomic(&p, &snap).is_ok())
+                .await
+                .unwrap_or(false)
+            {
+                flushed_seq = candidate_seq;
+            }
         }
     })
 }

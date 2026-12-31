@@ -243,7 +243,7 @@ fn parse_and_rewrite_response_head(
             }
             "transfer-encoding" => {
                 ensure!(
-                    !is_http10 && status_code >= 200 && status_code != 204,
+                    !is_http10 && status_code >= 200 && !matches!(status_code, 204 | 304),
                     "Transfer-Encoding forbidden for upstream HTTP version or status"
                 );
                 let val_str = std::str::from_utf8(val_trimmed)
@@ -676,10 +676,12 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     trailer_bytes <= MAX_TRAILER_BYTES,
                     "HTTP chunked trailers exceed 16 KiB"
                 );
-                write_timed(dst, &trl, write_timeout, stop).await?;
                 if trl == b"\r\n" {
+                    write_timed(dst, &trl, write_timeout, stop).await?;
                     break;
                 }
+                validate_chunked_trailer_line(&trl)?;
+                write_timed(dst, &trl, write_timeout, stop).await?;
             }
             flush_timed(dst, write_timeout, stop).await?;
             if reject_trailing_buffered && src.has_buffered() {
@@ -1053,6 +1055,54 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
     }
 }
 
+fn validate_chunked_trailer_line(trl_with_crlf: &[u8]) -> Result<()> {
+    ensure!(
+        trl_with_crlf.ends_with(b"\r\n") && trl_with_crlf.len() > 2,
+        "malformed HTTP chunked trailer line terminator"
+    );
+    let line = &trl_with_crlf[..trl_with_crlf.len() - 2];
+    ensure!(
+        !matches!(line.first(), Some(b' ' | b'\t')),
+        "obs-fold continuation in HTTP chunked trailer rejected"
+    );
+    if line.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        bail!("invalid control character in HTTP chunked trailer");
+    }
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        bail!("malformed HTTP chunked trailer field (missing ':')");
+    };
+    let name_bytes = &line[..colon];
+    ensure!(
+        !name_bytes.is_empty() && name_bytes.iter().copied().all(is_http_token_char),
+        "invalid HTTP chunked trailer field name"
+    );
+    let lower = String::from_utf8_lossy(name_bytes).to_ascii_lowercase();
+    ensure!(
+        !matches!(
+            lower.as_str(),
+            "transfer-encoding"
+                | "content-length"
+                | "host"
+                | "authorization"
+                | "proxy-authorization"
+                | "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "cookie"
+                | "set-cookie"
+                | "content-encoding"
+                | "content-type"
+                | "content-range"
+        ),
+        "forbidden framing, routing, or auth header '{}' in HTTP chunked trailer",
+        lower
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1197,58 @@ mod tests {
         .unwrap();
         assert_eq!(bin_dst.buf, batched_chunks);
         assert_eq!(bin_dst.flushes, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_304_chunked_and_forbidden_or_malformed_chunked_trailers() {
+        let bad_304 = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(
+            parse_and_rewrite_response_head(bad_304, false, false).is_err(),
+            "304 Not Modified with Transfer-Encoding: chunked must be rejected"
+        );
+
+        let stop = CancellationToken::new();
+        let empty: &[u8] = &[];
+
+        // Benign trailer (e.g. Server-Timing / gRPC status) forwards intact.
+        let ok_trl = b"3\r\nabc\r\n0\r\nServer-Timing: app;dur=1.4\r\ngrpc-status: 0\r\n\r\n";
+        let mut ok_src = BufferedStreamReader::new(ok_trl.to_vec(), empty);
+        let mut ok_dst = FlushCountingWriter::new();
+        forward_chunked_body(
+            &mut ok_src,
+            &mut ok_dst,
+            LOCAL_WRITE_TIMEOUT,
+            true,
+            false,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_dst.buf, ok_trl);
+
+        // Forbidden framing/routing/auth trailers and malformed/CTL lines are rejected before writing the bad trailer.
+        for bad in [
+            &b"0\r\nContent-Length: 99\r\n\r\n"[..],
+            &b"0\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"0\r\nHost: evil.example.com\r\n\r\n"[..],
+            &b"0\r\nAuthorization: Bearer stolen\r\n\r\n"[..],
+            &b"0\r\n obs-fold: 1\r\n\r\n"[..],
+            &b"0\r\nmissing-colon\r\n\r\n"[..],
+            &b"0\r\nX-Bad: nul\0byte\r\n\r\n"[..],
+        ] {
+            let mut src = BufferedStreamReader::new(bad.to_vec(), empty);
+            let mut dst = FlushCountingWriter::new();
+            assert!(
+                forward_chunked_body(&mut src, &mut dst, LOCAL_WRITE_TIMEOUT, true, false, &stop)
+                    .await
+                    .is_err(),
+                "must reject trailer payload: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(
+                dst.buf, b"0\r\n",
+                "rejected trailer line must never be written downstream"
+            );
+        }
     }
 }
