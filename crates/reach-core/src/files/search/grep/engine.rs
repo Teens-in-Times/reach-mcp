@@ -82,7 +82,7 @@ impl<'job> GrepThread<'job> {
             local_bytes: 0,
             unflushed_bytes: 0,
             unflushed_matches: 0,
-            scratch: Vec::with_capacity(64 * 1024),
+            scratch: Vec::new(),
             local_visited: 0,
         }
     }

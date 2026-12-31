@@ -30,7 +30,7 @@ use sharded::ShardedSnapshotStore;
 pub use snapshot::CachedSnapshot;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 pub use workspace::WorkspaceCache;
 
@@ -39,7 +39,6 @@ type OutlineKey = (PathBuf, DigestKey, String);
 struct OutlineLru {
     map: hashlink::LruCache<OutlineKey, (Arc<ParsedOutline>, usize)>,
     total_bytes: usize,
-    workspace: Option<Arc<WorkspaceCache>>,
 }
 
 impl Default for OutlineLru {
@@ -47,7 +46,6 @@ impl Default for OutlineLru {
         Self {
             map: hashlink::LruCache::new(SnapshotCache::MAX_OUTLINES),
             total_bytes: 0,
-            workspace: None,
         }
     }
 }
@@ -93,6 +91,7 @@ pub struct SnapshotCache {
     entries: ShardedSnapshotStore,
     latest: Arc<LatestStore>,
     outlines: Mutex<OutlineLru>,
+    workspace: OnceLock<Arc<WorkspaceCache>>,
     persist: PersistCoordinator,
     #[cfg(test)]
     pub(super) inner: Mutex<()>,
@@ -105,16 +104,16 @@ impl SnapshotCache {
     }
 
     /// Bind this `Hand`'s `WorkspaceCache` instance so commit execution paths holding
-    /// `&SnapshotCache` can synchronously trigger file/tree invalidation without global state.
+    /// `&SnapshotCache` can synchronously trigger file/tree invalidation without locking `outlines`.
     pub fn bind_workspace_cache(&self, ws: Arc<WorkspaceCache>) {
-        crate::util::lock_reset_on_poison(&self.outlines).workspace = Some(ws);
+        let res = self.workspace.set(ws);
+        debug_assert!(res.is_ok(), "workspace cache already bound");
     }
 
     /// Retrieve the `WorkspaceCache` bound to this `SnapshotCache` instance, if any.
+    #[inline]
     pub fn workspace_cache(&self) -> Option<Arc<WorkspaceCache>> {
-        crate::util::lock_reset_on_poison(&self.outlines)
-            .workspace
-            .clone()
+        self.workspace.get().cloned()
     }
 }
 

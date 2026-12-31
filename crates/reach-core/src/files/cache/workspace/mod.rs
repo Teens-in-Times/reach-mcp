@@ -265,14 +265,22 @@ impl WorkspaceCache {
                 verified_watcher: None,
             };
         }
-        let case_sensitive = self.inner.watchers.is_case_sensitive(canon_root);
-        if canon_root.is_dir() {
+        let is_dir = canon_root.is_dir();
+        let case_sensitive = if is_dir {
+            self.inner.watchers.is_case_sensitive_dir(canon_root)
+        } else {
+            self.inner.watchers.is_case_sensitive_file(canon_root)
+        };
+        if is_dir {
             self.sync_outside_ignore_rules(canon_root, case_sensitive);
+            // `ensure_watched` already verified `matches_root` on the returned watcher;
+            // `current_after_root_verified` runs the `<= 5ms` Ping barrier without a duplicate
+            // Win32 `CreateFileW` directory-ID check.
             if let Some(dw) =
                 self.inner
                     .watchers
                     .ensure_watched(canon_root, case_sensitive, &self.inner)
-                && dw.current()
+                && dw.current_after_root_verified()
             {
                 return SearchTrust {
                     case_sensitive,
@@ -341,20 +349,20 @@ impl WorkspaceCache {
 
     /// Capture a pre-walk epoch token before performing a cold directory walk.
     pub fn begin_watched_walk(&self, canon_root: &Path) -> WalkToken {
-        let case_sensitive = self.inner.watchers.is_case_sensitive(canon_root);
         let store_tree_epoch = self.inner.trees.current_store_epoch();
-        if self.is_enabled()
-            && canon_root.is_dir()
-            && let Some(dw) =
+        if self.is_enabled() && canon_root.is_dir() {
+            let case_sensitive = self.inner.watchers.is_case_sensitive_dir(canon_root);
+            if let Some(dw) =
                 self.inner
                     .watchers
                     .ensure_watched(canon_root, case_sensitive, &self.inner)
-        {
-            return WalkToken {
-                watcher_id: dw.id(),
-                walk_tree_epoch: dw.tree_epoch(),
-                store_tree_epoch,
-            };
+            {
+                return WalkToken {
+                    watcher_id: dw.id(),
+                    walk_tree_epoch: dw.tree_epoch(),
+                    store_tree_epoch,
+                };
+            }
         }
         WalkToken {
             watcher_id: 0,

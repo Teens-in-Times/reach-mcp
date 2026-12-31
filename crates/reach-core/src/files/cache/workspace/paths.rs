@@ -247,7 +247,15 @@ pub(super) fn compute_outside_ignore_signature(canon_root: &Path) -> u64 {
             h ^= u64::from(b);
             h = h.wrapping_mul(FNV_PRIME);
         }
-        if let Some((stamp, _)) = watcher::stamp_and_links_from_path(candidate) {
+        #[cfg(windows)]
+        let maybe_stamp = if fs::symlink_metadata(candidate).is_ok() {
+            watcher::stamp_and_links_from_path(candidate)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let maybe_stamp = watcher::stamp_and_links_from_path(candidate);
+        if let Some((stamp, _)) = maybe_stamp {
             mix_u64(&mut h, 1);
             mix_u64(&mut h, stamp.size);
             mix_u64(&mut h, stamp.mtime_ns as u64);

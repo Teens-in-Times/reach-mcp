@@ -26,17 +26,176 @@ fn bearer_token(value: &str) -> Option<&str> {
         .then_some(token.trim_start())
 }
 
-struct AuthRateLimiter {
+const AUTH_RATE_SHARDS: usize = 16;
+const PER_SHARD_AUTH_RATE_CAP: usize = 384;
+
+struct AuthRateShard {
     buckets: HashMap<String, VecDeque<Instant>>,
     last_sweep: Instant,
 }
 
-impl AuthRateLimiter {
-    fn new() -> Self {
+impl AuthRateShard {
+    fn new(now: Instant) -> Self {
         Self {
             buckets: HashMap::new(),
-            last_sweep: Instant::now(),
+            last_sweep: now,
         }
+    }
+
+    fn sweep(&mut self, now: Instant, window: Duration) -> usize {
+        self.last_sweep = now;
+        let before = self.buckets.len();
+        self.buckets.retain(|_, q| {
+            prune_window(q, now, window);
+            !q.is_empty()
+        });
+        before.saturating_sub(self.buckets.len())
+    }
+}
+
+/// 16-way SipHash-sharded authenticated credential rate limiter eliminating global lock
+/// contention and per-request `String` allocation on the `/mcp` & `/transfer` hit path.
+struct ShardedAuthRateLimiter {
+    shards: [Mutex<AuthRateShard>; AUTH_RATE_SHARDS],
+    hasher: std::collections::hash_map::RandomState,
+    total_buckets: std::sync::atomic::AtomicUsize,
+    created_at: Instant,
+    last_global_sweep_ns: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    global_sweep_runs: std::sync::atomic::AtomicUsize,
+}
+
+impl ShardedAuthRateLimiter {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(AuthRateShard::new(now))),
+            hasher: std::collections::hash_map::RandomState::new(),
+            total_buckets: std::sync::atomic::AtomicUsize::new(0),
+            created_at: now,
+            last_global_sweep_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            global_sweep_runs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index(&self, credential_id: &str) -> usize {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = self.hasher.build_hasher();
+        h.write(credential_id.as_bytes());
+        (h.finish() as usize) & (AUTH_RATE_SHARDS - 1)
+    }
+
+    fn try_claim_global_sweep(&self, now: Instant, cooldown: Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        let elapsed_ns = u64::try_from(now.saturating_duration_since(self.created_at).as_nanos())
+            .unwrap_or(u64::MAX - 1);
+        let cooldown_ns = u64::try_from(cooldown.as_nanos()).unwrap_or(1_000_000_000);
+        let mut prev = self.last_global_sweep_ns.load(Ordering::Relaxed);
+        loop {
+            if prev != u64::MAX && elapsed_ns.saturating_sub(prev) < cooldown_ns {
+                return false;
+            }
+            match self.last_global_sweep_ns.compare_exchange_weak(
+                prev,
+                elapsed_ns,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn sweep_all_shards(&self, now: Instant, window: Duration) {
+        let cooldown = window.min(Duration::from_secs(1));
+        if !self.try_claim_global_sweep(now, cooldown) {
+            return;
+        }
+        #[cfg(test)]
+        self.global_sweep_runs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for shard_mu in &self.shards {
+            let mut shard = crate::util::lock_or_recover(shard_mu);
+            if now.saturating_duration_since(shard.last_sweep) < cooldown {
+                continue;
+            }
+            let removed = shard.sweep(now, window);
+            if removed > 0 {
+                self.total_buckets
+                    .fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn check(
+        &self,
+        credential_id: &str,
+        now: Instant,
+        window: Duration,
+        limit: usize,
+    ) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let idx = self.shard_index(credential_id);
+        {
+            let mut shard = crate::util::lock_or_recover(&self.shards[idx]);
+            if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP
+                || now.saturating_duration_since(shard.last_sweep) >= AUTH_RATE_SWEEP_INTERVAL
+            {
+                let removed = shard.sweep(now, window);
+                if removed > 0 {
+                    self.total_buckets.fetch_sub(removed, Ordering::Relaxed);
+                }
+            }
+            // Zero-allocation fast hit path via `&str` lookup.
+            if let Some(bucket) = shard.buckets.get_mut(credential_id) {
+                prune_window(bucket, now, window);
+                return check_window_slot(bucket, now, limit);
+            }
+            if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP {
+                // Local shard is still at capacity immediately after sweeping itself;
+                // sweeping other shards cannot free capacity here.
+                return Some(60);
+            }
+            if self.total_buckets.load(Ordering::Relaxed) < MAX_AUTH_RATE_BUCKETS {
+                let mut hits = VecDeque::new();
+                let res = check_window_slot(&mut hits, now, limit);
+                if !hits.is_empty() {
+                    shard.buckets.insert(credential_id.to_owned(), hits);
+                    self.total_buckets.fetch_add(1, Ordering::Relaxed);
+                }
+                return res;
+            }
+        }
+
+        // Global cap reached on a miss: at most once per 1s cooldown, sweep expired buckets across
+        // shards one-by-one (never holding two shard locks at once) before failing closed with 429.
+        self.sweep_all_shards(now, window);
+        let mut shard = crate::util::lock_or_recover(&self.shards[idx]);
+        if let Some(bucket) = shard.buckets.get_mut(credential_id) {
+            prune_window(bucket, now, window);
+            return check_window_slot(bucket, now, limit);
+        }
+        if shard.buckets.len() >= PER_SHARD_AUTH_RATE_CAP
+            || self.total_buckets.load(Ordering::Relaxed) >= MAX_AUTH_RATE_BUCKETS
+        {
+            return Some(60);
+        }
+        let mut hits = VecDeque::new();
+        let res = check_window_slot(&mut hits, now, limit);
+        if !hits.is_empty() {
+            shard.buckets.insert(credential_id.to_owned(), hits);
+            self.total_buckets.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    fn total_len(&self) -> usize {
+        self.total_buckets
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -45,7 +204,7 @@ pub(super) struct Guard {
     pub(super) config: Arc<crate::Config>,
     pub(super) auth: Arc<CachedStore>,
     pub(super) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
-    limits: Arc<Mutex<AuthRateLimiter>>,
+    limits: Arc<ShardedAuthRateLimiter>,
     unauth_limiter: Arc<Mutex<IpRateLimiter>>,
 }
 
@@ -59,7 +218,7 @@ impl Guard {
             config,
             auth,
             transfer_tickets,
-            limits: Arc::new(Mutex::new(AuthRateLimiter::new())),
+            limits: Arc::new(ShardedAuthRateLimiter::new()),
             unauth_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
         }
     }
@@ -164,26 +323,10 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
 }
 
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
-    let now = Instant::now();
-    let window = Duration::from_secs(60);
-    let mut state = crate::util::lock_or_recover(&guard.limits);
-    if state.buckets.len() >= MAX_AUTH_RATE_BUCKETS
-        || now.saturating_duration_since(state.last_sweep) >= AUTH_RATE_SWEEP_INTERVAL
-    {
-        state.last_sweep = now;
-        state.buckets.retain(|_, q| {
-            prune_window(q, now, window);
-            !q.is_empty()
-        });
-    }
-    if !state.buckets.contains_key(credential_id) && state.buckets.len() >= MAX_AUTH_RATE_BUCKETS {
-        return Some(60);
-    }
-    let bucket = state.buckets.entry(credential_id.to_owned()).or_default();
-    prune_window(bucket, now, window);
-    check_window_slot(
-        bucket,
-        now,
+    guard.limits.check(
+        credential_id,
+        Instant::now(),
+        Duration::from_secs(60),
         guard.config.advanced.requests_per_minute as usize,
     )
 }

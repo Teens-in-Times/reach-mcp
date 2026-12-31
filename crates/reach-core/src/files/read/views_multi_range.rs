@@ -38,7 +38,10 @@ fn slice_multi_ranges_from_snapshot(
     cache_ctx: CacheCtx<'_>,
     budget: &mut usize,
 ) -> Result<ReadEntry> {
-    let full_text = changes::text(&snap.bytes)?;
+    let full_text = match snap.bytes.as_str() {
+        Some(s) => s,
+        None => changes::text(&snap.bytes)?,
+    };
     let body_text = full_text.strip_prefix('\u{feff}').unwrap_or(full_text);
     let total_lines = snap.total_lines;
 

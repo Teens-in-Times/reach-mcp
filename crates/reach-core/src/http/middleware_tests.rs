@@ -74,6 +74,48 @@ fn unauth_ip_limiter_aggregates_ipv6_by_64_prefix() {
 }
 
 #[test]
+fn sharded_auth_rate_limiter_enforces_rpm_zero_global_cap_and_cross_shard_expiry_sweep() {
+    let limiter = ShardedAuthRateLimiter::new();
+    let t0 = Instant::now();
+    let window = Duration::from_secs(60);
+
+    // 1. rpm == 0 must reject immediately on first miss without allocating bucket entries.
+    assert!(limiter.check("cred-zero", t0, window, 0).is_some());
+    assert_eq!(limiter.total_len(), 0);
+
+    // 2. Normal hit path enforces exact sliding window per credential.
+    assert!(limiter.check("cred-a", t0, window, 2).is_none());
+    assert!(limiter.check("cred-a", t0, window, 2).is_none());
+    assert!(limiter.check("cred-a", t0, window, 2).is_some());
+    assert!(limiter.check("cred-b", t0, window, 2).is_none());
+
+    // 3. Flooding > 4096 distinct credentials caps total_buckets <= MAX_AUTH_RATE_BUCKETS
+    // and recovers cleanly once the 60s window expires across shards!
+    for i in 0..4500usize {
+        let _ = limiter.check(&format!("flood-cred-{i}"), t0, window, 2);
+        assert!(limiter.total_len() <= MAX_AUTH_RATE_BUCKETS);
+    }
+    assert_eq!(
+        limiter
+            .global_sweep_runs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "4500-credential burst within 1s must trigger at most 1 global cross-shard sweep"
+    );
+    // After the 60s window expires, new credentials across all shards sweep lazily and succeed!
+    let t_after = t0 + Duration::from_secs(61);
+    for i in 0..128usize {
+        assert!(
+            limiter
+                .check(&format!("post-expiry-cred-{i}"), t_after, window, 2)
+                .is_none(),
+            "post-expiry credential {i} must not be locked out"
+        );
+    }
+    assert_eq!(limiter.total_len(), 128);
+}
+
+#[test]
 fn request_max_output_tokens_header_query_and_credential_cap() {
     use super::super::overrides::extract_request_max_output_tokens;
     use axum::http::{HeaderMap, HeaderValue, Uri};

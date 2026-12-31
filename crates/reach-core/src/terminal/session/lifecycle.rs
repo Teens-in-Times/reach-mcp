@@ -189,7 +189,11 @@ impl Terminals {
         let rows = a.rows.map(|n| n.get() as u16).unwrap_or(24);
         let cols = a.cols.map(|n| n.get() as u16).unwrap_or(100);
         let (program, pty_command) = self.resolve_open_command(cwd, &a)?;
-        let output = Output::new(rows, cols, self.limits.output_bytes);
+        let output = if a.pty {
+            Output::new(rows, cols, self.limits.output_bytes)
+        } else {
+            Output::new_piped(rows, cols, self.limits.output_bytes)
+        };
         let mut sessions = rwlock_write_or_recover(&self.sessions);
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(

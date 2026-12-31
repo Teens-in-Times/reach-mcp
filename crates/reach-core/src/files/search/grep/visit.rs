@@ -46,6 +46,9 @@ impl GrepThread<'_> {
             })
             .max(1);
         self.scratch.clear();
+        if self.scratch.capacity() == 0 {
+            let _ = self.scratch.try_reserve(64 * 1024);
+        }
         let Some(hit_eof) = read_into_buf(&mut f, &mut self.scratch, probe_target, hint_len) else {
             return ScratchRead::Skip;
         };

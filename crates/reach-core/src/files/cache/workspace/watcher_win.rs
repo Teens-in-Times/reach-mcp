@@ -512,6 +512,12 @@ impl DirWatcher {
         if !self.matches_root(&self.shared.root) {
             return false;
         }
+        self.current_after_root_verified()
+    }
+
+    /// Execute the `<= 5ms` `Ping` barrier when the caller (`ensure_watched`) has just verified
+    /// `matches_root`, avoiding back-to-back duplicate Win32 `CreateFileW` root checks.
+    pub(crate) fn current_after_root_verified(&self) -> bool {
         let deadline = Instant::now() + Duration::from_millis(WATCHER_PING_TIMEOUT_MS);
         let mut ticket = self.shared.ping.ask();
         loop {
@@ -615,6 +621,11 @@ impl WatcherRegistry {
             path.parent().unwrap_or(path)
         };
         has_case_sensitive_ancestor(dir, &self.cs_ancestors)
+    }
+
+    /// Zero-`is_dir()` case-sensitivity check when `dir_path` is already known to be a directory.
+    pub(crate) fn is_case_sensitive_dir(&self, dir_path: &Path) -> bool {
+        has_case_sensitive_ancestor(dir_path, &self.cs_ancestors)
     }
 
     /// Zero-`is_dir()` case-sensitivity check for known regular file paths on the read hot path.

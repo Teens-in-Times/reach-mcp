@@ -74,7 +74,7 @@ pub fn conflict_diff_canonical(
         return None;
     }
     let (_, old_bytes) = cache.get_prefix_canonical(owner, canon_path, expected_prefix)?;
-    let old_text = changes::text(&old_bytes).ok()?;
+    let old_text = old_bytes.as_str()?;
     let new_text = changes::text(current_bytes).ok()?;
     let mut cfg = TextDiff::configure();
     cfg.timeout(CONFLICT_DIFF_TIMEOUT);

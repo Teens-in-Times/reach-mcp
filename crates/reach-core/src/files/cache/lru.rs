@@ -12,6 +12,10 @@ pub struct FileStamp {
     pub ctime: i64,
     #[cfg(unix)]
     pub ctime_nsec: i64,
+    #[cfg(windows)]
+    pub creation_time: u64,
+    #[cfg(windows)]
+    pub file_attributes: u32,
 }
 
 impl FileStamp {
@@ -29,7 +33,20 @@ impl FileStamp {
                 ctime_nsec: meta.ctime_nsec(),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // Mask out transient backup/indexer bits (ARCHIVE | NOT_CONTENT_INDEXED)
+            // while keeping semantic attributes (READONLY, HIDDEN, SYSTEM, REPARSE_POINT, OFFLINE).
+            const IGNORED_WIN_ATTRS: u32 = 0x20 | 0x2000;
+            Some(Self {
+                len: meta.len(),
+                modified,
+                creation_time: meta.creation_time(),
+                file_attributes: meta.file_attributes() & !IGNORED_WIN_ATTRS,
+            })
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             Some(Self {
                 len: meta.len(),

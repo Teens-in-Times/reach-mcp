@@ -5,12 +5,12 @@ use super::digest::DigestKey;
 use super::lru::{FileStamp, normalize_cache_path};
 use super::persist::PersistCoordinator;
 use super::sharded::ShardedSnapshotStore;
-use super::snapshot::CachedSnapshot;
+use super::snapshot::{CachedSnapshot, SnapshotData};
 use crate::outline::ParsedOutline;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 impl SnapshotCache {
@@ -32,6 +32,7 @@ impl SnapshotCache {
             entries: ShardedSnapshotStore::default(),
             latest,
             outlines: Mutex::default(),
+            workspace: OnceLock::new(),
             persist,
             #[cfg(test)]
             inner: Mutex::new(()),
@@ -176,7 +177,7 @@ impl SnapshotCache {
         owner: &str,
         canon_path: &Path,
         prefix: &str,
-    ) -> Option<(String, Arc<[u8]>)> {
+    ) -> Option<(String, SnapshotData)> {
         self.check_test_poison();
         let trimmed = prefix.trim();
         if !Self::is_valid_prefix(trimmed) {
