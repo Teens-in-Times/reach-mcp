@@ -59,7 +59,7 @@ pub fn validate_bearer_token(raw: &str, label: &str) -> Result<String> {
 
 /// Read and validate a Bearer token from a regular (non-symlink) file.
 pub fn load_token_file(path: &Path, label: &str) -> Result<String> {
-    let (bytes, _) = read_regular_file_bounded(path, false, MAX_TOKEN_FILE_BYTES, label)
+    let (bytes, _) = read_regular_file_bounded(path, true, MAX_TOKEN_FILE_BYTES, label)
         .with_context(|| format!("failed to read {label} '{}'", path.display()))?;
     let text = std::str::from_utf8(&bytes)
         .with_context(|| format!("{label} '{}' is not valid UTF-8", path.display()))?;
@@ -248,5 +248,35 @@ mod tests {
         let broker = BrokerToken::from_raw("super-secret-peer", "tok").unwrap();
         assert!(!format!("{auth:?}").contains("super-secret"));
         assert!(!format!("{broker:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn load_token_file_loads_regular_file_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("reach-gw-token-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("ok.token");
+        std::fs::write(&ok_path, "  valid-secret-token-42 \n").unwrap();
+        assert_eq!(
+            load_token_file(&ok_path, "test token").unwrap(),
+            "valid-secret-token-42"
+        );
+
+        let big_path = dir.join("big.token");
+        std::fs::write(&big_path, "a".repeat((MAX_TOKEN_FILE_BYTES as usize) + 1)).unwrap();
+        assert!(load_token_file(&big_path, "test token").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink.token");
+            std::os::unix::fs::symlink(&ok_path, &link_path).unwrap();
+            let err = load_token_file(&link_path, "test token").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("symlink"),
+                "load_token_file must refuse symlinks, got: {err:#}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

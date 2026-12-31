@@ -74,14 +74,62 @@ function renderStatusTable(snap) {
 }
 
 function buildKeygenSection(actions, binAvail) {
-  let kind = "ed25519";
+  const kg = store.keygen;
+  let kind = kg.kind === "self_signed" ? "self_signed" : "ed25519";
   const resultBox = el("div", { id: "keygen-result", class: "keygen-result", hidden: true });
-  const nameInput = el("input", { id: "keygen-name", placeholder: "node-1", maxlength: "48" });
-  const sanInput = el("input", { id: "keygen-san", placeholder: "node-1.reach.internal" });
-  const daysInput = el("input", { id: "keygen-days", type: "number", value: "3650", min: "1", max: "36500" });
-  const forceInput = el("input", { id: "keygen-force", type: "checkbox" });
-  const sanWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-san" }, t("SAN 域名")), sanInput);
-  const daysWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-days" }, t("有效天数")), daysInput);
+  const nameInput = el("input", {
+    id: "keygen-name",
+    placeholder: "node-1",
+    maxlength: "48",
+    value: kg.name || "",
+    onInput: (e) => { kg.name = e.target.value; },
+  });
+  const sanInput = el("input", {
+    id: "keygen-san",
+    placeholder: "node-1.reach.internal",
+    value: kg.san || "",
+    onInput: (e) => { kg.san = e.target.value; },
+  });
+  const daysInput = el("input", {
+    id: "keygen-days",
+    type: "number",
+    value: kg.days || "3650",
+    min: "1",
+    max: "36500",
+    onInput: (e) => { kg.days = e.target.value; },
+  });
+  const forceInput = el("input", {
+    id: "keygen-force",
+    type: "checkbox",
+    checked: Boolean(kg.force),
+    onChange: (e) => { kg.force = Boolean(e.target.checked); },
+  });
+  const sanWrap = el("div", { class: "field", hidden: kind !== "self_signed" }, el("label", { for: "keygen-san" }, t("SAN 域名")), sanInput);
+  const daysWrap = el("div", { class: "field", hidden: kind !== "self_signed" }, el("label", { for: "keygen-days" }, t("有效天数")), daysInput);
+
+  const renderKeygenResult = (res) => {
+    if (!res) {
+      resultBox.hidden = true;
+      resultBox.replaceChildren();
+      return;
+    }
+    const copyVal = res.tenants_snippet || res.spki_sha256 || "";
+    resultBox.replaceChildren(
+      el(
+        "div",
+        "code-frame",
+        el(
+          "div",
+          "code-frame-head",
+          el("strong", {}, t("已生成 {kind} ({name})", { kind: res.kind, name: res.name })),
+          copyVal ? button(t("一键复制摘要"), "term-btn", () => copyText(copyVal), { iconName: "copy" }) : null,
+        ),
+        el("pre", "code-block", JSON.stringify(res, null, 2)),
+      ),
+    );
+    resultBox.hidden = false;
+  };
+  renderKeygenResult(kg.lastResult);
 
   const kindBar = segBar(
     [
@@ -91,6 +139,7 @@ function buildKeygenSection(actions, binAvail) {
     kind,
     (next) => {
       kind = next;
+      kg.kind = next;
       sanWrap.hidden = kind !== "self_signed";
       daysWrap.hidden = kind !== "self_signed";
     },
@@ -111,21 +160,8 @@ function buildKeygenSection(actions, binAvail) {
         }
         const res = await actions.onKeygen?.(body);
         if (!res) return;
-        const copyVal = res.tenants_snippet || res.spki_sha256 || "";
-        resultBox.replaceChildren(
-          el(
-            "div",
-            "code-frame",
-            el(
-              "div",
-              "code-frame-head",
-              el("strong", {}, t("已生成 {kind} ({name})", { kind: res.kind, name: res.name })),
-              copyVal ? button(t("一键复制摘要"), "term-btn", () => copyText(copyVal), { iconName: "copy" }) : null,
-            ),
-            el("pre", "code-block", JSON.stringify(res, null, 2)),
-          ),
-        );
-        resultBox.hidden = false;
+        kg.lastResult = res;
+        renderKeygenResult(res);
       } catch (err) {
         showToast(err.message || t("生成失败"), "err");
       } finally {
@@ -214,7 +250,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
   } else if (configBroken) {
     epRows = [emptyBox(t("connect.json 解析失败，无法安全编辑；请先在终端运行 reach-connect check 排查。"))];
   } else if (endpoints.length === 0) {
-    epRows = [emptyBox(t("connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy 隧道。"))];
+    epRows = [emptyBox(t("connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy / gateway 隧道。"))];
   } else {
     epRows = endpoints.map((ep, idx) => {
       const tone = kindTone(ep.kind);

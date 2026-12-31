@@ -49,6 +49,14 @@ export const store = {
   credFilter: "all",
   credQuery: "",
   chartMetric: "calls",
+  keygen: {
+    kind: "ed25519",
+    name: "",
+    san: "",
+    days: "3650",
+    force: false,
+    lastResult: null,
+  },
   lastSyncAt: 0,
   restartPending: false,
   restartChangedFields: [],
@@ -192,6 +200,12 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.credFilter = "all";
   store.credQuery = "";
   store.chartMetric = "calls";
+  store.keygen.kind = "ed25519";
+  store.keygen.name = "";
+  store.keygen.san = "";
+  store.keygen.days = "3650";
+  store.keygen.force = false;
+  store.keygen.lastResult = null;
   store.lastSyncAt = 0;
   try {
     storage?.removeItem?.(SESSION_KEY);

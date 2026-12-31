@@ -693,7 +693,22 @@ async fn dial_single_route(
                     };
                 }
             };
-            let connector = tls_cache.get_connector(&route.dial_label).await;
+            let connector = match tokio::select! {
+                _ = stop.cancelled() => return RouteDialOutcome::Cancelled,
+                r = tokio::time::timeout_at(deadline, tls_cache.get_connector(&route.dial_label)) => r,
+            } {
+                Ok(c) => c,
+                Err(_) => {
+                    return RouteDialOutcome::Failed {
+                        timed_out: true,
+                        tls_error: true,
+                        err: anyhow!(
+                            "gateway peer '{peer_name}' route '{}' TLS config reload timed out",
+                            route.label
+                        ),
+                    };
+                }
+            };
             let tls_res = tokio::select! {
                 _ = stop.cancelled() => return RouteDialOutcome::Cancelled,
                 r = tokio::time::timeout_at(deadline, connector.connect(server_name, remote_tcp)) => r,

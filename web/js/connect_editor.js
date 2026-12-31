@@ -67,25 +67,32 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
   const form = $("endpoint-form");
   if (!form) return;
   let draft = existing ? cloneEndpointDraft(existing) : defaultEndpointTemplate("ssh");
+  const draftsByKind = new Map([[draft.kind, cloneEndpointDraft(draft)]]);
 
   function fieldInput(label, key, type = "text", placeholder = "") {
     const isPin = SPKI_PIN_KEYS.has(key);
     const inputId = `endpoint-field-${key}`;
+    const inputAttrs = {
+      id: inputId,
+      name: key,
+      type,
+      value: isPin ? formatSpkiPins(draft[key]) : draft[key] ?? "",
+      placeholder,
+      onInput: (e) => {
+        const val = e.target.value;
+        draft[key] = type === "number" ? (val === "" ? undefined : Number(val)) : val;
+        draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+      },
+    };
+    if (type === "number") {
+      inputAttrs.min = "1";
+      inputAttrs.max = "65535";
+    }
     return el(
       "div",
       "field",
       el("label", { for: inputId }, label),
-      el("input", {
-        id: inputId,
-        name: key,
-        type,
-        value: isPin ? formatSpkiPins(draft[key]) : draft[key] ?? "",
-        placeholder,
-        onInput: (e) => {
-          const val = e.target.value;
-          draft[key] = type === "number" ? (val === "" ? undefined : Number(val)) : val;
-        },
-      }),
+      el("input", inputAttrs),
     );
   }
 
@@ -97,14 +104,18 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         name: "kind",
         onChange: (e) => {
           const nextKind = e.target.value;
-          const template = defaultEndpointTemplate(nextKind);
+          draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+          const base = draftsByKind.has(nextKind)
+            ? cloneEndpointDraft(draftsByKind.get(nextKind))
+            : defaultEndpointTemplate(nextKind);
           const carried = {};
           for (const [k, v] of Object.entries(draft)) {
-            if (k === "kind" || k === "transport") continue;
-            if (k in template && v !== undefined && v !== null && v !== "") carried[k] = v;
+            if (k === "kind" || k === "transport" || k === "peers" || k === "default_peer" || k === "auth_token_file") continue;
+            if (k in base && v !== undefined && v !== null && v !== "") carried[k] = v;
           }
-          draft = { ...template, ...carried, kind: nextKind };
+          draft = { ...base, ...carried, kind: nextKind };
           if (draft.kind === "relay" && draft.transport === "alpn") draft.transport = "tls-alpn";
+          draftsByKind.set(nextKind, cloneEndpointDraft(draft));
           renderFields();
         },
       },
@@ -142,7 +153,15 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       draft.transport = draft.transport === "alpn" ? "tls-alpn" : (draft.transport || "wss");
       const transportSelect = el(
         "select",
-        { id: "endpoint-field-transport", name: "transport", value: draft.transport, onChange: (e) => { draft.transport = e.target.value; } },
+        {
+          id: "endpoint-field-transport",
+          name: "transport",
+          value: draft.transport,
+          onChange: (e) => {
+            draft.transport = e.target.value;
+            draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+          },
+        },
         ...["wss", "tls-alpn"].map((tr) => el("option", { value: tr, selected: draft.transport === tr }, tr)),
       );
       coreFields.push(

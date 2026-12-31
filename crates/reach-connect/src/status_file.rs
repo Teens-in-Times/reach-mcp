@@ -259,11 +259,11 @@ pub fn spawn_status_writer(
                 _ = registry.urgent_notify.notified() => {
                     pending_error_deadline = None;
                 }
-                _ = registry.error_notify.notified() => {
-                    pending_error_deadline.get_or_insert_with(|| {
+                _ = registry.error_notify.notified(), if pending_error_deadline.is_none() => {
+                    pending_error_deadline = Some(
                         tokio::time::Instant::now()
-                            + Duration::from_millis(STATUS_ERROR_DEBOUNCE_MS)
-                    });
+                            + Duration::from_millis(STATUS_ERROR_DEBOUNCE_MS),
+                    );
                     continue;
                 }
                 _ = async {
@@ -297,6 +297,68 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn spawn_status_writer_flushes_under_sustained_error_notify_burst() {
+        let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-status-burst-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status_path = dir.join("connect-status.json");
+
+        let reg = Arc::new(StatusRegistry::new("127.0.0.1:42373"));
+        let gw = reg.register("gateway", "gw-main");
+        gw.set("connected", None, false);
+
+        let stop = CancellationToken::new();
+        let writer = spawn_status_writer(status_path.clone(), Arc::clone(&reg), stop.clone());
+
+        // Wait briefly for initial snapshot flush.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Fire a continuous high-rate error storm without state transitions.
+        let storm_stop = CancellationToken::new();
+        let storm_stop_bg = storm_stop.clone();
+        let gw_storm = gw.clone();
+        let storm_task = tokio::spawn(async move {
+            let mut n = 0u64;
+            while !storm_stop_bg.is_cancelled() {
+                n += 1;
+                gw_storm.record_error_without_state_change(format!("transient-burst-{n}"));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        // Within ~450ms (well past the 250ms debounce window), disk snapshot MUST flush despite continuous notifications.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut flushed = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(bytes) = std::fs::read(&status_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val["endpoints"][0]["detail"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("transient-burst-"))
+            {
+                flushed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        storm_stop.cancel();
+        let _ = storm_task.await;
+        stop.cancel();
+        let _ = writer.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            flushed,
+            "debounced status writer must flush under sustained error_notify burst without starvation"
+        );
+    }
 
     #[test]
     fn atomic_snapshot_write_sanitizes_preserves_metrics_and_supports_dynamic_unregister() {

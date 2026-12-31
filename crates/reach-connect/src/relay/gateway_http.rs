@@ -816,7 +816,7 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
                 &mut local,
                 "502 Bad Gateway",
                 r#"{"error":"failed writing request head to upstream peer"}"#,
-                false,
+                request_is_head,
             )
             .await;
             return Err(err).with_context(|| {
@@ -828,7 +828,7 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
                 &mut local,
                 "504 Gateway Timeout",
                 r#"{"error":"timed out writing request head to upstream peer"}"#,
-                false,
+                request_is_head,
             )
             .await;
             bail!("gateway peer '{peer_name}' upstream request write timed out");
@@ -1024,8 +1024,9 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
         Err(ExchangeFault::ClientBadRequest(err)) => {
             if !wrote_to_local && !stop.is_cancelled() {
                 let err_json = r#"{"error":"invalid, truncated, or pipelined HTTP request body"}"#;
+                let body_part = if request_is_head { "" } else { err_json };
                 let resp = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_json}",
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_part}",
                     err_json.len()
                 );
                 let _ =
@@ -1038,8 +1039,9 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
             if !wrote_to_local && !stop.is_cancelled() {
                 let err_json =
                     r#"{"error":"invalid or truncated HTTP response from upstream peer"}"#;
+                let body_part = if request_is_head { "" } else { err_json };
                 let resp = format!(
-                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_json}",
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_part}",
                     err_json.len()
                 );
                 let _ =

@@ -50,6 +50,12 @@ fn resolve_opt_rel_path(base_dir: &Path, path: &mut Option<PathBuf>) {
 const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl ConnectConfig {
+    /// Load and validate `connect.json` from `path`.
+    ///
+    /// Read-only config loading intentionally allows `connect.json` itself to be a symlink
+    /// (`reject_symlinks = false`) to support dotfile managers and Kubernetes `ConfigMap` mounts;
+    /// mutating config writes and secret token file loads (`gateway_auth`) enforce
+    /// `reject_symlinks = true`.
     pub fn load(path: &Path) -> Result<Self> {
         let (bytes, _) = crate::fs_util::read_regular_file_bounded(
             path,

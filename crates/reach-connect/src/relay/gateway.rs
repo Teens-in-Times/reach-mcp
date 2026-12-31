@@ -232,8 +232,22 @@ impl GatewayPeerTable {
     }
 
     pub fn replace_peers(&self, peers: &[GatewayPeer]) -> Result<()> {
-        let prev = rwlock_read_or_recover(&self.state).peers.clone();
-        let next = build_runtime_state(peers, None, None, Some(&prev))?;
+        let (prev_peers, prev_default, prev_auth) = {
+            let guard = rwlock_read_or_recover(&self.state);
+            (
+                guard.peers.clone(),
+                guard.default_peer.clone(),
+                guard.auth.clone(),
+            )
+        };
+        let retained_default =
+            prev_default.filter(|def| peers.iter().any(|p| p.name.eq_ignore_ascii_case(def)));
+        let next = build_runtime_state_with_auth(
+            peers,
+            retained_default.as_deref(),
+            prev_auth,
+            Some(&prev_peers),
+        )?;
         *rwlock_write_or_recover(&self.state) = next;
         Ok(())
     }
@@ -301,6 +315,15 @@ fn build_runtime_state(
     prev_peers: Option<&HashMap<String, Arc<PreparedPeer>>>,
 ) -> Result<GatewayRuntimeState> {
     let auth = auth_token_file.map(GatewayAuth::from_file).transpose()?;
+    build_runtime_state_with_auth(peers, default_peer, auth, prev_peers)
+}
+
+fn build_runtime_state_with_auth(
+    peers: &[GatewayPeer],
+    default_peer: Option<&str>,
+    auth: Option<GatewayAuth>,
+    prev_peers: Option<&HashMap<String, Arc<PreparedPeer>>>,
+) -> Result<GatewayRuntimeState> {
     let gateway_auth_enabled = auth.is_some();
     let mut map = HashMap::with_capacity(peers.len());
     for peer in peers {
@@ -933,6 +956,7 @@ async fn handle_gateway_conn(
     let Some((head_bytes, body_tail)) = read_request_head(&mut local, &stop).await? else {
         return Ok(());
     };
+    let head_method_prefix = head_bytes.starts_with(b"HEAD ");
 
     match parse_and_rewrite_request_head(&head_bytes) {
         ParsedGatewayRequest::Health { head_only } => {
@@ -970,17 +994,20 @@ async fn handle_gateway_conn(
         }
         ParsedGatewayRequest::Forbidden(msg) => {
             let body = serde_json::json!({ "error": msg }).to_string();
-            write_http_json_response(&mut local, "403 Forbidden", &body, false).await?;
+            write_http_json_response(&mut local, "403 Forbidden", &body, head_method_prefix)
+                .await?;
             Ok(())
         }
         ParsedGatewayRequest::BadRequest(msg) => {
             let body = serde_json::json!({ "error": msg }).to_string();
-            write_http_json_response(&mut local, "400 Bad Request", &body, false).await?;
+            write_http_json_response(&mut local, "400 Bad Request", &body, head_method_prefix)
+                .await?;
             Ok(())
         }
         ParsedGatewayRequest::NotFound(msg) => {
             let body = serde_json::json!({ "error": msg }).to_string();
-            write_http_json_response(&mut local, "404 Not Found", &body, false).await?;
+            write_http_json_response(&mut local, "404 Not Found", &body, head_method_prefix)
+                .await?;
             Ok(())
         }
         ParsedGatewayRequest::Forward {
@@ -999,7 +1026,7 @@ async fn handle_gateway_conn(
                         &mut local,
                         "400 Bad Request",
                         r#"{"error":"HTTP pipelining or unexpected request body rejected"}"#,
-                        false,
+                        request_is_head,
                     )
                     .await?;
                     return Ok(());
@@ -1009,7 +1036,7 @@ async fn handle_gateway_conn(
                         &mut local,
                         "400 Bad Request",
                         r#"{"error":"HTTP pipelining past Content-Length rejected"}"#,
-                        false,
+                        request_is_head,
                     )
                     .await?;
                     return Ok(());
@@ -1880,5 +1907,208 @@ Content-Length: 2\r\n\r\n";
         gw_stop.cancel();
         let _ = gw_task.await;
         let _ = slow_task.await;
+    }
+
+    #[test]
+    fn replace_peers_preserves_gateway_auth_and_default_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "reach-gw-replace-peers-auth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth_file = dir.join("gw.token");
+        let full_file = dir.join("full.token");
+        let ro_file = dir.join("ro.token");
+        std::fs::write(&auth_file, "gw-secret-token\n").unwrap();
+        std::fs::write(&full_file, "full-secret-token\n").unwrap();
+        std::fs::write(&ro_file, "ro-secret-token\n").unwrap();
+
+        let mk_peer = |name: &str, policy: NodePolicy| GatewayPeer {
+            name: name.to_owned(),
+            description: None,
+            policy,
+            token_file: Some(full_file.clone()),
+            read_only_token_file: Some(ro_file.clone()),
+            routes: vec![GatewayRoute::Local {
+                label: Some("local".to_owned()),
+                target: "127.0.0.1:42373".parse().unwrap(),
+                connect_timeout_ms: Some(1_000),
+            }],
+        };
+
+        let cfg = GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            default_peer: Some("desk".to_owned()),
+            auth_token_file: Some(auth_file),
+            peers: vec![mk_peer("Desk", NodePolicy::ReadOnly)],
+        };
+        let table = GatewayPeerTable::from_config(&cfg).unwrap();
+        assert!(table.auth().is_some());
+        assert_eq!(
+            table.status_snapshot().default_peer.as_deref(),
+            Some("Desk")
+        );
+
+        // Unbrokered Full peer must still be rejected during replace_peers because gateway auth remains active!
+        let unbrokered_full = GatewayPeer {
+            name: "Unbrokered".to_owned(),
+            description: None,
+            policy: NodePolicy::Full,
+            token_file: None,
+            read_only_token_file: None,
+            routes: vec![GatewayRoute::Local {
+                label: Some("local".to_owned()),
+                target: "127.0.0.1:42373".parse().unwrap(),
+                connect_timeout_ms: Some(1_000),
+            }],
+        };
+        assert!(
+            table.replace_peers(&[unbrokered_full]).is_err(),
+            "replace_peers must enforce Token Broker requirement when gateway auth is active"
+        );
+
+        // Replacing peers keeps auth active (so ReadOnly peer remains valid and token_broker stays true)
+        // and retains default_peer while "Desk" is still present.
+        table
+            .replace_peers(&[
+                mk_peer("Desk", NodePolicy::ReadOnly),
+                mk_peer("Lab", NodePolicy::Full),
+            ])
+            .unwrap();
+        let snap = table.status_snapshot();
+        assert!(
+            snap.token_broker,
+            "replace_peers must not wipe gateway auth"
+        );
+        assert_eq!(snap.default_peer.as_deref(), Some("Desk"));
+        assert!(
+            table
+                .auth()
+                .unwrap()
+                .verify_header(Some("Bearer gw-secret-token"))
+        );
+
+        // Removing the default peer clears default_peer cleanly while preserving gateway auth.
+        table
+            .replace_peers(&[mk_peer("Lab", NodePolicy::Full)])
+            .unwrap();
+        let snap2 = table.status_snapshot();
+        assert!(snap2.token_broker);
+        assert_eq!(snap2.default_peer, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn head_error_responses_omit_message_body_across_gateway_paths() {
+        // Broken upstream that accepts TCP and immediately closes without sending HTTP headers -> 502.
+        let broken_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken_upstream.local_addr().unwrap();
+        let broken_task = tokio::spawn(async move {
+            let (sock, _) = broken_upstream.accept().await.unwrap();
+            drop(sock);
+        });
+
+        let table = GatewayPeerTable::from_config(&GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            default_peer: None,
+            auth_token_file: None,
+            peers: vec![GatewayPeer {
+                name: "broken".to_owned(),
+                description: None,
+                policy: NodePolicy::Full,
+                token_file: None,
+                read_only_token_file: None,
+                routes: vec![GatewayRoute::Local {
+                    label: Some("local".to_owned()),
+                    target: broken_addr,
+                    connect_timeout_ms: Some(1_000),
+                }],
+            }],
+        })
+        .unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_stop = CancellationToken::new();
+        let gw_stop_run = gw_stop.clone();
+        let gw_task = tokio::spawn(async move {
+            run_gateway_on_listener_with_table(gw_listener, table, 16, None, gw_stop_run)
+                .await
+                .unwrap();
+        });
+
+        async fn send_raw(addr: std::net::SocketAddr, req: &[u8]) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        // 1. HEAD NotFound (unrouted path)
+        let r404 = send_raw(
+            gw_addr,
+            b"HEAD /unmapped HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r404.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "got: {r404}"
+        );
+        assert!(
+            r404.ends_with("\r\n\r\n"),
+            "HEAD 404 must omit body: {r404}"
+        );
+
+        // 2. HEAD Forbidden (non-loopback Host)
+        let r403 = send_raw(
+            gw_addr,
+            b"HEAD /peers/broken/health HTTP/1.1\r\nHost: evil.example.com\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r403.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "got: {r403}"
+        );
+        assert!(
+            r403.ends_with("\r\n\r\n"),
+            "HEAD 403 must omit body: {r403}"
+        );
+
+        // 3. HEAD Forward pipelining 400
+        let r400 = send_raw(
+            gw_addr,
+            b"HEAD /peers/broken/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nEXTRA",
+        )
+        .await;
+        assert!(
+            r400.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "got: {r400}"
+        );
+        assert!(
+            r400.ends_with("\r\n\r\n"),
+            "HEAD 400 must omit body: {r400}"
+        );
+
+        // 4. HEAD Forward ExchangeFault::Upstream 502
+        let r502 = send_raw(
+            gw_addr,
+            b"HEAD /peers/broken/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r502.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "got: {r502}"
+        );
+        assert!(
+            r502.ends_with("\r\n\r\n"),
+            "HEAD 502 must omit body: {r502}"
+        );
+
+        gw_stop.cancel();
+        let _ = gw_task.await;
+        let _ = broken_task.await;
     }
 }

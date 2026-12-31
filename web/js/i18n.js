@@ -6,7 +6,7 @@
 const STORAGE_KEY = "reach_locale";
 const DEFAULT_LOCALE = "zh";
 
-const EN = {
+export const EN = {
   // Document / shell
   "Reach · 本机控制中心": "Reach · Local Control Center",
   "从本机，打开控制中心。": "Open the control center from this machine.",
@@ -542,6 +542,13 @@ const EN = {
   "{dur} · {n} 次": "{dur} · {n} calls",
   "{n} 次": "{n} calls",
   "{n} 次 ({e} 错)": "{n} calls ({e} errors)",
+
+  // Gateway endpoint editor & empty state
+  "默认节点 (default_peer，可选)": "Default node (default_peer, optional)",
+  "已配置节点 (peers)": "Configured nodes (peers)",
+  "已保留 {n} 个 peer 路由（通过 reach-connect peer add/remove 管理）": "{n} peer route(s) preserved (managed via reach-connect peer add/remove)",
+  "网关鉴权令牌文件 (auth_token_file，可选)": "Gateway auth token file (auth_token_file, optional)",
+  "connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy / gateway 隧道。": "No endpoints in connect.json. Click “Add endpoint” in the top right to create an ssh / tls / relay / proxy / gateway tunnel.",
 };
 
 let current = DEFAULT_LOCALE;

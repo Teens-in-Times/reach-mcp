@@ -238,8 +238,13 @@ export function bindCredentialDialogs(actions = {}) {
     if ($("policy-paths-wrap")) $("policy-paths-wrap").hidden = $("policy-path-mode").value === "all";
   });
 
+  let issueInFlight = false;
   $("issue-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = $("issue-submit") || $("issue-form")?.querySelector?.('button[type="submit"]');
+    if (issueInFlight || submitBtn?.disabled) return;
+    issueInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
     const payload = buildIssuePayload({
       label: $("issue-label")?.value, principal: $("issue-principal")?.value, preset: $("issue-preset")?.value,
       ttl_seconds: $("issue-ttl")?.value, path_mode: $("issue-path-mode")?.value, paths: $("issue-paths")?.value,
@@ -251,11 +256,21 @@ export function bindCredentialDialogs(actions = {}) {
       $("issue-form")?.reset();
       if ($("issue-paths-wrap")) $("issue-paths-wrap").hidden = true;
       if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
-    } catch (err) { showToast(err.message || t("签发失败"), "err"); }
+    } catch (err) {
+      showToast(err.message || t("签发失败"), "err");
+    } finally {
+      issueInFlight = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
+  let policyInFlight = false;
   $("policy-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = $("policy-submit") || $("policy-form")?.querySelector?.('button[type="submit"]');
+    if (policyInFlight || submitBtn?.disabled) return;
+    policyInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
     const id = $("policy-cred-id")?.value;
     const pm = $("policy-path-mode")?.value || "all";
     const paths = parseLines($("policy-paths")?.value || "");
@@ -272,6 +287,11 @@ export function bindCredentialDialogs(actions = {}) {
       await actions.onUpdatePolicy?.(id, payload);
       closeDialog("policy-dialog");
       showToast(t("已更新密钥策略"), "ok");
-    } catch (err) { showToast(err.message || t("更新策略失败"), "err"); }
+    } catch (err) {
+      showToast(err.message || t("更新策略失败"), "err");
+    } finally {
+      policyInFlight = false;
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 }

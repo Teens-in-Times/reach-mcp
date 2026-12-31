@@ -191,15 +191,28 @@ async function ensureBackend() {
   throw new Error(`Preview backend did not become healthy on ${UPSTREAM_ORIGIN}`);
 }
 
-function resolveStatic(pathname) {
+export function resolveStatic(pathname, labWebDir = LAB_WEB) {
   if (pathname === "/" || pathname === "/index.html") {
-    return { file: path.join(LAB_WEB, "index.html"), type: "text/html; charset=utf-8", html: true };
+    const file = path.join(labWebDir, "index.html");
+    try {
+      if (!fs.statSync(file).isFile()) return null;
+    } catch {
+      return null;
+    }
+    return { file, type: "text/html; charset=utf-8", html: true };
   }
   const match = /^\/web\/(js|css)\/([A-Za-z0-9._-]+)$/.exec(pathname);
   if (!match) return null;
   const [, kind, name] = match;
-  const file = path.join(LAB_WEB, kind, name);
-  if (!fs.existsSync(file)) return null;
+  if (name === "." || name === ".." || name.includes("..")) return null;
+  const baseDir = path.resolve(labWebDir, kind);
+  const file = path.resolve(baseDir, name);
+  if (!file.startsWith(`${baseDir}${path.sep}`)) return null;
+  try {
+    if (!fs.statSync(file).isFile()) return null;
+  } catch {
+    return null;
+  }
   return {
     file,
     type: kind === "js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
@@ -285,7 +298,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const url = new URL(req.url, `http://127.0.0.1:${DEV_PORT}`);
+  let url;
+  try {
+    url = new URL(req.url || "/", `http://127.0.0.1:${DEV_PORT}`);
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+    res.end("Malformed request URL");
+    return;
+  }
 
   if (url.pathname === "/__live.js") {
     res.writeHead(200, {
@@ -304,6 +324,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store",
       connection: "keep-alive",
@@ -352,9 +373,9 @@ const server = http.createServer((req, res) => {
           ...SECURITY_HEADERS,
         });
         res.end(req.method === "HEAD" ? undefined : body);
-      } catch (err) {
+      } catch {
         res.writeHead(500, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
-        res.end(`read failed: ${err.message}`);
+        res.end("Static asset read failed");
       }
       return;
     }
@@ -365,6 +386,9 @@ const server = http.createServer((req, res) => {
   const upstream = http.request(
     { host: "127.0.0.1", port: BACKEND_PORT, method: req.method, path: req.url, headers },
     (upRes) => {
+      upRes.on("error", (err) => {
+        if (!res.writableEnded) res.destroy(err);
+      });
       const outHeaders = { ...upRes.headers };
       if (typeof outHeaders.location === "string") {
         outHeaders.location = outHeaders.location.replace(UPSTREAM_ORIGIN, `http://127.0.0.1:${DEV_PORT}`);
@@ -374,8 +398,15 @@ const server = http.createServer((req, res) => {
     },
   );
   upstream.on("error", (err) => {
-    if (!res.headersSent) res.writeHead(502, { "content-type": "application/json", ...SECURITY_HEADERS });
-    res.end(JSON.stringify({ error: `preview backend unavailable: ${err.message}` }));
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "application/json; charset=utf-8", ...SECURITY_HEADERS });
+      res.end(JSON.stringify({ error: "Preview backend unavailable" }));
+    } else if (!res.writableEnded) {
+      res.destroy(err);
+    }
+  });
+  req.on("error", (err) => {
+    upstream.destroy(err);
   });
   req.pipe(upstream);
 });

@@ -188,6 +188,43 @@ pub(crate) fn merge_peer_ticket_into_existing(
     }
 }
 
+fn normalize_cli_path_for_config(
+    raw: std::path::PathBuf,
+    config_path: &Path,
+    cwd: Option<&Path>,
+) -> std::path::PathBuf {
+    if raw.is_absolute() {
+        return raw;
+    }
+    let Some(cwd_dir) = cwd else {
+        return raw;
+    };
+    let raw_cfg_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let cfg_dir = if raw_cfg_dir.is_absolute() {
+        raw_cfg_dir.to_path_buf()
+    } else {
+        cwd_dir.join(raw_cfg_dir)
+    };
+    if cfg_dir == cwd_dir {
+        return raw;
+    }
+    let in_cfg_dir = cfg_dir.join(&raw);
+    let stripped = raw.strip_prefix(".").unwrap_or(&raw);
+    let in_cwd = cwd_dir.join(stripped);
+    let has_explicit_cwd_prefix = matches!(
+        raw.components().next(),
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+    );
+    if !in_cfg_dir.exists() && (in_cwd.exists() || has_explicit_cwd_prefix) {
+        in_cwd
+    } else {
+        raw
+    }
+}
+
 pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result<()> {
     match action {
         PeerCommand::Add {
@@ -216,6 +253,11 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                     "--read-only-token-file must not be empty"
                 );
             }
+            let cwd = std::env::current_dir().ok();
+            let token_file =
+                token_file.map(|p| normalize_cli_path_for_config(p, config_path, cwd.as_deref()));
+            let read_only_token_file = read_only_token_file
+                .map(|p| normalize_cli_path_for_config(p, config_path, cwd.as_deref()));
 
             let mut cfg = load_raw_connect_config_or_empty(config_path)?;
             if let Some(colliding_ep) = cfg
@@ -474,5 +516,63 @@ mod tests {
             }
             other => panic!("expected updated fallback Tls route, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn normalize_cli_path_for_config_resolves_cwd_files_when_config_dir_differs() {
+        let root = std::env::temp_dir().join(format!("reach-peer-cli-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd_dir = root.join("work");
+        let cfg_dir = root.join("etc").join("reach");
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        std::fs::create_dir_all(cfg_dir.join("keys")).unwrap();
+
+        let cfg_path = cfg_dir.join("connect.json");
+        let cwd_tok = cwd_dir.join("peer.token");
+        let cfg_tok = cfg_dir.join("keys").join("portable.token");
+        std::fs::write(&cwd_tok, "tok1\n").unwrap();
+        std::fs::write(&cfg_tok, "tok2\n").unwrap();
+
+        // 1. Relative file existing in CWD (and absent under config_path.parent()) resolves to CWD.
+        assert_eq!(
+            normalize_cli_path_for_config(
+                std::path::PathBuf::from("peer.token"),
+                &cfg_path,
+                Some(&cwd_dir)
+            ),
+            cwd_tok
+        );
+
+        // 2. Explicit ./ prefix resolves to CWD even before file creation.
+        assert_eq!(
+            normalize_cli_path_for_config(
+                std::path::PathBuf::from("./future.token"),
+                &cfg_path,
+                Some(&cwd_dir)
+            ),
+            cwd_dir.join("future.token")
+        );
+
+        // 3. Relative path existing under config_path.parent() stays portable-relative.
+        assert_eq!(
+            normalize_cli_path_for_config(
+                std::path::PathBuf::from("keys/portable.token"),
+                &cfg_path,
+                Some(&cwd_dir)
+            ),
+            std::path::PathBuf::from("keys/portable.token")
+        );
+
+        // 4. Same CWD as config_path.parent() preserves portable relative path.
+        assert_eq!(
+            normalize_cli_path_for_config(
+                std::path::PathBuf::from("keys/local.token"),
+                &cfg_path,
+                Some(&cfg_dir)
+            ),
+            std::path::PathBuf::from("keys/local.token")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
