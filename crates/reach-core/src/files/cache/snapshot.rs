@@ -2,15 +2,58 @@
 
 use super::super::{Encoding, LineEndings};
 use super::lru::FileStamp;
-use crate::error::Failure;
+use crate::error::{Code, Failure};
 use crate::util::hash;
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
+
+/// Single-allocation snapshot payload distinguishing pre-validated NUL-free UTF-8 text (`Arc<str>`)
+/// from arbitrary binary / non-UTF-8 bytes (`Arc<[u8]>`) so warm cache hits never re-run UTF-8 or
+/// `memchr(0)` validation.
+#[derive(Debug, Clone)]
+pub enum SnapshotData {
+    Utf8(Arc<str>),
+    Binary(Arc<[u8]>),
+}
+
+impl SnapshotData {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Utf8(s) => s.as_bytes(),
+            Self::Binary(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Utf8(s) => Some(s),
+            Self::Binary(_) => None,
+        }
+    }
+}
+
+impl Deref for SnapshotData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for SnapshotData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
 
 /// Pre-analyzed UTF-8 text snapshot shared zero-copy across warm reads, paginated slicing,
 /// conditional `since_sha256` diffs, and edit-conflict diffs.
 #[derive(Debug)]
 pub struct CachedSnapshot {
-    pub bytes: Arc<[u8]>,
+    pub bytes: SnapshotData,
     pub sha256: String,
     pub stamp: Option<FileStamp>,
     pub encoding: Encoding,
@@ -21,8 +64,7 @@ pub struct CachedSnapshot {
 }
 
 impl CachedSnapshot {
-    fn analyze_utf8(bytes: &[u8]) -> Result<(Encoding, LineEndings, usize, Vec<u32>), Failure> {
-        let full_text = crate::changes::text(bytes)?;
+    fn analyze_valid_utf8_str(full_text: &str) -> (Encoding, LineEndings, usize, Vec<u32>) {
         let (encoding, body_text) = if let Some(stripped) = full_text.strip_prefix('\u{feff}') {
             (Encoding::Utf8Bom, stripped)
         } else {
@@ -33,7 +75,7 @@ impl CachedSnapshot {
         let mut crlf = 0usize;
         let mut lone_cr = 0usize;
         let mut line_offsets = Vec::new();
-        if !bytes.is_empty() {
+        if !full_text.is_empty() {
             line_offsets.push(0u32);
         }
         let mut i = 0usize;
@@ -59,24 +101,65 @@ impl CachedSnapshot {
             }
         }
         let total_lines = line_offsets.len();
-        Ok((
+        (
             encoding,
             LineEndings { lf, crlf, lone_cr },
             total_lines,
             line_offsets,
-        ))
+        )
     }
 
-    /// Analyze raw UTF-8 bytes in a single SIMD pass (encoding + line endings + line start offsets).
+    fn into_validated_utf8_string(
+        bytes: Vec<u8>,
+    ) -> std::result::Result<String, (Vec<u8>, Failure)> {
+        // Preserve exact error precedence of `crate::changes::text`: UTF-8 validity first, NUL second.
+        let s = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err((
+                    err.into_bytes(),
+                    Failure::new(
+                        Code::UnsupportedEncoding,
+                        "Expected UTF-8 text (UTF-8 BOM is preserved); UTF-16 and binary data are not rewritten",
+                        "Convert the file deliberately with an appropriate encoding tool.",
+                    ),
+                ));
+            }
+        };
+        if memchr::memchr(0, s.as_bytes()).is_some() {
+            return Err((
+                s.into_bytes(),
+                Failure::new(
+                    Code::UnsupportedEncoding,
+                    "Text contains NUL bytes",
+                    "Use an explicit binary/encoding tool.",
+                ),
+            ));
+        }
+        Ok(s)
+    }
+
+    /// Analyze raw UTF-8 bytes in a single SIMD pass (UTF-8 + NUL check + encoding + line offsets).
     pub fn from_utf8_bytes(
         bytes: Vec<u8>,
         precomputed_sha: Option<String>,
         stamp: Option<FileStamp>,
     ) -> Result<Self, Failure> {
-        let (encoding, line_endings, total_lines, line_offsets) = Self::analyze_utf8(&bytes)?;
-        let sha256 = precomputed_sha.unwrap_or_else(|| hash(&bytes));
+        Self::try_from_utf8_vec(bytes, precomputed_sha, stamp).map_err(|(_, err)| err)
+    }
+
+    /// Attempt to convert `bytes` into a pre-validated UTF-8 `CachedSnapshot`, returning ownership
+    /// of the original `Vec<u8>` alongside the `Failure` on non-UTF-8 / NUL input with zero copies.
+    pub(crate) fn try_from_utf8_vec(
+        bytes: Vec<u8>,
+        precomputed_sha: Option<String>,
+        stamp: Option<FileStamp>,
+    ) -> std::result::Result<Self, (Vec<u8>, Failure)> {
+        let s = Self::into_validated_utf8_string(bytes)?;
+        let (encoding, line_endings, total_lines, line_offsets) = Self::analyze_valid_utf8_str(&s);
+        let sha256 = precomputed_sha.unwrap_or_else(|| hash(s.as_bytes()));
         Ok(Self {
-            bytes: Arc::from(bytes),
+            bytes: SnapshotData::Utf8(Arc::from(s)),
             sha256,
             stamp,
             encoding,
@@ -87,30 +170,33 @@ impl CachedSnapshot {
     }
 
     pub(super) fn from_raw_bytes(bytes: Vec<u8>, sha256: String, stamp: Option<FileStamp>) -> Self {
-        if let Ok((encoding, line_endings, total_lines, line_offsets)) = Self::analyze_utf8(&bytes)
-        {
-            return Self {
-                bytes: Arc::from(bytes),
+        match Self::into_validated_utf8_string(bytes) {
+            Ok(s) => {
+                let (encoding, line_endings, total_lines, line_offsets) =
+                    Self::analyze_valid_utf8_str(&s);
+                Self {
+                    bytes: SnapshotData::Utf8(Arc::from(s)),
+                    sha256,
+                    stamp,
+                    encoding,
+                    line_endings,
+                    total_lines,
+                    line_offsets,
+                }
+            }
+            Err((raw, _)) => Self {
+                bytes: SnapshotData::Binary(Arc::from(raw)),
                 sha256,
-                stamp,
-                encoding,
-                line_endings,
-                total_lines,
-                line_offsets,
-            };
-        }
-        Self {
-            bytes: Arc::from(bytes),
-            sha256,
-            stamp: None,
-            encoding: Encoding::Utf8,
-            line_endings: LineEndings {
-                lf: 0,
-                crlf: 0,
-                lone_cr: 0,
+                stamp: None,
+                encoding: Encoding::Utf8,
+                line_endings: LineEndings {
+                    lf: 0,
+                    crlf: 0,
+                    lone_cr: 0,
+                },
+                total_lines: 0,
+                line_offsets: Vec::new(),
             },
-            total_lines: 0,
-            line_offsets: Vec::new(),
         }
     }
 

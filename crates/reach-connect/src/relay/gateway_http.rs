@@ -32,6 +32,7 @@ const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_INTERIM_RESPONSES: usize = 4;
 const STREAM_COPY_CHUNK_BYTES: usize = 16 * 1024;
+const CHUNK_COALESCE_FLUSH_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RequestBodyFraming {
@@ -56,6 +57,7 @@ enum ParsedResponseHead {
     Final {
         rewritten_head: Vec<u8>,
         framing: ResponseBodyFraming,
+        is_sse: bool,
     },
 }
 
@@ -63,7 +65,7 @@ pub(super) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-pub(super) fn is_http_token_char(b: u8) -> bool {
+pub(crate) fn is_http_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -90,14 +92,39 @@ pub(super) async fn write_http_json_response(
     body_json: &str,
     head_only: bool,
 ) -> Result<()> {
+    write_http_json_response_with_headers(stream, status_line, "", body_json, head_only).await
+}
+
+pub(super) async fn write_http_unauthorized_json_response(
+    stream: &mut TcpStream,
+    body_json: &str,
+    head_only: bool,
+) -> Result<()> {
+    write_http_json_response_with_headers(
+        stream,
+        "401 Unauthorized",
+        "WWW-Authenticate: Bearer realm=\"reach-gateway\"\r\nCache-Control: no-store\r\n",
+        body_json,
+        head_only,
+    )
+    .await
+}
+
+async fn write_http_json_response_with_headers(
+    stream: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &str,
+    body_json: &str,
+    head_only: bool,
+) -> Result<()> {
     let resp = if head_only {
         format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body_json.len()
         )
     } else {
         format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
             body_json.len()
         )
     };
@@ -173,6 +200,7 @@ fn parse_and_rewrite_response_head(
 
     let mut has_transfer_encoding = false;
     let mut content_length: Option<u64> = None;
+    let mut is_sse = false;
     let mut upgrade_seen = false;
     let mut upgrade_websocket = false;
     let mut connection_has_upgrade = false;
@@ -203,9 +231,19 @@ fn parse_and_rewrite_response_head(
         let val_trimmed = trim_ascii_ows(&line[colon + 1..]);
 
         match lower.as_str() {
+            "content-type" => {
+                let media_type = match val_trimmed.iter().position(|&b| b == b';') {
+                    Some(semi) => trim_ascii_ows(&val_trimmed[..semi]),
+                    None => val_trimmed,
+                };
+                if media_type.eq_ignore_ascii_case(b"text/event-stream") {
+                    is_sse = true;
+                }
+                raw_headers.push((lower, line));
+            }
             "transfer-encoding" => {
                 ensure!(
-                    !is_http10 && status_code >= 200 && status_code != 204,
+                    !is_http10 && status_code >= 200 && !matches!(status_code, 204 | 304),
                     "Transfer-Encoding forbidden for upstream HTTP version or status"
                 );
                 let val_str = std::str::from_utf8(val_trimmed)
@@ -360,6 +398,7 @@ fn parse_and_rewrite_response_head(
     Ok(ParsedResponseHead::Final {
         rewritten_head: out,
         framing,
+        is_sse,
     })
 }
 
@@ -607,8 +646,10 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     dst: &mut W,
     write_timeout: Duration,
     reject_trailing_buffered: bool,
+    immediate_flush: bool,
     stop: &CancellationToken,
 ) -> Result<()> {
+    let mut unflushed_bytes = 0usize;
     loop {
         let size_line = src.read_crlf_line(MAX_CHUNK_LINE_BYTES, stop).await?;
         let line_no_crlf = &size_line[..size_line.len().saturating_sub(2)];
@@ -635,10 +676,12 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     trailer_bytes <= MAX_TRAILER_BYTES,
                     "HTTP chunked trailers exceed 16 KiB"
                 );
-                write_timed(dst, &trl, write_timeout, stop).await?;
                 if trl == b"\r\n" {
+                    write_timed(dst, &trl, write_timeout, stop).await?;
                     break;
                 }
+                validate_chunked_trailer_line(&trl)?;
+                write_timed(dst, &trl, write_timeout, stop).await?;
             }
             flush_timed(dst, write_timeout, stop).await?;
             if reject_trailing_buffered && src.has_buffered() {
@@ -651,7 +694,14 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .await?;
         src.expect_crlf(stop).await?;
         write_timed(dst, b"\r\n", write_timeout, stop).await?;
-        flush_timed(dst, write_timeout, stop).await?;
+        unflushed_bytes = unflushed_bytes
+            .saturating_add(size_line.len())
+            .saturating_add(usize::try_from(chunk_size).unwrap_or(usize::MAX))
+            .saturating_add(2);
+        if immediate_flush || !src.has_buffered() || unflushed_bytes >= CHUNK_COALESCE_FLUSH_BYTES {
+            flush_timed(dst, write_timeout, stop).await?;
+            unflushed_bytes = 0;
+        }
     }
 }
 
@@ -664,7 +714,7 @@ async fn forward_framed_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let mut reader = BufferedStreamReader::new(Vec::new(), tls_rd);
     let mut interims = 0usize;
-    let (rewritten_head, framing) = loop {
+    let (rewritten_head, framing, is_sse) = loop {
         let raw_head = reader.read_response_head(stop).await?;
         match parse_and_rewrite_response_head(&raw_head, request_is_head, false)? {
             ParsedResponseHead::Interim(head) => {
@@ -683,7 +733,8 @@ async fn forward_framed_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             ParsedResponseHead::Final {
                 rewritten_head,
                 framing,
-            } => break (rewritten_head, framing),
+                is_sse,
+            } => break (rewritten_head, framing, is_sse),
         }
     };
 
@@ -700,7 +751,18 @@ async fn forward_framed_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             flush_timed(local_wr, LOCAL_WRITE_TIMEOUT, stop).await?;
         }
         ResponseBodyFraming::Chunked => {
-            forward_chunked_body(&mut reader, local_wr, LOCAL_WRITE_TIMEOUT, false, stop).await?;
+            if is_sse || !reader.has_buffered() {
+                flush_timed(local_wr, LOCAL_WRITE_TIMEOUT, stop).await?;
+            }
+            forward_chunked_body(
+                &mut reader,
+                local_wr,
+                LOCAL_WRITE_TIMEOUT,
+                false,
+                is_sse,
+                stop,
+            )
+            .await?;
         }
         ResponseBodyFraming::UntilEof => {
             flush_timed(local_wr, LOCAL_WRITE_TIMEOUT, stop).await?;
@@ -713,6 +775,20 @@ async fn forward_framed_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+enum ExchangeFault {
+    ClientBadRequest(anyhow::Error),
+    ClientDisconnected,
+    Upstream(anyhow::Error),
+}
+
+/// Drive a single strictly-framed HTTP/1.1 request/response (or WebSocket upgrade) exchange.
+///
+/// Transport contract:
+/// - Enforces one request per downstream TCP connection (`Connection: close`) and rejects any
+///   pipelined trailing bytes beyond the framed request body.
+/// - Does not support downstream TCP half-close (`SHUT_WR` before reading the response): once the
+///   request body completes, an EOF (`Ok(0)`) or error on `local_rd` is treated as immediate client
+///   disconnect so aborted MCP tool calls and closed SSE streams cancel slow upstreams promptly.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + Unpin>(
     mut local: TcpStream,
@@ -742,7 +818,7 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
                 &mut local,
                 "502 Bad Gateway",
                 r#"{"error":"failed writing request head to upstream peer"}"#,
-                false,
+                request_is_head,
             )
             .await;
             return Err(err).with_context(|| {
@@ -754,7 +830,7 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
                 &mut local,
                 "504 Gateway Timeout",
                 r#"{"error":"timed out writing request head to upstream peer"}"#,
-                false,
+                request_is_head,
             )
             .await;
             bail!("gateway peer '{peer_name}' upstream request write timed out");
@@ -822,6 +898,7 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
             ParsedResponseHead::Final {
                 rewritten_head: resp_head,
                 framing,
+                is_sse,
             } => {
                 write_timed(&mut local, &resp_head, LOCAL_WRITE_TIMEOUT, stop).await?;
                 match framing {
@@ -832,11 +909,15 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
                             .await?;
                     }
                     ResponseBodyFraming::Chunked => {
+                        if is_sse || !reader.has_buffered() {
+                            flush_timed(&mut local, LOCAL_WRITE_TIMEOUT, stop).await?;
+                        }
                         forward_chunked_body(
                             &mut reader,
                             &mut local,
                             LOCAL_WRITE_TIMEOUT,
                             false,
+                            is_sse,
                             stop,
                         )
                         .await?;
@@ -860,29 +941,46 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
 
     let req_body_fut = async move {
         match body_framing {
-            RequestBodyFraming::None | RequestBodyFraming::WebSocketUpgrade => Ok(()),
+            RequestBodyFraming::None | RequestBodyFraming::WebSocketUpgrade => Ok(local_rd),
             RequestBodyFraming::ContentLength(cl) => {
-                let rem = cl.saturating_sub(body_tail.len() as u64);
+                ensure!(
+                    (body_tail.len() as u64) <= cl,
+                    "HTTP pipelining or unexpected trailing bytes rejected"
+                );
+                let rem = cl - body_tail.len() as u64;
                 if rem > 0 {
                     let mut reader = BufferedStreamReader::new(Vec::new(), local_rd);
                     reader
                         .copy_exact_to(&mut tls_wr, rem, UPSTREAM_WRITE_TIMEOUT, stop)
                         .await?;
                     flush_timed(&mut tls_wr, UPSTREAM_WRITE_TIMEOUT, stop).await?;
+                    ensure!(
+                        !reader.has_buffered(),
+                        "HTTP pipelining or unexpected trailing bytes rejected"
+                    );
+                    Ok(reader.inner)
+                } else {
+                    Ok(local_rd)
                 }
-                Ok(())
             }
             RequestBodyFraming::Chunked => {
                 let mut reader = BufferedStreamReader::new(body_tail, local_rd);
-                forward_chunked_body(&mut reader, &mut tls_wr, UPSTREAM_WRITE_TIMEOUT, true, stop)
-                    .await?;
-                Ok(())
+                forward_chunked_body(
+                    &mut reader,
+                    &mut tls_wr,
+                    UPSTREAM_WRITE_TIMEOUT,
+                    true,
+                    false,
+                    stop,
+                )
+                .await?;
+                Ok(reader.inner)
             }
         }
     };
 
     let mut wrote_to_local = false;
-    let exchange_res = {
+    let exchange_res: std::result::Result<(), ExchangeFault> = {
         let resp_fut = forward_framed_response(
             tls_rd,
             &mut local_wr,
@@ -893,40 +991,264 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
         tokio::pin!(req_body_fut);
         tokio::pin!(resp_fut);
 
-        tokio::select! {
+        let phase1 = tokio::select! {
             req_res = &mut req_body_fut => {
-                match req_res {
-                    Ok(()) => resp_fut.await.map_err(|e| (false, e)),
-                    Err(req_err) => Err((true, req_err)),
-                }
+                req_res.map(Some).map_err(ExchangeFault::ClientBadRequest)
             }
             resp_res = &mut resp_fut => {
-                resp_res.map_err(|e| (false, e))
+                resp_res.map(|()| None).map_err(ExchangeFault::Upstream)
             }
+        };
+
+        match phase1 {
+            Ok(Some(mut local_rd)) => {
+                // Standard HTTP/MCP clients keep both socket halves open until the response ends,
+                // while socket close with an empty recv buffer emits FIN (`Ok(0)`). Treating `Ok(0)`
+                // as immediate client abort tears down slow upstream executions without delay.
+                let mut probe = [0u8; 16];
+                tokio::select! {
+                    resp_res = &mut resp_fut => resp_res.map_err(ExchangeFault::Upstream),
+                    probe_res = local_rd.read(&mut probe) => match probe_res {
+                        Ok(0) | Err(_) => Err(ExchangeFault::ClientDisconnected),
+                        Ok(_) => Err(ExchangeFault::ClientBadRequest(anyhow::anyhow!(
+                            "HTTP pipelining or unexpected trailing bytes rejected"
+                        ))),
+                    },
+                }
+            }
+            Ok(None) => Ok(()),
+            Err(fault) => Err(fault),
         }
     };
 
-    if let Err((is_client_err, err)) = exchange_res {
-        if !wrote_to_local && !stop.is_cancelled() {
-            let (status_line, err_json) = if is_client_err {
-                (
-                    "400 Bad Request",
-                    r#"{"error":"invalid or truncated HTTP request body"}"#,
-                )
-            } else {
-                (
-                    "502 Bad Gateway",
-                    r#"{"error":"invalid or truncated HTTP response from upstream peer"}"#,
-                )
-            };
-            let resp = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_json}",
-                err_json.len()
-            );
-            let _ = write_timed(&mut local_wr, resp.as_bytes(), LOCAL_WRITE_TIMEOUT, stop).await;
-            let _ = tokio::time::timeout(LOCAL_WRITE_TIMEOUT, local_wr.shutdown()).await;
+    match exchange_res {
+        Ok(()) | Err(ExchangeFault::ClientDisconnected) => Ok(()),
+        Err(ExchangeFault::ClientBadRequest(err)) => {
+            if !wrote_to_local && !stop.is_cancelled() {
+                let err_json = r#"{"error":"invalid, truncated, or pipelined HTTP request body"}"#;
+                let body_part = if request_is_head { "" } else { err_json };
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_part}",
+                    err_json.len()
+                );
+                let _ =
+                    write_timed(&mut local_wr, resp.as_bytes(), LOCAL_WRITE_TIMEOUT, stop).await;
+                let _ = tokio::time::timeout(LOCAL_WRITE_TIMEOUT, local_wr.shutdown()).await;
+            }
+            Err(err)
         }
-        return Err(err);
+        Err(ExchangeFault::Upstream(err)) => {
+            if !wrote_to_local && !stop.is_cancelled() {
+                let err_json =
+                    r#"{"error":"invalid or truncated HTTP response from upstream peer"}"#;
+                let body_part = if request_is_head { "" } else { err_json };
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_part}",
+                    err_json.len()
+                );
+                let _ =
+                    write_timed(&mut local_wr, resp.as_bytes(), LOCAL_WRITE_TIMEOUT, stop).await;
+                let _ = tokio::time::timeout(LOCAL_WRITE_TIMEOUT, local_wr.shutdown()).await;
+            }
+            Err(err)
+        }
     }
+}
+
+fn validate_chunked_trailer_line(trl_with_crlf: &[u8]) -> Result<()> {
+    ensure!(
+        trl_with_crlf.ends_with(b"\r\n") && trl_with_crlf.len() > 2,
+        "malformed HTTP chunked trailer line terminator"
+    );
+    let line = &trl_with_crlf[..trl_with_crlf.len() - 2];
+    ensure!(
+        !matches!(line.first(), Some(b' ' | b'\t')),
+        "obs-fold continuation in HTTP chunked trailer rejected"
+    );
+    if line.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        bail!("invalid control character in HTTP chunked trailer");
+    }
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        bail!("malformed HTTP chunked trailer field (missing ':')");
+    };
+    let name_bytes = &line[..colon];
+    ensure!(
+        !name_bytes.is_empty() && name_bytes.iter().copied().all(is_http_token_char),
+        "invalid HTTP chunked trailer field name"
+    );
+    let lower = String::from_utf8_lossy(name_bytes).to_ascii_lowercase();
+    ensure!(
+        !matches!(
+            lower.as_str(),
+            "transfer-encoding"
+                | "content-length"
+                | "host"
+                | "authorization"
+                | "proxy-authorization"
+                | "connection"
+                | "proxy-connection"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "cookie"
+                | "set-cookie"
+                | "content-encoding"
+                | "content-type"
+                | "content-range"
+        ),
+        "forbidden framing, routing, or auth header '{}' in HTTP chunked trailer",
+        lower
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlushCountingWriter {
+        buf: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl FlushCountingWriter {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for FlushCountingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.buf.extend_from_slice(data);
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_forwarding_flushes_sse_per_chunk_and_coalesces_non_sse_batches() {
+        let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let json_head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(matches!(
+            parse_and_rewrite_response_head(sse_head, false, false).unwrap(),
+            ParsedResponseHead::Final { is_sse: true, .. }
+        ));
+        assert!(matches!(
+            parse_and_rewrite_response_head(json_head, false, false).unwrap(),
+            ParsedResponseHead::Final { is_sse: false, .. }
+        ));
+
+        let batched_chunks = b"4\r\ndata\r\n4\r\nmore\r\n4\r\nlast\r\n0\r\n\r\n";
+        let stop = CancellationToken::new();
+
+        // SSE (`immediate_flush = true`): flushes every single chunk + final 0 terminator (4 flushes).
+        let empty_sse: &[u8] = &[];
+        let mut sse_src = BufferedStreamReader::new(batched_chunks.to_vec(), empty_sse);
+        let mut sse_dst = FlushCountingWriter::new();
+        forward_chunked_body(
+            &mut sse_src,
+            &mut sse_dst,
+            LOCAL_WRITE_TIMEOUT,
+            false,
+            true,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sse_dst.buf, batched_chunks);
+        assert_eq!(sse_dst.flushes, 4);
+
+        // Non-SSE (`immediate_flush = false`): coalesces buffered small chunks into 1 flush at 0\r\n\r\n!
+        let empty_bin: &[u8] = &[];
+        let mut bin_src = BufferedStreamReader::new(batched_chunks.to_vec(), empty_bin);
+        let mut bin_dst = FlushCountingWriter::new();
+        forward_chunked_body(
+            &mut bin_src,
+            &mut bin_dst,
+            LOCAL_WRITE_TIMEOUT,
+            false,
+            false,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bin_dst.buf, batched_chunks);
+        assert_eq!(bin_dst.flushes, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_304_chunked_and_forbidden_or_malformed_chunked_trailers() {
+        let bad_304 = b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(
+            parse_and_rewrite_response_head(bad_304, false, false).is_err(),
+            "304 Not Modified with Transfer-Encoding: chunked must be rejected"
+        );
+
+        let stop = CancellationToken::new();
+        let empty: &[u8] = &[];
+
+        // Benign trailer (e.g. Server-Timing / gRPC status) forwards intact.
+        let ok_trl = b"3\r\nabc\r\n0\r\nServer-Timing: app;dur=1.4\r\ngrpc-status: 0\r\n\r\n";
+        let mut ok_src = BufferedStreamReader::new(ok_trl.to_vec(), empty);
+        let mut ok_dst = FlushCountingWriter::new();
+        forward_chunked_body(
+            &mut ok_src,
+            &mut ok_dst,
+            LOCAL_WRITE_TIMEOUT,
+            true,
+            false,
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_dst.buf, ok_trl);
+
+        // Forbidden framing/routing/auth trailers and malformed/CTL lines are rejected before writing the bad trailer.
+        for bad in [
+            &b"0\r\nContent-Length: 99\r\n\r\n"[..],
+            &b"0\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"0\r\nHost: evil.example.com\r\n\r\n"[..],
+            &b"0\r\nAuthorization: Bearer stolen\r\n\r\n"[..],
+            &b"0\r\n obs-fold: 1\r\n\r\n"[..],
+            &b"0\r\nmissing-colon\r\n\r\n"[..],
+            &b"0\r\nX-Bad: nul\0byte\r\n\r\n"[..],
+        ] {
+            let mut src = BufferedStreamReader::new(bad.to_vec(), empty);
+            let mut dst = FlushCountingWriter::new();
+            assert!(
+                forward_chunked_body(&mut src, &mut dst, LOCAL_WRITE_TIMEOUT, true, false, &stop)
+                    .await
+                    .is_err(),
+                "must reject trailer payload: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+            assert_eq!(
+                dst.buf, b"0\r\n",
+                "rejected trailer line must never be written downstream"
+            );
+        }
+    }
 }

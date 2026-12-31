@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Reach · 本机控制中心</title>
+  <title data-i18n="Reach · 本机控制中心">Reach · 本机控制中心</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%230ea5e9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10 22L22 10M12.5 10H22v9.5' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10' cy='22' r='2.4' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/web/css/tokens.css">
   <link rel="stylesheet" href="/web/css/layout.css">
@@ -28,12 +28,16 @@
           <div class="locked-badges">
             <span class="local-label">LOCAL ONLY</span>
             <span class="version-chip">127.0.0.1 LOOPBACK</span>
-            <span class="version-chip">v0.4.10</span>
+            <span id="locked-version" class="version-chip">v…</span>
           </div>
         </div>
       </div>
-      <h1>从本机，打开控制中心。</h1>
-      <p class="locked-desc">
+      <div class="locked-lang">
+        <button id="locked-lang-zh" class="lang-btn" type="button" data-lang="zh">中文</button>
+        <button id="locked-lang-en" class="lang-btn" type="button" data-lang="en">EN</button>
+      </div>
+      <h1 data-i18n="从本机，打开控制中心。">从本机，打开控制中心。</h1>
+      <p class="locked-desc" data-i18n="管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：">
         管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：
       </p>
       <div class="locked-cmd">
@@ -41,300 +45,327 @@
           <span class="locked-cmd-prompt">$</span>
           <code>reach ui</code>
         </span>
-        <button id="locked-copy-cmd" class="term-btn" type="button">复制命令</button>
+        <button id="locked-copy-cmd" class="term-btn" type="button" data-i18n="复制命令">复制命令</button>
       </div>
-      <p class="muted small" id="login-message" aria-live="polite">登录链接有效 3 分钟，单次兑换后立即销毁。</p>
+      <p class="muted small" id="login-message" aria-live="polite" data-i18n="登录链接有效 3 分钟，单次兑换后立即销毁。">登录链接有效 3 分钟，单次兑换后立即销毁。</p>
       <div class="locked-guarantees">
-        <span class="pill ok">回环隔离</span>
-        <span class="pill accent">180s 单次票据</span>
-        <span class="pill">HttpOnly + CSRF 防护</span>
+        <span class="pill ok" data-i18n="回环隔离">回环隔离</span>
+        <span class="pill accent" data-i18n="180s 单次票据">180s 单次票据</span>
+        <span class="pill" data-i18n="HttpOnly + CSRF 防护">HttpOnly + CSRF 防护</span>
       </div>
     </div>
   </section>
 
   <div id="workspace" class="app-shell" hidden>
-    <aside class="sidebar" aria-label="主导航">
-      <div class="sidebar-brand">
-        <a class="brand" href="#overview">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M7 17L17 7"></path>
-              <path d="M9 7h8v8"></path>
-              <circle cx="7" cy="17" r="2"></circle>
-            </svg>
-          </span>
-          <span class="brand-text">
-            <span class="brand-title-row">
-              <strong>Reach</strong>
-              <span class="brand-tag">CONSOLE</span>
-            </span>
-            <span id="sidebar-version" class="brand-note">本机控制中心</span>
-          </span>
-        </a>
+    <header class="titlebar">
+      <a class="brand" href="#overview">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 17L17 7"></path>
+            <path d="M9 7h8v8"></path>
+            <circle cx="7" cy="17" r="2"></circle>
+          </svg>
+        </span>
+        <strong class="brand-title">Reach</strong>
+        <span class="brand-tag">WORKBENCH</span>
+      </a>
+      <span id="sidebar-version" class="title-version" data-i18n="本机控制中心">本机控制中心</span>
+      <div class="titlebar-spacer"></div>
+      <span class="live-chip" id="topbar-live-chip">
+        <span class="status-dot pulse" aria-hidden="true"></span>
+        <span id="topbar-live-text" data-i18n="实时在线">实时在线</span>
+      </span>
+      <span class="local-label">LOCAL ONLY</span>
+      <div class="lang-switch" role="group" aria-label="界面语言" data-i18n-aria-label="界面语言">
+        <button id="lang-btn-zh" class="lang-btn" type="button" data-lang="zh">中</button>
+        <button id="lang-btn-en" class="lang-btn" type="button" data-lang="en">EN</button>
       </div>
+      <button id="sidebar-toggle" class="icon-button" type="button" title="切换侧栏 (Ctrl+B)" aria-label="切换侧栏" data-i18n-title="切换侧栏 (Ctrl+B)" data-i18n-aria-label="切换侧栏">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg>
+      </button>
+      <button id="topbar-refresh" class="icon-button" type="button" title="立即刷新当前视图 (R)" aria-label="立即刷新当前视图 (R)" data-i18n-title="立即刷新当前视图 (R)" data-i18n-aria-label="立即刷新当前视图 (R)"></button>
+      <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题" data-i18n-title="切换浅色/深色主题" data-i18n-aria-label="切换浅色/深色主题"></button>
+      <button id="logout" class="quiet btn-sm" type="button" hidden data-i18n="退出">退出</button>
+    </header>
 
-      <nav class="nav-list" role="tablist" aria-label="控制台导航">
-        <div class="nav-section-label">核心工作台</div>
-
-        <button id="tab-btn-overview" class="nav-item" type="button" role="tab" data-tab="overview" aria-selected="true">
+    <div class="workbench">
+      <nav class="activity-bar" role="tablist" aria-label="控制台导航" data-i18n-aria-label="控制台导航">
+        <button id="tab-btn-overview" class="nav-item" type="button" role="tab" data-tab="overview" aria-controls="panel-overview" aria-selected="true" title="概览 (1)" data-i18n-title="概览 (1)">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
           </span>
-          <span class="nav-label">概览</span>
+          <span class="nav-label" data-i18n="概览">概览</span>
           <span class="nav-right"><kbd class="nav-kbd">1</kbd></span>
         </button>
 
-        <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" data-tab="credentials" aria-selected="false">
+        <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" data-tab="credentials" aria-controls="panel-credentials" aria-selected="false" title="客户端密钥 (2)" data-i18n-title="客户端密钥 (2)">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4"></path><path d="M18 5l2 2"></path><path d="M15 8l2 2"></path></svg>
           </span>
-          <span class="nav-label">客户端密钥</span>
+          <span class="nav-label" data-i18n="客户端密钥">客户端密钥</span>
           <span class="nav-right">
             <span id="badge-credentials" class="tab-badge">0</span>
             <kbd class="nav-kbd">2</kbd>
           </span>
         </button>
 
-        <button id="tab-btn-connect" class="nav-item" type="button" role="tab" data-tab="connect" aria-selected="false">
+        <button id="tab-btn-connect" class="nav-item" type="button" role="tab" data-tab="connect" aria-controls="panel-connect" aria-selected="false" title="连接器隧道 (3)" data-i18n-title="连接器隧道 (3)">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="6" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><path d="M7.3 11l9.4-4"></path><path d="M7.3 13l9.4 4"></path></svg>
           </span>
-          <span class="nav-label">连接器隧道</span>
+          <span class="nav-label" data-i18n="连接器隧道">连接器隧道</span>
           <span class="nav-right">
             <span id="badge-connect" class="tab-badge">--</span>
             <kbd class="nav-kbd">3</kbd>
           </span>
         </button>
 
-        <div class="nav-section-label">可观测与系统</div>
-
-        <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" data-tab="runtime" aria-selected="false">
+        <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" data-tab="runtime" aria-controls="panel-runtime" aria-selected="false" title="运行与日志 (4)" data-i18n-title="运行与日志 (4)">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M7 10l3 2.5L7 15"></path><path d="M13 15h4"></path></svg>
           </span>
-          <span class="nav-label">运行与日志</span>
+          <span class="nav-label" data-i18n="运行与日志">运行与日志</span>
           <span class="nav-right">
             <span id="badge-runtime" class="tab-badge">0</span>
             <kbd class="nav-kbd">4</kbd>
           </span>
         </button>
 
-        <button id="tab-btn-settings" class="nav-item" type="button" role="tab" data-tab="settings" aria-selected="false">
+        <button id="tab-btn-settings" class="nav-item" type="button" role="tab" data-tab="settings" aria-controls="panel-settings" aria-selected="false" title="配置与指标 (5)" data-i18n-title="配置与指标 (5)">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M2 14h4"></path><path d="M10 8h4"></path><path d="M18 16h4"></path></svg>
           </span>
-          <span class="nav-label">配置与指标</span>
+          <span class="nav-label" data-i18n="配置与指标">配置与指标</span>
           <span class="nav-right"><kbd class="nav-kbd">5</kbd></span>
         </button>
+
+        <div class="activity-spacer"></div>
+        <span class="activity-foot-note">LOCAL</span>
       </nav>
 
-      <div class="sidebar-foot">
-        <div class="sidebar-status">
-          <span class="status-dot pulse" id="sidebar-live-dot" aria-hidden="true"></span>
-          <div class="sidebar-status-copy">
-            <strong id="sidebar-host-label">本机节点</strong>
-            <span id="sidebar-sync-text" class="small muted">每 5 秒同步</span>
+      <aside id="side-panel" class="side-panel" aria-label="资源管理器" data-i18n-aria-label="资源管理器">
+        <div class="side-panel-head">
+          <span class="side-panel-title" data-i18n="大纲">大纲</span>
+          <button id="sidebar-collapse-btn" class="icon-button btn-xs" type="button" title="折叠侧栏 (Ctrl+B)" aria-label="折叠侧栏" data-i18n-title="折叠侧栏 (Ctrl+B)" data-i18n-aria-label="折叠侧栏">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+          </button>
+        </div>
+        <div id="side-outline" class="side-outline"></div>
+        <div class="side-panel-foot">
+          <div class="sidebar-status">
+            <span class="status-dot pulse" id="sidebar-live-dot" aria-hidden="true"></span>
+            <div class="sidebar-status-copy">
+              <strong id="sidebar-host-label" data-i18n="本机节点">本机节点</strong>
+              <span id="sidebar-sync-text" class="small muted" data-i18n="每 5 秒同步">每 5 秒同步</span>
+            </div>
+          </div>
+          <div class="kbd-hints">
+            <span><kbd>1</kbd>-<kbd>5</kbd> <span data-i18n="切页">切页</span></span>
+            <span><kbd>/</kbd> <span data-i18n="搜索">搜索</span></span>
+            <span><kbd>R</kbd> <span data-i18n="刷新">刷新</span></span>
           </div>
         </div>
-        <div class="kbd-hints">
-          <span><kbd>1</kbd>-<kbd>5</kbd> 切页</span>
-          <span><kbd>/</kbd> 搜索</span>
-          <span><kbd>R</kbd> 刷新</span>
+      </aside>
+
+      <div class="app-main">
+        <div class="tabstrip">
+          <div class="tabstrip-tab">
+            <span class="tabstrip-accent" aria-hidden="true"></span>
+            <h1 id="topbar-title" class="topbar-title" data-i18n="概览">概览</h1>
+          </div>
+          <span class="tabstrip-meta" data-i18n="本机回环">本机回环</span>
         </div>
+        <div class="breadcrumb">
+          <span class="breadcrumb-root">Reach</span>
+          <span class="breadcrumb-sep" aria-hidden="true">›</span>
+          <span id="topbar-subtitle" class="topbar-sub" data-i18n="Reach Core 与隧道实时拓扑总览">Reach Core 与隧道实时拓扑总览</span>
+        </div>
+
+        <main class="content">
+          <div id="restart-banner" class="restart-banner" role="status" aria-live="polite" hidden>
+            <div class="restart-banner-copy">
+              <strong data-i18n="配置已保存，需要重启 Reach Core 生效">配置已保存，需要重启 Reach Core 生效</strong>
+              <span id="restart-banner-detail" class="small"></span>
+            </div>
+            <div class="restart-banner-actions">
+              <button id="banner-restart-btn" class="primary" type="button" data-i18n="立即重启生效">立即重启生效</button>
+              <button id="banner-dismiss-btn" class="quiet" type="button" data-i18n="稍后">稍后</button>
+            </div>
+          </div>
+
+          <section id="panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
+          <section id="panel-credentials" role="tabpanel" aria-labelledby="tab-btn-credentials" hidden></section>
+          <section id="panel-connect" role="tabpanel" aria-labelledby="tab-btn-connect" hidden></section>
+          <section id="panel-runtime" role="tabpanel" aria-labelledby="tab-btn-runtime" hidden></section>
+          <section id="panel-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></section>
+        </main>
       </div>
-    </aside>
-
-    <div class="app-main">
-      <header class="topbar">
-        <div class="topbar-left">
-          <h1 id="topbar-title" class="topbar-title">概览</h1>
-          <span class="topbar-divider" aria-hidden="true"></span>
-          <span id="topbar-subtitle" class="topbar-sub">Reach Core 与隧道实时拓扑总览</span>
-        </div>
-        <div class="topbar-right">
-          <span class="live-chip" id="topbar-live-chip">
-            <span class="status-dot pulse" aria-hidden="true"></span>
-            <span id="topbar-live-text">实时在线</span>
-          </span>
-          <span class="local-label">LOCAL ONLY</span>
-          <button id="topbar-refresh" class="icon-button" type="button" title="立即刷新当前视图 (R)" aria-label="立即刷新当前视图"></button>
-          <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"></button>
-          <button id="logout" class="quiet btn-sm" type="button" hidden>退出</button>
-        </div>
-      </header>
-
-      <main class="content">
-        <div id="restart-banner" class="restart-banner" role="status" aria-live="polite" hidden>
-          <div class="restart-banner-copy">
-            <strong>配置已保存，需要重启 Reach Core 生效</strong>
-            <span id="restart-banner-detail" class="small"></span>
-          </div>
-          <div class="restart-banner-actions">
-            <button id="banner-restart-btn" class="primary" type="button">立即重启生效</button>
-            <button id="banner-dismiss-btn" class="quiet" type="button">稍后</button>
-          </div>
-        </div>
-
-        <section id="panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
-        <section id="panel-credentials" role="tabpanel" aria-labelledby="tab-btn-credentials" hidden></section>
-        <section id="panel-connect" role="tabpanel" aria-labelledby="tab-btn-connect" hidden></section>
-        <section id="panel-runtime" role="tabpanel" aria-labelledby="tab-btn-runtime" hidden></section>
-        <section id="panel-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></section>
-      </main>
     </div>
+
+    <footer class="statusbar">
+      <span class="statusbar-item statusbar-online">
+        <span class="status-dot pulse" aria-hidden="true"></span>
+        <span id="statusbar-live-text" data-i18n="在线">在线</span>
+      </span>
+      <span class="statusbar-item" id="statusbar-listen"></span>
+      <span class="statusbar-item" id="statusbar-sync-text"></span>
+      <span class="statusbar-spacer"></span>
+      <span class="statusbar-item" id="statusbar-version"></span>
+      <span class="statusbar-item statusbar-lang" id="statusbar-locale" data-i18n="中文">中文</span>
+    </footer>
   </div>
 
   <dialog id="issue-dialog" aria-labelledby="issue-dialog-title">
     <div class="dialog-head">
-      <h2 id="issue-dialog-title">签发客户端密钥</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="issue-dialog">关闭</button>
+      <h2 id="issue-dialog-title" data-i18n="签发客户端密钥">签发客户端密钥</h2>
+      <button class="quiet btn-sm" type="button" data-close-dialog="issue-dialog" data-i18n="关闭">关闭</button>
     </div>
     <form id="issue-form" class="form-grid">
       <div class="field">
-        <label for="issue-label">客户端名称</label>
-        <input id="issue-label" name="label" required maxlength="100" placeholder="例如：Claude Code 本机">
+        <label for="issue-label" data-i18n="客户端名称">客户端名称</label>
+        <input id="issue-label" name="label" required maxlength="100" placeholder="例如：Claude Code 本机" data-i18n-placeholder="例如：Claude Code 本机">
       </div>
       <div class="field">
-        <label for="issue-principal">Principal（可选）</label>
-        <input id="issue-principal" name="principal" maxlength="64" placeholder="留空自动生成">
+        <label for="issue-principal" data-i18n="Principal（可选）">Principal（可选）</label>
+        <input id="issue-principal" name="principal" maxlength="64" placeholder="留空自动生成" data-i18n-placeholder="留空自动生成">
       </div>
       <div class="field">
-        <label for="issue-preset">权限档位</label>
+        <label for="issue-preset" data-i18n="权限档位">权限档位</label>
         <select id="issue-preset" name="preset">
-          <option value="full" selected>全权限 (*)</option>
-          <option value="write">仅读写 (read, write)</option>
-          <option value="read">纯只读 (read)</option>
+          <option value="full" selected data-i18n="全权限 (*)">全权限 (*)</option>
+          <option value="write" data-i18n="仅读写 (read, write)">仅读写 (read, write)</option>
+          <option value="read" data-i18n="纯只读 (read)">纯只读 (read)</option>
         </select>
       </div>
       <div class="field">
-        <label for="issue-ttl">有效期</label>
+        <label for="issue-ttl" data-i18n="有效期">有效期</label>
         <select id="issue-ttl" name="ttl_seconds">
-          <option value="900">15 分钟</option>
-          <option value="3600">1 小时</option>
-          <option value="86400">24 小时</option>
-          <option value="2592000">30 天</option>
-          <option value="7776000" selected>90 天</option>
-          <option value="31536000">365 天</option>
+          <option value="900" data-i18n="15 分钟">15 分钟</option>
+          <option value="3600" data-i18n="1 小时">1 小时</option>
+          <option value="86400" data-i18n="24 小时">24 小时</option>
+          <option value="2592000" data-i18n="30 天">30 天</option>
+          <option value="7776000" selected data-i18n="90 天">90 天</option>
+          <option value="31536000" data-i18n="365 天">365 天</option>
         </select>
       </div>
       <div class="field">
-        <label for="issue-mode">提示词模式 (mode)</label>
+        <label for="issue-mode" data-i18n="提示词模式 (mode)">提示词模式 (mode)</label>
         <select id="issue-mode" name="mode">
-          <option value="auto" selected>跟随服务端</option>
+          <option value="auto" selected data-i18n="跟随服务端">跟随服务端</option>
           <option value="code">code</option>
           <option value="remote">remote</option>
         </select>
       </div>
       <div class="field">
-        <label for="issue-surface">工具暴露面 (surface)</label>
+        <label for="issue-surface" data-i18n="工具暴露面 (surface)">工具暴露面 (surface)</label>
         <select id="issue-surface" name="surface">
-          <option value="auto" selected>跟随服务端</option>
-          <option value="split">split (4 工具)</option>
-          <option value="unified">unified (3 工具)</option>
+          <option value="auto" selected data-i18n="跟随服务端">跟随服务端</option>
+          <option value="split" data-i18n="split (4 工具)">split (4 工具)</option>
+          <option value="unified" data-i18n="unified (3 工具)">unified (3 工具)</option>
         </select>
       </div>
       <div class="field">
-        <label for="issue-path-mode">目录策略 (path_mode)</label>
+        <label for="issue-path-mode" data-i18n="目录策略 (path_mode)">目录策略 (path_mode)</label>
         <select id="issue-path-mode" name="path_mode">
-          <option value="all" selected>全目录放行 (all)</option>
-          <option value="allow">白名单目录 (allow)</option>
-          <option value="deny">黑名单目录 (deny)</option>
+          <option value="all" selected data-i18n="全目录放行 (all)">全目录放行 (all)</option>
+          <option value="allow" data-i18n="白名单目录 (allow)">白名单目录 (allow)</option>
+          <option value="deny" data-i18n="黑名单目录 (deny)">黑名单目录 (deny)</option>
         </select>
       </div>
       <div class="field">
-        <label for="issue-max-output-tokens">输出预算上限 (max_output_tokens，可选)</label>
-        <input id="issue-max-output-tokens" name="max_output_tokens" type="number" min="128" max="50000" placeholder="留空跟随服务端 (默认 10000)">
+        <label for="issue-max-output-tokens" data-i18n="输出预算上限 (max_output_tokens，可选)">输出预算上限 (max_output_tokens，可选)</label>
+        <input id="issue-max-output-tokens" name="max_output_tokens" type="number" min="128" max="50000" placeholder="留空跟随服务端 (默认 10000)" data-i18n-placeholder="留空跟随服务端 (默认 10000)">
       </div>
       <div class="field full">
-        <label for="issue-default-cwd">默认工作目录 (default_cwd，可选)</label>
-        <input id="issue-default-cwd" name="default_cwd" placeholder="留空跟随服务端">
+        <label for="issue-default-cwd" data-i18n="默认工作目录 (default_cwd，可选)">默认工作目录 (default_cwd，可选)</label>
+        <input id="issue-default-cwd" name="default_cwd" placeholder="留空跟随服务端" data-i18n-placeholder="留空跟随服务端">
       </div>
       <div class="field full" id="issue-paths-wrap" hidden>
-        <label for="issue-paths" id="issue-paths-label">目录列表（每行一个绝对路径）</label>
+        <label for="issue-paths" id="issue-paths-label" data-i18n="目录列表（每行一个绝对路径）">目录列表（每行一个绝对路径）</label>
         <textarea id="issue-paths" name="paths" class="mono" placeholder="/path/to/workspace"></textarea>
       </div>
       <div class="dialog-foot full">
-        <button class="quiet" type="button" data-close-dialog="issue-dialog">取消</button>
-        <button id="issue-submit" class="primary" type="submit">生成密钥</button>
+        <button class="quiet" type="button" data-close-dialog="issue-dialog" data-i18n="取消">取消</button>
+        <button id="issue-submit" class="primary" type="submit" data-i18n="生成密钥">生成密钥</button>
       </div>
     </form>
   </dialog>
 
   <dialog id="token-dialog" aria-labelledby="token-dialog-title">
     <div class="dialog-head">
-      <h2 id="token-dialog-title">MCP 客户端连接配置</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="token-dialog">关闭</button>
+      <h2 id="token-dialog-title" data-i18n="MCP 客户端连接配置">MCP 客户端连接配置</h2>
+      <button class="quiet btn-sm" type="button" data-close-dialog="token-dialog" data-i18n="关闭">关闭</button>
     </div>
     <div id="token-dialog-body" class="stack"></div>
   </dialog>
 
   <dialog id="policy-dialog" aria-labelledby="policy-dialog-title">
     <div class="dialog-head">
-      <h2 id="policy-dialog-title">编辑密钥策略</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="policy-dialog">关闭</button>
+      <h2 id="policy-dialog-title" data-i18n="编辑密钥策略">编辑密钥策略</h2>
+      <button class="quiet btn-sm" type="button" data-close-dialog="policy-dialog" data-i18n="关闭">关闭</button>
     </div>
     <form id="policy-form" class="form-grid">
       <input id="policy-cred-id" type="hidden">
       <div class="field">
-        <label for="policy-path-mode">目录策略 (path_mode)</label>
+        <label for="policy-path-mode" data-i18n="目录策略 (path_mode)">目录策略 (path_mode)</label>
         <select id="policy-path-mode" name="path_mode">
-          <option value="all">全目录放行 (all)</option>
-          <option value="allow">白名单目录 (allow)</option>
-          <option value="deny">黑名单目录 (deny)</option>
+          <option value="all" data-i18n="全目录放行 (all)">全目录放行 (all)</option>
+          <option value="allow" data-i18n="白名单目录 (allow)">白名单目录 (allow)</option>
+          <option value="deny" data-i18n="黑名单目录 (deny)">黑名单目录 (deny)</option>
         </select>
       </div>
       <div class="field">
-        <label for="policy-max-output-tokens">输出预算上限 (max_output_tokens)</label>
-        <input id="policy-max-output-tokens" name="max_output_tokens" type="number" min="128" max="50000" placeholder="留空跟随服务端">
+        <label for="policy-max-output-tokens" data-i18n="输出预算上限 (max_output_tokens)">输出预算上限 (max_output_tokens)</label>
+        <input id="policy-max-output-tokens" name="max_output_tokens" type="number" min="128" max="50000" placeholder="留空跟随服务端" data-i18n-placeholder="留空跟随服务端">
       </div>
       <div class="field full" id="policy-paths-wrap" hidden>
-        <label for="policy-paths" id="policy-paths-label">目录列表（每行一个绝对路径）</label>
+        <label for="policy-paths" id="policy-paths-label" data-i18n="目录列表（每行一个绝对路径）">目录列表（每行一个绝对路径）</label>
         <textarea id="policy-paths" name="paths" class="mono"></textarea>
       </div>
       <div class="field">
-        <label for="policy-mode">提示词模式 (mode)</label>
+        <label for="policy-mode" data-i18n="提示词模式 (mode)">提示词模式 (mode)</label>
         <select id="policy-mode" name="mode">
-          <option value="auto">跟随服务端</option>
+          <option value="auto" data-i18n="跟随服务端">跟随服务端</option>
           <option value="code">code</option>
           <option value="remote">remote</option>
         </select>
       </div>
       <div class="field">
-        <label for="policy-surface">工具暴露面 (surface)</label>
+        <label for="policy-surface" data-i18n="工具暴露面 (surface)">工具暴露面 (surface)</label>
         <select id="policy-surface" name="surface">
-          <option value="auto">跟随服务端</option>
+          <option value="auto" data-i18n="跟随服务端">跟随服务端</option>
           <option value="split">split</option>
           <option value="unified">unified</option>
         </select>
       </div>
       <div class="field full">
-        <label for="policy-default-cwd">默认工作目录 (default_cwd)</label>
-        <input id="policy-default-cwd" name="default_cwd" placeholder="留空表示跟随服务端">
+        <label for="policy-default-cwd" data-i18n="默认工作目录 (default_cwd)">默认工作目录 (default_cwd)</label>
+        <input id="policy-default-cwd" name="default_cwd" placeholder="留空表示跟随服务端" data-i18n-placeholder="留空表示跟随服务端">
       </div>
       <div class="dialog-foot full">
-        <button class="quiet" type="button" data-close-dialog="policy-dialog">取消</button>
-        <button class="primary" type="submit">保存策略</button>
+        <button class="quiet" type="button" data-close-dialog="policy-dialog" data-i18n="取消">取消</button>
+        <button class="primary" type="submit" data-i18n="保存策略">保存策略</button>
       </div>
     </form>
   </dialog>
 
   <dialog id="endpoint-dialog" aria-labelledby="endpoint-dialog-title">
     <div class="dialog-head">
-      <h2 id="endpoint-dialog-title">配置隧道端点</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="endpoint-dialog">关闭</button>
+      <h2 id="endpoint-dialog-title" data-i18n="配置隧道端点">配置隧道端点</h2>
+      <button class="quiet btn-sm" type="button" data-close-dialog="endpoint-dialog" data-i18n="关闭">关闭</button>
     </div>
     <form id="endpoint-form" class="stack"></form>
   </dialog>
 
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
     <div class="dialog-head">
-      <h2 id="confirm-dialog-title">确认操作</h2>
-      <button id="confirm-close-btn" class="quiet btn-sm" type="button">关闭</button>
+      <h2 id="confirm-dialog-title" data-i18n="确认操作">确认操作</h2>
+      <button id="confirm-close-btn" class="quiet btn-sm" type="button" data-i18n="关闭">关闭</button>
     </div>
     <p id="confirm-dialog-message" class="confirm-message"></p>
     <div class="dialog-foot">
-      <button id="confirm-cancel-btn" class="quiet" type="button">取消</button>
-      <button id="confirm-ok-btn" class="danger" type="button">确认</button>
+      <button id="confirm-cancel-btn" class="quiet" type="button" data-i18n="取消">取消</button>
+      <button id="confirm-ok-btn" class="danger" type="button" data-i18n="确认">确认</button>
     </div>
   </dialog>
 

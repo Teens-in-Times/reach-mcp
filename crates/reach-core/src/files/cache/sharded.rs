@@ -2,7 +2,7 @@
 
 use super::digest::DigestKey;
 use super::lru::{BoundedLru, FileStamp, paths_match_for_invalidation};
-use super::snapshot::CachedSnapshot;
+use super::snapshot::{CachedSnapshot, SnapshotData};
 use crate::util::lock_reset_on_poison;
 use std::{
     collections::HashSet,
@@ -153,7 +153,7 @@ impl ShardedSnapshotStore {
         owner: &str,
         key_path: &Path,
         lower_hex_prefix: &str,
-    ) -> Option<(String, Arc<[u8]>)> {
+    ) -> Option<(String, SnapshotData)> {
         let shard = lock_reset_on_poison(&self.shards[shard_index(key_path)]);
         shard
             .entries
@@ -165,7 +165,7 @@ impl ShardedSnapshotStore {
                     && k.path == key_path
                     && k.sha256.matches_hex_prefix(lower_hex_prefix)
             })
-            .map(|(k, e)| (k.sha256.to_hex_string(), Arc::clone(&e.snap.bytes)))
+            .map(|(k, e)| (k.sha256.to_hex_string(), e.snap.bytes.clone()))
     }
 
     /// Clear freshness stamps across all owners for `key_path` while preserving bytes for diffs.

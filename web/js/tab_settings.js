@@ -1,5 +1,6 @@
 // Tab 5: Settings & Metrics — Grouped config.json (Core + collapsible advanced) editor and telemetry panel.
 import { $, button, el, pill, sectionCard, showToast } from "./dom.js";
+import { t } from "./i18n.js";
 import { buildMetricsSection } from "./metrics.js";
 import { parseLines, store } from "./state.js";
 
@@ -56,37 +57,43 @@ function buildConfigCard(actions) {
   const shellOpts = ["auto", ...new Set([...detected, cfg.shell].filter((s) => s && s !== "auto"))];
 
   const listenEl = el("input", { id: "cfg-listen", value: cfg.listen || "127.0.0.1:42373" });
-  const adminEl = el("input", { id: "cfg-admin-listen", value: cfg.admin_listen || "", placeholder: "留空禁用管理端口" });
+  const adminEl = el("input", { id: "cfg-admin-listen", value: cfg.admin_listen || "", placeholder: t("留空禁用管理端口") });
   const cwdEl = el("input", { id: "cfg-default-cwd", value: cfg.default_cwd || "" });
   const shellEl = buildSelect("cfg-shell", shellOpts, cfg.shell || "auto");
   const modeEl = buildSelect("cfg-mode", ["code", "remote"], cfg.mode || "code");
   const surfaceEl = buildSelect("cfg-tool-surface", ["split", "unified"], cfg.tool_surface || "split");
-  const labelEl = el("input", { id: "cfg-host-label", value: cfg.host_label || "", placeholder: "可选主机标签" });
-  const hostsEl = el("textarea", { id: "cfg-allowed-hosts", class: "mono", placeholder: "每行一个反代域名或 IP" }, (cfg.allowed_hosts || []).join("\n"));
-  const protectedEl = el("textarea", { id: "cfg-protected-paths", class: "mono", placeholder: "每行一个受保护绝对路径" }, (cfg.protected_paths || []).join("\n"));
+  const labelEl = el("input", { id: "cfg-host-label", value: cfg.host_label || "", placeholder: t("可选主机标签") });
+  const hostsEl = el("textarea", { id: "cfg-allowed-hosts", class: "mono", placeholder: t("每行一个反代域名或 IP") }, (cfg.allowed_hosts || []).join("\n"));
+  const protectedEl = el("textarea", { id: "cfg-protected-paths", class: "mono", placeholder: t("每行一个受保护绝对路径") }, (cfg.protected_paths || []).join("\n"));
 
   const rpmEl = el("input", { id: "cfg-rpm", type: "number", value: String(adv.requests_per_minute ?? 600), min: "10", max: "10000" });
   const maxTokEl = el("input", { id: "cfg-max-tokens", type: "number", value: String(adv.default_max_output_tokens ?? 10000), min: "128", max: "50000" });
   const idleEl = el("input", { id: "cfg-terminal-idle", type: "number", value: String(adv.terminal_idle_s ?? 1800), min: "10" });
   const maxProcEl = el("input", { id: "cfg-max-processes", type: "number", value: String(adv.max_processes ?? 256) });
-  const maxMemEl = el("input", { id: "cfg-max-memory", type: "number", value: adv.max_memory_mb != null ? String(adv.max_memory_mb) : "", placeholder: "留空不限制" });
+  const maxMemEl = el("input", { id: "cfg-max-memory", type: "number", value: adv.max_memory_mb != null ? String(adv.max_memory_mb) : "", placeholder: t("留空不限制") });
   const durEl = buildSelect("cfg-durability", ["balanced", "strict"], adv.durability || "balanced");
   const sensEl = el("input", { id: "cfg-protect-sensitive", type: "checkbox", checked: adv.protect_sensitive_paths !== false });
 
   const statusWrap = el("div", { id: "cfg-save-status", class: "pill-list" });
   if (store.restartPending && store.restartChangedFields.length > 0) {
     statusWrap.append(
-      pill(`待重启生效：${store.restartChangedFields.join(", ")}`, "warn"),
-      button("立即重启生效", "primary btn-sm", () => actions.onRestartCore?.(), { iconName: "power" }),
+      pill(t("待重启生效：{fields}", { fields: store.restartChangedFields.join(", ") }), "warn"),
+      button(t("立即重启生效"), "primary btn-sm", () => actions.onRestartCore?.(), { iconName: "power" }),
     );
   }
 
+  let saveInFlight = false;
+  const saveBtn = el("button", { id: "cfg-save-btn", type: "submit", class: "primary" }, t("保存 config.json"));
   const form = el(
     "form",
     {
       id: "config-form",
       onSubmit: async (e) => {
         e.preventDefault();
+        if (saveInFlight || saveBtn.disabled) return;
+        const epoch = store.authEpoch;
+        saveInFlight = true;
+        saveBtn.disabled = true;
         const payload = serializeConfigForm({
           listen: listenEl.value,
           admin_listen: adminEl.value,
@@ -107,61 +114,65 @@ function buildConfigCard(actions) {
         });
         try {
           const res = await actions.onSaveConfig?.(payload);
-          if (res?.restart_required) {
-            showToast(`配置已保存（变更：${(res.changed_fields || []).join(", ")}），请重启生效`, "ok");
+          if (epoch !== store.authEpoch || !res) return;
+          if (res.restart_required) {
+            showToast(t("配置已保存（变更：{fields}），请重启生效", { fields: (res.changed_fields || []).join(", ") }), "ok");
           } else {
-            showToast("配置已保存（无字段变更）", "ok");
+            showToast(t("配置已保存（无字段变更）"), "ok");
           }
         } catch (err) {
-          showToast(err.message || "保存配置失败", "err");
+          if (epoch === store.authEpoch) showToast(err.message || t("保存配置失败"), "err");
+        } finally {
+          saveInFlight = false;
+          saveBtn.disabled = false;
         }
       },
     },
-    el("div", "config-group-title", "网络监听与默认工作区"),
+    el("div", "config-group-title", t("网络监听与默认工作区")),
     el(
       "div",
       "form-grid",
-      el("div", "field", el("label", { for: "cfg-listen" }, "MCP 监听地址 (listen)"), listenEl),
-      el("div", "field", el("label", { for: "cfg-admin-listen" }, "Admin 监听地址 (admin_listen)"), adminEl),
-      el("div", "field full", el("label", { for: "cfg-default-cwd" }, "默认工作目录 (default_cwd)"), cwdEl),
+      el("div", "field", el("label", { for: "cfg-listen" }, t("MCP 监听地址 (listen)")), listenEl),
+      el("div", "field", el("label", { for: "cfg-admin-listen" }, t("Admin 监听地址 (admin_listen)")), adminEl),
+      el("div", "field full", el("label", { for: "cfg-default-cwd" }, t("默认工作目录 (default_cwd)")), cwdEl),
     ),
-    el("div", "config-group-title", "运行时与工具面"),
+    el("div", "config-group-title", t("运行时与工具面")),
     el(
       "div",
       "form-grid",
-      el("div", "field", el("label", { for: "cfg-shell" }, "默认 Shell"), shellEl),
-      el("div", "field", el("label", { for: "cfg-mode" }, "默认模式 (mode)"), modeEl),
-      el("div", "field", el("label", { for: "cfg-tool-surface" }, "工具暴露面 (tool_surface)"), surfaceEl),
-      el("div", "field", el("label", { for: "cfg-host-label" }, "主机标签 (host_label)"), labelEl),
+      el("div", "field", el("label", { for: "cfg-shell" }, t("默认 Shell")), shellEl),
+      el("div", "field", el("label", { for: "cfg-mode" }, t("默认模式 (mode)")), modeEl),
+      el("div", "field", el("label", { for: "cfg-tool-surface" }, t("工具暴露面 (tool_surface)")), surfaceEl),
+      el("div", "field", el("label", { for: "cfg-host-label" }, t("主机标签 (host_label)")), labelEl),
     ),
-    el("div", "config-group-title", "接入边界与路径防护"),
+    el("div", "config-group-title", t("接入边界与路径防护")),
     el(
       "div",
       "form-grid",
-      el("div", "field", el("label", { for: "cfg-allowed-hosts" }, "允许的反代 Host (allowed_hosts，每行一个)"), hostsEl),
-      el("div", "field", el("label", { for: "cfg-protected-paths" }, "受保护目录 (protected_paths，每行一个)"), protectedEl),
+      el("div", "field", el("label", { for: "cfg-allowed-hosts" }, t("允许的反代 Host (allowed_hosts，每行一个)")), hostsEl),
+      el("div", "field", el("label", { for: "cfg-protected-paths" }, t("受保护目录 (protected_paths，每行一个)")), protectedEl),
     ),
     el(
       "details",
       { id: "cfg-advanced-accordion", class: "accordion" },
-      el("summary", {}, "高级设置 (advanced)"),
+      el("summary", {}, t("高级设置 (advanced)")),
       el(
         "div",
         "form-grid",
-        el("div", "field", el("label", { for: "cfg-rpm" }, "每分钟请求上限 (requests_per_minute)"), rpmEl),
-        el("div", "field", el("label", { for: "cfg-max-tokens" }, "默认最大输出 Token (default_max_output_tokens)"), maxTokEl),
-        el("div", "field", el("label", { for: "cfg-terminal-idle" }, "终端空闲超时秒数 (terminal_idle_s)"), idleEl),
-        el("div", "field", el("label", { for: "cfg-max-processes" }, "最大并发进程数 (max_processes)"), maxProcEl),
-        el("div", "field", el("label", { for: "cfg-max-memory" }, "单进程内存上限 MB (max_memory_mb)"), maxMemEl),
-        el("div", "field", el("label", { for: "cfg-durability" }, "持久化级别 (durability)"), durEl),
-        el("div", "field full", el("label", "checkbox-row", sensEl, el("span", {}, "启用敏感路径保护 (protect_sensitive_paths)"))),
+        el("div", "field", el("label", { for: "cfg-rpm" }, t("每分钟请求上限 (requests_per_minute)")), rpmEl),
+        el("div", "field", el("label", { for: "cfg-max-tokens" }, t("默认最大输出 Token (default_max_output_tokens)")), maxTokEl),
+        el("div", "field", el("label", { for: "cfg-terminal-idle" }, t("终端空闲超时秒数 (terminal_idle_s)")), idleEl),
+        el("div", "field", el("label", { for: "cfg-max-processes" }, t("最大并发进程数 (max_processes)")), maxProcEl),
+        el("div", "field", el("label", { for: "cfg-max-memory" }, t("单进程内存上限 MB (max_memory_mb)")), maxMemEl),
+        el("div", "field", el("label", { for: "cfg-durability" }, t("持久化级别 (durability)")), durEl),
+        el("div", "field full", el("label", "checkbox-row", sensEl, el("span", {}, t("启用敏感路径保护 (protect_sensitive_paths)")))),
       ),
     ),
     el(
       "div",
       "dialog-foot",
       statusWrap,
-      el("button", { id: "cfg-save-btn", type: "submit", class: "primary" }, "保存 config.json"),
+      saveBtn,
     ),
   );
   const markDirty = () => { form.dataset.dirty = "1"; };
@@ -169,9 +180,9 @@ function buildConfigCard(actions) {
   form.addEventListener?.("change", markDirty);
 
   return sectionCard(
-    "Reach Core 配置 (config.json)",
-    `当前配置目录：${data?.home_dir || store.state?.home_dir || "--"}。保存时自动备份 config.json.bak（支持 Ctrl+S 快捷保存）。`,
-    [button("重新加载", "quiet btn-sm", () => actions.onReloadConfig?.(), { iconName: "refresh" })],
+    t("Reach Core 配置 (config.json)"),
+    t("当前配置目录：{dir}。保存时自动备份 config.json.bak（支持 Ctrl+S 快捷保存）。", { dir: data?.home_dir || store.state?.home_dir || "--" }),
+    [button(t("重新加载"), "quiet btn-sm", () => actions.onReloadConfig?.(), { iconName: "refresh" })],
     [form],
   );
 }
@@ -191,29 +202,38 @@ function buildUpgradeStatusSummary(actions) {
   const pills = el(
     "div",
     "pill-list",
-    pill(`当前版本 v${st.version || "--"}`, "ok"),
+    pill(t("当前版本 v{v}", { v: st.version || "--" }), "ok"),
   );
-  if (busy) pills.append(pill("升级/回滚执行中", "warn"));
+  if (busy) pills.append(pill(t("升级/回滚执行中"), "warn"));
   if (up?.phase) {
-    const opLbl = up.operation === "rollback" ? "回滚" : "升级";
+    const opLbl = up.operation === "rollback" ? t("回滚") : t("升级");
     const target = up.to_version ? ` -> ${up.to_version}` : "";
     const mode = up.core_only ? " [core-only]" : "";
-    pills.append(pill(`最近${opLbl}：${up.phase}${target}${mode}`, upgradePhaseTone(up.phase)));
+    pills.append(pill(t("最近{op}：{phase}{target}{mode}", { op: opLbl, phase: up.phase, target, mode }), upgradePhaseTone(up.phase)));
   }
   if (st.rollback_available && slot) {
+    const rbBtn = button(
+      t("回滚至 v{v}", { v: slot.from_version }),
+      "quiet btn-sm",
+      async () => {
+        if (rbBtn.disabled || store.restarting || store.upgrading) return;
+        rbBtn.disabled = true;
+        try {
+          await actions.onRollbackCore?.({ core_only: Boolean($("upgrade-core-only")?.checked ?? true) });
+        } finally {
+          rbBtn.disabled = Boolean(store.upgrading || store.state?.upgrade_active);
+        }
+      },
+      { id: "upgrade-rollback-btn", disabled: busy },
+    );
     pills.append(
-      pill(`可回滚至 v${slot.from_version}${slot.core_only ? " (core-only)" : ""}`, "warn"),
-      button(
-        `回滚至 v${slot.from_version}`,
-        "quiet btn-sm",
-        () => actions.onRollbackCore?.({ core_only: Boolean($("upgrade-core-only")?.checked ?? true) }),
-        { id: "upgrade-rollback-btn", disabled: busy },
-      ),
+      pill(t("可回滚至 v{v}{coreOnly}", { v: slot.from_version, coreOnly: slot.core_only ? " (core-only)" : "" }), "warn"),
+      rbBtn,
     );
   }
   const nodes = [pills];
   if (up?.error) {
-    nodes.push(el("p", "muted mono", `最近错误：${up.error}`));
+    nodes.push(el("p", "muted mono", t("最近错误：{err}", { err: up.error })));
   }
   return el("div", { id: "settings-upgrade-status-wrap" }, ...nodes);
 }
@@ -223,46 +243,53 @@ function buildUpgradeCard(actions) {
   const busy = Boolean(store.upgrading || st.upgrade_active);
   const verEl = el("input", {
     id: "upgrade-version-input",
-    placeholder: "留空自动获取最新 Release，如 v0.4.7",
+    placeholder: t("留空自动获取最新 Release，如 v0.4.7"),
   });
   const coreOnlyEl = el("input", {
     id: "upgrade-core-only",
     type: "checkbox",
     checked: true,
   });
+  const submitBtn = el("button", { id: "upgrade-submit-btn", type: "submit", class: "primary", disabled: busy }, t("执行版本升级"));
   const form = el(
     "form",
     {
       id: "upgrade-form",
       onSubmit: async (e) => {
         e.preventDefault();
+        if (submitBtn.disabled || store.restarting || store.upgrading) return;
+        submitBtn.disabled = true;
         const version = String(verEl.value || "").trim();
         const payload = { core_only: Boolean(coreOnlyEl.checked) };
         if (version) payload.version = version;
-        await actions.onUpgradeCore?.(payload);
+        try {
+          await actions.onUpgradeCore?.(payload);
+        } finally {
+          submitBtn.disabled = Boolean(store.upgrading || store.state?.upgrade_active);
+        }
       },
     },
     buildUpgradeStatusSummary(actions),
     el(
       "div",
       "form-grid",
-      el("div", "field full", el("label", { for: "upgrade-version-input" }, "目标版本标签（可选）"), verEl),
+      el("div", "field full", el("label", { for: "upgrade-version-input" }, t("目标版本标签（可选）")), verEl),
       el(
         "div",
         "field full",
-        el("label", "checkbox-row", coreOnlyEl, el("span", {}, "仅升级 Reach Core（保持 reach-connect 隧道不断线）")),
+        el("label", "checkbox-row", coreOnlyEl, el("span", {}, t("仅升级 Reach Core（保持 reach-connect 隧道不断线）"))),
       ),
     ),
     el(
       "div",
       "dialog-foot",
-      el("span", "muted", "两阶段安全升级：先在线下载校验并预检新版二进制，再由独立进程原子切换并自动验证 /health。"),
-      el("button", { id: "upgrade-submit-btn", type: "submit", class: "primary", disabled: busy }, "执行版本升级"),
+      el("span", "muted", t("两阶段安全升级：先在线下载校验并预检新版二进制，再由独立进程原子切换并自动验证 /health。")),
+      submitBtn,
     ),
   );
   return sectionCard(
-    "版本升级与回滚 (Self-Upgrade)",
-    "支持 Core-Only 不停隧道升级、SHA-256 强制校验与单槽自动回滚。",
+    t("版本升级与回滚 (Self-Upgrade)"),
+    t("支持 Core-Only 不停隧道升级、SHA-256 强制校验与单槽自动回滚。"),
     [],
     [form],
   );
@@ -271,6 +298,7 @@ function buildUpgradeCard(actions) {
 export function renderSettingsTab(actions = {}, { fromPoll = false, force = false } = {}) {
   const root = $("panel-settings");
   if (!root) return;
+  const prevAdvOpen = Boolean($("cfg-advanced-accordion")?.open);
   const metricsCard = buildMetricsSection(store.metrics, {
     onRefresh: actions.onRefreshMetrics,
     onReset: actions.onResetMetrics,
@@ -308,4 +336,5 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
   const configCard = buildConfigCard(actions);
   const metricsWrap = el("div", { id: "settings-metrics-wrap" }, metricsCard);
   root.replaceChildren(upgradeCard, configCard, metricsWrap);
+  if (prevAdvOpen && $("cfg-advanced-accordion")) $("cfg-advanced-accordion").open = true;
 }

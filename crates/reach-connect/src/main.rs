@@ -3,13 +3,15 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+mod peer_cli;
 mod runner;
 
+use peer_cli::{PeerCommand, run_peer};
 use reach_connect::{
     config::{
         ConnectConfig, DEFAULT_RELAY_PORT, DEFAULT_TARGET, EndpointConfig, GatewayEndpointConfig,
-        GatewayPeerConfig, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
-        RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
+        ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig, RelayEndpointConfig,
+        SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
     },
     daemon::{
         DEFAULT_LOG_MAX_BYTES, cmd_reload, cmd_serve_background, cmd_status, cmd_stop, is_lock_held,
@@ -154,37 +156,6 @@ enum KeygenCommand {
         #[arg(long)]
         force: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum PeerCommand {
-    /// Import a `reach-peer://v1/...` ticket into a local multi-peer gateway endpoint.
-    Add {
-        /// Peer sharing URI (`reach-peer://v1/...`).
-        ticket: String,
-        /// Override local peer route name (default: ticket's embedded name).
-        #[arg(long)]
-        name: Option<String>,
-        /// Target gateway endpoint name in connect.json (default: "gateway").
-        #[arg(long, default_value = "gateway")]
-        gateway: String,
-        /// Loopback listen address used if creating a new gateway endpoint.
-        #[arg(long, default_value = "127.0.0.1:42400")]
-        listen: SocketAddr,
-        /// Optional outbound proxy URI for reaching this peer's relay.
-        #[arg(long)]
-        proxy: Option<String>,
-    },
-    /// Remove a peer route from the gateway endpoint in connect.json.
-    Remove {
-        /// Peer name to remove.
-        name: String,
-        /// Target gateway endpoint name in connect.json (default: "gateway").
-        #[arg(long, default_value = "gateway")]
-        gateway: String,
-    },
-    /// List configured gateway endpoints and their peer HTTP routes.
-    List,
 }
 
 #[derive(Subcommand)]
@@ -367,6 +338,8 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
         InitKind::Gateway => EndpointConfig::Gateway(GatewayEndpointConfig {
             name: "gateway".to_owned(),
             listen: SocketAddr::from(([127, 0, 0, 1], 42400)),
+            default_peer: None,
+            auth_token_file: None,
             peers: Vec::new(),
         }),
     };
@@ -376,7 +349,7 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
     }
 }
 
-fn save_connect_config_atomic(
+pub(crate) fn save_connect_config_atomic(
     home: &ReachHome,
     config_path: &Path,
     cfg: &ConnectConfig,
@@ -401,7 +374,7 @@ fn save_connect_config_atomic(
         .with_context(|| format!("failed to write {}", config_path.display()))
 }
 
-fn load_raw_connect_config_or_empty(config_path: &Path) -> Result<ConnectConfig> {
+pub(crate) fn load_raw_connect_config_or_empty(config_path: &Path) -> Result<ConnectConfig> {
     if matches!(
         std::fs::symlink_metadata(config_path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -530,7 +503,7 @@ fn run_keygen(action: KeygenCommand) -> Result<()> {
     Ok(())
 }
 
-fn endpoint_cfg_name(ep: &EndpointConfig) -> &str {
+pub(crate) fn endpoint_cfg_name(ep: &EndpointConfig) -> &str {
     match ep {
         EndpointConfig::Ssh(c) => &c.name,
         EndpointConfig::Tls(c) => &c.name,
@@ -847,163 +820,6 @@ async fn run_join(
     Ok(())
 }
 
-fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand) -> Result<()> {
-    match action {
-        PeerCommand::Add {
-            ticket,
-            name,
-            gateway,
-            listen,
-            proxy,
-        } => {
-            let parsed = PeerTicket::decode_uri(&ticket)?;
-            let peer_name = name.unwrap_or(parsed.name);
-            validate_peer_name(&peer_name)?;
-            validate_peer_name(&gateway).context("invalid --gateway endpoint name")?;
-            if let Some(p) = &proxy {
-                ProxyConfig::parse(p).context("invalid --proxy URI")?;
-            }
-            let new_peer = GatewayPeerConfig {
-                name: peer_name.clone(),
-                relay_host: parsed.relay_host,
-                relay_port: parsed.relay_port,
-                sni: parsed.sni,
-                pinned_spki_sha256: vec![parsed.pinned_spki_sha256],
-                proxy,
-                client_cert: None,
-                client_key: None,
-            };
-
-            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
-            if let Some(colliding_ep) = cfg
-                .endpoints
-                .iter()
-                .map(endpoint_cfg_name)
-                .find(|existing| existing.eq_ignore_ascii_case(&gateway) && *existing != gateway)
-            {
-                bail!(
-                    "gateway name '{gateway}' collides case-insensitively with existing endpoint '{colliding_ep}' in {}",
-                    config_path.display()
-                );
-            }
-            if let Some(existing_ep) = cfg
-                .endpoints
-                .iter()
-                .find(|ep| endpoint_cfg_name(ep) == gateway)
-                && !matches!(existing_ep, EndpointConfig::Gateway(_))
-            {
-                bail!(
-                    "endpoint '{gateway}' in {} is not a gateway endpoint",
-                    config_path.display()
-                );
-            }
-            let gw_listen = if let Some(EndpointConfig::Gateway(gw)) = cfg
-                .endpoints
-                .iter_mut()
-                .find(|ep| matches!(ep, EndpointConfig::Gateway(g) if g.name == gateway))
-            {
-                if let Some(colliding_peer) = gw
-                    .peers
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&peer_name) && p.name != peer_name)
-                {
-                    bail!(
-                        "peer name '{peer_name}' collides case-insensitively with existing peer '{}' in gateway '{gateway}'",
-                        colliding_peer.name
-                    );
-                }
-                if let Some(existing) = gw.peers.iter_mut().find(|p| p.name == peer_name) {
-                    *existing = new_peer;
-                } else {
-                    gw.peers.push(new_peer);
-                }
-                gw.listen
-            } else {
-                cfg.endpoints
-                    .push(EndpointConfig::Gateway(GatewayEndpointConfig {
-                        name: gateway.clone(),
-                        listen,
-                        peers: vec![new_peer],
-                    }));
-                listen
-            };
-
-            save_connect_config_atomic(home, config_path, &cfg)?;
-            println!(
-                "Added peer '{peer_name}' to gateway '{gateway}' in {}",
-                config_path.display()
-            );
-            println!("  MCP URL: http://{gw_listen}/peers/{peer_name}/mcp");
-            if is_lock_held(home)
-                && let Err(err) = cmd_reload(home)
-            {
-                eprintln!("note: could not auto-reload running daemon: {err}");
-            }
-            Ok(())
-        }
-        PeerCommand::Remove { name, gateway } => {
-            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
-            let Some(EndpointConfig::Gateway(gw)) = cfg
-                .endpoints
-                .iter_mut()
-                .find(|ep| {
-                    matches!(ep, EndpointConfig::Gateway(g) if g.name.eq_ignore_ascii_case(&gateway))
-                })
-            else {
-                bail!(
-                    "gateway endpoint '{gateway}' not found in {}",
-                    config_path.display()
-                );
-            };
-            let gw_actual_name = gw.name.clone();
-            let before = gw.peers.len();
-            gw.peers.retain(|p| !p.name.eq_ignore_ascii_case(&name));
-            ensure!(
-                gw.peers.len() < before,
-                "peer '{name}' not found in gateway '{gw_actual_name}'"
-            );
-            save_connect_config_atomic(home, config_path, &cfg)?;
-            println!(
-                "Removed peer '{name}' from gateway '{gateway}' in {}",
-                config_path.display()
-            );
-            if is_lock_held(home)
-                && let Err(err) = cmd_reload(home)
-            {
-                eprintln!("note: could not auto-reload running daemon: {err}");
-            }
-            Ok(())
-        }
-        PeerCommand::List => {
-            let cfg = ConnectConfig::load(config_path)?;
-            let mut found = 0usize;
-            for ep in &cfg.endpoints {
-                if let EndpointConfig::Gateway(gw) = ep {
-                    found += 1;
-                    println!("gateway '{}' (http://{}/health):", gw.name, gw.listen);
-                    if gw.peers.is_empty() {
-                        println!("  (no peers configured)");
-                    } else {
-                        for p in &gw.peers {
-                            println!(
-                                "  - {:<16} http://{}/peers/{}/mcp  -> {}:{} ({})",
-                                p.name, gw.listen, p.name, p.relay_host, p.relay_port, p.sni
-                            );
-                        }
-                    }
-                }
-            }
-            if found == 0 {
-                println!(
-                    "No gateway endpoints configured in {} (use `reach-connect peer add <ticket>`)",
-                    config_path.display()
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
 fn build_multi_thread_rt() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1223,6 +1039,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reach_connect::config::{GatewayRouteConfig, GatewayTlsRouteConfig, NodePolicy};
 
     #[test]
     fn cli_parses_new_subcommands_and_multi_san_keygen() {
@@ -1290,6 +1107,9 @@ mod tests {
                 gateway: "gateway".to_owned(),
                 listen: "127.0.0.1:42400".parse().unwrap(),
                 proxy: None,
+                token_file: None,
+                read_only_token_file: None,
+                policy: None,
             },
         )
         .unwrap();
@@ -1314,6 +1134,9 @@ mod tests {
                 gateway: "gateway".to_owned(),
                 listen: "127.0.0.1:42400".parse().unwrap(),
                 proxy: None,
+                token_file: None,
+                read_only_token_file: None,
+                policy: None,
             },
         )
         .expect_err("case-insensitive peer name collision must be rejected");
@@ -1553,9 +1376,105 @@ mod tests {
                 gateway: "MainGateway".to_owned(),
                 listen: "127.0.0.1:42400".parse().unwrap(),
                 proxy: None,
+                token_file: None,
+                read_only_token_file: None,
+                policy: None,
             },
         )
         .unwrap();
+
+        // Set default_peer (different case), description, Token Broker config, and multi-route on FriendBox,
+        // then verify `peer add` preserves non-ticket fields & routes while updating rotated pin,
+        // and `peer remove` clears `default_peer` without breaking validation!
+        let gw_tok = dir.join("gw.token");
+        let ro_tok = dir.join("friend-ro.token");
+        std::fs::write(&gw_tok, "gw-secret-123\n").unwrap();
+        std::fs::write(&ro_tok, "ro-secret-456\n").unwrap();
+        let mut seeded = load_raw_connect_config_or_empty(&gw_cfg_path).unwrap();
+        if let EndpointConfig::Gateway(gw) = &mut seeded.endpoints[0] {
+            gw.default_peer = Some("FRIENDBOX".to_owned());
+            gw.auth_token_file = Some(gw_tok);
+            let p = &mut gw.peers[0];
+            p.description = Some("friend workstation".to_owned());
+            p.relay_host = None;
+            p.relay_port = None;
+            p.routes = vec![
+                reach_connect::config::GatewayRouteConfig::Local(
+                    reach_connect::config::GatewayLocalRouteConfig {
+                        target: "127.0.0.1:42373".parse().unwrap(),
+                        label: Some("local".to_owned()),
+                        connect_timeout_ms: Some(500),
+                    },
+                ),
+                reach_connect::config::GatewayRouteConfig::Tls(GatewayTlsRouteConfig {
+                    host: "relay.example.com".to_owned(),
+                    port: 443,
+                    sni: Some("friend.reach.internal".to_owned()),
+                    pinned_spki_sha256: vec![pin.to_owned()],
+                    label: Some("relay".to_owned()),
+                    proxy: None,
+                    client_cert: None,
+                    client_key: None,
+                    connect_timeout_ms: None,
+                }),
+            ];
+            p.read_only_token_file = Some(ro_tok.clone());
+            p.policy = NodePolicy::ReadOnly;
+        }
+        save_connect_config_atomic(&home, &gw_cfg_path, &seeded).unwrap();
+
+        let new_pin = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let rotated_ticket = PeerTicket {
+            v: PROTOCOL_VERSION,
+            name: "FriendBox".to_owned(),
+            relay_host: "relay2.example.com".to_owned(),
+            relay_port: 8443,
+            sni: "friend.reach.internal".to_owned(),
+            pinned_spki_sha256: new_pin.to_owned(),
+        }
+        .encode_uri()
+        .unwrap();
+        run_peer(
+            &home,
+            &gw_cfg_path,
+            PeerCommand::Add {
+                ticket: rotated_ticket,
+                name: None,
+                gateway: "MainGateway".to_owned(),
+                listen: "127.0.0.1:42400".parse().unwrap(),
+                proxy: Some("socks5://127.0.0.1:1080".to_owned()),
+                token_file: None,
+                read_only_token_file: None,
+                policy: None,
+            },
+        )
+        .unwrap();
+
+        let after_update = ConnectConfig::load(&gw_cfg_path).unwrap();
+        match &after_update.endpoints[0] {
+            EndpointConfig::Gateway(gw) => {
+                let p = &gw.peers[0];
+                assert_eq!(p.description.as_deref(), Some("friend workstation"));
+                assert_eq!(p.policy, NodePolicy::ReadOnly);
+                assert_eq!(p.read_only_token_file.as_deref(), Some(ro_tok.as_path()));
+                assert_eq!(
+                    p.proxy, None,
+                    "multi-route --proxy must target relay route only"
+                );
+                assert_eq!(p.routes.len(), 2, "local + relay routes must be preserved");
+                match &p.routes[1] {
+                    GatewayRouteConfig::Tls(t) => {
+                        assert_eq!(t.host, "relay2.example.com");
+                        assert_eq!(t.port, 8443);
+                        assert_eq!(t.pinned_spki_sha256, vec![new_pin.to_owned()]);
+                        assert_eq!(t.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+                    }
+                    other => panic!("expected Tls route, got {other:?}"),
+                }
+            }
+            other => panic!("expected gateway endpoint, got {other:?}"),
+        }
+
         run_peer(
             &home,
             &gw_cfg_path,
@@ -1565,9 +1484,12 @@ mod tests {
             },
         )
         .unwrap();
-        let after_rm = load_raw_connect_config_or_empty(&gw_cfg_path).unwrap();
+        let after_rm = ConnectConfig::load(&gw_cfg_path).unwrap();
         match &after_rm.endpoints[0] {
-            EndpointConfig::Gateway(gw) => assert!(gw.peers.is_empty()),
+            EndpointConfig::Gateway(gw) => {
+                assert!(gw.peers.is_empty());
+                assert_eq!(gw.default_peer, None, "removing default_peer must clear it");
+            }
             other => panic!("expected gateway endpoint, got {other:?}"),
         }
 

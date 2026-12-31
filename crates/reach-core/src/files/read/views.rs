@@ -73,7 +73,10 @@ pub(super) fn try_build_cached_diff(
     let lower = prefix.trim().to_ascii_lowercase();
     let cache = cache_ctx.cache?;
     let (from_sha256, old_buf) = cache.get_prefix_canonical(cache_ctx.owner, canon_path, &lower)?;
-    let old_str = std::str::from_utf8(&old_buf).ok()?;
+    let old_str = match old_buf.as_str() {
+        Some(s) => s,
+        None => std::str::from_utf8(&old_buf).ok()?,
+    };
 
     let diff_obj = similar::TextDiff::configure()
         .timeout(std::time::Duration::from_millis(100))

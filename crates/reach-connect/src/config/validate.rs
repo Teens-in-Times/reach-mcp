@@ -1,14 +1,19 @@
 //! Validation and runtime config conversions for `reach-connect` v4 endpoints.
 
 use super::endpoints::{
-    GatewayEndpointConfig, GatewayPeerConfig, MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig,
-    RelayEndpointConfig, SshEndpointConfig, TlsEndpointConfig,
+    DEFAULT_RELAY_PORT, GatewayEndpointConfig, GatewayPeerConfig, GatewayRouteConfig,
+    MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayEndpointConfig, SshEndpointConfig,
+    TlsEndpointConfig,
 };
 use crate::{
     crypto::decode_sha256_hex,
     dialer::ProxyConfig,
     relay::{
         gateway::{GatewayConfig, GatewayPeer, validate_peer_name},
+        gateway_auth::NodePolicy,
+        gateway_routes::{
+            GatewayRoute, MAX_ROUTE_CONNECT_TIMEOUT_MS, MIN_ROUTE_CONNECT_TIMEOUT_MS,
+        },
         host::RelayHostConfig,
         proxy::ProxyClientConfig,
         server::sni::validate_sni_hostname,
@@ -456,93 +461,293 @@ impl ProxyEndpointConfig {
     }
 }
 
+fn validate_opt_cert_key_pair(
+    context_label: &str,
+    cert: Option<&std::path::Path>,
+    key: Option<&std::path::Path>,
+) -> Result<()> {
+    match (cert, key) {
+        (Some(c), Some(k)) => {
+            ensure!(
+                !c.as_os_str().is_empty() && !k.as_os_str().is_empty(),
+                "{context_label}: client_cert and client_key must be non-empty"
+            );
+            Ok(())
+        }
+        (None, None) => Ok(()),
+        _ => anyhow::bail!("{context_label}: client_cert and client_key must be set together"),
+    }
+}
+
+fn validate_opt_timeout_ms(context_label: &str, timeout_ms: Option<u64>) -> Result<()> {
+    if let Some(ms) = timeout_ms {
+        ensure!(
+            (MIN_ROUTE_CONNECT_TIMEOUT_MS..=MAX_ROUTE_CONNECT_TIMEOUT_MS).contains(&ms),
+            "{context_label}: connect_timeout_ms ({ms}) must be between {MIN_ROUTE_CONNECT_TIMEOUT_MS} and {MAX_ROUTE_CONNECT_TIMEOUT_MS}"
+        );
+    }
+    Ok(())
+}
+
 impl GatewayPeerConfig {
-    pub fn validate(&self, endpoint_name: &str) -> Result<()> {
+    /// Resolve either explicit `routes[]` or legacy single-route fields into runtime routes.
+    pub fn to_gateway_routes(&self, endpoint_name: &str) -> Result<Vec<GatewayRoute>> {
+        let peer_ctx = format!("endpoint '{endpoint_name}', peer '{}'", self.name);
+        validate_opt_cert_key_pair(
+            &peer_ctx,
+            self.client_cert.as_deref(),
+            self.client_key.as_deref(),
+        )?;
+        if let Some(proxy_raw) = &self.proxy {
+            ProxyConfig::parse(proxy_raw)
+                .with_context(|| format!("{peer_ctx}: invalid proxy URI"))?;
+        }
+
+        if self.routes.is_empty() {
+            let relay_host = self
+                .relay_host
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{peer_ctx}: must specify either non-empty `routes` or `relay_host`"
+                    )
+                })?;
+            validate_host_field(endpoint_name, "peer relay_host", relay_host)?;
+            let relay_port = self.relay_port.unwrap_or(DEFAULT_RELAY_PORT);
+            ensure!(relay_port > 0, "{peer_ctx}: relay_port must be positive");
+            let sni = self
+                .sni
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("{peer_ctx}: missing `sni`"))?;
+            validate_sni_hostname(sni).with_context(|| format!("{peer_ctx}: invalid sni"))?;
+            ensure!(
+                !self.pinned_spki_sha256.is_empty(),
+                "{peer_ctx}: pinned_spki_sha256 must not be empty"
+            );
+            let pins = self
+                .pinned_spki_sha256
+                .iter()
+                .map(|p| decode_sha256_hex(p))
+                .collect::<Result<Vec<_>>>()
+                .with_context(|| format!("{peer_ctx}: invalid pinned_spki_sha256"))?;
+            let proxy = self
+                .proxy
+                .as_deref()
+                .map(ProxyConfig::parse)
+                .transpose()
+                .with_context(|| format!("{peer_ctx}: invalid proxy URI"))?;
+            return Ok(vec![GatewayRoute::Tls {
+                label: None,
+                host: relay_host.to_owned(),
+                port: relay_port,
+                sni: sni.to_owned(),
+                pinned_spki_sha256: pins,
+                proxy,
+                client_cert: self.client_cert.clone(),
+                client_key: self.client_key.clone(),
+                connect_timeout_ms: None,
+            }]);
+        }
+
+        ensure!(
+            self.relay_host.is_none() && self.relay_port.is_none(),
+            "{peer_ctx}: cannot combine `routes` with legacy `relay_host`/`relay_port`"
+        );
+        let mut seen_labels = std::collections::BTreeSet::new();
+        let mut check_route_label = |route_ctx: &str,
+                                     raw: Option<&str>,
+                                     prefix: &str,
+                                     idx: usize|
+         -> Result<Option<String>> {
+            let (clean_opt, effective) = match raw {
+                Some(lbl) => {
+                    let trimmed = lbl.trim();
+                    ensure!(
+                        !trimmed.is_empty(),
+                        "{route_ctx}: route label must not be empty"
+                    );
+                    ensure!(
+                        !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f),
+                        "{route_ctx}: route label '{trimmed}' must not contain whitespace or control bytes"
+                    );
+                    (Some(trimmed.to_owned()), trimmed.to_owned())
+                }
+                None => (None, format!("{prefix}-{}", idx + 1)),
+            };
+            ensure!(
+                seen_labels.insert(effective.to_ascii_lowercase()),
+                "{route_ctx}: duplicate route label '{effective}' in peer '{}' (case-insensitive)",
+                self.name
+            );
+            Ok(clean_opt)
+        };
+        let mut out = Vec::with_capacity(self.routes.len());
+        for (idx, route) in self.routes.iter().enumerate() {
+            let route_ctx = format!("{peer_ctx}, route #{}", idx + 1);
+            match route {
+                GatewayRouteConfig::Local(local) => {
+                    let clean_label =
+                        check_route_label(&route_ctx, local.label.as_deref(), "local", idx)?;
+                    ensure!(
+                        local.target.ip().is_loopback(),
+                        "{route_ctx}: local route target ({}) must be a loopback address (127.0.0.1 or ::1)",
+                        local.target
+                    );
+                    ensure!(
+                        local.target.port() > 0,
+                        "{route_ctx}: local route target port must be positive"
+                    );
+                    validate_opt_timeout_ms(&route_ctx, local.connect_timeout_ms)?;
+                    out.push(GatewayRoute::Local {
+                        label: clean_label,
+                        target: local.target,
+                        connect_timeout_ms: local.connect_timeout_ms,
+                    });
+                }
+                GatewayRouteConfig::Tls(tls) => {
+                    let clean_label =
+                        check_route_label(&route_ctx, tls.label.as_deref(), "tls", idx)?;
+                    validate_host_field(endpoint_name, "route host", &tls.host)?;
+                    ensure!(tls.port > 0, "{route_ctx}: port must be positive");
+                    validate_opt_timeout_ms(&route_ctx, tls.connect_timeout_ms)?;
+                    let eff_sni = tls
+                        .sni
+                        .as_deref()
+                        .or(self.sni.as_deref())
+                        .ok_or_else(|| anyhow::anyhow!("{route_ctx}: missing `sni`"))?;
+                    validate_sni_hostname(eff_sni)
+                        .with_context(|| format!("{route_ctx}: invalid sni"))?;
+                    let raw_pins = if tls.pinned_spki_sha256.is_empty() {
+                        &self.pinned_spki_sha256
+                    } else {
+                        &tls.pinned_spki_sha256
+                    };
+                    ensure!(
+                        !raw_pins.is_empty(),
+                        "{route_ctx}: pinned_spki_sha256 must not be empty"
+                    );
+                    let pins = raw_pins
+                        .iter()
+                        .map(|p| decode_sha256_hex(p))
+                        .collect::<Result<Vec<_>>>()
+                        .with_context(|| format!("{route_ctx}: invalid pinned_spki_sha256"))?;
+                    validate_opt_cert_key_pair(
+                        &route_ctx,
+                        tls.client_cert.as_deref(),
+                        tls.client_key.as_deref(),
+                    )?;
+                    let (eff_cert, eff_key) = match (&tls.client_cert, &tls.client_key) {
+                        (Some(c), Some(k)) => (Some(c.clone()), Some(k.clone())),
+                        _ => (self.client_cert.clone(), self.client_key.clone()),
+                    };
+                    let eff_proxy_raw = tls.proxy.as_deref().or(self.proxy.as_deref());
+                    let eff_proxy = eff_proxy_raw
+                        .map(ProxyConfig::parse)
+                        .transpose()
+                        .with_context(|| format!("{route_ctx}: invalid proxy URI"))?;
+                    out.push(GatewayRoute::Tls {
+                        label: clean_label,
+                        host: tls.host.clone(),
+                        port: tls.port,
+                        sni: eff_sni.to_owned(),
+                        pinned_spki_sha256: pins,
+                        proxy: eff_proxy,
+                        client_cert: eff_cert,
+                        client_key: eff_key,
+                        connect_timeout_ms: tls.connect_timeout_ms,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn validate(&self, endpoint_name: &str, gateway_auth_enabled: bool) -> Result<()> {
         validate_peer_name(&self.name)
             .with_context(|| format!("endpoint '{endpoint_name}': invalid gateway peer name"))?;
-        validate_host_field(endpoint_name, "peer relay_host", &self.relay_host)?;
-        ensure!(
-            self.relay_port > 0,
-            "endpoint '{endpoint_name}', peer '{}': relay_port must be positive",
-            self.name
-        );
-        validate_sni_hostname(&self.sni).with_context(|| {
-            format!(
-                "endpoint '{endpoint_name}', peer '{}': invalid sni",
-                self.name
-            )
-        })?;
-        ensure!(
-            !self.pinned_spki_sha256.is_empty(),
-            "endpoint '{endpoint_name}', peer '{}': pinned_spki_sha256 must not be empty",
-            self.name
-        );
-        for pin in &self.pinned_spki_sha256 {
-            decode_sha256_hex(pin).with_context(|| {
-                format!(
-                    "endpoint '{endpoint_name}', peer '{}': invalid pinned_spki_sha256",
-                    self.name
-                )
-            })?;
+        let peer_ctx = format!("endpoint '{endpoint_name}', peer '{}'", self.name);
+        if let Some(p) = &self.token_file {
+            ensure!(
+                !p.as_os_str().is_empty(),
+                "{peer_ctx}: token_file path must not be empty"
+            );
         }
-        if let Some(proxy_raw) = &self.proxy {
-            ProxyConfig::parse(proxy_raw).with_context(|| {
-                format!(
-                    "endpoint '{endpoint_name}', peer '{}': invalid proxy URI",
-                    self.name
-                )
-            })?;
+        if let Some(p) = &self.read_only_token_file {
+            ensure!(
+                !p.as_os_str().is_empty(),
+                "{peer_ctx}: read_only_token_file path must not be empty"
+            );
         }
-        match (&self.client_cert, &self.client_key) {
-            (Some(cert), Some(key)) => {
-                ensure!(
-                    !cert.as_os_str().is_empty() && !key.as_os_str().is_empty(),
-                    "endpoint '{endpoint_name}', peer '{}': client_cert and client_key must be non-empty",
-                    self.name
-                );
+        if (self.token_file.is_some() || self.read_only_token_file.is_some())
+            && !gateway_auth_enabled
+        {
+            anyhow::bail!(
+                "{peer_ctx}: gateway must configure `auth_token_file` whenever any peer sets `token_file` or `read_only_token_file` (fail-closed Token Broker)"
+            );
+        }
+        match self.policy {
+            NodePolicy::Paused => {}
+            NodePolicy::ReadOnly => {
+                if self.read_only_token_file.is_none() {
+                    anyhow::bail!(
+                        "{peer_ctx}: policy 'read_only' requires `read_only_token_file` and gateway `auth_token_file`"
+                    );
+                }
             }
-            (None, None) => {}
-            _ => anyhow::bail!(
-                "endpoint '{endpoint_name}', peer '{}': client_cert and client_key must be set together",
-                self.name
-            ),
+            NodePolicy::Full => {
+                if gateway_auth_enabled && self.token_file.is_none() {
+                    anyhow::bail!(
+                        "{peer_ctx}: must set `token_file` when gateway `auth_token_file` is enabled (prevents leaking gateway token upstream)"
+                    );
+                }
+            }
         }
+        let _ = self.to_gateway_routes(endpoint_name)?;
         Ok(())
     }
 
     pub fn to_gateway_peer(&self, endpoint_name: &str) -> Result<GatewayPeer> {
-        let proxy = self
-            .proxy
-            .as_deref()
-            .map(ProxyConfig::parse)
-            .transpose()
-            .with_context(|| {
-                format!(
-                    "endpoint '{endpoint_name}', peer '{}': invalid proxy URI",
-                    self.name
-                )
-            })?;
-        let pinned_spki_sha256 = self
-            .pinned_spki_sha256
-            .iter()
-            .map(|p| decode_sha256_hex(p))
-            .collect::<Result<Vec<_>>>()
-            .with_context(|| {
-                format!(
-                    "endpoint '{endpoint_name}', peer '{}': invalid pinned_spki_sha256",
-                    self.name
-                )
-            })?;
+        let routes = self.to_gateway_routes(endpoint_name)?;
         Ok(GatewayPeer {
             name: self.name.clone(),
-            relay_host: self.relay_host.clone(),
-            relay_port: self.relay_port,
-            sni: self.sni.clone(),
-            pinned_spki_sha256,
-            proxy,
-            client_cert: self.client_cert.clone(),
-            client_key: self.client_key.clone(),
+            description: self.description.clone(),
+            policy: self.policy,
+            token_file: self.token_file.clone(),
+            read_only_token_file: self.read_only_token_file.clone(),
+            routes,
         })
+    }
+
+    /// Compact single-line summary of configured routes for CLI display (`peer list`).
+    pub fn routes_summary(&self) -> String {
+        if self.routes.is_empty() {
+            let host = self.relay_host.as_deref().unwrap_or("<unset>");
+            let port = self.relay_port.unwrap_or(DEFAULT_RELAY_PORT);
+            let sni = self.sni.as_deref().unwrap_or("<unset>");
+            return format!("{host}:{port} ({sni})");
+        }
+        self.routes
+            .iter()
+            .map(|r| match r {
+                GatewayRouteConfig::Local(l) => match &l.label {
+                    Some(lbl) => format!("{lbl}:local({})", l.target),
+                    None => format!("local({})", l.target),
+                },
+                GatewayRouteConfig::Tls(t) => {
+                    let sni = t
+                        .sni
+                        .as_deref()
+                        .or(self.sni.as_deref())
+                        .unwrap_or("<unset>");
+                    match &t.label {
+                        Some(lbl) => format!("{lbl}:{}:{} ({sni})", t.host, t.port),
+                        None => format!("{}:{} ({sni})", t.host, t.port),
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" -> ")
     }
 }
 
@@ -560,14 +765,31 @@ impl GatewayEndpointConfig {
             "endpoint '{}': listen port must be positive",
             self.name
         );
+        if let Some(auth_path) = &self.auth_token_file {
+            ensure!(
+                !auth_path.as_os_str().is_empty(),
+                "endpoint '{}': auth_token_file path must not be empty",
+                self.name
+            );
+        }
+        let gateway_auth_enabled = self.auth_token_file.is_some();
         let mut seen = std::collections::BTreeSet::new();
         for peer in &self.peers {
-            peer.validate(&self.name)?;
+            peer.validate(&self.name, gateway_auth_enabled)?;
             ensure!(
                 seen.insert(peer.name.to_ascii_lowercase()),
                 "endpoint '{}': duplicate gateway peer name '{}' (case-insensitive)",
                 self.name,
                 peer.name
+            );
+        }
+        if let Some(def) = &self.default_peer {
+            validate_peer_name(def)
+                .with_context(|| format!("endpoint '{}': invalid default_peer", self.name))?;
+            ensure!(
+                self.peers.iter().any(|p| p.name.eq_ignore_ascii_case(def)),
+                "endpoint '{}': default_peer '{def}' does not match any configured peer",
+                self.name
             );
         }
         Ok(())
@@ -581,6 +803,8 @@ impl GatewayEndpointConfig {
             .collect::<Result<Vec<_>>>()?;
         Ok(GatewayConfig {
             listen: self.listen,
+            default_peer: self.default_peer.clone(),
+            auth_token_file: self.auth_token_file.clone(),
             peers,
         })
     }

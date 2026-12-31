@@ -30,6 +30,7 @@ pub(super) async fn css(Path(name): Path<String>) -> Response {
 pub(super) async fn js(Path(name): Path<String>) -> Response {
     let body: Option<&'static str> = match name.as_str() {
         "app.js" => Some(include_str!("../../../../web/js/app.js")),
+        "i18n.js" => Some(include_str!("../../../../web/js/i18n.js")),
         "state.js" => Some(include_str!("../../../../web/js/state.js")),
         "dom.js" => Some(include_str!("../../../../web/js/dom.js")),
         "icons.js" => Some(include_str!("../../../../web/js/icons.js")),

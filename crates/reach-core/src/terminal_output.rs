@@ -54,8 +54,12 @@ pub struct Output {
     start: u64,
     end: u64,
     capacity: usize,
-    parser: vt100::Parser<Responses>,
-    /// Lazily computed and invalidated on every parser mutation, so polling loops
+    rows: u16,
+    cols: u16,
+    /// Eagerly initialized for `pty: true` sessions (`Output::new`) and lazily materialized on
+    /// first screen/version query for `pty: false` piped sessions (`Output::new_piped`).
+    parser: Option<vt100::Parser<Responses>>,
+    /// Lazily computed and invalidated on every parser/buffer mutation, so polling loops
     /// never re-hash an unchanged screen.
     version_cache: Option<String>,
 }
@@ -96,23 +100,83 @@ pub struct Screen {
     pub scrollback: Vec<String>,
 }
 impl Output {
+    fn build_parser(rows: u16, cols: u16) -> vt100::Parser<Responses> {
+        vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(rows.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
+            std::num::NonZeroU16::new(cols.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
+            500,
+            Responses::default(),
+        )
+    }
+
     pub fn new(rows: u16, cols: u16, capacity: usize) -> Self {
+        let r = rows.max(1);
+        let c = cols.max(1);
         Self {
             bytes: VecDeque::new(),
             start: 0,
             end: 0,
             capacity,
-            parser: vt100::Parser::new_with_callbacks(
-                std::num::NonZeroU16::new(rows.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
-                std::num::NonZeroU16::new(cols.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
-                500,
-                Responses::default(),
-            ),
+            rows: r,
+            cols: c,
+            parser: Some(Self::build_parser(r, c)),
             version_cache: None,
         }
     }
+
+    /// Construct a non-PTY piped output buffer that defers allocating or driving `vt100::Parser`
+    /// unless a caller explicitly requests a VT `screen` view.
+    pub fn new_piped(rows: u16, cols: u16, capacity: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            start: 0,
+            end: 0,
+            capacity,
+            rows: rows.max(1),
+            cols: cols.max(1),
+            parser: None,
+            version_cache: None,
+        }
+    }
+
+    fn ensure_parser(&mut self) -> &mut vt100::Parser<Responses> {
+        if self.parser.is_none() {
+            let mut p = Self::build_parser(self.rows, self.cols);
+            if !self.bytes.is_empty() {
+                let mut skip = 0usize;
+                if self.start > 0 {
+                    // Skip up to 3 leading UTF-8 continuation bytes if ring eviction cut mid-scalar.
+                    while skip < 3
+                        && skip < self.bytes.len()
+                        && (self.bytes[skip] & 0b1100_0000) == 0b1000_0000
+                    {
+                        skip += 1;
+                    }
+                }
+                let (first, second) = self.bytes.as_slices();
+                if skip < first.len() {
+                    p.process(&first[skip..]);
+                    if !second.is_empty() {
+                        p.process(second);
+                    }
+                } else if skip < first.len() + second.len() {
+                    p.process(&second[skip - first.len()..]);
+                }
+                p.callbacks_mut().bytes.clear();
+            }
+            self.parser = Some(p);
+        }
+        let r = self.rows;
+        let c = self.cols;
+        self.parser.get_or_insert_with(|| Self::build_parser(r, c))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_parser(&self) -> bool {
+        self.parser.is_some()
+    }
+
     pub fn push(&mut self, b: &[u8]) -> Vec<Vec<u8>> {
-        self.parser.process(b);
         self.version_cache = None;
         self.end += b.len() as u64;
         if b.len() >= self.capacity {
@@ -124,13 +188,22 @@ impl Output {
             self.bytes.extend(b);
         }
         self.start = self.end - self.bytes.len() as u64;
-        std::mem::take(&mut self.parser.callbacks_mut().bytes)
+        if let Some(parser) = &mut self.parser {
+            parser.process(b);
+            std::mem::take(&mut parser.callbacks_mut().bytes)
+        } else {
+            Vec::new()
+        }
     }
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser.set_size(
-            std::num::NonZeroU16::new(rows.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
-            std::num::NonZeroU16::new(cols.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
-        );
+        self.rows = rows.max(1);
+        self.cols = cols.max(1);
+        if let Some(parser) = &mut self.parser {
+            parser.set_size(
+                std::num::NonZeroU16::new(self.rows).unwrap_or(std::num::NonZeroU16::MIN),
+                std::num::NonZeroU16::new(self.cols).unwrap_or(std::num::NonZeroU16::MIN),
+            );
+        }
         self.version_cache = None;
     }
     pub fn end(&self) -> u64 {
@@ -207,10 +280,14 @@ impl Output {
         }
     }
     pub fn bracketed_paste(&self) -> bool {
-        self.parser.screen().bracketed_paste()
+        self.parser
+            .as_ref()
+            .is_some_and(|p| p.screen().bracketed_paste())
     }
     pub fn application_cursor(&self) -> bool {
-        self.parser.screen().application_cursor()
+        self.parser
+            .as_ref()
+            .is_some_and(|p| p.screen().application_cursor())
     }
     pub fn screen_version(&mut self) -> String {
         if let Some(version) = &self.version_cache {
@@ -225,7 +302,7 @@ impl Output {
                 Ok(())
             }
         }
-        let s = self.parser.screen();
+        let s = self.ensure_parser().screen();
         let (rows, cols) = s.size();
         let mut hw = HashWriter(Sha256::new());
         let _ = write!(
@@ -311,17 +388,18 @@ impl Output {
     fn collect_scrollback(&mut self, rows: u16, cols: u16, scrollback_lines: u16) -> Vec<String> {
         let mut scrollback = Vec::new();
         let mut sb_budget = 24000usize;
-        self.parser
+        let parser = self.ensure_parser();
+        parser
             .screen_mut()
             .set_scrollback(scrollback_lines as usize);
-        let total = self.parser.screen().scrollback();
+        let total = parser.screen().scrollback();
         let height = rows as usize;
         let mut collected = 0usize;
         while collected < total {
             let step = (total - collected).min(height);
             let offset = collected + step;
-            self.parser.screen_mut().set_scrollback(offset);
-            let chunk: Vec<String> = self.parser.screen().rows(0, cols).take(step).collect();
+            parser.screen_mut().set_scrollback(offset);
+            let chunk: Vec<String> = parser.screen().rows(0, cols).take(step).collect();
             let mut exhausted = false;
             for line in chunk.into_iter().rev() {
                 if line.len() > sb_budget {
@@ -336,7 +414,7 @@ impl Output {
             }
             collected += step;
         }
-        self.parser.screen_mut().set_scrollback(0);
+        parser.screen_mut().set_scrollback(0);
         scrollback.reverse();
         scrollback
     }
@@ -363,7 +441,7 @@ impl Output {
         let mut budget = 32000usize;
         let mut next = start_row;
         let (rows, cols, cursor, cursor_visible, alternate_screen) = {
-            let s = self.parser.screen();
+            let s = self.ensure_parser().screen();
             let (rows, cols) = s.size();
             if start_row >= rows.get() {
                 return Err(Failure::invalid("start_row exceeds terminal height"));
@@ -863,6 +941,30 @@ mod tests {
                 .decode(b64_small.data_base64.unwrap())
                 .unwrap(),
             &raw_emoji[2..4]
+        );
+    }
+
+    #[test]
+    fn piped_output_defers_vt_parser_until_screen_is_queried_and_aligns_utf8_on_replay() {
+        let mut piped = Output::new_piped(6, 40, 24);
+        assert!(!piped.has_live_parser());
+        // Stream reads and byte-needle predicates must NOT allocate `vt100::Parser`.
+        piped.push("alpha🚀\nbeta\ngamma\n".as_bytes());
+        assert!(!piped.has_live_parser());
+        assert_eq!(piped.contains_bytes_from(0, b"beta"), (true, piped.end()));
+        let st = piped.stream(0, 64).unwrap();
+        assert!(st.text.as_deref().unwrap_or("").contains("beta"));
+        assert!(!piped.has_live_parser());
+
+        // Evict mid-emoji (capacity=24) then materialize screen lazily without U+FFFD corruption.
+        piped.push(b"delta-line\n");
+        let scr = piped.screen(None, 0, 6, 10).unwrap().unwrap();
+        assert!(piped.has_live_parser());
+        let joined = scr.lines.join("\n");
+        assert!(joined.contains("delta-line"), "got: {joined}");
+        assert!(
+            !joined.contains('\u{fffd}'),
+            "got U+FFFD on replay: {joined}"
         );
     }
 }

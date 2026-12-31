@@ -42,6 +42,8 @@ const CERT_WARN_DAYS: u64 = 14;
 pub struct CheckItem {
     pub name: String,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
     pub detail: String,
 }
 
@@ -108,6 +110,7 @@ async fn check_endpoint(
             let mut checks = vec![CheckItem {
                 name: "ssh_binary".to_owned(),
                 ok: ssh_available,
+                degraded: false,
                 detail: ssh_version.unwrap_or_else(|| "ssh binary not found on PATH".to_owned()),
             }];
             if let Some(id_file) = &ssh.identity_file {
@@ -175,6 +178,7 @@ async fn check_endpoint(
                 Err(e) => checks.push(CheckItem {
                     name: "relay_tls".to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("invalid relay_spki_sha256: {e}"),
                 }),
             }
@@ -222,6 +226,7 @@ async fn check_endpoint(
                 Err(e) => checks.push(CheckItem {
                     name: "relay_tls".to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("invalid pinned_spki_sha256: {e}"),
                 }),
             }
@@ -237,60 +242,217 @@ async fn check_endpoint(
 }
 
 async fn check_gateway_endpoint(gw: GatewayEndpointConfig) -> EndpointReport {
+    use crate::relay::{
+        gateway_auth::{NodePolicy, load_token_file},
+        gateway_routes::GatewayRoute,
+    };
+
     let mut checks = Vec::new();
+    let gw_name = gw.name.clone();
+    if let Some(auth_path) = &gw.auth_token_file {
+        checks.push(
+            match load_token_file(auth_path, "gateway auth_token_file") {
+                Ok(_) => CheckItem {
+                    name: "auth_token_file".to_owned(),
+                    ok: true,
+                    degraded: false,
+                    detail: format!("valid gateway token file '{}'", auth_path.display()),
+                },
+                Err(e) => CheckItem {
+                    name: "auth_token_file".to_owned(),
+                    ok: false,
+                    degraded: false,
+                    detail: e.to_string(),
+                },
+            },
+        );
+    }
     if gw.peers.is_empty() {
         checks.push(CheckItem {
             name: "peers".to_owned(),
             ok: true,
+            degraded: false,
             detail: format!("no peers configured yet (listening on {})", gw.listen),
         });
     }
     let mut set: JoinSet<(usize, Vec<CheckItem>)> = JoinSet::new();
     for (idx, peer) in gw.peers.into_iter().enumerate() {
+        let ep_name = gw_name.clone();
         set.spawn(async move {
             let mut peer_checks = Vec::new();
-            if let Some(proxy_raw) = &peer.proxy {
-                let mut item = probe_proxy_uri(proxy_raw).await;
-                item.name = format!("peer:{}:proxy", peer.name);
-                peer_checks.push(item);
+            if let Some(tok_path) = &peer.token_file {
+                peer_checks.push(match load_token_file(tok_path, "peer token_file") {
+                    Ok(_) => CheckItem {
+                        name: format!("peer:{}:token_file", peer.name),
+                        ok: true,
+                        degraded: false,
+                        detail: format!("valid token file '{}'", tok_path.display()),
+                    },
+                    Err(e) => CheckItem {
+                        name: format!("peer:{}:token_file", peer.name),
+                        ok: false,
+                        degraded: false,
+                        detail: e.to_string(),
+                    },
+                });
             }
-            let client_auth = match (&peer.client_cert, &peer.client_key) {
-                (Some(cert), Some(key)) => {
-                    let mut item = probe_local_cert_and_key(cert, key);
-                    item.name = format!("peer:{}:client_cert", peer.name);
-                    peer_checks.push(item);
-                    Some((cert.as_path(), key.as_path()))
+            if let Some(ro_path) = &peer.read_only_token_file {
+                peer_checks.push(
+                    match load_token_file(ro_path, "peer read_only_token_file") {
+                        Ok(_) => CheckItem {
+                            name: format!("peer:{}:read_only_token_file", peer.name),
+                            ok: true,
+                            degraded: false,
+                            detail: format!("valid read-only token file '{}'", ro_path.display()),
+                        },
+                        Err(e) => CheckItem {
+                            name: format!("peer:{}:read_only_token_file", peer.name),
+                            ok: false,
+                            degraded: false,
+                            detail: e.to_string(),
+                        },
+                    },
+                );
+            }
+            if peer.policy == NodePolicy::Paused {
+                peer_checks.push(CheckItem {
+                    name: format!("peer:{}:policy", peer.name),
+                    ok: true,
+                    degraded: false,
+                    detail: "peer is administratively paused (probe skipped)".to_owned(),
+                });
+                return (idx, peer_checks);
+            }
+            let routes = match peer.to_gateway_routes(&ep_name) {
+                Ok(r) => r,
+                Err(e) => {
+                    peer_checks.push(CheckItem {
+                        name: format!("peer:{}:routes", peer.name),
+                        ok: false,
+                        degraded: false,
+                        detail: e.to_string(),
+                    });
+                    return (idx, peer_checks);
                 }
-                _ => None,
             };
-            let pins = peer
-                .pinned_spki_sha256
-                .iter()
-                .map(|p| decode_sha256_hex(p))
-                .collect::<Result<Vec<_>>>();
-            let tls_name = format!("peer:{}:tls", peer.name);
-            match pins {
-                Ok(pins) => {
-                    peer_checks.push(
-                        probe_relay_tls(
-                            &tls_name,
-                            &peer.relay_host,
-                            peer.relay_port,
-                            &peer.sni,
-                            &pins,
+            let multi_route = routes.len() > 1;
+            let mut route_results = Vec::with_capacity(routes.len());
+            for (ridx, route) in routes.iter().enumerate() {
+                match route {
+                    GatewayRoute::Local {
+                        label,
+                        target,
+                        connect_timeout_ms,
+                    } => {
+                        let rlabel = label
+                            .clone()
+                            .unwrap_or_else(|| format!("local-{}", ridx + 1));
+                        let check_name = if multi_route {
+                            format!("peer:{}:route:{rlabel}", peer.name)
+                        } else {
+                            format!("peer:{}:local", peer.name)
+                        };
+                        let route_timeout = connect_timeout_ms
+                            .map(Duration::from_millis)
+                            .unwrap_or(DOCTOR_TIMEOUT);
+                        let res = match tokio::time::timeout(
+                            route_timeout,
+                            tokio::net::TcpStream::connect(*target),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => CheckItem {
+                                name: check_name,
+                                ok: true,
+                                degraded: false,
+                                detail: format!("local loopback target reachable at {target}"),
+                            },
+                            Ok(Err(e)) => CheckItem {
+                                name: check_name,
+                                ok: false,
+                                degraded: false,
+                                detail: format!("local target {target} unreachable: {e}"),
+                            },
+                            Err(_) => CheckItem {
+                                name: check_name,
+                                ok: false,
+                                degraded: false,
+                                detail: format!("local target {target} timed out"),
+                            },
+                        };
+                        route_results.push(res);
+                    }
+                    GatewayRoute::Tls {
+                        label,
+                        host,
+                        port,
+                        sni,
+                        pinned_spki_sha256,
+                        proxy,
+                        client_cert,
+                        client_key,
+                        connect_timeout_ms,
+                    } => {
+                        let rlabel = label.clone().unwrap_or_else(|| format!("tls-{}", ridx + 1));
+                        let client_auth = match (client_cert, client_key) {
+                            (Some(cert), Some(key)) => {
+                                let mut item = probe_local_cert_and_key(cert, key);
+                                item.name = if multi_route {
+                                    format!("peer:{}:route:{rlabel}:client_cert", peer.name)
+                                } else {
+                                    format!("peer:{}:client_cert", peer.name)
+                                };
+                                peer_checks.push(item);
+                                Some((cert.as_path(), key.as_path()))
+                            }
+                            _ => None,
+                        };
+                        let check_name = if multi_route {
+                            format!("peer:{}:route:{rlabel}", peer.name)
+                        } else {
+                            format!("peer:{}:tls", peer.name)
+                        };
+                        let route_timeout = connect_timeout_ms
+                            .map(Duration::from_millis)
+                            .unwrap_or(DOCTOR_TIMEOUT);
+                        let res = probe_relay_tls_parsed_with_timeout(
+                            &check_name,
+                            host,
+                            *port,
+                            sni,
+                            pinned_spki_sha256,
                             None,
                             client_auth,
-                            peer.proxy.as_deref(),
+                            proxy.clone(),
                             Vec::new(),
+                            route_timeout,
                         )
-                        .await,
-                    );
+                        .await;
+                        route_results.push(res);
+                    }
                 }
-                Err(e) => peer_checks.push(CheckItem {
-                    name: tls_name,
-                    ok: false,
-                    detail: format!("invalid pinned_spki_sha256: {e}"),
-                }),
+            }
+            if multi_route {
+                let ok_count = route_results.iter().filter(|r| r.ok).count();
+                let total = route_results.len();
+                if ok_count > 0 {
+                    // At least one failover route is reachable: expose failed standby routes as
+                    // `ok: false, degraded: true` without failing the overall multi-route endpoint.
+                    for mut r in route_results {
+                        if !r.ok {
+                            r.degraded = true;
+                            r.detail = format!(
+                                "standby/degraded ({ok_count}/{total} peer routes reachable): {}",
+                                r.detail
+                            );
+                        }
+                        peer_checks.push(r);
+                    }
+                } else {
+                    peer_checks.extend(route_results);
+                }
+            } else {
+                peer_checks.extend(route_results);
             }
             (idx, peer_checks)
         });
@@ -308,7 +470,7 @@ async fn check_gateway_endpoint(gw: GatewayEndpointConfig) -> EndpointReport {
     EndpointReport {
         name: gw.name,
         kind: "gateway".to_owned(),
-        ok: checks.iter().all(|c| c.ok),
+        ok: checks.iter().all(|c| c.ok || c.degraded),
         checks,
     }
 }
@@ -344,12 +506,14 @@ pub async fn run_doctor(config_path: &Path, json: bool) -> Result<()> {
                 if ep.ok { "OK" } else { "FAIL" }
             );
             for c in &ep.checks {
-                println!(
-                    "    - {}: [{}] {}",
-                    c.name,
-                    if c.ok { "ok" } else { "fail" },
-                    c.detail
-                );
+                let status_label = if c.ok {
+                    "ok"
+                } else if c.degraded {
+                    "degraded"
+                } else {
+                    "fail"
+                };
+                println!("    - {}: [{}] {}", c.name, status_label, c.detail);
             }
         }
     }
@@ -364,16 +528,19 @@ async fn probe_local_target(target: SocketAddr) -> CheckItem {
         Ok(Ok(_)) => CheckItem {
             name: "local_target".to_owned(),
             ok: true,
+            degraded: false,
             detail: format!("local MCP target reachable at {target}"),
         },
         Ok(Err(e)) => CheckItem {
             name: "local_target".to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("local MCP target {target} not listening yet ({e})"),
         },
         Err(_) => CheckItem {
             name: "local_target".to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("local MCP target {target} timed out"),
         },
     }
@@ -410,11 +577,13 @@ fn probe_readable_file(name: &str, path: &Path) -> CheckItem {
         Ok((bytes, _)) => CheckItem {
             name: name.to_owned(),
             ok: !bytes.is_empty(),
+            degraded: false,
             detail: format!("readable ({} bytes)", bytes.len()),
         },
         Err(e) => CheckItem {
             name: name.to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("cannot read '{}': {e}", path.display()),
         },
     }
@@ -425,11 +594,13 @@ fn probe_auth_key(alg: crate::relay::proto::AuthAlgorithm, path: &Path) -> Check
         Ok(_) => CheckItem {
             name: "auth_key".to_owned(),
             ok: true,
+            degraded: false,
             detail: format!("valid relay auth key '{}'", path.display()),
         },
         Err(e) => CheckItem {
             name: "auth_key".to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("invalid relay auth key '{}': {e}", path.display()),
         },
     }
@@ -442,6 +613,7 @@ async fn probe_proxy_uri(proxy_raw: &str) -> CheckItem {
             return CheckItem {
                 name: "proxy".to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("invalid proxy URI: {e}"),
             };
         }
@@ -452,16 +624,19 @@ async fn probe_proxy_uri(proxy_raw: &str) -> CheckItem {
         Ok(Ok(_)) => CheckItem {
             name: "proxy".to_owned(),
             ok: true,
+            degraded: false,
             detail: format!("reachable at {host}:{port}"),
         },
         Ok(Err(e)) => CheckItem {
             name: "proxy".to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("unreachable at {host}:{port}: {e}"),
         },
         Err(_) => CheckItem {
             name: "proxy".to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("timed out connecting to {host}:{port}"),
         },
     }
@@ -485,10 +660,65 @@ async fn probe_relay_tls(
             return CheckItem {
                 name: check_name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("invalid proxy URI: {e}"),
             };
         }
     };
+    probe_relay_tls_parsed(
+        check_name,
+        relay_host,
+        relay_port,
+        sni,
+        pins,
+        ca_path,
+        client_auth,
+        proxy,
+        alpn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_relay_tls_parsed(
+    check_name: &str,
+    relay_host: &str,
+    relay_port: u16,
+    sni: &str,
+    pins: &[[u8; 32]],
+    ca_path: Option<&Path>,
+    client_auth: Option<(&Path, &Path)>,
+    proxy: Option<ProxyConfig>,
+    alpn: Vec<Vec<u8>>,
+) -> CheckItem {
+    probe_relay_tls_parsed_with_timeout(
+        check_name,
+        relay_host,
+        relay_port,
+        sni,
+        pins,
+        ca_path,
+        client_auth,
+        proxy,
+        alpn,
+        DOCTOR_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_relay_tls_parsed_with_timeout(
+    check_name: &str,
+    relay_host: &str,
+    relay_port: u16,
+    sni: &str,
+    pins: &[[u8; 32]],
+    ca_path: Option<&Path>,
+    client_auth: Option<(&Path, &Path)>,
+    proxy: Option<ProxyConfig>,
+    alpn: Vec<Vec<u8>>,
+    probe_timeout: Duration,
+) -> CheckItem {
     let client_pair = match client_auth {
         Some((cert, key)) => match load_certs_and_key(cert, key) {
             Ok(pair) => Some(pair),
@@ -496,6 +726,7 @@ async fn probe_relay_tls(
                 return CheckItem {
                     name: check_name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("failed to load mTLS client cert/key: {e}"),
                 };
             }
@@ -508,6 +739,7 @@ async fn probe_relay_tls(
             return CheckItem {
                 name: check_name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("failed to build TLS config: {e}"),
             };
         }
@@ -518,18 +750,20 @@ async fn probe_relay_tls(
             return CheckItem {
                 name: check_name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("invalid SNI '{sni}'"),
             };
         }
     };
+    let deadline = tokio::time::Instant::now() + probe_timeout;
     let dialer = Dialer::from_proxy(proxy);
-    let tcp = match tokio::time::timeout(DOCTOR_TIMEOUT, dialer.dial(relay_host, relay_port)).await
-    {
+    let tcp = match tokio::time::timeout_at(deadline, dialer.dial(relay_host, relay_port)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return CheckItem {
                 name: check_name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("dial {relay_host}:{relay_port} failed: {e}"),
             };
         }
@@ -537,13 +771,14 @@ async fn probe_relay_tls(
             return CheckItem {
                 name: check_name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("dial {relay_host}:{relay_port} timed out"),
             };
         }
     };
     let connector = TlsConnector::from(tls_cfg);
     let hs_start = std::time::Instant::now();
-    match tokio::time::timeout(DOCTOR_TIMEOUT, connector.connect(server_name, tcp)).await {
+    match tokio::time::timeout_at(deadline, connector.connect(server_name, tcp)).await {
         Ok(Ok(mut tls)) => {
             // In TLS 1.3, the client finishes before reading the server's post-handshake mTLS
             // rejection alert (`certificate_required` / `bad_certificate`). Flush our Finished
@@ -565,6 +800,7 @@ async fn probe_relay_tls(
                     return CheckItem {
                         name: check_name.to_owned(),
                         ok: false,
+                        degraded: false,
                         detail: format!(
                             "connection reset immediately after TLS 1.3 handshake: {e}"
                         ),
@@ -579,6 +815,7 @@ async fn probe_relay_tls(
                     return CheckItem {
                         name: check_name.to_owned(),
                         ok: false,
+                        degraded: false,
                         detail: format!("TLS 1.3 post-handshake server alert: {e}"),
                     };
                 }
@@ -587,6 +824,7 @@ async fn probe_relay_tls(
             CheckItem {
                 name: check_name.to_owned(),
                 ok: true,
+                degraded: false,
                 detail: format!(
                     "TLS 1.3 handshake and pin/CA check succeeded for {relay_host}:{relay_port}"
                 ),
@@ -595,11 +833,13 @@ async fn probe_relay_tls(
         Ok(Err(e)) => CheckItem {
             name: check_name.to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("TLS 1.3 handshake/pin failed: {e}"),
         },
         Err(_) => CheckItem {
             name: check_name.to_owned(),
             ok: false,
+            degraded: false,
             detail: format!("TLS 1.3 handshake timed out for {relay_host}:{relay_port}"),
         },
     }
@@ -621,6 +861,7 @@ fn probe_local_cert_once(
                 CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("cannot read '{}': {e}", cert_path.display()),
                 },
                 None,
@@ -634,6 +875,7 @@ fn probe_local_cert_once(
                 CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("cannot parse PEM '{}': {e}", cert_path.display()),
                 },
                 None,
@@ -645,6 +887,7 @@ fn probe_local_cert_once(
             CheckItem {
                 name: name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: "certificate file contained no leaf certificate".to_owned(),
             },
             None,
@@ -657,6 +900,7 @@ fn probe_local_cert_once(
                 CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("invalid certificate '{}': {e}", cert_path.display()),
                 },
                 None,
@@ -674,12 +918,14 @@ fn probe_local_cert_once(
                 CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("spki={spki} NOT YET VALID (not_before_unix={not_before})"),
                 }
             } else if not_after <= now {
                 CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("spki={spki} EXPIRED (not_after_unix={not_after})"),
                 }
             } else {
@@ -692,6 +938,7 @@ fn probe_local_cert_once(
                 CheckItem {
                     name: name.to_owned(),
                     ok: true,
+                    degraded: false,
                     detail: format!("spki={spki} expires_in_days={days}{warn}"),
                 }
             }
@@ -699,6 +946,7 @@ fn probe_local_cert_once(
         None => CheckItem {
             name: name.to_owned(),
             ok: true,
+            degraded: false,
             detail: format!("spki={spki} (expiry parse unavailable)"),
         },
     };
@@ -712,6 +960,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
             return CheckItem {
                 name: name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("cannot read '{}': {e}", cert_path.display()),
             };
         }
@@ -722,6 +971,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
             return CheckItem {
                 name: name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("cannot parse PEM '{}': {e}", cert_path.display()),
             };
         }
@@ -730,6 +980,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
         return CheckItem {
             name: name.to_owned(),
             ok: false,
+            degraded: false,
             detail: "CA bundle contained no certificates".to_owned(),
         };
     }
@@ -744,6 +995,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
             return CheckItem {
                 name: name.to_owned(),
                 ok: false,
+                degraded: false,
                 detail: format!("CA cert #{idx} invalid: {e}"),
             };
         }
@@ -752,6 +1004,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
                 return CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("CA cert #{idx} NOT YET VALID (not_before_unix={not_before})"),
                 };
             }
@@ -759,6 +1012,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
                 return CheckItem {
                     name: name.to_owned(),
                     ok: false,
+                    degraded: false,
                     detail: format!("CA cert #{idx} EXPIRED (not_after_unix={not_after})"),
                 };
             }
@@ -776,6 +1030,7 @@ fn probe_local_ca_bundle(name: &str, cert_path: &Path) -> CheckItem {
     CheckItem {
         name: name.to_owned(),
         ok: true,
+        degraded: false,
         detail: format!("ca_certs={} {expiry}", certs.len()),
     }
 }
@@ -876,6 +1131,81 @@ mod tests {
                 .detail
                 .contains("warning=expires_soon")
         );
+        assert!(
+            json["endpoints"][0]["checks"][0].get("degraded").is_none(),
+            "healthy checks must omit degraded=false from serialized JSON"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_route_gateway_degraded_standby_keeps_endpoint_ok_and_exposes_degraded_flag() {
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let dead_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_probe.local_addr().unwrap();
+        drop(dead_probe);
+
+        let dir =
+            std::env::temp_dir().join(format!("reach-doctor-degraded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("connect.json");
+        let cfg = serde_json::json!({
+            "target": live_addr.to_string(),
+            "endpoints": [{
+                "name": "gw-multi",
+                "kind": "gateway",
+                "listen": "127.0.0.1:42499",
+                "peers": [{
+                    "name": "desk",
+                    "routes": [
+                        {
+                            "kind": "local",
+                            "label": "lan-up",
+                            "target": live_addr.to_string(),
+                            "connect_timeout_ms": 500
+                        },
+                        {
+                            "kind": "local",
+                            "label": "wan-down",
+                            "target": dead_addr.to_string(),
+                            "connect_timeout_ms": 300
+                        }
+                    ]
+                }]
+            }]
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let report = collect_doctor_report(&cfg_path).await.unwrap();
+        assert!(
+            report.ok,
+            "multi-route gateway with 1 live route must keep doctor report ok"
+        );
+        assert!(report.endpoints[0].ok);
+        let json = serde_json::to_value(&report).unwrap();
+        let checks = json["endpoints"][0]["checks"].as_array().unwrap();
+        let up_check = checks
+            .iter()
+            .find(|c| c["name"] == "peer:desk:route:lan-up")
+            .expect("lan-up check");
+        assert_eq!(up_check["ok"], true);
+        assert!(up_check.get("degraded").is_none());
+
+        let down_check = checks
+            .iter()
+            .find(|c| c["name"] == "peer:desk:route:wan-down")
+            .expect("wan-down check");
+        assert_eq!(
+            down_check["ok"], false,
+            "unreachable standby route must report ok=false"
+        );
+        assert_eq!(
+            down_check["degraded"], true,
+            "unreachable standby route must report degraded=true"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

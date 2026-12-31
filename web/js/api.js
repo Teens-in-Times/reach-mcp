@@ -1,5 +1,6 @@
 // Authenticated Admin API client with session/CSRF headers and restart health polling.
 import { SESSION_KEY, clearClientSession, store } from "./state.js";
+import { t } from "./i18n.js";
 
 export function loadStoredSession(storage = globalThis.sessionStorage) {
   try {
@@ -84,7 +85,7 @@ async function waitForHealthOnline(
     prevBootId = "",
     maxAttempts = 25,
     delayMs = 600,
-    timeoutMessage = "等待服务恢复在线超时，请检查本机进程状态",
+    timeoutMessage = t("等待服务恢复在线超时，请检查本机进程状态"),
   } = {},
   fetchFn = globalThis.fetch,
 ) {
@@ -122,23 +123,23 @@ export async function triggerCoreRestartAndWait(
 ) {
   const prevBootId = String(store.state?.boot_id || "");
   store.restarting = true;
-  if (onProgress) onProgress("正在发送重启指令...");
+  if (onProgress) onProgress(t("正在发送重启指令..."));
   try {
     await apiRequest("/api/service/restart", { method: "POST", body: {} }, fetchFn);
   } catch (err) {
     store.restarting = false;
     throw err;
   }
-  if (onProgress) onProgress("正在等待 Reach Core 重新上线...");
+  if (onProgress) onProgress(t("正在等待 Reach Core 重新上线..."));
 
   try {
     await waitForHealthOnline(
-      { prevBootId, maxAttempts, delayMs, timeoutMessage: "等待服务重启超时，请检查本机进程状态" },
+      { prevBootId, maxAttempts, delayMs, timeoutMessage: t("等待服务重启超时，请检查本机进程状态") },
       fetchFn,
     );
     store.restartPending = false;
     store.restartChangedFields = [];
-    if (onProgress) onProgress("Reach Core 已恢复在线");
+    if (onProgress) onProgress(t("Reach Core 已恢复在线"));
     return true;
   } finally {
     store.restarting = false;
@@ -153,7 +154,7 @@ export async function triggerCoreUpgradeAndWait(
   const prevBootId = String(store.state?.boot_id || "");
   const prevVersion = String(store.state?.version || "").replace(/^v/, "");
   store.upgrading = true;
-  if (onProgress) onProgress("正在下载、校验并预检目标版本（Core 仍保持在线）...");
+  if (onProgress) onProgress(t("正在下载、校验并预检目标版本（Core 仍保持在线）..."));
   let accepted;
   try {
     accepted = await apiRequest("/api/service/upgrade", { method: "POST", body: payload }, fetchFn);
@@ -161,14 +162,14 @@ export async function triggerCoreUpgradeAndWait(
     store.upgrading = false;
     throw err;
   }
-  if (onProgress) onProgress("已切换至独立升级进程，正在等待新版 Reach Core 上线...");
+  if (onProgress) onProgress(t("已切换至独立升级进程，正在等待新版 Reach Core 上线..."));
   try {
     const health = await waitForHealthOnline(
       {
         prevBootId,
         maxAttempts,
         delayMs,
-        timeoutMessage: "等待版本升级完成超时，请查看 upgrade-status.json 或本机日志",
+        timeoutMessage: t("等待版本升级完成超时，请查看 upgrade-status.json 或本机日志"),
       },
       fetchFn,
     );
@@ -181,8 +182,8 @@ export async function triggerCoreUpgradeAndWait(
     if (onProgress) {
       onProgress(
         likelyRolledBack
-          ? `Reach Core 已恢复上线，但版本仍为 v${nextVersion}（目标 v${targetVersion}），可能已自动回滚`
-          : "Reach Core 已重新上线",
+          ? t("Reach Core 已恢复上线，但版本仍为 v{n}（目标 v{target}），可能已自动回滚", { n: nextVersion, target: targetVersion })
+          : t("Reach Core 已重新上线"),
       );
     }
     return { accepted, health, prevVersion, nextVersion, targetVersion, likelyRolledBack, unchangedVersion };
@@ -199,7 +200,7 @@ export async function triggerCoreRollbackAndWait(
   const prevBootId = String(store.state?.boot_id || "");
   const prevVersion = String(store.state?.version || "").replace(/^v/, "");
   store.upgrading = true;
-  if (onProgress) onProgress("正在触发版本回滚...");
+  if (onProgress) onProgress(t("正在触发版本回滚..."));
   let accepted;
   try {
     accepted = await apiRequest("/api/service/rollback", { method: "POST", body: payload }, fetchFn);
@@ -207,14 +208,14 @@ export async function triggerCoreRollbackAndWait(
     store.upgrading = false;
     throw err;
   }
-  if (onProgress) onProgress("已切换至独立回滚进程，正在等待 Reach Core 恢复...");
+  if (onProgress) onProgress(t("已切换至独立回滚进程，正在等待 Reach Core 恢复..."));
   try {
     const health = await waitForHealthOnline(
-      { prevBootId, maxAttempts, delayMs, timeoutMessage: "等待版本回滚超时，请检查本机进程状态" },
+      { prevBootId, maxAttempts, delayMs, timeoutMessage: t("等待版本回滚超时，请检查本机进程状态") },
       fetchFn,
     );
     const nextVersion = String(health?.version || "").replace(/^v/, "");
-    if (onProgress) onProgress("Reach Core 已恢复上线");
+    if (onProgress) onProgress(t("Reach Core 已恢复上线"));
     return { accepted, health, prevVersion, nextVersion };
   } finally {
     store.upgrading = false;

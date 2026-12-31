@@ -1,6 +1,7 @@
 // 100% CSP-safe native SVG telemetry visualizations (radial gauges, SVG stacked bar, SVG horizontal bar chart).
 // Zero inline `style` attributes so strict `style-src 'self'` renders every chart proportionally.
 import { el } from "./dom.js";
+import { t } from "./i18n.js";
 import { svgEl } from "./icons.js";
 import { formatDurationMs, formatPercent } from "./state.js";
 
@@ -56,22 +57,22 @@ export function buildGaugesRow(m, totalCalls, cellsTotal, occTotal) {
     "div",
     "gauge-grid",
     radialGauge({
-      title: "整体调用成功率",
-      subtitle: totalCalls > 0 ? `共 ${totalCalls} 次调用` : "等待调用数据",
+      title: t("整体调用成功率"),
+      subtitle: totalCalls > 0 ? t("共 {n} 次调用", { n: totalCalls }) : t("等待调用数据"),
       ratio: successRate,
       tone: successTone,
       hasData: totalCalls > 0,
     }),
     radialGauge({
-      title: "OCC 缓存命中率",
-      subtitle: occTotal > 0 ? `命中 ${Number(erg.occ_cache_hits || 0)} / ${occTotal}` : "暂无 OCC 样本",
+      title: t("OCC 缓存命中率"),
+      subtitle: occTotal > 0 ? t("命中 {hits} / {total}", { hits: Number(erg.occ_cache_hits || 0), total: occTotal }) : t("暂无 OCC 样本"),
       ratio: Number(m.occ_hit_rate),
       tone: "accent",
       hasData: occTotal > 0,
     }),
     radialGauge({
-      title: "Cell 完成率",
-      subtitle: cellsTotal > 0 ? `完成 ${Number(cm.cells_completed || 0)} / ${cellsTotal}` : "暂无 Cell 执行",
+      title: t("Cell 完成率"),
+      subtitle: cellsTotal > 0 ? t("完成 {done} / {total}", { done: Number(cm.cells_completed || 0), total: cellsTotal }) : t("暂无 Cell 执行"),
       ratio: completedRatio,
       tone: "cyan",
       hasData: cellsTotal > 0,
@@ -90,10 +91,10 @@ export function buildCellStackedBar(cm) {
   if (sum > 0) {
     let cursor = 0;
     const segs = [
-      ["ok", completed, "完成"],
+      ["ok", completed, t("完成")],
       ["warn", yielded, "Yielded"],
-      ["err", failed, "失败"],
-      ["muted", cancelled, "取消"],
+      ["err", failed, t("失败")],
+      ["muted", cancelled, t("取消", undefined, "Cancelled")],
     ];
     for (const [cls, count, label] of segs) {
       if (count <= 0) continue;
@@ -134,8 +135,8 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
     "div",
     "seg-bar",
     ...[
-      { id: "calls", label: "按调用次数" },
-      { id: "avg_ms", label: "按平均耗时" },
+      { id: "calls", label: t("按调用次数") },
+      { id: "avg_ms", label: t("按平均耗时") },
     ].map((opt) =>
       el(
         "button",
@@ -153,12 +154,12 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
   const head = el(
     "div",
     "metrics-card-head",
-    el("div", "metrics-card-title", "Top 工具与原语分布"),
+    el("div", "metrics-card-title", t("Top 工具与原语分布")),
     modeBar,
   );
 
   if (rows.length === 0) {
-    return el("div", "metrics-card", head, el("div", "muted small", "暂无工具调用分布数据。"));
+    return el("div", "metrics-card", head, el("div", "muted small", t("暂无工具调用分布数据。")));
   }
 
   const key = metric === "avg_ms" ? "avgMs" : "calls";
@@ -169,8 +170,10 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
   for (const r of top) {
     const pct = Math.max(2.5, (r[key] / maxVal) * 100);
     const valText = metric === "avg_ms"
-      ? `${formatDurationMs(r.avgMs)} · ${r.calls} 次`
-      : `${r.calls} 次${r.errors > 0 ? ` (${r.errors} 错)` : ""}`;
+      ? t("{dur} · {n} 次", { dur: formatDurationMs(r.avgMs), n: r.calls })
+      : r.errors > 0
+        ? t("{n} 次 ({e} 错)", { n: r.calls, e: r.errors })
+        : t("{n} 次", { n: r.calls });
     const dotTone = r.layer === "outer" ? "dot ok" : "dot accent";
     const barSvg = svgEl(
       "svg",

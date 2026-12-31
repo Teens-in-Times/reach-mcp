@@ -19,6 +19,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Lock-free per-session stream counters shared directly with `ActiveTunnel` so the L4
+/// blind-forwarding hot path never locks `RelayMetrics.active_nodes`.
+#[derive(Default)]
+pub struct NodeStreamCounters {
+    pub active_streams: AtomicU64,
+    pub total_streams: AtomicU64,
+}
+
 #[derive(Clone)]
 struct ActiveNodeRecord {
     session_id: u64,
@@ -26,8 +34,7 @@ struct ActiveNodeRecord {
     sni_label: String,
     epoch: u64,
     connected_since_unix: u64,
-    active_streams: Arc<AtomicU64>,
-    total_streams: Arc<AtomicU64>,
+    counters: Arc<NodeStreamCounters>,
     keepalive: Option<Arc<WsKeepaliveState>>,
 }
 
@@ -133,17 +140,20 @@ impl RelayMetrics {
     }
 
     /// Register a newly attached node control session iff `epoch >= cur.epoch`,
-    /// preventing a preempted older session from overwriting or deleting a newer epoch.
-    pub fn register_node_session(
+    /// binding pre-allocated lock-free `counters` already embedded in `ActiveTunnel`.
+    pub fn register_node_session_with_counters(
         self: &Arc<Self>,
         node_id: String,
         sni_label: String,
         epoch: u64,
         keepalive: Option<Arc<WsKeepaliveState>>,
+        counters: Arc<NodeStreamCounters>,
+        session_stop: Option<&tokio_util::sync::CancellationToken>,
     ) -> NodeSessionMetricsGuard {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let mut map = lock_or_recover(&self.active_nodes);
-        let should_insert = map.get(&sni_label).is_none_or(|cur| epoch >= cur.epoch);
+        let cancelled = session_stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+        let should_insert = !cancelled && map.get(&sni_label).is_none_or(|cur| epoch >= cur.epoch);
         if should_insert {
             map.insert(
                 sni_label.clone(),
@@ -153,8 +163,7 @@ impl RelayMetrics {
                     sni_label: sni_label.clone(),
                     epoch,
                     connected_since_unix: now_unix(),
-                    active_streams: Arc::new(AtomicU64::new(0)),
-                    total_streams: Arc::new(AtomicU64::new(0)),
+                    counters,
                     keepalive,
                 },
             );
@@ -167,21 +176,55 @@ impl RelayMetrics {
         }
     }
 
+    pub fn register_node_session(
+        self: &Arc<Self>,
+        node_id: String,
+        sni_label: String,
+        epoch: u64,
+        keepalive: Option<Arc<WsKeepaliveState>>,
+    ) -> NodeSessionMetricsGuard {
+        self.register_node_session_with_counters(
+            node_id,
+            sni_label,
+            epoch,
+            keepalive,
+            Arc::new(NodeStreamCounters::default()),
+            None,
+        )
+    }
+
+    /// Lock-free hot-path stream counter increment using `ActiveTunnel.counters` directly.
+    #[inline]
+    pub fn enter_forwarded_stream_fast(
+        self: &Arc<Self>,
+        counters: &Arc<NodeStreamCounters>,
+    ) -> ForwardedStreamGuard {
+        self.total_forwarded_streams.fetch_add(1, Ordering::Relaxed);
+        self.active_forwarded_streams
+            .fetch_add(1, Ordering::Relaxed);
+        counters.total_streams.fetch_add(1, Ordering::Relaxed);
+        counters.active_streams.fetch_add(1, Ordering::Relaxed);
+        ForwardedStreamGuard {
+            metrics: Arc::clone(self),
+            node_counters: Some(Arc::clone(counters)),
+        }
+    }
+
     pub fn enter_forwarded_stream(self: &Arc<Self>, sni_label: &str) -> ForwardedStreamGuard {
         self.total_forwarded_streams.fetch_add(1, Ordering::Relaxed);
         self.active_forwarded_streams
             .fetch_add(1, Ordering::Relaxed);
-        let node_active = {
+        let node_counters = {
             let map = lock_or_recover(&self.active_nodes);
             map.get(sni_label).map(|rec| {
-                rec.total_streams.fetch_add(1, Ordering::Relaxed);
-                rec.active_streams.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(&rec.active_streams)
+                rec.counters.total_streams.fetch_add(1, Ordering::Relaxed);
+                rec.counters.active_streams.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&rec.counters)
             })
         };
         ForwardedStreamGuard {
             metrics: Arc::clone(self),
-            node_active,
+            node_counters,
         }
     }
 
@@ -194,8 +237,8 @@ impl RelayMetrics {
                     sni_label: r.sni_label.clone(),
                     epoch: r.epoch,
                     connected_since_unix: r.connected_since_unix,
-                    active_streams: r.active_streams.load(Ordering::Relaxed),
-                    total_streams: r.total_streams.load(Ordering::Relaxed),
+                    active_streams: r.counters.active_streams.load(Ordering::Relaxed),
+                    total_streams: r.counters.total_streams.load(Ordering::Relaxed),
                     rtt_ms: r
                         .keepalive
                         .as_deref()
@@ -253,7 +296,7 @@ impl Drop for NodeSessionMetricsGuard {
 
 pub struct ForwardedStreamGuard {
     metrics: Arc<RelayMetrics>,
-    node_active: Option<Arc<AtomicU64>>,
+    node_counters: Option<Arc<NodeStreamCounters>>,
 }
 
 impl Drop for ForwardedStreamGuard {
@@ -261,8 +304,8 @@ impl Drop for ForwardedStreamGuard {
         self.metrics
             .active_forwarded_streams
             .fetch_sub(1, Ordering::Relaxed);
-        if let Some(node) = &self.node_active {
-            node.fetch_sub(1, Ordering::Relaxed);
+        if let Some(node) = &self.node_counters {
+            node.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

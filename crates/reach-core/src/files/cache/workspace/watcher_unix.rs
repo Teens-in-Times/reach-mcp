@@ -261,6 +261,11 @@ impl DirWatcher {
     }
 
     #[inline]
+    pub(crate) fn current_after_root_verified(&self) -> bool {
+        false
+    }
+
+    #[inline]
     pub fn stop_and_join(&self, _timeout_ms: u32) {}
 }
 
@@ -272,6 +277,11 @@ pub(crate) struct WatcherRegistry {
 impl WatcherRegistry {
     #[inline]
     pub(crate) fn is_case_sensitive(&self, _path: &Path) -> bool {
+        !cfg!(target_os = "macos")
+    }
+
+    #[inline]
+    pub(crate) fn is_case_sensitive_dir(&self, _dir_path: &Path) -> bool {
         !cfg!(target_os = "macos")
     }
 

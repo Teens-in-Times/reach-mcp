@@ -235,7 +235,7 @@ pub(super) fn outline_symbol_matches(
     re.is_match(&format!("{} {}", sym.kind, sym.name))
 }
 
-fn get_or_extract_outline(
+pub(super) fn get_or_extract_outline(
     path: &Path,
     canon_path: &Path,
     sha256: &str,
@@ -312,7 +312,10 @@ pub(super) fn read_file_outline(
     budget: &mut usize,
 ) -> Result<ReadEntry> {
     let (snap, from_cache) = load_cached_or_read_text(canon_path, cache_ctx)?;
-    let text = changes::text(&snap.bytes)?;
+    let text = match snap.bytes.as_str() {
+        Some(s) => s,
+        None => changes::text(&snap.bytes)?,
+    };
     let parsed = get_or_extract_outline(path, canon_path, &snap.sha256, text, cache_ctx.cache)?;
     if !from_cache && let Some(c) = cache_ctx.cache {
         c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
@@ -354,7 +357,10 @@ pub(super) fn read_file_symbol(
 ) -> Result<ReadEntry> {
     validate_since_sha256(opts.since_sha256)?;
     let (snap, from_cache) = load_cached_or_read_text(canon_path, cache_ctx)?;
-    let text = changes::text(&snap.bytes)?;
+    let text = match snap.bytes.as_str() {
+        Some(s) => s,
+        None => changes::text(&snap.bytes)?,
+    };
     let parsed = get_or_extract_outline(path, canon_path, &snap.sha256, text, cache_ctx.cache)?;
     let (s, e) = crate::outline::resolve_symbol_in(path, text, &parsed, sym)?;
     let slice = FileSliceOpts {

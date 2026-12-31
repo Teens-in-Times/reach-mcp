@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -23,6 +26,7 @@ pub const STATUS_SCHEMA_VERSION: u32 = 1;
 pub const STATUS_HEARTBEAT_SECS: u64 = 15;
 pub const STATUS_STALE_SECS: u64 = 60;
 pub const MAX_STATUS_FILE_BYTES: u64 = 64 * 1024;
+pub const STATUS_ERROR_DEBOUNCE_MS: u64 = 250;
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -70,7 +74,9 @@ pub struct ConnectStatusSnapshot {
 pub struct StatusRegistry {
     target: RwLock<String>,
     entries: RwLock<Vec<(String, &'static str, ConnectStatus)>>,
-    notify: Arc<Notify>,
+    urgent_notify: Arc<Notify>,
+    error_notify: Arc<Notify>,
+    change_seq: Arc<AtomicU64>,
 }
 
 impl StatusRegistry {
@@ -78,18 +84,27 @@ impl StatusRegistry {
         Self {
             target: RwLock::new(target.into()),
             entries: RwLock::new(Vec::new()),
-            notify: Arc::new(Notify::new()),
+            urgent_notify: Arc::new(Notify::new()),
+            error_notify: Arc::new(Notify::new()),
+            change_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn set_target(&self, target: impl Into<String>) {
         *rwlock_write_or_recover(&self.target) = target.into();
-        self.notify.notify_one();
+        self.change_seq.fetch_add(1, Ordering::AcqRel);
+        self.urgent_notify.notify_one();
     }
 
     pub fn register(&self, kind: &'static str, name: impl Into<String>) -> ConnectStatus {
         let name = name.into();
-        let status = ConnectStatus::with_notifier(name.clone(), true, Arc::clone(&self.notify));
+        let status = ConnectStatus::with_dual_notifiers(
+            name.clone(),
+            true,
+            Arc::clone(&self.urgent_notify),
+            Arc::clone(&self.error_notify),
+            Arc::clone(&self.change_seq),
+        );
         let mut entries = rwlock_write_or_recover(&self.entries);
         if let Some(existing) = entries.iter_mut().find(|(n, _, _)| n == &name) {
             *existing = (name, kind, status.clone());
@@ -97,7 +112,8 @@ impl StatusRegistry {
             entries.push((name, kind, status.clone()));
         }
         drop(entries);
-        self.notify.notify_one();
+        self.change_seq.fetch_add(1, Ordering::AcqRel);
+        self.urgent_notify.notify_one();
         status
     }
 
@@ -105,7 +121,8 @@ impl StatusRegistry {
         let mut entries = rwlock_write_or_recover(&self.entries);
         entries.retain(|(n, _, _)| n != name);
         drop(entries);
-        self.notify.notify_one();
+        self.change_seq.fetch_add(1, Ordering::AcqRel);
+        self.urgent_notify.notify_one();
     }
 
     pub fn snapshot(&self, force_stopped: bool) -> ConnectStatusSnapshot {
@@ -203,27 +220,80 @@ pub fn read_status_snapshot(path: &Path) -> Result<Option<ConnectStatusSnapshot>
     Ok(Some(snap))
 }
 
-/// Spawn a single serialized writer task flushing status on every change and every 15s heartbeat.
+/// Spawn a single serialized writer task flushing urgent state transitions immediately,
+/// coalescing high-frequency `record_error_without_state_change` bursts into a 250ms trailing
+/// window, and emitting a heartbeat snapshot every 15s.
 pub fn spawn_status_writer(
     path: PathBuf,
     registry: Arc<StatusRegistry>,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(STATUS_HEARTBEAT_SECS));
+        let period = Duration::from_secs(STATUS_HEARTBEAT_SECS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let initial_seq = registry.change_seq.load(Ordering::Acquire);
+        let initial_snap = registry.snapshot(false);
+        let initial_path = path.clone();
+        let initial_ok = tokio::task::spawn_blocking(move || {
+            write_status_snapshot_atomic(&initial_path, &initial_snap).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        let mut flushed_seq = if initial_ok {
+            initial_seq
+        } else {
+            initial_seq.wrapping_sub(1)
+        };
+
+        let mut pending_error_deadline: Option<tokio::time::Instant> = None;
         loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    if registry.change_seq.load(Ordering::Acquire) != flushed_seq {
+                        let snap = registry.snapshot(false);
+                        let p = path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = write_status_snapshot_atomic(&p, &snap);
+                        })
+                        .await;
+                    }
+                    break;
+                }
+                _ = registry.urgent_notify.notified() => {
+                    pending_error_deadline = None;
+                }
+                _ = registry.error_notify.notified(), if pending_error_deadline.is_none() => {
+                    pending_error_deadline = Some(
+                        tokio::time::Instant::now()
+                            + Duration::from_millis(STATUS_ERROR_DEBOUNCE_MS),
+                    );
+                    continue;
+                }
+                _ = async {
+                    if let Some(dl) = pending_error_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    pending_error_deadline = None;
+                }
+                _ = ticker.tick() => {
+                    pending_error_deadline = None;
+                }
+            }
+
+            let candidate_seq = registry.change_seq.load(Ordering::Acquire);
             let snap = registry.snapshot(false);
             let p = path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = write_status_snapshot_atomic(&p, &snap);
-            })
-            .await;
-
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = registry.notify.notified() => {}
-                _ = ticker.tick() => {}
+            if tokio::task::spawn_blocking(move || write_status_snapshot_atomic(&p, &snap).is_ok())
+                .await
+                .unwrap_or(false)
+            {
+                flushed_seq = candidate_seq;
             }
         }
     })
@@ -235,6 +305,68 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn spawn_status_writer_flushes_under_sustained_error_notify_burst() {
+        let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-status-burst-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status_path = dir.join("connect-status.json");
+
+        let reg = Arc::new(StatusRegistry::new("127.0.0.1:42373"));
+        let gw = reg.register("gateway", "gw-main");
+        gw.set("connected", None, false);
+
+        let stop = CancellationToken::new();
+        let writer = spawn_status_writer(status_path.clone(), Arc::clone(&reg), stop.clone());
+
+        // Wait briefly for initial snapshot flush.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Fire a continuous high-rate error storm without state transitions.
+        let storm_stop = CancellationToken::new();
+        let storm_stop_bg = storm_stop.clone();
+        let gw_storm = gw.clone();
+        let storm_task = tokio::spawn(async move {
+            let mut n = 0u64;
+            while !storm_stop_bg.is_cancelled() {
+                n += 1;
+                gw_storm.record_error_without_state_change(format!("transient-burst-{n}"));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        // Within ~450ms (well past the 250ms debounce window), disk snapshot MUST flush despite continuous notifications.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut flushed = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(bytes) = std::fs::read(&status_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && val["endpoints"][0]["detail"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("transient-burst-"))
+            {
+                flushed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        storm_stop.cancel();
+        let _ = storm_task.await;
+        stop.cancel();
+        let _ = writer.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            flushed,
+            "debounced status writer must flush under sustained error_notify burst without starvation"
+        );
+    }
 
     #[test]
     fn atomic_snapshot_write_sanitizes_preserves_metrics_and_supports_dynamic_unregister() {
@@ -310,6 +442,42 @@ mod tests {
                 .all(|e| e.connected_since_unix.is_none() && e.detail.is_none())
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_writer_coalesces_error_bursts_and_flushes_pending_on_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-status-coalesce-{}-{}",
+            std::process::id(),
+            STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let status_path = dir.join("connect-status.json");
+
+        let reg = Arc::new(StatusRegistry::new("127.0.0.1:42373"));
+        let gw = reg.register("gateway", "main-gw");
+        gw.set("connected", None, false);
+
+        let stop = CancellationToken::new();
+        let writer = spawn_status_writer(status_path.clone(), Arc::clone(&reg), stop.clone());
+        // Wait briefly for initial snapshot flush.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Fire 40 rapid error-only updates within a few milliseconds, then cancel before 250ms expires:
+        // writer MUST coalesce the burst and flush the latest error ("err-39") on graceful stop!
+        for i in 0..40 {
+            gw.record_error_without_state_change(format!("dial failure err-{i}"));
+        }
+        stop.cancel();
+        writer.await.unwrap();
+
+        let final_snap = read_status_snapshot(&status_path).unwrap().unwrap();
+        assert_eq!(final_snap.endpoints[0].state, "connected");
+        assert_eq!(
+            final_snap.endpoints[0].detail.as_deref(),
+            Some("dial failure err-39")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

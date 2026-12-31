@@ -1,7 +1,8 @@
 // Live 4-stage architectural schematic topology map for the Overview tab.
 import { el, pill, pillDot, sectionCard } from "./dom.js";
 import { icon, svgEl } from "./icons.js";
-import { formatTerminalBackend } from "./state.js";
+import { t } from "./i18n.js";
+import { formatTerminalBackend, isEndpointOnline } from "./state.js";
 
 function flowLink(mode = "active") {
   const svg = svgEl(
@@ -48,32 +49,32 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
   const binAvail = Boolean(state?.connect_binary_available ?? connectData?.binary_available);
   const snap = state?.connect || connectData?.status || null;
   const eps = Array.isArray(snap?.endpoints) ? snap.endpoints : [];
-  const connectedEps = eps.filter((e) => e.state === "connected" || e.state === "listening");
+  const connectedEps = eps.filter(isEndpointOnline);
   const tunnelOnline = Boolean(snap && !snap.stale && connectedEps.length > 0);
 
-  let tunnelBadge = pill("本机直连");
+  let tunnelBadge = pill(t("本机直连"));
   let tunnelVariant = "";
-  let tunnelSub = "未启用远端连接器";
+  let tunnelSub = t("未启用远端连接器");
   if (!binAvail) {
-    tunnelBadge = pill("未安装", "warn");
+    tunnelBadge = pill(t("未安装"), "warn");
     tunnelVariant = "warn";
-    tunnelSub = "未发现 reach-connect";
+    tunnelSub = t("未发现 reach-connect");
   } else if (snap?.stale) {
-    tunnelBadge = pill(`过期 ${snap.age_secs}s`, "warn");
+    tunnelBadge = pill(t("过期 {n}s", { n: snap.age_secs }), "warn");
     tunnelVariant = "warn";
-    tunnelSub = `PID ${snap.pid} · 状态快照未刷新`;
+    tunnelSub = t("PID {pid} · 状态快照未刷新", { pid: snap.pid });
   } else if (tunnelOnline) {
-    tunnelBadge = pillDot(`${connectedEps.length}/${eps.length} 在线`, "ok", true);
+    tunnelBadge = pillDot(t("{c}/{t} 在线", { c: connectedEps.length, t: eps.length }), "ok", true);
     tunnelVariant = "online";
     tunnelSub = `PID ${snap.pid} → ${snap.target || state?.listen || "--"}`;
   } else if (snap) {
-    tunnelBadge = pill("待连接", "warn");
+    tunnelBadge = pill(t("待连接"), "warn");
     tunnelVariant = "warn";
-    tunnelSub = `PID ${snap.pid} · 0/${eps.length} 端点在线`;
+    tunnelSub = t("PID {pid} · 0/{total} 端点在线", { pid: snap.pid, total: eps.length });
   }
 
   const epChips = eps.slice(0, 3).map((ep) => {
-    const up = ep.state === "connected" || ep.state === "listening";
+    const up = isEndpointOnline(ep);
     const tone = up ? "ok" : ep.state === "error" || ep.state === "failed" ? "err" : "warn";
     return el(
       "div",
@@ -83,7 +84,7 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
     );
   });
   if (eps.length > 3) {
-    epChips.push(el("div", "topo-node-sub", `+ 其余 ${eps.length - 3} 个端点`));
+    epChips.push(el("div", "topo-node-sub", t("+ 其余 {n} 个端点", { n: eps.length - 3 })));
   }
 
   const flow = el(
@@ -94,18 +95,18 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
       "topo-flow",
       topoNode({
         stage: "01 · CLIENT",
-        title: "AI 客户端",
+        title: t("AI 客户端"),
         iconName: "key",
-        badge: activeClients > 0 ? pillDot("已授权", "ok", false) : pill("未签发"),
-        metric: `${activeClients} 密钥`,
-        sub: `共 ${clients.length} 条凭证 · 点击管理`,
+        badge: activeClients > 0 ? pillDot(t("已授权"), "ok", false) : pill(t("未签发")),
+        metric: t("{n} 密钥", { n: activeClients }),
+        sub: t("共 {n} 条凭证 · 点击管理", { n: clients.length }),
         variant: activeClients > 0 ? "online" : "",
         onClick: () => onSelectTab?.("credentials"),
       }),
       flowLink(tunnelOnline ? "online" : activeClients > 0 ? "active" : "idle"),
       topoNode({
         stage: "02 · TUNNEL",
-        title: "连接器隧道",
+        title: t("连接器隧道"),
         iconName: "tunnel",
         badge: tunnelBadge,
         metric: eps.length > 0 ? `${connectedEps.length} / ${eps.length}` : "Local",
@@ -127,10 +128,10 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
       flowLink("online"),
       topoNode({
         stage: "04 · HOST",
-        title: state?.host_label || "本机节点",
+        title: state?.host_label || t("本机节点"),
         iconName: "cpu",
         badge: pill(state?.shell || "--", "accent"),
-        metric: `${state?.active_tasks ?? 0} 任务 · ${state?.active_terminals ?? 0} 终端`,
+        metric: t("{a} 任务 · {b} 终端", { a: state?.active_tasks ?? 0, b: state?.active_terminals ?? 0 }),
         sub: `${state?.os || "--"} · ${formatTerminalBackend(state?.terminal_backend)}`,
         onClick: () => onSelectTab?.("runtime"),
       }),
@@ -138,9 +139,9 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
   );
 
   return sectionCard(
-    "实时链路拓扑",
-    "从 AI 客户端接入到本机执行平面的实时状态；点击节点可直达对应管理页。",
-    [tunnelOnline ? pillDot("远端隧道活跃", "ok", true) : pill("本机回环模式", "accent")],
+    t("实时链路拓扑"),
+    t("从 AI 客户端接入到本机执行平面的实时状态；点击节点可直达对应管理页。"),
+    [tunnelOnline ? pillDot(t("远端隧道活跃"), "ok", true) : pill(t("本机回环模式"), "accent")],
     [flow],
   );
 }

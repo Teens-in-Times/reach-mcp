@@ -227,6 +227,8 @@ pub(super) fn read_non_utf8_decoded(
 
     let next_symbols = compute_passive_next_symbols(
         path,
+        canon_path,
+        &sha256,
         body_text,
         total_bytes,
         sliced.eof,
@@ -235,6 +237,7 @@ pub(super) fn read_non_utf8_decoded(
         slice.offset,
         sliced.next,
         total_lines,
+        cache_ctx.cache,
     );
 
     Ok(ReadEntry::Text(TextFile {
@@ -264,27 +267,24 @@ pub(super) fn read_file_from_snapshot(
     budget: &mut usize,
 ) -> Result<ReadEntry> {
     let total_bytes = snap.bytes.len();
-    let full_text = match changes::text(&snap.bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            let decoded = encoding::decode_text_bytes(&snap.bytes).map_err(|e| {
-                Failure::new(
-                    Code::UnsupportedEncoding,
-                    e.message(),
-                    "Convert the file deliberately with an appropriate encoding tool.",
-                )
-            })?;
-            return read_non_utf8_decoded(
-                path,
-                canon_path,
-                &snap.bytes,
-                Some(snap.sha256.clone()),
-                decoded,
-                slice,
-                cache_ctx,
-                budget,
-            );
-        }
+    let Some(full_text) = snap.bytes.as_str() else {
+        let decoded = encoding::decode_text_bytes(&snap.bytes).map_err(|e| {
+            Failure::new(
+                Code::UnsupportedEncoding,
+                e.message(),
+                "Convert the file deliberately with an appropriate encoding tool.",
+            )
+        })?;
+        return read_non_utf8_decoded(
+            path,
+            canon_path,
+            &snap.bytes,
+            Some(snap.sha256.clone()),
+            decoded,
+            slice,
+            cache_ctx,
+            budget,
+        );
     };
     let body_text = full_text.strip_prefix('\u{feff}').unwrap_or(full_text);
     let total_lines = snap.total_lines;
@@ -369,6 +369,8 @@ pub(super) fn read_file_from_snapshot(
 
     let next_symbols = compute_passive_next_symbols(
         path,
+        canon_path,
+        sha256,
         full_text,
         total_bytes,
         sliced.eof,
@@ -377,6 +379,7 @@ pub(super) fn read_file_from_snapshot(
         slice.offset,
         sliced.next,
         total_lines,
+        cache_ctx.cache,
     );
 
     Ok(ReadEntry::Text(TextFile {
@@ -394,8 +397,8 @@ pub(super) fn read_file_from_snapshot(
     }))
 }
 
-/// Fast single-pass in-memory reader for files <= 1 MiB (UTF-8 zero-copy fast path with
-/// lossless non-UTF-8 fallback decoding).
+/// Fast single-pass in-memory reader for files <= 1 MiB (UTF-8 single-validation zero-copy fast path
+/// with lossless non-UTF-8 fallback decoding).
 pub(super) fn read_file_from_bytes(
     path: &Path,
     canon_path: &Path,
@@ -408,10 +411,20 @@ pub(super) fn read_file_from_bytes(
     if bytes.len() > changes::MAX_FILE {
         return Err(Failure::invalid("File exceeds 16 MiB"));
     }
-    if changes::text(&bytes).is_ok() {
-        let snap = Arc::new(CachedSnapshot::from_utf8_bytes(bytes, None, stamp)?);
-        return read_file_from_snapshot(path, canon_path, snap, false, slice, cache_ctx, budget);
-    }
+    let bytes = match CachedSnapshot::try_from_utf8_vec(bytes, None, stamp) {
+        Ok(snap) => {
+            return read_file_from_snapshot(
+                path,
+                canon_path,
+                Arc::new(snap),
+                false,
+                slice,
+                cache_ctx,
+                budget,
+            );
+        }
+        Err((raw, _)) => raw,
+    };
     let decoded = encoding::decode_text_bytes(&bytes).map_err(|e| {
         Failure::new(
             Code::UnsupportedEncoding,
@@ -427,6 +440,8 @@ pub(super) fn read_file_from_bytes(
 #[allow(clippy::too_many_arguments)]
 fn compute_passive_next_symbols(
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] path: &Path,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] canon_path: &Path,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] sha256: &str,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] full_text: &str,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] total_bytes: usize,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] eof: bool,
@@ -435,6 +450,9 @@ fn compute_passive_next_symbols(
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] offset: usize,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] next_line: usize,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] total_lines: usize,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] cache: Option<
+        &super::super::SnapshotCache,
+    >,
 ) -> Option<Vec<String>> {
     #[cfg(feature = "ast")]
     {
@@ -447,7 +465,10 @@ fn compute_passive_next_symbols(
         {
             return None;
         }
-        let parsed = crate::outline::extract(path, full_text).ok()?;
+        let parsed = super::views_outline::get_or_extract_outline(
+            path, canon_path, sha256, full_text, cache,
+        )
+        .ok()?;
         let max_syms = if offset == 1 && total_lines > 400 {
             24
         } else {

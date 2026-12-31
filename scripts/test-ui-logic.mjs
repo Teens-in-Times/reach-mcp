@@ -46,6 +46,7 @@ function createFakeDom() {
       hidden: false,
       disabled: false,
       open: false,
+      dataset: {},
       scrollTop: 0,
       scrollHeight: 120,
       children,
@@ -101,7 +102,19 @@ function createFakeDom() {
         listeners.get(type).push(fn);
       },
       click() {
-        for (const fn of listeners.get("click") || []) fn({ target: el, preventDefault() {} });
+        for (const fn of listeners.get("click") || []) fn({ target: el, currentTarget: el, preventDefault() {} });
+      },
+      change(val) {
+        if (typeof val === "boolean") el.checked = val;
+        else el.value = val;
+        for (const fn of listeners.get("change") || []) fn({ target: el, currentTarget: el, preventDefault() {} });
+      },
+      input(val) {
+        el.value = val;
+        for (const fn of listeners.get("input") || []) fn({ target: el, currentTarget: el, preventDefault() {} });
+      },
+      async submit() {
+        for (const fn of listeners.get("submit") || []) await fn({ target: el, currentTarget: el, preventDefault() {} });
       },
       showModal() {
         el.open = true;
@@ -574,7 +587,7 @@ test("schema & escaping regressions: proxy omits target, TOML escapes serverName
   openPolicyDialog({ id: "cred-1", path_mode: "deny", denied_paths: null });
   assert.equal(byId.get("policy-paths").value, "");
 
-  // proxy endpoint modal must never emit forbidden target field
+  // proxy & gateway endpoint modals must never emit forbidden target field, and gateway preserves peers[] deep-cloned
   let savedEp = null;
   openEndpointModal(
     -1,
@@ -583,6 +596,33 @@ test("schema & escaping regressions: proxy omits target, TOML escapes serverName
   );
   byId.get("endpoint-form").onsubmit({ preventDefault() {} });
   assert.equal("target" in savedEp, false);
+
+  const origPeers = [{ name: "laptop", policy: "read_only", routes: [{ kind: "local", target: "127.0.0.1:42373" }] }];
+  let savedGw = null;
+  openEndpointModal(
+    0,
+    { kind: "gateway", name: "gw1", listen: "127.0.0.1:42400", default_peer: "laptop", auth_token_file: "keys/gw.tok", peers: origPeers, target: "127.0.0.1:42373" },
+    (_i, ep) => { savedGw = ep; },
+  );
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal(savedGw.kind, "gateway");
+  assert.equal("target" in savedGw, false, "gateway must strip target");
+  assert.deepEqual(savedGw.peers, origPeers, "gateway peers[] must be preserved intact");
+  assert.notEqual(savedGw.peers, origPeers, "gateway peers[] must be deep-cloned");
+
+  // Switching an existing gateway draft to another kind must strip gateway-only fields
+  let savedSwitched = null;
+  openEndpointModal(
+    0,
+    { kind: "gateway", name: "gw1", listen: "127.0.0.1:42400", default_peer: "laptop", auth_token_file: "keys/gw.tok", peers: origPeers },
+    (_i, ep) => { savedSwitched = ep; },
+  );
+  byId.get("endpoint-field-kind").change("ssh");
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal(savedSwitched.kind, "ssh");
+  assert.equal("peers" in savedSwitched, false, "non-gateway kind must omit peers");
+  assert.equal("default_peer" in savedSwitched, false, "non-gateway kind must omit default_peer");
+  assert.equal("auth_token_file" in savedSwitched, false, "non-gateway kind must omit auth_token_file");
   assert.deepEqual(htmlSinks, []);
 });
 
@@ -1066,5 +1106,403 @@ test("self-upgrade UI: settings upgrade card renders status/rollback, preserves 
   assert.equal(store.upgrading, false);
   assert.equal(rbRes.accepted.rolling_back, true);
   assert.equal(rbRes.nextVersion, "0.4.5");
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("ui-dev security & platform helpers: Host allowlist, Sec-Fetch-Site guard, Origin rewrite, and cross-platform --open", async () => {
+  const {
+    DEV_PORT,
+    UPSTREAM_ORIGIN,
+    buildBrowserOpenCommand,
+    isAllowedDevHost,
+    isSameOriginBrowserRequest,
+    rewriteProxyHeaders,
+  } = await import("./ui-dev.mjs");
+
+  assert.equal(isAllowedDevHost(`127.0.0.1:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`LOCALHOST:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`[::1]:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`attacker.example:${DEV_PORT}`), false);
+  assert.equal(isAllowedDevHost("127.0.0.1:9999"), false);
+  assert.equal(isAllowedDevHost(""), false);
+
+  assert.equal(isSameOriginBrowserRequest({}), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "none" }), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "same-origin", origin: `http://127.0.0.1:${DEV_PORT}` }), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "cross-site" }), false);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "same-site" }), false);
+  assert.equal(isSameOriginBrowserRequest({ origin: `http://evil.test:${DEV_PORT}` }), false);
+
+  // Trusted dev Origin/Referer are mapped to UPSTREAM_ORIGIN; untrusted Origin is preserved so backend rejects it.
+  const trusted = rewriteProxyHeaders({
+    host: `localhost:${DEV_PORT}`,
+    origin: `http://localhost:${DEV_PORT}`,
+    referer: `http://localhost:${DEV_PORT}/#connect`,
+  });
+  assert.equal(trusted.host, UPSTREAM_ORIGIN.replace("http://", ""));
+  assert.equal(trusted.origin, UPSTREAM_ORIGIN);
+  assert.equal(trusted.referer, `${UPSTREAM_ORIGIN}/#connect`);
+
+  const untrusted = rewriteProxyHeaders({
+    host: `127.0.0.1:${DEV_PORT}`,
+    origin: `http://evil.test:${DEV_PORT}`,
+  });
+  assert.equal(untrusted.origin, `http://evil.test:${DEV_PORT}`);
+
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "win32"), {
+    cmd: "cmd.exe",
+    args: ["/d", "/s", "/c", "start", "", "http://127.0.0.1:46380/__login"],
+  });
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "darwin"), {
+    cmd: "open",
+    args: ["http://127.0.0.1:46380/__login"],
+  });
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "linux"), {
+    cmd: "xdg-open",
+    args: ["http://127.0.0.1:46380/__login"],
+  });
+});
+
+test("lock-screen locale toggle preserves and translates active session-expired/restart notices instead of wiping #login-message", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const msgNode = byId.get("login-message");
+  msgNode.setAttribute("data-i18n", "登录链接有效 3 分钟，单次兑换后立即销毁。");
+  msgNode.textContent = "登录链接有效 3 分钟，单次兑换后立即销毁。";
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store } = await importWebModule("state.js");
+  const { loadState, switchLocale } = await importWebModule("app.js");
+
+  setLocale("zh");
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+
+  // Simulate 401 session expiry transitioning to locked screen with dynamic notice.
+  await loadState({
+    fetchFn: async () => ({
+      ok: false,
+      status: 401,
+      headers: { get: () => "application/json" },
+      json: async () => ({ error: "unauthorized" }),
+    }),
+  });
+  assert.ok(msgNode.textContent.includes("登录已过期"), `got zh: ${msgNode.textContent}`);
+
+  // Switching to English on the lock screen must translate the expiry notice rather than resetting to default static i18n!
+  switchLocale("en");
+  assert.ok(msgNode.textContent.includes("Session expired"), `got en: ${msgNode.textContent}`);
+  switchLocale("zh");
+  assert.ok(msgNode.textContent.includes("登录已过期"), `got zh back: ${msgNode.textContent}`);
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("i18n EN dictionary covers 100% of Chinese t(...) calls across web/js/*.js and data-i18n* attributes in web/index.html", async () => {
+  const { EN } = await importWebModule("i18n.js");
+  const missing = [];
+
+  for (const file of listFiles(JS_DIR, ".js")) {
+    const src = fs.readFileSync(path.join(JS_DIR, file), "utf8");
+    const tRe = /\bt\(\s*"((?:\\.|[^"\\])*)"\s*(?:,\s*([^)]*?))?\)/g;
+    let m;
+    while ((m = tRe.exec(src)) !== null) {
+      const key = JSON.parse(`"${m[1]}"`);
+      const rest = (m[2] || "").trim();
+      let depth = 0;
+      let hasEnOverride = false;
+      for (const ch of rest) {
+        if (ch === "{" || ch === "[" || ch === "(") depth += 1;
+        else if (ch === "}" || ch === "]" || ch === ")") depth -= 1;
+        else if (ch === "," && depth === 0) {
+          hasEnOverride = true;
+          break;
+        }
+      }
+      if (hasEnOverride || !/[\u4e00-\u9fff]/.test(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(EN, key)) {
+        missing.push(`${file}: ${key}`);
+      }
+    }
+  }
+
+  const indexHtml = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
+  const attrRe = /data-i18n(?:-[a-z-]+)?="([^"]+)"/g;
+  let hm;
+  while ((hm = attrRe.exec(indexHtml)) !== null) {
+    const key = hm[1].replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+    if (/[\u4e00-\u9fff]/.test(key) && !Object.prototype.hasOwnProperty.call(EN, key)) {
+      missing.push(`index.html: ${key}`);
+    }
+  }
+
+  assert.deepEqual(missing, []);
+});
+
+test("connect_editor preserves per-kind drafts across gateway -> ssh -> gateway switches and constrains port inputs", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { openEndpointModal } = await importWebModule("connect_editor.js");
+  const origPeers = [
+    { name: "desk", policy: "read_only", routes: [{ kind: "local", target: "127.0.0.1:42373" }] },
+  ];
+  let saved = null;
+  openEndpointModal(
+    0,
+    {
+      kind: "gateway",
+      name: "gw-main",
+      listen: "127.0.0.1:42400",
+      default_peer: "desk",
+      auth_token_file: "keys/gw.tok",
+      peers: origPeers,
+    },
+    (_idx, ep) => {
+      saved = ep;
+    },
+  );
+
+  // Switch away to ssh (verify port min/max bounds), rename endpoint, then switch back to gateway!
+  byId.get("endpoint-field-kind").change("ssh");
+  const portInput = byId.get("endpoint-field-remote_port");
+  assert.ok(portInput);
+  assert.equal(portInput.getAttribute("min"), "1");
+  assert.equal(portInput.getAttribute("max"), "65535");
+  byId.get("endpoint-field-name").input("gw-renamed");
+
+  byId.get("endpoint-field-kind").change("gateway");
+  await byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+
+  assert.equal(saved.kind, "gateway");
+  assert.equal(saved.name, "gw-renamed");
+  assert.equal(saved.listen, "127.0.0.1:42400");
+  assert.equal(saved.default_peer, "desk");
+  assert.equal(saved.auth_token_file, "keys/gw.tok");
+  assert.deepEqual(saved.peers, origPeers);
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("tab_connect Keygen inputs & result survive switchLocale and reset on clearClientSession", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store, clearClientSession } = await importWebModule("state.js");
+  const { switchLocale } = await importWebModule("app.js");
+  const { renderConnectTab } = await importWebModule("tab_connect.js");
+
+  setLocale("zh");
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+  store.activeTab = "connect";
+  store.state = { listen: "127.0.0.1:42373", connect_binary_available: true, clients: [] };
+  store.connectData = { binary_available: true, config_exists: true, config: { target: "127.0.0.1:42373", endpoints: [] } };
+
+  renderConnectTab({
+    onKeygen: async (body) => ({ kind: body.kind, name: body.name, spki_sha256: "deadbeef" }),
+  });
+
+  // Switch to self_signed, fill inputs, and submit keygen
+  const panel = byId.get("panel-connect");
+  const findSegBtn = (node, labelSubstr) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.tagName === "BUTTON" && node.textContent.includes(labelSubstr)) return node;
+    for (const c of node.children || []) {
+      const hit = findSegBtn(c, labelSubstr);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const x509Btn = findSegBtn(panel, "X.509");
+  assert.ok(x509Btn);
+  x509Btn.click();
+
+  byId.get("keygen-name").input("edge-node");
+  byId.get("keygen-san").input("edge-node.reach.internal");
+  byId.get("keygen-days").input("730");
+  byId.get("keygen-force").change(true);
+  await byId.get("keygen-submit-btn").click();
+  // Wait microtask for async click handler
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(byId.get("keygen-result").hidden, false);
+  assert.ok(byId.get("keygen-result").textContent.includes("已生成 self_signed (edge-node)"));
+
+  // Switch locale to English: inputs and result box must remain intact and re-localized!
+  switchLocale("en");
+  assert.equal(byId.get("keygen-name").value, "edge-node");
+  assert.equal(byId.get("keygen-san").value, "edge-node.reach.internal");
+  assert.equal(byId.get("keygen-days").value, "730");
+  assert.equal(byId.get("keygen-force").checked, true);
+  assert.equal(byId.get("keygen-result").hidden, false);
+  assert.ok(byId.get("keygen-result").textContent.includes("Generated self_signed (edge-node)"));
+
+  clearClientSession();
+  assert.equal(store.keygen.name, "");
+  assert.equal(store.keygen.lastResult, null);
+  setLocale("zh");
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("tab_credentials blocks duplicate concurrent submits on #issue-form and #policy-form, and ui-dev resolveStatic rejects dot/dir traversal", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  for (const id of ["issue-form", "issue-submit", "issue-label", "policy-form", "policy-submit", "policy-cred-id"]) {
+    if (!byId.has(id)) document.createElement(id.endsWith("-form") ? "form" : "input").setAttribute("id", id);
+  }
+
+  const { bindCredentialDialogs } = await importWebModule("tab_credentials.js");
+  let issueCalls = 0;
+  let resolveIssue;
+  let policyCalls = 0;
+  let resolvePolicy;
+
+  bindCredentialDialogs({
+    onIssue: () => {
+      issueCalls += 1;
+      return new Promise((r) => { resolveIssue = r; });
+    },
+    onUpdatePolicy: () => {
+      policyCalls += 1;
+      return new Promise((r) => { resolvePolicy = r; });
+    },
+  });
+
+  const pIssue1 = byId.get("issue-form").submit();
+  assert.equal(byId.get("issue-submit").disabled, true);
+  const pIssue2 = byId.get("issue-form").submit();
+  assert.equal(issueCalls, 1, "concurrent #issue-form submit must be suppressed");
+  resolveIssue({});
+  await Promise.all([pIssue1, pIssue2]);
+  assert.equal(byId.get("issue-submit").disabled, false);
+
+  const pPol1 = byId.get("policy-form").submit();
+  assert.equal(byId.get("policy-submit").disabled, true);
+  const pPol2 = byId.get("policy-form").submit();
+  assert.equal(policyCalls, 1, "concurrent #policy-form submit must be suppressed");
+  resolvePolicy({});
+  await Promise.all([pPol1, pPol2]);
+  assert.equal(byId.get("policy-submit").disabled, false);
+
+  // ui-dev resolveStatic checks regular files only and rejects '.', '..', and directories
+  const uiDevUrl = pathToFileURL(path.join(ROOT_DIR, "scripts", "ui-dev.mjs")).href;
+  const { resolveStatic } = await import(uiDevUrl);
+  assert.equal(resolveStatic("/web/js/.", WEB_DIR), null);
+  assert.equal(resolveStatic("/web/js/..", WEB_DIR), null);
+  assert.equal(resolveStatic("/web/js/foo..bar.js", WEB_DIR), null);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "reach-uidev-static-"));
+  try {
+    fs.mkdirSync(path.join(tmpDir, "js", "dir.js"), { recursive: true });
+    assert.equal(resolveStatic("/web/js/dir.js", tmpDir), null, "directory matching *.js must not resolve as static file");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  const okApp = resolveStatic("/web/js/app.js", WEB_DIR);
+  assert.ok(okApp && okApp.file.endsWith(path.join("js", "app.js")));
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("R2 hardening: authEpoch blocks stale mutating callbacks after logout, settings/lifecycle guard double-submit, open modals re-localize, and ui-dev hardens proxy headers", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  for (const id of ["issue-form", "issue-submit", "issue-label", "token-dialog", "token-dialog-body"]) {
+    if (!byId.has(id)) document.createElement(id.endsWith("-form") ? "form" : "div").setAttribute("id", id);
+  }
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store, clearClientSession } = await importWebModule("state.js");
+  const { actions, handleCoreRestart, switchLocale } = await importWebModule("app.js");
+  const { openEndpointModal } = await importWebModule("connect_editor.js");
+  const { bindCredentialDialogs, openMcpTemplateDialog } = await importWebModule("tab_credentials.js");
+  const { renderSettingsTab } = await importWebModule("tab_settings.js");
+
+  setLocale("zh");
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+  store.state = { listen: "127.0.0.1:42373", boot_id: "b1", version: "0.4.10", clients: [] };
+
+  // 1. #issue-form submit resolved AFTER clearClientSession() must NOT open #token-dialog over locked screen!
+  let resolveSlowIssue;
+  bindCredentialDialogs({
+    onIssue: () => new Promise((r) => { resolveSlowIssue = r; }),
+  });
+  const slowIssuePromise = byId.get("issue-form").submit();
+  clearClientSession();
+  resolveSlowIssue({ token: "reach_secret_should_not_open", mode: "auto", surface: "auto" });
+  await slowIssuePromise;
+  assert.equal(byId.get("token-dialog").open, false, "stale onIssue after logout must never open #token-dialog");
+
+  // 2. Re-login, test #config-form double-submit suppression and handleCoreRestart re-entrancy guard
+  store.session = "c".repeat(64);
+  store.csrf = "d".repeat(64);
+  store.activeTab = "settings";
+  store.state = { listen: "127.0.0.1:42373", boot_id: "b1", version: "0.4.10", clients: [] };
+  store.configData = { listen: "127.0.0.1:42373", admin_listen: "127.0.0.1:42374", advanced: {} };
+
+  let saveCfgCalls = 0;
+  let resolveSaveCfg;
+  renderSettingsTab({
+    onSaveConfig: () => {
+      saveCfgCalls += 1;
+      return new Promise((r) => { resolveSaveCfg = r; });
+    },
+  });
+  const pCfg1 = byId.get("config-form").submit();
+  assert.equal(byId.get("cfg-save-btn").disabled, true);
+  const pCfg2 = byId.get("config-form").submit();
+  assert.equal(saveCfgCalls, 1, "concurrent #config-form submit must be suppressed");
+  // Simulate logout mid-save: restartPending must NOT be mutated
+  clearClientSession();
+  resolveSaveCfg({ restart_required: true, changed_fields: ["listen"] });
+  await Promise.all([pCfg1, pCfg2]);
+  assert.equal(store.restartPending, false, "stale config save after logout must not mutate restartPending");
+  assert.equal(byId.get("cfg-save-btn").disabled, false);
+
+  // Lifecycle re-entrancy: handleCoreRestart returns false immediately while store.restarting is true
+  store.restarting = true;
+  let restartFetchCalls = 0;
+  const skippedRestart = await handleCoreRestart({
+    fetchFn: async () => {
+      restartFetchCalls += 1;
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
+    },
+  });
+  assert.equal(skippedRestart, false);
+  assert.equal(restartFetchCalls, 0);
+  store.restarting = false;
+
+  // 3. Open #endpoint-dialog & #token-dialog dynamically re-localize on switchLocale("en") while preserving input
+  store.session = "e".repeat(64);
+  store.csrf = "f".repeat(64);
+  store.state = { listen: "127.0.0.1:42373", clients: [] };
+  openEndpointModal(-1, { kind: "gateway", name: "my-gw", listen: "127.0.0.1:42400", peers: [] }, () => {});
+  byId.get("endpoint-field-name").input("my-gw-edited");
+  openMcpTemplateDialog({ token: "tok_abc", isFresh: true });
+  assert.ok(byId.get("token-dialog-body").textContent.includes("一次性明文 Token"));
+
+  switchLocale("en");
+  assert.equal(byId.get("endpoint-field-name").value, "my-gw-edited");
+  assert.ok(byId.get("endpoint-form").textContent.includes("Apply endpoint"));
+  assert.ok(byId.get("token-dialog-body").textContent.includes("One-time plaintext Token"));
+  setLocale("zh");
+
+  // 4. ui-dev rewriteProxyResponseHeaders backfills missing security headers and rewrites case-insensitive loopback Location
+  const uiDevUrl = pathToFileURL(path.join(ROOT_DIR, "scripts", "ui-dev.mjs")).href;
+  const { DEV_PORT, rewriteProxyResponseHeaders } = await import(uiDevUrl);
+  const rewritten = rewriteProxyResponseHeaders({
+    Location: "HTTP://LOCALHOST:46174/api/state?x=1",
+    "content-type": "application/json",
+  });
+  assert.equal(rewritten.location, `http://127.0.0.1:${DEV_PORT}/api/state?x=1`);
+  assert.equal(rewritten["x-frame-options"], "DENY");
+  assert.equal(rewritten["x-content-type-options"], "nosniff");
+  assert.ok(rewritten["content-security-policy"].includes("default-src 'self'"));
+  assert.ok(Boolean(actions));
   assert.deepEqual(htmlSinks, []);
 });

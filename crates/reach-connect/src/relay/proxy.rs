@@ -60,6 +60,8 @@ pub(crate) struct CachedClientTlsConnector {
     pins: Vec<[u8; 32]>,
     client_cert: Option<PathBuf>,
     client_key: Option<PathBuf>,
+    /// Lock-free static connector used when mTLS (`client_cert`/`client_key`) is absent.
+    static_connector: Option<TlsConnector>,
     state: Mutex<CachedClientState>,
 }
 
@@ -92,12 +94,16 @@ impl CachedClientTlsConnector {
             _ => anyhow::bail!("--client-cert and --client-key must be provided together"),
         };
         let tls_cfg = build_tls13_client_config_multi(&pins, None, client_auth, vec![])?;
+        let connector = TlsConnector::from(tls_cfg);
+        let static_connector =
+            (client_cert.is_none() && client_key.is_none()).then(|| connector.clone());
         Ok(Self {
             pins,
             client_cert,
             client_key,
+            static_connector,
             state: Mutex::new(CachedClientState {
-                connector: TlsConnector::from(tls_cfg),
+                connector,
                 fingerprints,
                 last_checked: std::time::Instant::now(),
                 refreshing: false,
@@ -106,7 +112,18 @@ impl CachedClientTlsConnector {
         })
     }
 
+    pub(crate) fn current_fingerprints(&self) -> Option<ClientCertFingerprints> {
+        if self.static_connector.is_some() {
+            None
+        } else {
+            lock_or_recover(&self.state).fingerprints
+        }
+    }
+
     pub(crate) async fn get_connector(self: &Arc<Self>, label: &str) -> TlsConnector {
+        if let Some(static_conn) = &self.static_connector {
+            return static_conn.clone();
+        }
         let Some((cert_path, key_path)) = self.client_cert.as_ref().zip(self.client_key.as_ref())
         else {
             return lock_or_recover(&self.state).connector.clone();

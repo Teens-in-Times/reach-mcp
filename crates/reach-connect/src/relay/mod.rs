@@ -3,7 +3,9 @@
 
 pub mod epoch_store;
 pub mod gateway;
+pub mod gateway_auth;
 mod gateway_http;
+pub mod gateway_routes;
 pub mod host;
 pub mod keepalive;
 pub mod mux;

@@ -1,24 +1,76 @@
 // Tab 1: Overview — Sculpted Bento KPIs, architectural topology canvas, and dual environment/tunnel cards.
 import { $, button, confirmAction, copyText, el, pill, pillDot, sectionCard, statCard } from "./dom.js";
-import { formatTerminalBackend, store } from "./state.js";
+import { t } from "./i18n.js";
+import { formatTerminalBackend, isEndpointOnline, store } from "./state.js";
 import { buildTopologyCard } from "./topology.js";
+
+let lastOverviewSig = "";
+
+function overviewSignature(st, connectData) {
+  const clients = st.clients || [];
+  const snap = st.connect || null;
+  const cStatus = connectData?.status || null;
+  return JSON.stringify({
+    version: st.version || "",
+    os: st.os || "",
+    shell: st.shell || "",
+    host: st.host_label || "",
+    home: st.home_dir || "",
+    cwd: st.default_cwd || "",
+    listen: st.listen || "",
+    admin: st.admin_listen || "",
+    mcp: st.local_mcp || "",
+    mode: st.effective_mode || st.server_mode || "",
+    surface: st.effective_surface || st.tool_surface || "",
+    js: st.js_engine || "",
+    bin: Boolean(st.connect_binary_available),
+    cells: st.active_cells ?? 0,
+    tasks: st.active_tasks ?? 0,
+    terminals: st.active_terminals ?? 0,
+    ledger: [st.ledger?.tasks ?? 0, st.ledger?.tasks_limit ?? 0],
+    terminal_backend: formatTerminalBackend(st.terminal_backend),
+    clients: clients.map((c) => [c.id, Boolean(c.revoked)]),
+    connect: snap
+      ? {
+          pid: snap.pid ?? null,
+          stale: Boolean(snap.stale),
+          age: snap.age_secs ?? null,
+          target: snap.target || "",
+          endpoints: (snap.endpoints || []).map((e) => [e.name || "", e.kind || "", e.state || ""]),
+        }
+      : null,
+    connect_status: cStatus
+      ? {
+          pid: cStatus.pid ?? null,
+          stale: Boolean(cStatus.stale),
+          age: cStatus.age_secs ?? null,
+          target: cStatus.target || "",
+          endpoints: (cStatus.endpoints || []).map((e) => [e.name || "", e.kind || "", e.state || ""]),
+        }
+      : null,
+    connectDataBin: connectData ? Boolean(connectData.binary_available) : null,
+  });
+}
 
 function summarizeConnect(state, connectData) {
   const snap = state?.connect || connectData?.status || null;
   const binAvail = Boolean(state?.connect_binary_available ?? connectData?.binary_available);
   if (!binAvail) {
-    return { badge: pill("未检测到 reach-connect", "warn"), detail: "未在同级目录或 PATH 中发现 reach-connect 可执行文件" };
+    return { badge: pill(t("未检测到 reach-connect"), "warn"), detail: t("未在同级目录或 PATH 中发现 reach-connect 可执行文件") };
   }
   if (!snap) {
-    return { badge: pill("未运行 / 无快照"), detail: "尚未启动远端连接器守护进程或未生成状态快照" };
+    return { badge: pill(t("未运行 / 无快照"), "warn"), detail: t("尚未启动远端连接器守护进程或未生成状态快照") };
   }
   const eps = Array.isArray(snap.endpoints) ? snap.endpoints : [];
-  const connected = eps.filter((e) => e.state === "connected" || e.state === "listening").length;
+  const connected = eps.filter(isEndpointOnline).length;
   if (snap.stale) {
-    return { badge: pill(`快照过期 (${snap.age_secs}s)`, "warn"), detail: `PID ${snap.pid} · ${connected}/${eps.length} 端点在线` };
+    return { badge: pill(t("快照过期 ({n}s)", { n: snap.age_secs }), "warn"), detail: t("PID {pid} · {connected}/{total} 端点在线", { pid: snap.pid, connected, total: eps.length }) };
   }
   const tone = connected > 0 ? "ok" : eps.length > 0 ? "warn" : "";
-  return { badge: pillDot(`在线 · ${connected}/${eps.length} 端点`, tone, connected > 0), detail: `守护进程 PID ${snap.pid} · 转发目标 ${snap.target || "--"}` };
+  return {
+    badge: pillDot(t("在线 · {connected}/{total} 端点", { connected, total: eps.length }), tone, connected > 0),
+    detail: t("守护进程 PID {pid} · 转发目标 {target}", { pid: snap.pid, target: snap.target || "--" }),
+  };
 }
 
 function kvCopyRow(label, value, copyMsg) {
@@ -28,19 +80,23 @@ function kvCopyRow(label, value, copyMsg) {
       "dd",
       {},
       el("span", { class: "kv-val", title: value || "" }, value || "--"),
-      value ? button("复制", "text-button", () => copyText(value, copyMsg), { iconName: "copy" }) : null,
+      value ? button(t("复制"), "text-button", () => copyText(value, copyMsg), { iconName: "copy" }) : null,
     ),
   ];
 }
 
-export function renderOverviewTab(actions = {}) {
+export function renderOverviewTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-overview");
   if (!root) return;
   const st = store.state;
   if (!st) {
-    root.replaceChildren(sectionCard("概览", "正在同步 Reach Core 运行状态...", [], []));
+    lastOverviewSig = "";
+    root.replaceChildren(sectionCard(t("概览"), t("正在同步 Reach Core 运行状态..."), [], []));
     return;
   }
+  const sig = overviewSignature(st, store.connectData);
+  if (fromPoll && sig === lastOverviewSig && root.children?.length) return;
+  lastOverviewSig = sig;
 
   const activeClients = (st.clients || []).filter((c) => !c.revoked).length;
   const connSummary = summarizeConnect(st, store.connectData);
@@ -48,22 +104,22 @@ export function renderOverviewTab(actions = {}) {
   const heroStats = el(
     "div",
     "grid-4 mb-18",
-    statCard("有效客户端密钥", activeClients, `总计 ${(st.clients || []).length} 条凭证`, {
+    statCard(t("有效客户端密钥"), activeClients, t("总计 {n} 条凭证", { n: (st.clients || []).length }), {
       iconName: "key",
       tone: "ok",
       onClick: () => actions.onSelectTab?.("credentials"),
     }),
-    statCard("活跃会话 / Cell", st.active_cells ?? 0, `JS 引擎：${st.js_engine || "--"}`, {
+    statCard(t("活跃 Cell 会话"), st.active_cells ?? 0, t("JS 引擎：{x}", { x: st.js_engine || "--" }), {
       iconName: "code",
       tone: "",
       onClick: () => actions.onSelectTab?.("settings"),
     }),
-    statCard("活跃任务", st.active_tasks ?? 0, `账本 ${st.ledger?.tasks ?? 0}/${st.ledger?.tasks_limit ?? 0}`, {
+    statCard(t("活跃任务"), st.active_tasks ?? 0, t("账本 {a}/{b}", { a: st.ledger?.tasks ?? 0, b: st.ledger?.tasks_limit ?? 0 }), {
       iconName: "activity",
       tone: "cyan",
       onClick: () => actions.onSelectTab?.("runtime"),
     }),
-    statCard("活跃持久终端", st.active_terminals ?? 0, `后端：${formatTerminalBackend(st.terminal_backend)}`, {
+    statCard(t("活跃持久终端"), st.active_terminals ?? 0, t("后端：{x}", { x: formatTerminalBackend(st.terminal_backend) }), {
       iconName: "terminal",
       tone: "warn",
       onClick: () => actions.onSelectTab?.("runtime"),
@@ -71,12 +127,12 @@ export function renderOverviewTab(actions = {}) {
   );
 
   const coreActions = [
-    button("刷新", "quiet btn-sm", () => actions.onRefresh?.(), { id: "overview-refresh-btn", iconName: "refresh" }),
-    button("重启 Core", "primary btn-sm", async () => {
+    button(t("刷新"), "quiet btn-sm", () => actions.onRefresh?.(), { id: "overview-refresh-btn", iconName: "refresh" }),
+    button(t("重启 Core"), "primary btn-sm", async () => {
       const ok = await confirmAction({
-        title: "重启 Reach Core",
-        message: "重启后当前管理页会话将立即失效，已连接的活跃终端或运行中任务也会中断，确认继续？",
-        confirmLabel: "确认重启",
+        title: t("重启 Reach Core"),
+        message: t("重启后当前管理页会话将立即失效，已连接的活跃终端或运行中任务也会中断，确认继续？"),
+        confirmLabel: t("确认重启"),
         danger: true,
       });
       if (ok) actions.onRestartCore?.();
@@ -84,19 +140,19 @@ export function renderOverviewTab(actions = {}) {
   ];
 
   const connectActions = [
-    button("启动", "quiet btn-sm", () => actions.onConnectAction?.("start"), {
+    button(t("启动"), "quiet btn-sm", () => actions.onConnectAction?.("start"), {
       disabled: !st.connect_binary_available,
       iconName: "play",
     }),
-    button("重启", "quiet btn-sm", () => actions.onConnectAction?.("restart"), {
+    button(t("重启"), "quiet btn-sm", () => actions.onConnectAction?.("restart"), {
       disabled: !st.connect_binary_available,
       iconName: "rotate",
     }),
-    button("停止", "danger btn-sm", async () => {
+    button(t("停止"), "danger btn-sm", async () => {
       const ok = await confirmAction({
-        title: "停止连接器隧道",
-        message: "停止 reach-connect 将断开所有远端 SSH / TLS / Relay 转发端点，确定继续？",
-        confirmLabel: "停止隧道",
+        title: t("停止连接器隧道"),
+        message: t("停止 reach-connect 将断开所有远端 SSH / TLS / Relay 转发端点，确定继续？"),
+        confirmLabel: t("停止隧道"),
         danger: true,
       });
       if (ok) actions.onConnectAction?.("stop");
@@ -104,8 +160,8 @@ export function renderOverviewTab(actions = {}) {
   ];
 
   const coreEnvCard = sectionCard(
-    "Reach Core 运行环境",
-    "本机执行引擎规格与监听配置。",
+    t("Reach Core 运行环境"),
+    t("本机执行引擎规格与监听配置。"),
     coreActions,
     [
       el(
@@ -120,17 +176,17 @@ export function renderOverviewTab(actions = {}) {
       el(
         "dl",
         "kv-list",
-        ...kvCopyRow("REACH_HOME", st.home_dir, "已复制 REACH_HOME"),
-        ...kvCopyRow("默认目录", st.default_cwd, "已复制默认目录"),
-        el("dt", {}, "监听端口"),
+        ...kvCopyRow("REACH_HOME", st.home_dir, t("已复制 REACH_HOME")),
+        ...kvCopyRow(t("默认目录"), st.default_cwd, t("已复制默认目录")),
+        el("dt", {}, t("监听端口")),
         el("dd", {}, el("span", "kv-val", `MCP ${st.listen || "--"} · Admin ${st.admin_listen || "--"}`)),
       ),
     ],
   );
 
   const mcpTunnelCard = sectionCard(
-    "MCP 接入与隧道控制",
-    "Streamable HTTP 入口与连接器启停。",
+    t("MCP 接入与隧道控制"),
+    t("Streamable HTTP 入口与连接器启停。"),
     connectActions,
     [
       el(
@@ -143,13 +199,13 @@ export function renderOverviewTab(actions = {}) {
           el(
             "div",
             "spotlight-actions",
-            button("复制地址", "term-btn", () => copyText(st.local_mcp || "", "已复制 MCP 地址"), { iconName: "copy" }),
+            button(t("复制地址"), "term-btn", () => copyText(st.local_mcp || "", t("已复制 MCP 地址")), { iconName: "copy" }),
             actions.onOpenMcpTemplate
-              ? button("连接模板", "term-btn", () => actions.onOpenMcpTemplate({ token: "<YOUR_TOKEN>" }), { iconName: "code" })
+              ? button(t("连接模板"), "term-btn", () => actions.onOpenMcpTemplate({ token: "<YOUR_TOKEN>" }), { iconName: "code" })
               : null,
           ),
         ),
-        el("div", "pill-list", connSummary.badge, pill(`主机标签: ${st.host_label || "--"}`, "cyan")),
+        el("div", "pill-list", connSummary.badge, pill(t("主机标签: {x}", { x: st.host_label || "--" }), "cyan")),
         el("div", "muted small", connSummary.detail),
       ),
     ],

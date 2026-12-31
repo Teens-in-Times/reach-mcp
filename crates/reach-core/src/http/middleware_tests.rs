@@ -74,6 +74,48 @@ fn unauth_ip_limiter_aggregates_ipv6_by_64_prefix() {
 }
 
 #[test]
+fn sharded_auth_rate_limiter_enforces_rpm_zero_global_cap_and_cross_shard_expiry_sweep() {
+    let limiter = ShardedAuthRateLimiter::new();
+    let t0 = Instant::now();
+    let window = Duration::from_secs(60);
+
+    // 1. rpm == 0 must reject immediately on first miss without allocating bucket entries.
+    assert!(limiter.check("cred-zero", t0, window, 0).is_some());
+    assert_eq!(limiter.total_len(), 0);
+
+    // 2. Normal hit path enforces exact sliding window per credential.
+    assert!(limiter.check("cred-a", t0, window, 2).is_none());
+    assert!(limiter.check("cred-a", t0, window, 2).is_none());
+    assert!(limiter.check("cred-a", t0, window, 2).is_some());
+    assert!(limiter.check("cred-b", t0, window, 2).is_none());
+
+    // 3. Flooding > 4096 distinct credentials caps total_buckets <= MAX_AUTH_RATE_BUCKETS
+    // and recovers cleanly once the 60s window expires across shards!
+    for i in 0..4500usize {
+        let _ = limiter.check(&format!("flood-cred-{i}"), t0, window, 2);
+        assert!(limiter.total_len() <= MAX_AUTH_RATE_BUCKETS);
+    }
+    assert_eq!(
+        limiter
+            .global_sweep_runs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "4500-credential burst within 1s must trigger at most 1 global cross-shard sweep"
+    );
+    // After the 60s window expires, new credentials across all shards sweep lazily and succeed!
+    let t_after = t0 + Duration::from_secs(61);
+    for i in 0..128usize {
+        assert!(
+            limiter
+                .check(&format!("post-expiry-cred-{i}"), t_after, window, 2)
+                .is_none(),
+            "post-expiry credential {i} must not be locked out"
+        );
+    }
+    assert_eq!(limiter.total_len(), 128);
+}
+
+#[test]
 fn request_max_output_tokens_header_query_and_credential_cap() {
     use super::super::overrides::extract_request_max_output_tokens;
     use axum::http::{HeaderMap, HeaderValue, Uri};
@@ -296,4 +338,29 @@ fn reject_sets_security_headers_and_preserves_www_authenticate() {
         "nosniff"
     );
     assert_eq!(r429.headers().get(header::RETRY_AFTER).unwrap(), "1");
+}
+
+#[test]
+fn sharded_auth_rate_limiter_respects_custom_window_retry_after_and_strict_global_cap() {
+    let limiter = ShardedAuthRateLimiter::new();
+    let t0 = Instant::now();
+    let window = Duration::from_secs(120);
+
+    assert_eq!(limiter.check("cred-a", t0, window, 1), None);
+    assert_eq!(
+        limiter.check("cred-a", t0 + Duration::from_secs(30), window, 1),
+        Some(90),
+        "Retry-After must reflect configured window rather than hardcoded 60s"
+    );
+
+    // Fill global cap across distinct credentials; total_len() must never exceed MAX_AUTH_RATE_BUCKETS (4096).
+    for i in 0..5500 {
+        let _ = limiter.check(&format!("flood-cred-{i}"), t0, window, 10);
+    }
+    assert!(
+        limiter.total_len() <= MAX_AUTH_RATE_BUCKETS,
+        "global bucket count {} exceeded cap {}",
+        limiter.total_len(),
+        MAX_AUTH_RATE_BUCKETS
+    );
 }
