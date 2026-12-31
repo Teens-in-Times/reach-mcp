@@ -103,6 +103,10 @@ function createFakeDom() {
       click() {
         for (const fn of listeners.get("click") || []) fn({ target: el, preventDefault() {} });
       },
+      change(val) {
+        el.value = val;
+        for (const fn of listeners.get("change") || []) fn({ target: el, preventDefault() {} });
+      },
       showModal() {
         el.open = true;
       },
@@ -574,7 +578,7 @@ test("schema & escaping regressions: proxy omits target, TOML escapes serverName
   openPolicyDialog({ id: "cred-1", path_mode: "deny", denied_paths: null });
   assert.equal(byId.get("policy-paths").value, "");
 
-  // proxy endpoint modal must never emit forbidden target field
+  // proxy & gateway endpoint modals must never emit forbidden target field, and gateway preserves peers[] deep-cloned
   let savedEp = null;
   openEndpointModal(
     -1,
@@ -583,6 +587,33 @@ test("schema & escaping regressions: proxy omits target, TOML escapes serverName
   );
   byId.get("endpoint-form").onsubmit({ preventDefault() {} });
   assert.equal("target" in savedEp, false);
+
+  const origPeers = [{ name: "laptop", policy: "read_only", routes: [{ kind: "local", target: "127.0.0.1:42373" }] }];
+  let savedGw = null;
+  openEndpointModal(
+    0,
+    { kind: "gateway", name: "gw1", listen: "127.0.0.1:42400", default_peer: "laptop", auth_token_file: "keys/gw.tok", peers: origPeers, target: "127.0.0.1:42373" },
+    (_i, ep) => { savedGw = ep; },
+  );
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal(savedGw.kind, "gateway");
+  assert.equal("target" in savedGw, false, "gateway must strip target");
+  assert.deepEqual(savedGw.peers, origPeers, "gateway peers[] must be preserved intact");
+  assert.notEqual(savedGw.peers, origPeers, "gateway peers[] must be deep-cloned");
+
+  // Switching an existing gateway draft to another kind must strip gateway-only fields
+  let savedSwitched = null;
+  openEndpointModal(
+    0,
+    { kind: "gateway", name: "gw1", listen: "127.0.0.1:42400", default_peer: "laptop", auth_token_file: "keys/gw.tok", peers: origPeers },
+    (_i, ep) => { savedSwitched = ep; },
+  );
+  byId.get("endpoint-field-kind").change("ssh");
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal(savedSwitched.kind, "ssh");
+  assert.equal("peers" in savedSwitched, false, "non-gateway kind must omit peers");
+  assert.equal("default_peer" in savedSwitched, false, "non-gateway kind must omit default_peer");
+  assert.equal("auth_token_file" in savedSwitched, false, "non-gateway kind must omit auth_token_file");
   assert.deepEqual(htmlSinks, []);
 });
 

@@ -237,7 +237,29 @@ async fn check_endpoint(
 }
 
 async fn check_gateway_endpoint(gw: GatewayEndpointConfig) -> EndpointReport {
+    use crate::relay::{
+        gateway_auth::{NodePolicy, load_token_file},
+        gateway_routes::GatewayRoute,
+    };
+
     let mut checks = Vec::new();
+    let gw_name = gw.name.clone();
+    if let Some(auth_path) = &gw.auth_token_file {
+        checks.push(
+            match load_token_file(auth_path, "gateway auth_token_file") {
+                Ok(_) => CheckItem {
+                    name: "auth_token_file".to_owned(),
+                    ok: true,
+                    detail: format!("valid gateway token file '{}'", auth_path.display()),
+                },
+                Err(e) => CheckItem {
+                    name: "auth_token_file".to_owned(),
+                    ok: false,
+                    detail: e.to_string(),
+                },
+            },
+        );
+    }
     if gw.peers.is_empty() {
         checks.push(CheckItem {
             name: "peers".to_owned(),
@@ -247,50 +269,161 @@ async fn check_gateway_endpoint(gw: GatewayEndpointConfig) -> EndpointReport {
     }
     let mut set: JoinSet<(usize, Vec<CheckItem>)> = JoinSet::new();
     for (idx, peer) in gw.peers.into_iter().enumerate() {
+        let ep_name = gw_name.clone();
         set.spawn(async move {
             let mut peer_checks = Vec::new();
-            if let Some(proxy_raw) = &peer.proxy {
-                let mut item = probe_proxy_uri(proxy_raw).await;
-                item.name = format!("peer:{}:proxy", peer.name);
-                peer_checks.push(item);
+            if let Some(tok_path) = &peer.token_file {
+                peer_checks.push(match load_token_file(tok_path, "peer token_file") {
+                    Ok(_) => CheckItem {
+                        name: format!("peer:{}:token_file", peer.name),
+                        ok: true,
+                        detail: format!("valid token file '{}'", tok_path.display()),
+                    },
+                    Err(e) => CheckItem {
+                        name: format!("peer:{}:token_file", peer.name),
+                        ok: false,
+                        detail: e.to_string(),
+                    },
+                });
             }
-            let client_auth = match (&peer.client_cert, &peer.client_key) {
-                (Some(cert), Some(key)) => {
-                    let mut item = probe_local_cert_and_key(cert, key);
-                    item.name = format!("peer:{}:client_cert", peer.name);
-                    peer_checks.push(item);
-                    Some((cert.as_path(), key.as_path()))
+            if let Some(ro_path) = &peer.read_only_token_file {
+                peer_checks.push(
+                    match load_token_file(ro_path, "peer read_only_token_file") {
+                        Ok(_) => CheckItem {
+                            name: format!("peer:{}:read_only_token_file", peer.name),
+                            ok: true,
+                            detail: format!("valid read-only token file '{}'", ro_path.display()),
+                        },
+                        Err(e) => CheckItem {
+                            name: format!("peer:{}:read_only_token_file", peer.name),
+                            ok: false,
+                            detail: e.to_string(),
+                        },
+                    },
+                );
+            }
+            if peer.policy == NodePolicy::Paused {
+                peer_checks.push(CheckItem {
+                    name: format!("peer:{}:policy", peer.name),
+                    ok: true,
+                    detail: "peer is administratively paused (probe skipped)".to_owned(),
+                });
+                return (idx, peer_checks);
+            }
+            let routes = match peer.to_gateway_routes(&ep_name) {
+                Ok(r) => r,
+                Err(e) => {
+                    peer_checks.push(CheckItem {
+                        name: format!("peer:{}:routes", peer.name),
+                        ok: false,
+                        detail: e.to_string(),
+                    });
+                    return (idx, peer_checks);
                 }
-                _ => None,
             };
-            let pins = peer
-                .pinned_spki_sha256
-                .iter()
-                .map(|p| decode_sha256_hex(p))
-                .collect::<Result<Vec<_>>>();
-            let tls_name = format!("peer:{}:tls", peer.name);
-            match pins {
-                Ok(pins) => {
-                    peer_checks.push(
-                        probe_relay_tls(
-                            &tls_name,
-                            &peer.relay_host,
-                            peer.relay_port,
-                            &peer.sni,
-                            &pins,
+            let multi_route = routes.len() > 1;
+            let mut route_results = Vec::with_capacity(routes.len());
+            for (ridx, route) in routes.iter().enumerate() {
+                match route {
+                    GatewayRoute::Local { label, target, .. } => {
+                        let rlabel = label
+                            .clone()
+                            .unwrap_or_else(|| format!("local-{}", ridx + 1));
+                        let check_name = if multi_route {
+                            format!("peer:{}:route:{rlabel}", peer.name)
+                        } else {
+                            format!("peer:{}:local", peer.name)
+                        };
+                        let res = match tokio::time::timeout(
+                            DOCTOR_TIMEOUT,
+                            tokio::net::TcpStream::connect(*target),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => CheckItem {
+                                name: check_name,
+                                ok: true,
+                                detail: format!("local loopback target reachable at {target}"),
+                            },
+                            Ok(Err(e)) => CheckItem {
+                                name: check_name,
+                                ok: false,
+                                detail: format!("local target {target} unreachable: {e}"),
+                            },
+                            Err(_) => CheckItem {
+                                name: check_name,
+                                ok: false,
+                                detail: format!("local target {target} timed out"),
+                            },
+                        };
+                        route_results.push(res);
+                    }
+                    GatewayRoute::Tls {
+                        label,
+                        host,
+                        port,
+                        sni,
+                        pinned_spki_sha256,
+                        proxy,
+                        client_cert,
+                        client_key,
+                        ..
+                    } => {
+                        let rlabel = label.clone().unwrap_or_else(|| format!("tls-{}", ridx + 1));
+                        let client_auth = match (client_cert, client_key) {
+                            (Some(cert), Some(key)) => {
+                                let mut item = probe_local_cert_and_key(cert, key);
+                                item.name = if multi_route {
+                                    format!("peer:{}:route:{rlabel}:client_cert", peer.name)
+                                } else {
+                                    format!("peer:{}:client_cert", peer.name)
+                                };
+                                peer_checks.push(item);
+                                Some((cert.as_path(), key.as_path()))
+                            }
+                            _ => None,
+                        };
+                        let check_name = if multi_route {
+                            format!("peer:{}:route:{rlabel}", peer.name)
+                        } else {
+                            format!("peer:{}:tls", peer.name)
+                        };
+                        let res = probe_relay_tls_parsed(
+                            &check_name,
+                            host,
+                            *port,
+                            sni,
+                            pinned_spki_sha256,
                             None,
                             client_auth,
-                            peer.proxy.as_deref(),
+                            proxy.clone(),
                             Vec::new(),
                         )
-                        .await,
-                    );
+                        .await;
+                        route_results.push(res);
+                    }
                 }
-                Err(e) => peer_checks.push(CheckItem {
-                    name: tls_name,
-                    ok: false,
-                    detail: format!("invalid pinned_spki_sha256: {e}"),
-                }),
+            }
+            if multi_route {
+                let ok_count = route_results.iter().filter(|r| r.ok).count();
+                let total = route_results.len();
+                if ok_count > 0 {
+                    // At least one failover route is reachable: report per-route visibility without failing doctor.
+                    for mut r in route_results {
+                        if !r.ok {
+                            r.ok = true;
+                            r.detail = format!(
+                                "standby/degraded ({ok_count}/{total} peer routes reachable): {}",
+                                r.detail
+                            );
+                        }
+                        peer_checks.push(r);
+                    }
+                } else {
+                    peer_checks.extend(route_results);
+                }
+            } else {
+                peer_checks.extend(route_results);
             }
             (idx, peer_checks)
         });
@@ -489,6 +622,32 @@ async fn probe_relay_tls(
             };
         }
     };
+    probe_relay_tls_parsed(
+        check_name,
+        relay_host,
+        relay_port,
+        sni,
+        pins,
+        ca_path,
+        client_auth,
+        proxy,
+        alpn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_relay_tls_parsed(
+    check_name: &str,
+    relay_host: &str,
+    relay_port: u16,
+    sni: &str,
+    pins: &[[u8; 32]],
+    ca_path: Option<&Path>,
+    client_auth: Option<(&Path, &Path)>,
+    proxy: Option<ProxyConfig>,
+    alpn: Vec<Vec<u8>>,
+) -> CheckItem {
     let client_pair = match client_auth {
         Some((cert, key)) => match load_certs_and_key(cert, key) {
             Ok(pair) => Some(pair),

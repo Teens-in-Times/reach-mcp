@@ -1,33 +1,34 @@
 // Tab 4: Runtime & Logs — Persistent terminals, recent file changes rollback, active/recent tasks, and log viewer.
 import { $, button, confirmAction, el, emptyBox, pill, pillDot, sectionCard } from "./dom.js";
+import { t } from "./i18n.js";
 import { buildLogViewerBody, renderLogViewportInto } from "./log_viewer.js";
 import { store } from "./state.js";
 
 function buildTerminalsTable(terminals, onClose) {
-  if (!terminals || terminals.length === 0) return emptyBox("暂无活跃或近期持久终端。");
+  if (!terminals || terminals.length === 0) return emptyBox(t("暂无活跃或近期持久终端。"));
   const tbody = el("tbody");
-  for (const t of terminals) {
-    const active = t.state === "running";
-    const tid = t.id || t.terminal_id || "--";
+  for (const term of terminals) {
+    const active = term.state === "running";
+    const tid = term.id || term.terminal_id || "--";
     tbody.append(
       el(
         "tr",
         {},
         el("td", {}, el("code", "small", tid)),
-        el("td", {}, t.program || "--"),
-        el("td", {}, t.owner || "--"),
-        el("td", {}, pill(t.pty ? "PTY" : "Pipe", t.pty ? "accent" : "")),
-        el("td", {}, pillDot(t.state || "--", active ? "ok" : "", active)),
-        el("td", "num", t.pid != null ? String(t.pid) : "--"),
+        el("td", {}, term.program || "--"),
+        el("td", {}, term.owner || "--"),
+        el("td", {}, pill(term.pty ? "PTY" : "Pipe", term.pty ? "accent" : "")),
+        el("td", {}, pillDot(term.state || "--", active ? "ok" : "", active)),
+        el("td", "num", term.pid != null ? String(term.pid) : "--"),
         el(
           "td",
           {},
           active
-            ? button("关闭", "danger btn-sm", async () => {
+            ? button(t("关闭"), "danger btn-sm", async () => {
                 const ok = await confirmAction({
-                  title: `关闭持久终端 ${tid}`,
-                  message: `将立即终止进程树（${t.program || "process"} · PID ${t.pid ?? "--"}），确定继续？`,
-                  confirmLabel: "强制关闭",
+                  title: t("关闭持久终端 {tid}", { tid }),
+                  message: t("将立即终止进程树（{prog} · PID {pid}），确定继续？", { prog: term.program || "process", pid: term.pid ?? "--" }),
+                  confirmLabel: t("强制关闭"),
                   danger: true,
                 });
                 if (ok) onClose?.(tid);
@@ -43,23 +44,23 @@ function buildTerminalsTable(terminals, onClose) {
     el(
       "table",
       "data-table",
-      el("thead", {}, el("tr", {}, el("th", {}, "ID"), el("th", {}, "程序"), el("th", {}, "Owner"), el("th", {}, "模式"), el("th", {}, "状态"), el("th", {}, "PID"), el("th", {}, "操作"))),
+      el("thead", {}, el("tr", {}, el("th", {}, "ID"), el("th", {}, t("程序")), el("th", {}, "Owner"), el("th", {}, t("模式")), el("th", {}, t("状态")), el("th", {}, "PID"), el("th", {}, t("操作")))),
       tbody,
     ),
   );
 }
 
 function buildRecentChangesTable(groups, onRollback) {
-  if (!groups || groups.length === 0) return emptyBox("暂无可回退的近期文件变更。");
+  if (!groups || groups.length === 0) return emptyBox(t("暂无可回退的近期文件变更。"));
   const tbody = el("tbody");
   for (const g of groups) {
     const files = Array.isArray(g.files) ? g.files : [];
-    const fileLabel = files.length <= 2 ? files.join(", ") : `${files.slice(0, 2).join(", ")} 等 ${files.length} 个文件`;
-    const rbBtn = button("回退", "danger btn-sm", async () => {
+    const fileLabel = files.length <= 2 ? files.join(", ") : t("{prefix} 等 {n} 个文件", { prefix: files.slice(0, 2).join(", "), n: files.length });
+    const rbBtn = button(t("回退"), "danger btn-sm", async () => {
       const ok = await confirmAction({
-        title: `回退变更组 ${g.group_id || "--"}`,
-        message: `将按逆序恢复 ${files.length || 1} 个文件（${fileLabel}）至变更前镜像，若文件已被外部修改则会安全拒绝。确定继续？`,
-        confirmLabel: "确认回退",
+        title: t("回退变更组 {id}", { id: g.group_id || "--" }),
+        message: t("将按逆序恢复 {n} 个文件（{files}）至变更前镜像，若文件已被外部修改则会安全拒绝。确定继续？", { n: files.length || 1, files: fileLabel }),
+        confirmLabel: t("确认回退"),
         danger: true,
       });
       if (ok) onRollback?.({ group_id: g.group_id, owner: g.owner });
@@ -84,38 +85,38 @@ function buildRecentChangesTable(groups, onRollback) {
     el(
       "table",
       "data-table",
-      el("thead", {}, el("tr", {}, el("th", {}, "分组 / Cell"), el("th", {}, "Owner"), el("th", {}, "操作类型"), el("th", {}, "涉及文件"), el("th", {}, "提交数"), el("th", {}, "回退"))),
+      el("thead", {}, el("tr", {}, el("th", {}, t("分组 / Cell")), el("th", {}, "Owner"), el("th", {}, t("操作类型")), el("th", {}, t("涉及文件")), el("th", {}, t("提交数")), el("th", {}, t("回退")))),
       tbody,
     ),
   );
 }
 
 function buildTasksTable(tasks, onCancel) {
-  if (!tasks || tasks.length === 0) return emptyBox("暂无近期任务记录。");
+  if (!tasks || tasks.length === 0) return emptyBox(t("暂无近期任务记录。"));
   const tbody = el("tbody");
-  for (const t of tasks) {
-    const cancellable = t.state === "running" || t.state === "queued";
-    const tone = t.state === "running" ? "warn" : t.state === "completed" ? "ok" : t.state === "failed" ? "err" : "";
+  for (const task of tasks) {
+    const cancellable = task.state === "running" || task.state === "queued";
+    const tone = task.state === "running" ? "warn" : task.state === "completed" ? "ok" : task.state === "failed" ? "err" : "";
     tbody.append(
       el(
         "tr",
         {},
-        el("td", {}, el("code", "small", t.id || "--")),
-        el("td", {}, t.kind || t.operation || "--"),
-        el("td", {}, t.owner || "--"),
-        el("td", {}, pillDot(t.state || "--", tone, t.state === "running")),
+        el("td", {}, el("code", "small", task.id || "--")),
+        el("td", {}, task.kind || task.operation || "--"),
+        el("td", {}, task.owner || "--"),
+        el("td", {}, pillDot(task.state || "--", tone, task.state === "running")),
         el(
           "td",
           {},
           cancellable
-            ? button("取消", "danger btn-sm", async () => {
+            ? button(t("取消"), "danger btn-sm", async () => {
                 const ok = await confirmAction({
-                  title: `取消任务 ${t.id || "--"}`,
-                  message: "确定向该运行中或排队中的任务发送取消信号？",
-                  confirmLabel: "取消任务",
+                  title: t("取消任务 {id}", { id: task.id || "--" }),
+                  message: t("确定向该运行中或排队中的任务发送取消信号？"),
+                  confirmLabel: t("取消任务"),
                   danger: true,
                 });
-                if (ok) onCancel?.(t.id);
+                if (ok) onCancel?.(task.id);
               }, { iconName: "stop" })
             : el("span", "muted small", "--"),
         ),
@@ -128,7 +129,7 @@ function buildTasksTable(tasks, onCancel) {
     el(
       "table",
       "data-table",
-      el("thead", {}, el("tr", {}, el("th", {}, "任务 ID"), el("th", {}, "类型"), el("th", {}, "Owner"), el("th", {}, "状态"), el("th", {}, "操作"))),
+      el("thead", {}, el("tr", {}, el("th", {}, t("任务 ID")), el("th", {}, t("类型")), el("th", {}, "Owner"), el("th", {}, t("状态")), el("th", {}, t("操作")))),
       tbody,
     ),
   );
@@ -142,9 +143,9 @@ export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
   const groups = Array.isArray(store.recentChanges) ? store.recentChanges : [];
 
   if (fromPoll && $("runtime-terminals-wrap") && $("runtime-tasks-wrap")) {
-    if ($("runtime-terminals-pill")) $("runtime-terminals-pill").textContent = `活跃 ${st.active_terminals ?? 0}`;
-    if ($("runtime-tasks-pill")) $("runtime-tasks-pill").textContent = `活跃 ${st.active_tasks ?? 0}`;
-    if ($("runtime-changes-pill")) $("runtime-changes-pill").textContent = `${groups.length} 组`;
+    if ($("runtime-terminals-pill")) $("runtime-terminals-pill").textContent = t("活跃 {n}", { n: st.active_terminals ?? 0 });
+    if ($("runtime-tasks-pill")) $("runtime-tasks-pill").textContent = t("活跃 {n}", { n: st.active_tasks ?? 0 });
+    if ($("runtime-changes-pill")) $("runtime-changes-pill").textContent = t("{n} 组", { n: groups.length });
     if ($("runtime-rollback-last-btn")) $("runtime-rollback-last-btn").disabled = groups.length === 0 || Boolean(store.rollbackInFlight);
     $("runtime-terminals-wrap").replaceChildren(buildTerminalsTable(st.terminals || [], actions.onCloseTerminal));
     if ($("runtime-changes-wrap")) $("runtime-changes-wrap").replaceChildren(buildRecentChangesTable(groups, actions.onRollbackChanges));
@@ -154,19 +155,19 @@ export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
   }
 
   const terminalsCard = sectionCard(
-    "持久进程 / 终端",
-    "查看活跃与近期 PTY / 管道子进程，必要时立即终止进程树。",
-    [el("span", { id: "runtime-terminals-pill", class: "pill ok" }, `活跃 ${st.active_terminals ?? 0}`)],
+    t("持久进程 / 终端"),
+    t("查看活跃与近期 PTY / 管道子进程，必要时立即终止进程树。"),
+    [el("span", { id: "runtime-terminals-pill", class: "pill ok" }, t("活跃 {n}", { n: st.active_terminals ?? 0 }))],
     [el("div", { id: "runtime-terminals-wrap" }, buildTerminalsTable(st.terminals || [], actions.onCloseTerminal))],
   );
 
-  const rollbackLastBtn = button("一键回退上一轮", "danger btn-sm", async () => {
+  const rollbackLastBtn = button(t("一键回退上一轮"), "danger btn-sm", async () => {
     const latest = Array.isArray(store.recentChanges) ? store.recentChanges[0] : null;
     if (!latest) return;
     const ok = await confirmAction({
-      title: `一键回退上一轮 (${latest.group_id || "latest"})`,
-      message: `将按逆序恢复上一轮涉及的 ${(latest.files || []).length || 1} 个文件，若已被外部修改则自动中止。确定继续？`,
-      confirmLabel: "确认回退",
+      title: t("一键回退上一轮 ({id})", { id: latest.group_id || "latest" }),
+      message: t("将按逆序恢复上一轮涉及的 {n} 个文件，若已被外部修改则自动中止。确定继续？", { n: (latest.files || []).length || 1 }),
+      confirmLabel: t("确认回退"),
       danger: true,
     });
     if (ok) actions.onRollbackChanges?.({ last: true });
@@ -175,27 +176,24 @@ export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
   rollbackLastBtn.disabled = groups.length === 0 || Boolean(store.rollbackInFlight);
 
   const changesCard = sectionCard(
-    "最近文件变更 / 一键回退",
-    "按 Code Mode Cell 分组展示近期可恢复的文件写入/编辑记录，支持逆序安全回退。",
-    [el("span", { id: "runtime-changes-pill", class: "pill accent" }, `${groups.length} 组`), rollbackLastBtn],
+    t("最近文件变更 / 一键回退"),
+    t("按 Code Mode Cell 分组展示近期可恢复的文件写入/编辑记录，支持逆序安全回退。"),
+    [el("span", { id: "runtime-changes-pill", class: "pill accent" }, t("{n} 组", { n: groups.length })), rollbackLastBtn],
     [el("div", { id: "runtime-changes-wrap" }, buildRecentChangesTable(groups, actions.onRollbackChanges))],
   );
 
   const tasksCard = sectionCard(
-    "活跃与近期任务",
-    "仅展示任务元数据与状态，不暴露命令正文或文件内容。",
-    [el("span", { id: "runtime-tasks-pill", class: "pill cyan" }, `活跃 ${st.active_tasks ?? 0}`)],
+    t("活跃与近期任务"),
+    t("仅展示任务元数据与状态，不暴露命令正文或文件内容。"),
+    [el("span", { id: "runtime-tasks-pill", class: "pill cyan" }, t("活跃 {n}", { n: st.active_tasks ?? 0 }))],
     [el("div", { id: "runtime-tasks-wrap" }, buildTasksTable(st.tasks || [], actions.onCancelTask))],
   );
 
   const logsCard = sectionCard(
-    "终端级日志查看器",
-    "支持 Core / Connect / Audit 审计日志尾部查询（最多 500 行 / 128 KiB），支持级别着色、实时过滤、结构化审计与导出。",
-    [el("span", { id: "log-count-pill", class: "pill accent" }, `${logState.entries.length} 行`)],
-    buildLogViewerBody({
-      ...actions,
-      onReRenderRuntime: () => renderRuntimeTab(actions),
-    }),
+    t("终端级日志查看器"),
+    t("支持 Core / Connect / Audit 审计日志尾部查询（最多 500 行 / 128 KiB），支持级别着色、实时过滤、结构化审计与导出。"),
+    [el("span", { id: "log-count-pill", class: "pill accent" }, t("{n} 行", { n: logState.entries.length }))],
+    buildLogViewerBody(actions),
   );
 
   root.replaceChildren(terminalsCard, changesCard, tasksCard, logsCard);

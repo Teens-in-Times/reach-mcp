@@ -1,7 +1,7 @@
 //! Endpoint configuration types and optional Two-Tier `advanced` structs for `reach-connect`.
 
 use crate::{
-    relay::{RelayTransport, proto::AuthAlgorithm, ws::DEFAULT_WS_PATH},
+    relay::{RelayTransport, gateway_auth::NodePolicy, proto::AuthAlgorithm, ws::DEFAULT_WS_PATH},
     tls::{
         cert::DEFAULT_RELOAD_POLL_SECS,
         listener::{DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS},
@@ -283,14 +283,72 @@ fn default_relay_endpoint_name() -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct GatewayLocalRouteConfig {
+    pub target: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayTlsRouteConfig {
+    pub host: String,
+    #[serde(default = "default_relay_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_string_or_vec",
+        serialize_with = "ser_single_or_vec"
+    )]
+    pub pinned_spki_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GatewayRouteConfig {
+    Local(GatewayLocalRouteConfig),
+    Tls(GatewayTlsRouteConfig),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayPeerConfig {
     pub name: String,
-    pub relay_host: String,
-    #[serde(default = "default_relay_port")]
-    pub relay_port: u16,
-    pub sni: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "NodePolicy::is_full")]
+    pub policy: NodePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<GatewayRouteConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
     #[serde(
-        deserialize_with = "de_string_or_vec_nonempty",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_string_or_vec",
         serialize_with = "ser_single_or_vec"
     )]
     pub pinned_spki_sha256: Vec<String>,
@@ -308,6 +366,10 @@ pub struct GatewayEndpointConfig {
     #[serde(default = "default_gateway_endpoint_name")]
     pub name: String,
     pub listen: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_file: Option<PathBuf>,
     #[serde(default)]
     pub peers: Vec<GatewayPeerConfig>,
 }

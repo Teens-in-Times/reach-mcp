@@ -235,16 +235,13 @@ async fn friend_collaboration_invite_enroll_gateway_sse_metrics_and_revoke_e2e()
     // 6. Start Caller's multi-peer local HTTP Gateway pointing to Alice via the blind relay.
     let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
-    let gw_table = GatewayPeerTable::new(&[GatewayPeer {
-        name: "alice".to_owned(),
-        relay_host: "127.0.0.1".to_owned(),
+    let gw_table = GatewayPeerTable::new(&[GatewayPeer::single_tls(
+        "alice".to_owned(),
+        "127.0.0.1".to_owned(),
         relay_port,
-        sni: sni_label.clone(),
-        pinned_spki_sha256: vec![decode_sha256_hex(&alice_cert_res.spki_sha256_hex).unwrap()],
-        proxy: None,
-        client_cert: None,
-        client_key: None,
-    }])
+        sni_label.clone(),
+        vec![decode_sha256_hex(&alice_cert_res.spki_sha256_hex).unwrap()],
+    )])
     .unwrap();
     let gw_stop = CancellationToken::new();
     let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
@@ -1327,5 +1324,300 @@ async fn relay_host_with_epoch_store_recovers_automatically_after_relay_server_r
     let _ = host_task.await;
     let _ = relay_task1.await;
     let _ = backend_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_v2_multi_route_failover_local_tcp_token_broker_policy_and_status() {
+    use reach_connect::relay::{
+        SimpleTlsAcceptor, gateway::GatewayConfig, gateway_auth::NodePolicy,
+        gateway_routes::GatewayRoute,
+    };
+
+    let dir = temp_dir("gateway-v2-p1");
+
+    // Write gateway & backend token files.
+    let gw_tok_file = dir.join("gateway.token");
+    let laptop_tok_file = dir.join("laptop.token");
+    let desktop_full_tok_file = dir.join("desktop-full.token");
+    let desktop_ro_tok_file = dir.join("desktop-ro.token");
+    fs::write(&gw_tok_file, "gw-master-secret\n").unwrap();
+    fs::write(&laptop_tok_file, "laptop-backend-secret\n").unwrap();
+    fs::write(&desktop_full_tok_file, "desktop-full-secret\n").unwrap();
+    fs::write(&desktop_ro_tok_file, "desktop-ro-secret\n").unwrap();
+
+    // 1. Local plain-TCP mock reach-core for `laptop`.
+    let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let stop_all = CancellationToken::new();
+    let stop_local = stop_all.clone();
+    let local_task = tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = tokio::select! {
+                _ = stop_local.cancelled() => break,
+                res = local_listener.accept() => res.unwrap(),
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = format!("LOCAL_OK|{req}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+
+    // 2. SPKI-pinned TLS 1.3 mock backend for `desktop` fallback route.
+    let desk_cert = dir.join("desktop.crt");
+    let desk_key = dir.join("desktop.key");
+    let desk_gen =
+        generate_self_signed_cert("desktop.reach.internal", &desk_cert, &desk_key, 30, true)
+            .unwrap();
+    let desk_pin = decode_sha256_hex(&desk_gen.spki_sha256_hex).unwrap();
+    let desk_acceptor = SimpleTlsAcceptor::from_pem_files(&desk_cert, &desk_key).unwrap();
+    let desk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let desk_port = desk_listener.local_addr().unwrap().port();
+    let stop_desk = stop_all.clone();
+    let desk_task = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = tokio::select! {
+                _ = stop_desk.cancelled() => break,
+                res = desk_listener.accept() => res.unwrap(),
+            };
+            let acc = desk_acceptor.clone();
+            tokio::spawn(async move {
+                let (mut tls, _) = acc.accept(box_stream(tcp)).await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tls.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = format!("DESKTOP_TLS_OK|{req}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    // Reserve a closed ephemeral port to simulate an unreachable LAN primary route.
+    let dead_port = {
+        let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tmp.local_addr().unwrap().port()
+    };
+
+    let make_gw_cfg = |desktop_policy: NodePolicy| GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        default_peer: Some("laptop".to_owned()),
+        auth_token_file: Some(gw_tok_file.clone()),
+        peers: vec![
+            GatewayPeer {
+                name: "laptop".to_owned(),
+                description: Some("Local Laptop".to_owned()),
+                policy: NodePolicy::Full,
+                token_file: Some(laptop_tok_file.clone()),
+                read_only_token_file: None,
+                routes: vec![GatewayRoute::Local {
+                    label: Some("loopback".to_owned()),
+                    target: local_addr,
+                    connect_timeout_ms: Some(1_000),
+                }],
+            },
+            GatewayPeer {
+                name: "desktop".to_owned(),
+                description: Some("Home Desktop".to_owned()),
+                policy: desktop_policy,
+                token_file: Some(desktop_full_tok_file.clone()),
+                read_only_token_file: Some(desktop_ro_tok_file.clone()),
+                routes: vec![
+                    GatewayRoute::Tls {
+                        label: Some("dead-lan".to_owned()),
+                        host: "127.0.0.1".to_owned(),
+                        port: dead_port,
+                        sni: "desktop.reach.internal".to_owned(),
+                        pinned_spki_sha256: vec![desk_pin],
+                        proxy: None,
+                        client_cert: None,
+                        client_key: None,
+                        connect_timeout_ms: Some(500),
+                    },
+                    GatewayRoute::Tls {
+                        label: Some("live-relay".to_owned()),
+                        host: "127.0.0.1".to_owned(),
+                        port: desk_port,
+                        sni: "desktop.reach.internal".to_owned(),
+                        pinned_spki_sha256: vec![desk_pin],
+                        proxy: None,
+                        client_cert: None,
+                        client_key: None,
+                        connect_timeout_ms: Some(2_000),
+                    },
+                ],
+            },
+            GatewayPeer {
+                name: "paused-box".to_owned(),
+                description: None,
+                policy: NodePolicy::Paused,
+                token_file: None,
+                read_only_token_file: None,
+                routes: vec![GatewayRoute::Local {
+                    label: Some("loopback".to_owned()),
+                    target: local_addr,
+                    connect_timeout_ms: None,
+                }],
+            },
+        ],
+    };
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_table = GatewayPeerTable::from_config(&make_gw_cfg(NodePolicy::Full)).unwrap();
+    let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
+        gw_listener,
+        gw_table.clone(),
+        32,
+        None,
+        stop_all.clone(),
+    ));
+
+    async fn send_raw(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    // A. /health without auth returns {"ok":true} without leaking peer list.
+    let health = send_raw(gw_addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+    assert!(
+        health.ends_with(r#"{"ok":true}"#),
+        "must not leak peers: {health}"
+    );
+
+    // B. /status and /peers/* require gateway Bearer token.
+    let unauth_status = send_raw(gw_addr, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    assert!(
+        unauth_status.starts_with("HTTP/1.1 401 Unauthorized"),
+        "{unauth_status}"
+    );
+    assert!(
+        unauth_status.contains("WWW-Authenticate: Bearer"),
+        "{unauth_status}"
+    );
+
+    let wrong_tok = send_raw(
+        gw_addr,
+        "POST /peers/laptop/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        wrong_tok.starts_with("HTTP/1.1 401 Unauthorized"),
+        "{wrong_tok}"
+    );
+
+    // C. Local loopback route + Token Broker injection (never leaks gw-master-secret!).
+    let laptop_resp = send_raw(
+        gw_addr,
+        "POST /peers/laptop/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer gw-master-secret\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(laptop_resp.starts_with("HTTP/1.1 200 OK"), "{laptop_resp}");
+    assert!(
+        laptop_resp.contains("LOCAL_OK|POST /mcp HTTP/1.1"),
+        "{laptop_resp}"
+    );
+    assert!(
+        laptop_resp.contains("Authorization: Bearer laptop-backend-secret\r\n"),
+        "expected brokered laptop token: {laptop_resp}"
+    );
+    assert!(
+        !laptop_resp.contains("gw-master-secret"),
+        "gateway token must never leak upstream: {laptop_resp}"
+    );
+
+    // D. Multi-route failover: dead-lan -> live-relay + full token injection!
+    let desk_resp = send_raw(
+        gw_addr,
+        "POST /peers/desktop/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer gw-master-secret\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(desk_resp.starts_with("HTTP/1.1 200 OK"), "{desk_resp}");
+    assert!(desk_resp.contains("DESKTOP_TLS_OK|"), "{desk_resp}");
+    assert!(
+        desk_resp.contains("Authorization: Bearer desktop-full-secret\r\n"),
+        "{desk_resp}"
+    );
+    assert!(!desk_resp.contains("gw-master-secret"), "{desk_resp}");
+
+    // E. Authenticated /status reflects live route health, cooldown, and default_peer!
+    let status_resp = send_raw(
+        gw_addr,
+        "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer gw-master-secret\r\n\r\n",
+    )
+    .await;
+    assert!(status_resp.starts_with("HTTP/1.1 200 OK"), "{status_resp}");
+    let body_json = status_resp.split_once("\r\n\r\n").unwrap().1;
+    let parsed: serde_json::Value = serde_json::from_str(body_json).unwrap();
+    assert_eq!(parsed["default_peer"], "laptop");
+    assert_eq!(parsed["token_broker"], true);
+    let desk_status = parsed["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "desktop")
+        .unwrap();
+    assert_eq!(desk_status["active_route"], "live-relay");
+    assert_eq!(desk_status["routes"][0]["label"], "dead-lan");
+    assert_eq!(desk_status["routes"][0]["healthy"], false);
+    assert!(desk_status["routes"][0]["cooldown_secs"].as_u64().unwrap() > 0);
+    assert_eq!(desk_status["routes"][1]["label"], "live-relay");
+    assert_eq!(desk_status["routes"][1]["healthy"], true);
+    assert!(desk_status["routes"][1]["last_rtt_ms"].is_u64());
+
+    // F. Paused peer immediately returns 503 Service Unavailable.
+    let paused_resp = send_raw(
+        gw_addr,
+        "POST /peers/paused-box/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer gw-master-secret\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        paused_resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{paused_resp}"
+    );
+
+    // G. In-place hot reload switching `desktop` to ReadOnly swaps to read_only_token_file!
+    gw_table
+        .replace_config(&make_gw_cfg(NodePolicy::ReadOnly))
+        .unwrap();
+    let desk_ro_resp = send_raw(
+        gw_addr,
+        "POST /peers/desktop/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer gw-master-secret\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        desk_ro_resp.starts_with("HTTP/1.1 200 OK"),
+        "{desk_ro_resp}"
+    );
+    assert!(
+        desk_ro_resp.contains("Authorization: Bearer desktop-ro-secret\r\n"),
+        "expected read-only token after hot reload: {desk_ro_resp}"
+    );
+    assert!(
+        !desk_ro_resp.contains("desktop-full-secret"),
+        "{desk_ro_resp}"
+    );
+
+    stop_all.cancel();
+    let _ = gw_task.await;
+    let _ = local_task.await;
+    let _ = desk_task.await;
     let _ = fs::remove_dir_all(&dir);
 }

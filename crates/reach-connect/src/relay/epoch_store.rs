@@ -12,25 +12,171 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const MAX_EPOCHS_FILE_BYTES: u64 = 64 * 1024;
 const MAX_STORED_KEYS: usize = 256;
 
-/// Thread-safe, atomically-persisted map of length-prefixed `(control_sni, node_id, sni_label)` -> `last_accepted_epoch`.
-pub struct EpochStore {
+struct EpochState {
+    map: BTreeMap<String, u64>,
+    /// Keys staged in memory whose mutations have not yet been durably flushed to disk (key -> staged_seq).
+    pending_keep: BTreeMap<String, u64>,
+    seq: u64,
+}
+
+struct EpochStoreInner {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, u64>>,
+    state: Mutex<EpochState>,
+    persist_seq: Mutex<u64>,
+    persisted_seq_hint: AtomicU64,
+}
+
+impl EpochStoreInner {
+    fn stage_record(
+        &self,
+        control_sni: &str,
+        node_id: &str,
+        sni_label: &str,
+        epoch: u64,
+    ) -> Option<u64> {
+        if epoch == 0 {
+            return None;
+        }
+        let k = EpochStore::key(control_sni, node_id, sni_label);
+        let legacy = EpochStore::legacy_key(control_sni, node_id, sni_label);
+        let mut st = lock_or_recover(&self.state);
+        let cur = st
+            .map
+            .get(&k)
+            .copied()
+            .unwrap_or(0)
+            .max(st.map.get(&legacy).copied().unwrap_or(0));
+        if epoch <= cur {
+            if st.seq > self.persisted_seq_hint.load(Ordering::Acquire) {
+                if st.map.contains_key(&k) {
+                    let cur_seq = st.seq;
+                    st.pending_keep.insert(k, cur_seq);
+                }
+                return Some(st.seq);
+            }
+            return None;
+        }
+        st.map.remove(&legacy);
+        st.pending_keep.remove(&legacy);
+        if !st.map.contains_key(&k) && st.map.len() >= MAX_STORED_KEYS {
+            let EpochState {
+                map, pending_keep, ..
+            } = &mut *st;
+            evict_lowest(map, Some(&k), pending_keep);
+        }
+        st.seq = st.seq.saturating_add(1);
+        let next_seq = st.seq;
+        st.map.insert(k.clone(), epoch);
+        st.pending_keep.insert(k, next_seq);
+        Some(next_seq)
+    }
+
+    fn stage_sync(
+        &self,
+        control_sni: &str,
+        node_id: &str,
+        sni_label: &str,
+        server_epoch: u64,
+    ) -> Option<u64> {
+        let k = EpochStore::key(control_sni, node_id, sni_label);
+        let legacy = EpochStore::legacy_key(control_sni, node_id, sni_label);
+        let mut st = lock_or_recover(&self.state);
+        if server_epoch == 0 {
+            let removed_k = st.map.remove(&k).is_some();
+            let removed_legacy = st.map.remove(&legacy).is_some();
+            st.pending_keep.remove(&k);
+            st.pending_keep.remove(&legacy);
+            if !removed_k && !removed_legacy {
+                return (st.seq > self.persisted_seq_hint.load(Ordering::Acquire))
+                    .then_some(st.seq);
+            }
+            st.seq = st.seq.saturating_add(1);
+            return Some(st.seq);
+        }
+        if st.map.get(&k) == Some(&server_epoch) && !st.map.contains_key(&legacy) {
+            if st.seq > self.persisted_seq_hint.load(Ordering::Acquire) {
+                let cur_seq = st.seq;
+                st.pending_keep.insert(k, cur_seq);
+                return Some(cur_seq);
+            }
+            return None;
+        }
+        st.map.remove(&legacy);
+        st.pending_keep.remove(&legacy);
+        if !st.map.contains_key(&k) && st.map.len() >= MAX_STORED_KEYS {
+            let EpochState {
+                map, pending_keep, ..
+            } = &mut *st;
+            evict_lowest(map, Some(&k), pending_keep);
+        }
+        st.seq = st.seq.saturating_add(1);
+        let next_seq = st.seq;
+        st.map.insert(k.clone(), server_epoch);
+        st.pending_keep.insert(k, next_seq);
+        Some(next_seq)
+    }
+
+    fn flush_to_seq(&self, target_seq: u64) -> Result<()> {
+        let mut persisted = lock_or_recover(&self.persist_seq);
+        if *persisted >= target_seq {
+            return Ok(());
+        }
+        let (snap_seq, before_map, keep_map) = {
+            let st = lock_or_recover(&self.state);
+            (st.seq, st.map.clone(), st.pending_keep.clone())
+        };
+        let mut snap_map = before_map.clone();
+        persist_map(&self.path, &mut snap_map, &keep_map)?;
+        {
+            let mut st = lock_or_recover(&self.state);
+            if snap_map.len() < before_map.len() {
+                for (k, v) in &before_map {
+                    if !snap_map.contains_key(k) && st.map.get(k) == Some(v) {
+                        st.map.remove(k);
+                    }
+                }
+            }
+            st.pending_keep.retain(|_, &mut s| s > snap_seq);
+        }
+        *persisted = (*persisted).max(snap_seq);
+        self.persisted_seq_hint.store(*persisted, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Thread-safe, atomically-persisted map of length-prefixed `(control_sni, node_id, sni_label)` -> `last_accepted_epoch`.
+///
+/// Separates nanosecond in-memory state updates from serialized disk flushes (`persist_seq`) and
+/// provides async `spawn_blocking` entrypoints so Tokio worker threads never block on disk fsync.
+#[derive(Clone)]
+pub struct EpochStore {
+    inner: Arc<EpochStoreInner>,
 }
 
 impl EpochStore {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let entries = load_map(&path).unwrap_or_default();
+        let map = load_map(&path).unwrap_or_default();
         Self {
-            path,
-            entries: Mutex::new(entries),
+            inner: Arc::new(EpochStoreInner {
+                path,
+                state: Mutex::new(EpochState {
+                    map,
+                    pending_keep: BTreeMap::new(),
+                    seq: 0,
+                }),
+                persist_seq: Mutex::new(0),
+                persisted_seq_hint: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -49,15 +195,18 @@ impl EpochStore {
 
     pub fn get(&self, control_sni: &str, node_id: &str, sni_label: &str) -> u64 {
         let k = Self::key(control_sni, node_id, sni_label);
-        let map = lock_or_recover(&self.entries);
-        map.get(&k)
-            .or_else(|| map.get(&Self::legacy_key(control_sni, node_id, sni_label)))
+        let st = lock_or_recover(&self.inner.state);
+        st.map
+            .get(&k)
+            .or_else(|| {
+                st.map
+                    .get(&Self::legacy_key(control_sni, node_id, sni_label))
+            })
             .copied()
             .unwrap_or(0)
     }
 
-    /// Record `epoch` iff it strictly advances the stored value, then atomically persist to disk
-    /// while holding the store lock so concurrent callers cannot regress on-disk state.
+    /// Record `epoch` iff it strictly advances the stored value, then atomically persist to disk.
     pub fn record(
         &self,
         control_sni: &str,
@@ -65,26 +214,33 @@ impl EpochStore {
         sni_label: &str,
         epoch: u64,
     ) -> Result<()> {
-        if epoch == 0 {
+        let Some(seq) = self
+            .inner
+            .stage_record(control_sni, node_id, sni_label, epoch)
+        else {
             return Ok(());
-        }
-        let k = Self::key(control_sni, node_id, sni_label);
-        let legacy = Self::legacy_key(control_sni, node_id, sni_label);
-        let mut map = lock_or_recover(&self.entries);
-        let cur = map
-            .get(&k)
-            .copied()
-            .unwrap_or(0)
-            .max(map.get(&legacy).copied().unwrap_or(0));
-        if epoch <= cur {
+        };
+        self.inner.flush_to_seq(seq)
+    }
+
+    /// Async variant of [`Self::record`] offloading atomic disk persistence to `spawn_blocking`.
+    pub async fn record_async(
+        &self,
+        control_sni: &str,
+        node_id: &str,
+        sni_label: &str,
+        epoch: u64,
+    ) -> Result<()> {
+        let Some(seq) = self
+            .inner
+            .stage_record(control_sni, node_id, sni_label, epoch)
+        else {
             return Ok(());
-        }
-        map.remove(&legacy);
-        if !map.contains_key(&k) && map.len() >= MAX_STORED_KEYS {
-            evict_lowest(&mut map, Some(&k));
-        }
-        map.insert(k.clone(), epoch);
-        persist_map(&self.path, &mut map, Some(&k))
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.flush_to_seq(seq))
+            .await
+            .context("epoch store blocking persistence task panicked")?
     }
 
     /// Resynchronize the stored epoch hint to an authenticated `reach-relay` `409` `current_epoch`
@@ -97,33 +253,44 @@ impl EpochStore {
         sni_label: &str,
         server_epoch: u64,
     ) -> Result<()> {
-        let k = Self::key(control_sni, node_id, sni_label);
-        let legacy = Self::legacy_key(control_sni, node_id, sni_label);
-        let mut map = lock_or_recover(&self.entries);
-        if server_epoch == 0 {
-            let removed_k = map.remove(&k).is_some();
-            let removed_legacy = map.remove(&legacy).is_some();
-            if !removed_k && !removed_legacy {
-                return Ok(());
-            }
-            return persist_map(&self.path, &mut map, None);
-        }
-        if map.get(&k) == Some(&server_epoch) && !map.contains_key(&legacy) {
+        let Some(seq) = self
+            .inner
+            .stage_sync(control_sni, node_id, sni_label, server_epoch)
+        else {
             return Ok(());
-        }
-        map.remove(&legacy);
-        if !map.contains_key(&k) && map.len() >= MAX_STORED_KEYS {
-            evict_lowest(&mut map, Some(&k));
-        }
-        map.insert(k.clone(), server_epoch);
-        persist_map(&self.path, &mut map, Some(&k))
+        };
+        self.inner.flush_to_seq(seq)
+    }
+
+    /// Async variant of [`Self::sync_server_epoch`] offloading disk persistence to `spawn_blocking`.
+    pub async fn sync_server_epoch_async(
+        &self,
+        control_sni: &str,
+        node_id: &str,
+        sni_label: &str,
+        server_epoch: u64,
+    ) -> Result<()> {
+        let Some(seq) = self
+            .inner
+            .stage_sync(control_sni, node_id, sni_label, server_epoch)
+        else {
+            return Ok(());
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.flush_to_seq(seq))
+            .await
+            .context("epoch store blocking resync task panicked")?
     }
 }
 
-fn persist_map(path: &Path, map: &mut BTreeMap<String, u64>, keep_key: Option<&str>) -> Result<()> {
+fn persist_map(
+    path: &Path,
+    map: &mut BTreeMap<String, u64>,
+    pending_keep: &BTreeMap<String, u64>,
+) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
     while (bytes.len() as u64) > MAX_EPOCHS_FILE_BYTES && map.len() > 1 {
-        if !evict_lowest(map, keep_key) {
+        if !evict_lowest(map, None, pending_keep) {
             break;
         }
         bytes = serde_json::to_vec_pretty(&*map).context("failed to serialize relay epochs")?;
@@ -131,12 +298,24 @@ fn persist_map(path: &Path, map: &mut BTreeMap<String, u64>, keep_key: Option<&s
     write_file_atomic(path, &bytes, true)
 }
 
-fn evict_lowest(map: &mut BTreeMap<String, u64>, keep_key: Option<&str>) -> bool {
+fn evict_lowest(
+    map: &mut BTreeMap<String, u64>,
+    current_key: Option<&str>,
+    pending_keep: &BTreeMap<String, u64>,
+) -> bool {
     let evict_key = map
         .iter()
-        .filter(|(ek, _)| Some(ek.as_str()) != keep_key)
+        .filter(|(ek, _)| {
+            Some(ek.as_str()) != current_key && !pending_keep.contains_key(ek.as_str())
+        })
         .min_by_key(|(_, v)| **v)
-        .map(|(ek, _)| ek.clone());
+        .map(|(ek, _)| ek.clone())
+        .or_else(|| {
+            map.iter()
+                .filter(|(ek, _)| Some(ek.as_str()) != current_key)
+                .min_by_key(|(_, v)| **v)
+                .map(|(ek, _)| ek.clone())
+        });
     match evict_key {
         Some(ek) => map.remove(&ek).is_some(),
         None => false,
@@ -199,6 +378,25 @@ mod tests {
             .sync_server_epoch("ctrl.test", "n1", "n1.test", 2)
             .unwrap();
         assert_eq!(EpochStore::open(&path).get("ctrl.test", "n1", "n1.test"), 2);
+
+        // Transient disk persistence failure must NOT suppress retrying the same epoch!
+        let blocked_dir = dir.join("blocked-parent");
+        fs::write(&blocked_dir, b"regular-file-blocking-mkdir").unwrap();
+        let blocked_path = blocked_dir.join("relay-epochs.json");
+        let retry_store = EpochStore::open(&blocked_path);
+        assert!(
+            retry_store.record("ctrl.test", "n1", "n1.test", 7).is_err(),
+            "first write must fail while parent is a regular file"
+        );
+        fs::remove_file(&blocked_dir).unwrap();
+        retry_store
+            .record("ctrl.test", "n1", "n1.test", 7)
+            .expect("retry with identical epoch must flush unpersisted state once disk recovers");
+        assert_eq!(
+            EpochStore::open(&blocked_path).get("ctrl.test", "n1", "n1.test"),
+            7
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

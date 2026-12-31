@@ -29,7 +29,7 @@ use crate::{
         server::{
             invites::InviteStore,
             limits::RelayLimits,
-            metrics::RelayMetrics,
+            metrics::{NodeStreamCounters, RelayMetrics},
             proxy_proto::{IpNet, ProxyV2Result, is_trusted_proxy, parse_proxy_v2_header},
             reload::{RelayTlsSource, ReloadableRegistry},
             router::{RelayRouter, RouteConflict},
@@ -286,7 +286,7 @@ async fn handle_connection(
     if !replay_ok {
         return Ok(());
     }
-    let _fwd_guard = rt.metrics.enter_forwarded_stream(&sni);
+    let _fwd_guard = rt.metrics.enter_forwarded_stream_fast(&active.counters);
     rt.metrics
         .bytes_tx
         .fetch_add(peek.raw_buf.len() as u64, Ordering::Relaxed);
@@ -631,17 +631,26 @@ where
             rt.yamux_window_bytes,
             session_stop.clone(),
         );
-        if !router.attach_if_current(&sni_label, auth.next_epoch, mux, session_stop.clone()) {
+        let counters = Arc::new(NodeStreamCounters::default());
+        if !router.attach_if_current_with_counters(
+            &sni_label,
+            auth.next_epoch,
+            mux,
+            session_stop.clone(),
+            Arc::clone(&counters),
+        ) {
             session_stop.cancel();
             let _ = ka_task.await;
             let _ = mux_task.await;
             return Ok(());
         }
-        let _node_metrics = rt.metrics.register_node_session(
+        let _node_metrics = rt.metrics.register_node_session_with_counters(
             auth.node_id.clone(),
             sni_label.clone(),
             auth.next_epoch,
             Some(ka_state),
+            counters,
+            Some(&session_stop),
         );
         let _ = mux_task.await;
         session_stop.cancel();
@@ -654,16 +663,25 @@ where
             rt.yamux_window_bytes,
             session_stop.clone(),
         );
-        if !router.attach_if_current(&sni_label, auth.next_epoch, mux, session_stop.clone()) {
+        let counters = Arc::new(NodeStreamCounters::default());
+        if !router.attach_if_current_with_counters(
+            &sni_label,
+            auth.next_epoch,
+            mux,
+            session_stop.clone(),
+            Arc::clone(&counters),
+        ) {
             session_stop.cancel();
             let _ = mux_task.await;
             return Ok(());
         }
-        let _node_metrics = rt.metrics.register_node_session(
+        let _node_metrics = rt.metrics.register_node_session_with_counters(
             auth.node_id.clone(),
             sni_label.clone(),
             auth.next_epoch,
             ws_keepalive,
+            counters,
+            Some(&session_stop),
         );
         let _ = mux_task.await;
         session_stop.cancel();

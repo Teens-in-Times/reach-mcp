@@ -6,6 +6,7 @@ import {
   upsertEndpointInConfig,
 } from "./connect_editor.js";
 import { $, button, confirmAction, copyText, dataTable, el, emptyBox, pill, pillDot, sectionCard, segBar, showToast } from "./dom.js";
+import { t } from "./i18n.js";
 import { store } from "./state.js";
 
 export { defaultEndpointTemplate, removeEndpointFromConfig, upsertEndpointInConfig };
@@ -19,7 +20,7 @@ function stateTone(state) {
 
 function kindTone(kind) {
   if (kind === "ssh") return "ok";
-  if (kind === "tls") return "cyan";
+  if (kind === "tls" || kind === "gateway") return "cyan";
   if (kind === "proxy") return "warn";
   return "accent";
 }
@@ -41,6 +42,11 @@ function summarizeEndpoint(ep) {
     if (ep.listen) parts.push(["listen", ep.listen]);
     if (ep.relay_host) parts.push(["relay", `${ep.relay_host}:${ep.relay_port ?? 443}`]);
     if (ep.sni) parts.push(["sni", ep.sni]);
+  } else if (ep.kind === "gateway") {
+    if (ep.listen) parts.push(["listen", ep.listen]);
+    parts.push(["peers", String(Array.isArray(ep.peers) ? ep.peers.length : 0)]);
+    if (ep.default_peer) parts.push(["default", ep.default_peer]);
+    if (ep.auth_token_file) parts.push(["auth", ep.auth_token_file]);
   }
   if (ep.proxy) parts.push(["proxy", ep.proxy]);
   if (ep.target) parts.push(["target", ep.target]);
@@ -49,7 +55,7 @@ function summarizeEndpoint(ep) {
 
 function renderStatusTable(snap) {
   if (!snap || !Array.isArray(snap.endpoints) || snap.endpoints.length === 0) {
-    return emptyBox("当前没有活跃的连接器端点快照。");
+    return emptyBox(t("当前没有活跃的连接器端点快照。"));
   }
   const rows = snap.endpoints.map((ep) => {
     const tone = stateTone(ep.state);
@@ -61,10 +67,10 @@ function renderStatusTable(snap) {
       el("td", {}, pillDot(ep.state || "--", tone, tone === "ok")),
       el("td", {}, el("code", "small", ep.detail || snap.target || "--")),
       el("td", "num", String(ep.reconnects ?? 0)),
-      el("td", {}, snap.stale ? pill(`过期 ${snap.age_secs}s`, "warn") : pillDot("实时", "ok", false)),
+      el("td", {}, snap.stale ? pill(t("过期 {n}s", { n: snap.age_secs }), "warn") : pillDot(t("实时"), "ok", false)),
     );
   });
-  return dataTable(["名称", "协议", "状态", "地址 / 详情", "重连次数", "新鲜度"], rows);
+  return dataTable([t("名称"), t("协议"), t("状态"), t("地址 / 详情"), t("重连次数"), t("新鲜度")], rows);
 }
 
 function buildKeygenSection(actions, binAvail) {
@@ -74,13 +80,13 @@ function buildKeygenSection(actions, binAvail) {
   const sanInput = el("input", { id: "keygen-san", placeholder: "node-1.reach.internal" });
   const daysInput = el("input", { id: "keygen-days", type: "number", value: "3650", min: "1", max: "36500" });
   const forceInput = el("input", { id: "keygen-force", type: "checkbox" });
-  const sanWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-san" }, "SAN 域名"), sanInput);
-  const daysWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-days" }, "有效天数"), daysInput);
+  const sanWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-san" }, t("SAN 域名")), sanInput);
+  const daysWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-days" }, t("有效天数")), daysInput);
 
   const kindBar = segBar(
     [
-      { id: "ed25519", label: "Ed25519 密钥对" },
-      { id: "self_signed", label: "Self-Signed X.509 证书" },
+      { id: "ed25519", label: t("Ed25519 密钥对") },
+      { id: "self_signed", label: t("Self-Signed X.509 证书") },
     ],
     kind,
     (next) => {
@@ -91,7 +97,7 @@ function buildKeygenSection(actions, binAvail) {
   );
 
   const runBtn = button(
-    "生成密钥 / 证书",
+    t("生成密钥 / 证书"),
     "primary",
     async () => {
       if (runBtn.disabled) return;
@@ -113,15 +119,15 @@ function buildKeygenSection(actions, binAvail) {
             el(
               "div",
               "code-frame-head",
-              el("strong", {}, `已生成 ${res.kind} (${res.name})`),
-              copyVal ? button("一键复制摘要", "term-btn", () => copyText(copyVal), { iconName: "copy" }) : null,
+              el("strong", {}, t("已生成 {kind} ({name})", { kind: res.kind, name: res.name })),
+              copyVal ? button(t("一键复制摘要"), "term-btn", () => copyText(copyVal), { iconName: "copy" }) : null,
             ),
             el("pre", "code-block", JSON.stringify(res, null, 2)),
           ),
         );
         resultBox.hidden = false;
       } catch (err) {
-        showToast(err.message || "生成失败", "err");
+        showToast(err.message || t("生成失败"), "err");
       } finally {
         delete runBtn.dataset.busy;
         const liveAvail = runBtn.dataset.binAvail !== undefined ? runBtn.dataset.binAvail === "1" : Boolean(binAvail);
@@ -132,17 +138,17 @@ function buildKeygenSection(actions, binAvail) {
   );
 
   return sectionCard(
-    "密钥与自签名证书生成 (Keygen)",
-    "密钥仅写入 <REACH_HOME>/keys/，HTTP 响应绝不回显私钥内容。",
+    t("密钥与自签名证书生成 (Keygen)"),
+    t("密钥仅写入 <REACH_HOME>/keys/，HTTP 响应绝不回显私钥内容。"),
     [kindBar],
     [
       el(
         "div",
         "form-grid",
-        el("div", "field", el("label", { for: "keygen-name" }, "名称标识 ([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})"), nameInput),
+        el("div", "field", el("label", { for: "keygen-name" }, t("名称标识 ([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})")), nameInput),
         sanWrap,
         daysWrap,
-        el("div", "field", el("label", "checkbox-row", forceInput, el("span", {}, "允许覆盖已有同名文件 (force)"))),
+        el("div", "field", el("label", "checkbox-row", forceInput, el("span", {}, t("允许覆盖已有同名文件 (force)")))),
       ),
       el("div", "dialog-foot", runBtn),
       resultBox,
@@ -150,32 +156,35 @@ function buildKeygenSection(actions, binAvail) {
   );
 }
 
-export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
+export function renderConnectTab(actions = {}, { fromPoll = false, force = false } = {}) {
   const root = $("panel-connect");
   if (!root) return;
-  const cd = store.connectData || {};
-  const binAvail = Boolean(cd.binary_available ?? store.state?.connect_binary_available);
-  const snap = store.state?.connect || cd.status || null;
+  const cd = store.connectData || null;
+  const loaded = Boolean(cd);
+  const configBroken = loaded && cd.config == null && cd.config_exists === true;
+  const editable = loaded && !configBroken;
+  const binAvail = Boolean(cd?.binary_available ?? store.state?.connect_binary_available);
+  const snap = store.state?.connect || cd?.status || null;
 
   if (fromPoll && $("connect-status-table-wrap")) {
     $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap));
     return;
   }
 
-  const cfg = cd.config || { target: store.state?.listen || "127.0.0.1:42373", endpoints: [] };
+  const cfg = cd?.config || { target: store.state?.listen || "127.0.0.1:42373", endpoints: [] };
   const endpoints = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
 
   const statusCard = sectionCard(
-    "连接器隧道状态",
-    binAvail ? "管理 reach-connect 守护进程并实时监控各隧道端点状态。" : "未检测到 reach-connect 可执行文件（已禁用写入与启停）。",
+    t("连接器隧道状态"),
+    binAvail ? t("管理 reach-connect 守护进程并实时监控各隧道端点状态。") : t("未检测到 reach-connect 可执行文件（已禁用写入与启停）。"),
     [
-      button("启动", "primary btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
-      button("重启", "quiet btn-sm", () => actions.onConnectAction?.("restart"), { disabled: !binAvail, iconName: "rotate" }),
-      button("停止", "danger btn-sm", async () => {
+      button(t("启动"), "primary btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
+      button(t("重启"), "quiet btn-sm", () => actions.onConnectAction?.("restart"), { disabled: !binAvail, iconName: "rotate" }),
+      button(t("停止"), "danger btn-sm", async () => {
         const ok = await confirmAction({
-          title: "停止 reach-connect",
-          message: "确定停止连接器进程？正在使用的远端隧道连接将被中断。",
-          confirmLabel: "确认停止",
+          title: t("停止 reach-connect"),
+          message: t("确定停止连接器进程？正在使用的远端隧道连接将被中断。"),
+          confirmLabel: t("确认停止"),
           danger: true,
         });
         if (ok) actions.onConnectAction?.("stop");
@@ -185,64 +194,72 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
   );
 
   const saveConfig = async (nextCfg) => {
+    if (!editable) {
+      showToast(t("connect.json 尚未加载完成，请稍后重试"), "err");
+      return false;
+    }
     try {
       await actions.onSaveConnectConfig?.(nextCfg);
-      showToast("connect.json 已校验并保存", "ok");
+      showToast(t("connect.json 已校验并保存"), "ok");
       return true;
     } catch (err) {
-      showToast(err.message || "保存 connect.json 失败", "err");
+      showToast(err.message || t("保存 connect.json 失败"), "err");
       return false;
     }
   };
 
-  const epRows =
-    endpoints.length === 0
-      ? [emptyBox("connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy 隧道。")]
-      : endpoints.map((ep, idx) => {
-          const tone = kindTone(ep.kind);
-          const kvPairs = summarizeEndpoint(ep);
-          const rawJson = JSON.stringify(cfg, null, 2);
-          void rawJson;
-          return el(
+  let epRows;
+  if (!loaded) {
+    epRows = [emptyBox(t("正在读取 connect.json 配置…"))];
+  } else if (configBroken) {
+    epRows = [emptyBox(t("connect.json 解析失败，无法安全编辑；请先在终端运行 reach-connect check 排查。"))];
+  } else if (endpoints.length === 0) {
+    epRows = [emptyBox(t("connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy 隧道。"))];
+  } else {
+    epRows = endpoints.map((ep, idx) => {
+      const tone = kindTone(ep.kind);
+      const kvPairs = summarizeEndpoint(ep);
+      return el(
+        "div",
+        tone === "accent" ? "row-card" : `row-card tone-${tone}`,
+        el(
+          "div",
+          "row-main",
+          el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill((ep.kind || "unknown").toUpperCase(), tone)),
+          el(
             "div",
-            tone === "accent" ? "row-card" : `row-card tone-${tone}`,
-            el(
-              "div",
-              "row-main",
-              el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill((ep.kind || "unknown").toUpperCase(), tone)),
-              el(
-                "div",
-                "row-meta",
-                ...(kvPairs.length > 0
-                  ? kvPairs.map(([k, v]) => el("span", "meta-tag", `${k}: `, el("code", {}, v)))
-                  : [el("code", "small", JSON.stringify(ep))]),
-              ),
-            ),
-            el(
-              "div",
-              "row-actions",
-              button("编辑", "quiet btn-sm", () => openEndpointModal(idx, ep, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), { disabled: !binAvail, iconName: "edit" }),
-              button("删除", "danger btn-sm", async () => {
-                const ok = await confirmAction({
-                  title: `删除端点：${ep.name || `endpoint-${idx}`}`,
-                  message: "删除后将通过 reach-connect check 重新校验并写回 connect.json，确定删除？",
-                  confirmLabel: "删除端点",
-                  danger: true,
-                });
-                if (ok) saveConfig(removeEndpointFromConfig(cfg, idx));
-              }, { disabled: !binAvail, iconName: "trash" }),
-            ),
-          );
-        });
+            "row-meta",
+            ...(kvPairs.length > 0
+              ? kvPairs.map(([k, v]) => el("span", "meta-tag", `${k}: `, el("code", {}, v)))
+              : [el("code", "small", JSON.stringify(ep))]),
+          ),
+        ),
+        el(
+          "div",
+          "row-actions",
+          button(t("编辑"), "quiet btn-sm", () => openEndpointModal(idx, ep, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), { disabled: !binAvail || !editable, iconName: "edit" }),
+          button(t("删除"), "danger btn-sm", async () => {
+            const ok = await confirmAction({
+              title: t("删除端点：{name}", { name: ep.name || `endpoint-${idx}` }),
+              message: t("删除后将通过 reach-connect check 重新校验并写回 connect.json，确定删除？"),
+              confirmLabel: t("删除端点"),
+              danger: true,
+            });
+            if (ok) saveConfig(removeEndpointFromConfig(cfg, idx));
+          }, { disabled: !binAvail || !editable, iconName: "trash" }),
+        ),
+      );
+    });
+  }
 
   const rawJsonText = JSON.stringify(cfg, null, 2);
   const editorCard = sectionCard(
-    "connect.json 端点配置",
-    "保存前通过 reach-connect check 严格校验（fail-closed）并自动备份 connect.json.bak。",
+    t("connect.json 端点配置"),
+    t("保存前通过 reach-connect check 严格校验（fail-closed）并自动备份 connect.json.bak。"),
     [
-      button("添加端点", "primary btn-sm", () => openEndpointModal(-1, null, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), {
+      button(t("添加端点"), "primary btn-sm", () => openEndpointModal(-1, null, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), {
         id: "add-endpoint-btn",
-        disabled: !binAvail,
+        disabled: !binAvail || !editable,
         iconName: "plus",
       }),
     ],
@@ -251,18 +268,18 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
       el(
         "details",
         { id: "connect-raw-details", class: "accordion" },
-        el("summary", {}, "查看当前 connect.json 原始预览"),
+        el("summary", {}, t("查看当前 connect.json 原始预览")),
         el(
           "div",
           "code-frame",
-          el("div", "code-frame-head", el("span", "mono", "connect.json"), button("复制 JSON", "term-btn", () => copyText(rawJsonText, "已复制 connect.json"), { iconName: "copy" })),
+          el("div", "code-frame-head", el("span", "mono", "connect.json"), button(t("复制 JSON"), "term-btn", () => copyText(rawJsonText, t("已复制 connect.json")), { iconName: "copy" })),
           el("pre", { id: "connect-raw-preview", class: "code-block" }, rawJsonText),
         ),
       ),
     ],
   );
 
-  if ($("connect-status-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
+  if (!force && $("connect-status-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
     const prevOpen = Boolean($("connect-raw-details")?.open);
     $("connect-status-wrap").replaceChildren(statusCard);
     $("connect-editor-wrap").replaceChildren(editorCard);

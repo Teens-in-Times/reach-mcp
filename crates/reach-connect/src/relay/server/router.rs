@@ -11,7 +11,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    relay::mux::MuxHandle,
+    relay::{mux::MuxHandle, server::metrics::NodeStreamCounters},
     sync_util::{rwlock_read_or_recover, rwlock_write_or_recover},
 };
 
@@ -21,6 +21,7 @@ const NUM_ROUTER_SHARDS: usize = 16;
 pub struct ActiveTunnel {
     pub mux: MuxHandle,
     pub stop: CancellationToken,
+    pub counters: Arc<NodeStreamCounters>,
 }
 
 struct RouteSlot {
@@ -138,13 +139,15 @@ impl RelayRouter {
         Ok(())
     }
 
-    /// Step 2 of atomic CAS registration: attach the live `MuxHandle` iff `epoch` still matches.
-    pub fn attach_if_current(
+    /// Step 2 of atomic CAS registration: attach the live `MuxHandle` + lock-free stream counters
+    /// iff `epoch` still matches.
+    pub fn attach_if_current_with_counters(
         &self,
         sni_label: &str,
         epoch: u64,
         mux: MuxHandle,
         stop: CancellationToken,
+        counters: Arc<NodeStreamCounters>,
     ) -> bool {
         let (attached, prev_pending, prev_active) = {
             let mut guard = rwlock_write_or_recover(self.shard_for(sni_label));
@@ -152,7 +155,11 @@ impl RelayRouter {
                 && slot.epoch == epoch
             {
                 let prev_pending = slot.pending_stop.take();
-                let prev_active = slot.active.replace(ActiveTunnel { mux, stop });
+                let prev_active = slot.active.replace(ActiveTunnel {
+                    mux,
+                    stop,
+                    counters,
+                });
                 (true, prev_pending, prev_active)
             } else {
                 (false, None, None)
@@ -161,6 +168,23 @@ impl RelayRouter {
         drop(prev_pending);
         drop(prev_active);
         attached
+    }
+
+    /// Step 2 of atomic CAS registration: attach the live `MuxHandle` iff `epoch` still matches.
+    pub fn attach_if_current(
+        &self,
+        sni_label: &str,
+        epoch: u64,
+        mux: MuxHandle,
+        stop: CancellationToken,
+    ) -> bool {
+        self.attach_if_current_with_counters(
+            sni_label,
+            epoch,
+            mux,
+            stop,
+            Arc::new(NodeStreamCounters::default()),
+        )
     }
 
     /// Convenience single-step registration helper (atomic reserve + attach).

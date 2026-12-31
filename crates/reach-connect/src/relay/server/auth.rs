@@ -103,6 +103,7 @@ impl NodeRegistry {
             .with_context(|| format!("failed to parse nodes registry '{}'", path.display()))?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let mut nodes = HashMap::new();
+        let mut seen_lower_ids = HashSet::new();
         let mut seen_snis = HashSet::new();
         let mut fps = vec![file_fp];
         for entry in parsed.nodes {
@@ -110,6 +111,11 @@ impl NodeRegistry {
             ensure!(
                 !entry.node_id.as_bytes().contains(&0),
                 "node_id must not contain NUL bytes"
+            );
+            ensure!(
+                seen_lower_ids.insert(entry.node_id.to_ascii_lowercase()),
+                "duplicate node_id '{}' in registry (case-insensitive)",
+                entry.node_id
             );
             let sni_label = validate_sni_hostname(&entry.sni_label)
                 .with_context(|| format!("invalid sni_label for node '{}'", entry.node_id))?;
@@ -130,13 +136,7 @@ impl NodeRegistry {
                 })?;
                 keys.push(key);
             }
-            ensure!(
-                nodes
-                    .insert(entry.node_id.clone(), RegisteredNode { sni_label, keys })
-                    .is_none(),
-                "duplicate node_id '{}' in registry",
-                entry.node_id
-            );
+            nodes.insert(entry.node_id, RegisteredNode { sni_label, keys });
         }
         fps.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
         fps.dedup();
@@ -161,12 +161,17 @@ impl NodeRegistry {
         entries: Vec<(String, String, Vec<ServerAuthKey>)>,
     ) -> Result<Self> {
         let mut nodes = HashMap::new();
+        let mut seen_lower_ids = HashSet::new();
         let mut seen_snis = HashSet::new();
         for (node_id, raw_sni, keys) in entries {
             ensure!(!node_id.is_empty(), "node_id must not be empty");
             ensure!(
                 !node_id.as_bytes().contains(&0),
                 "node_id must not contain NUL bytes"
+            );
+            ensure!(
+                seen_lower_ids.insert(node_id.to_ascii_lowercase()),
+                "duplicate node_id '{node_id}' in registry (case-insensitive)"
             );
             ensure!(
                 (1..=2).contains(&keys.len()),
@@ -177,12 +182,7 @@ impl NodeRegistry {
                 seen_snis.insert(sni_label.clone()),
                 "duplicate sni_label '{sni_label}' in registry"
             );
-            ensure!(
-                nodes
-                    .insert(node_id.clone(), RegisteredNode { sni_label, keys })
-                    .is_none(),
-                "duplicate node_id '{node_id}' in registry"
-            );
+            nodes.insert(node_id, RegisteredNode { sni_label, keys });
         }
         Ok(Self {
             nodes,
@@ -377,6 +377,23 @@ mod tests {
         )
         .unwrap();
         assert!(NodeRegistry::load_file(&nodes_path).is_err());
+
+        // Case-insensitive duplicate node_id (`NodeA` vs `nodea`) must fail closed.
+        std::fs::write(
+            &nodes_path,
+            serde_json::json!({
+                "nodes": [
+                    { "node_id": "NodeA", "sni_label": "a1.test", "auth": "hmac-sha256", "key_file": "k.psk" },
+                    { "node_id": "nodea", "sni_label": "a2.test", "auth": "hmac-sha256", "key_file": "k.psk" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let dup_err = NodeRegistry::load_file(&nodes_path)
+            .err()
+            .expect("case-insensitive duplicate node_id must fail");
+        assert!(format!("{dup_err:#}").contains("duplicate node_id"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

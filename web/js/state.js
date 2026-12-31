@@ -1,4 +1,5 @@
 // Shared application state, tab routing, theme, and pure formatters.
+import { t } from "./i18n.js";
 
 export const TABS = ["overview", "credentials", "connect", "runtime", "settings"];
 
@@ -71,7 +72,7 @@ export function classifyScopePreset(scopes) {
 
 export function scopePresetLabel(scopes) {
   const key = classifyScopePreset(scopes);
-  return SCOPE_PRESETS[key]?.label || "自定义";
+  return t(SCOPE_PRESETS[key]?.label || "自定义");
 }
 
 export function formatDurationMs(ms) {
@@ -103,7 +104,7 @@ export function formatPercent(ratio) {
 
 export function formatTimestamp(unixSecs) {
   const n = Number(unixSecs);
-  if (!Number.isFinite(n) || n <= 0) return "永久";
+  if (!Number.isFinite(n) || n <= 0) return t("永久");
   const d = new Date(n * 1000);
   const pad = (v) => String(v).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -178,7 +179,20 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.rollbackInFlight = false;
   store.restartPending = false;
   store.restartChangedFields = [];
+  store.restarting = false;
   store.upgrading = false;
+  store.activeTab = "overview";
+  store.logs.target = "core";
+  store.logs.lines = 200;
+  store.logs.q = "";
+  store.logs.entries = [];
+  store.logs.level = "all";
+  store.logs.autoFollow = false;
+  store.logs.structuredAudit = true;
+  store.credFilter = "all";
+  store.credQuery = "";
+  store.chartMetric = "calls";
+  store.lastSyncAt = 0;
   try {
     storage?.removeItem?.(SESSION_KEY);
   } catch {

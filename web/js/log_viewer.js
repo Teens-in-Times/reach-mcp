@@ -1,5 +1,6 @@
 // Enhanced terminal-grade Log Viewer: window chrome, level colors, line numbers, Audit JSON cards, highlight & export.
 import { $, button, copyText, downloadText, el, pill } from "./dom.js";
+import { t } from "./i18n.js";
 import { store } from "./state.js";
 
 const LOG_TARGETS = [
@@ -100,10 +101,10 @@ export function renderLogViewportInto(viewport) {
   const countPill = $("log-count-pill");
   if (countPill) {
     const total = (logState.entries || []).length;
-    countPill.textContent = rows.length === total ? `${total} 行` : `${rows.length} / ${total} 行`;
+    countPill.textContent = rows.length === total ? t("{n} 行", { n: total }) : t("{rows} / {total} 行", { rows: rows.length, total });
   }
   if (rows.length === 0) {
-    viewport.replaceChildren(el("div", "log-empty", "（暂无匹配日志）"));
+    viewport.replaceChildren(el("div", "log-empty", t("（暂无匹配日志）")));
     return;
   }
 
@@ -134,7 +135,6 @@ export function renderLogViewportInto(viewport) {
 
 export function buildLogViewerBody(actions = {}) {
   const logState = store.logs;
-  const isAudit = logState.target === "audit";
 
   const targetBtns = LOG_TARGETS.map((item) =>
     el(
@@ -145,12 +145,16 @@ export function buildLogViewerBody(actions = {}) {
         "data-log-target": item.id,
         "aria-pressed": String(logState.target === item.id),
         onClick: () => {
+          if (logState.target === item.id) return;
           logState.target = item.id;
           logState.level = "all";
+          for (const b of targetBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-log-target") === logState.target));
+          renderSubbar();
+          renderLogViewportInto($("log-viewport"));
           actions.onLoadLogs?.();
         },
       },
-      item.label,
+      t(item.label),
     ),
   );
 
@@ -163,14 +167,14 @@ export function buildLogViewerBody(actions = {}) {
         actions.onLoadLogs?.();
       },
     },
-    ...[100, 200, 500].map((n) => el("option", { value: String(n), selected: logState.lines === n }, `${n} 行`)),
+    ...[100, 200, 500].map((n) => el("option", { value: String(n), selected: logState.lines === n }, t("{n} 行", { n }))),
   );
 
   const filterInput = el("input", {
     id: "log-filter-input",
     type: "search",
     value: logState.q || "",
-    placeholder: "过滤日志（回车查后端）",
+    placeholder: t("过滤日志（回车查后端）"),
     onInput: (e) => {
       logState.q = e.target.value;
       renderLogViewportInto($("log-viewport"));
@@ -181,29 +185,45 @@ export function buildLogViewerBody(actions = {}) {
   const viewport = el("div", { id: "log-viewport", class: "log-viewport", role: "log", "aria-live": "off" });
   renderLogViewportInto(viewport);
 
-  const subLeft = isAudit
-    ? el(
-        "div",
-        "seg-bar",
-        el("button", {
-          type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit),
-          onClick: () => { logState.structuredAudit = true; actions.onReRenderRuntime?.(); },
-        }, "结构化视图"),
-        el("button", {
-          type: "button", class: "seg-btn", "aria-pressed": String(!logState.structuredAudit),
-          onClick: () => { logState.structuredAudit = false; actions.onReRenderRuntime?.(); },
-        }, "原始 JSONL"),
-      )
-    : el(
-        "div",
-        "seg-bar",
-        ...LOG_LEVELS.map((lvl) =>
-          el("button", {
-            type: "button", class: "seg-btn", "aria-pressed": String((logState.level || "all") === lvl.id),
-            onClick: () => { logState.level = lvl.id; actions.onReRenderRuntime?.(); },
-          }, lvl.label),
-        ),
-      );
+  const subLeftWrap = el("div", { id: "log-subbar-left", class: "log-subbar-left" });
+  let subbarButtons = [];
+
+  function syncSubbarState() {
+    for (const entry of subbarButtons) entry.btn.setAttribute("aria-pressed", String(entry.active()));
+  }
+
+  function renderSubbar() {
+    if (logState.target === "audit") {
+      const structuredBtn = el("button", {
+        type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit !== false),
+        onClick: () => { logState.structuredAudit = true; syncSubbarState(); renderLogViewportInto($("log-viewport")); },
+      }, t("结构化视图"));
+      const rawBtn = el("button", {
+        type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit === false),
+        onClick: () => { logState.structuredAudit = false; syncSubbarState(); renderLogViewportInto($("log-viewport")); },
+      }, t("原始 JSONL"));
+      subbarButtons = [
+        { btn: structuredBtn, active: () => logState.structuredAudit !== false },
+        { btn: rawBtn, active: () => logState.structuredAudit === false },
+      ];
+      subLeftWrap.replaceChildren(el("div", "seg-bar", structuredBtn, rawBtn));
+      return;
+    }
+    const levelBtns = LOG_LEVELS.map((lvl) =>
+      el("button", {
+        type: "button", class: "seg-btn", "data-log-level": lvl.id,
+        "aria-pressed": String((logState.level || "all") === lvl.id),
+        onClick: () => {
+          logState.level = lvl.id;
+          syncSubbarState();
+          renderLogViewportInto($("log-viewport"));
+        },
+      }, t(lvl.label)),
+    );
+    subbarButtons = LOG_LEVELS.map((lvl, i) => ({ btn: levelBtns[i], active: () => (logState.level || "all") === lvl.id }));
+    subLeftWrap.replaceChildren(el("div", "seg-bar", ...levelBtns));
+  }
+  renderSubbar();
 
   const followBtn = el(
     "button",
@@ -222,7 +242,7 @@ export function buildLogViewerBody(actions = {}) {
       },
     },
     el("span", logState.autoFollow ? "dot pulse" : "dot"),
-    "自动跟随",
+    t("自动跟随"),
   );
 
   const toolbar = el(
@@ -234,17 +254,17 @@ export function buildLogViewerBody(actions = {}) {
       "log-controls",
       linesSelect,
       filterInput,
-      button("刷新", "primary btn-sm", () => actions.onLoadLogs?.(), { id: "log-refresh-btn", iconName: "refresh" }),
-      button("复制", "quiet btn-sm", () => copyText(getVisibleEntries(logState).map((r) => r.text).join("\n"), "已复制可见日志"), { iconName: "copy" }),
-      button("导出", "quiet btn-sm", () => {
+      button(t("刷新"), "primary btn-sm", () => actions.onLoadLogs?.(), { id: "log-refresh-btn", iconName: "refresh" }),
+      button(t("复制"), "quiet btn-sm", () => copyText(getVisibleEntries(logState).map((r) => r.text).join("\n"), t("已复制可见日志")), { iconName: "copy" }),
+      button(t("导出"), "quiet btn-sm", () => {
         const ext = logState.target === "audit" ? "jsonl" : "log";
         downloadText(`reach-${logState.target}.${ext}`, getVisibleEntries(logState).map((r) => r.text).join("\n"));
       }, { iconName: "download" }),
-      button("到底部", "quiet btn-sm", () => { viewport.scrollTop = viewport.scrollHeight; }, { iconName: "arrowDown" }),
+      button(t("到底部"), "quiet btn-sm", () => { viewport.scrollTop = viewport.scrollHeight; }, { iconName: "arrowDown" }),
     ),
   );
 
-  const streamExt = isAudit ? "audit.jsonl" : `${logState.target}.log`;
+  const streamExt = logState.target === "audit" ? "audit.jsonl" : `${logState.target}.log`;
   const termFrame = el(
     "div",
     "term-frame",
@@ -258,5 +278,5 @@ export function buildLogViewerBody(actions = {}) {
     viewport,
   );
 
-  return [toolbar, el("div", "log-subbar", subLeft, followBtn), termFrame];
+  return [toolbar, el("div", "log-subbar", subLeftWrap, followBtn), termFrame];
 }

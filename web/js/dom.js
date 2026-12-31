@@ -1,5 +1,6 @@
 // Safe DOM construction helpers, custom confirm modal, toast, and clipboard/download utilities.
 import { icon } from "./icons.js";
+import { t } from "./i18n.js";
 
 export function $(id, doc = globalThis.document) {
   return doc ? doc.getElementById(id) : null;
@@ -165,9 +166,9 @@ export function dataTable(headers, rows) {
 let activeConfirmCancel = null;
 
 export function confirmAction({
-  title = "确认操作",
-  message = "确定要继续此操作吗？",
-  confirmLabel = "确认",
+  title = t("确认操作"),
+  message = t("确定要继续此操作吗？"),
+  confirmLabel = t("确认"),
   danger = true,
 } = {}) {
   const dlg = $("confirm-dialog");
@@ -227,7 +228,7 @@ export function showToast(message, tone = "") {
   }, 3200);
 }
 
-export async function copyText(text, successMsg = "已复制到剪贴板") {
+export async function copyText(text, successMsg = t("已复制到剪贴板")) {
   const str = String(text || "");
   if (globalThis.navigator?.clipboard?.writeText) {
     try {
@@ -235,16 +236,33 @@ export async function copyText(text, successMsg = "已复制到剪贴板") {
       showToast(successMsg, "ok");
       return true;
     } catch {
-      // Fall through to failure notice.
+      // Fall through to the legacy selection-based copy path.
     }
   }
-  showToast("复制失败，请手动选择复制", "err");
+  try {
+    const doc = globalThis.document;
+    if (doc?.body?.append && typeof doc.execCommand === "function") {
+      const proxy = el("textarea", { class: "clipboard-proxy", readonly: true, value: str });
+      doc.body.append(proxy);
+      proxy.focus?.();
+      proxy.select?.();
+      const copied = doc.execCommand("copy");
+      proxy.remove?.();
+      if (copied) {
+        showToast(successMsg, "ok");
+        return true;
+      }
+    }
+  } catch {
+    // Ignore selection copy errors and fall through to the failure notice.
+  }
+  showToast(t("复制失败，请手动选择复制"), "err");
   return false;
 }
 
 export function downloadText(filename, content) {
   if (typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
-    showToast("当前环境不支持直接下载", "err");
+    showToast(t("当前环境不支持直接下载"), "err");
     return false;
   }
   const blob = new Blob([String(content || "")], { type: "text/plain;charset=utf-8" });
@@ -254,6 +272,6 @@ export function downloadText(filename, content) {
   a.click();
   a.remove?.();
   setTimeout(() => URL.revokeObjectURL(href), 1500);
-  showToast(`已导出 ${filename}`, "ok");
+  showToast(t("已导出 {name}", { name: filename }), "ok");
   return true;
 }

@@ -220,7 +220,7 @@ fn prevalidate_endpoint_sync(
                 "gateway endpoint '{name}' listen ({}) must be a loopback address",
                 gw_cfg.listen
             );
-            let table = GatewayPeerTable::new(&gw_cfg.peers)
+            let table = GatewayPeerTable::from_config(&gw_cfg)
                 .with_context(|| format!("failed to initialize gateway peers for '{name}'"))?;
             Ok(ValidatedEndpoint::Gateway {
                 name,
@@ -593,7 +593,7 @@ async fn apply_incremental_reload(
                 let table_cloned = table.clone();
                 let swap_res = tokio::task::spawn_blocking(move || {
                     let gw_cfg = new_gw_cloned.to_gateway_config()?;
-                    table_cloned.replace_peers(&gw_cfg.peers)
+                    table_cloned.replace_config(&gw_cfg)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("gateway reload worker failed: {e}")));

@@ -95,19 +95,56 @@ pub struct CachedTlsConnector {
 
 impl CachedTlsConnector {
     pub fn get_or_build(cache: &mut Option<Self>, cfg: &RelayHostConfig) -> Result<TlsConnector> {
-        let (ca_bytes, ca_fp) = if cfg.relay_spki_sha256.is_empty() {
+        let loaded_ca = if cfg.relay_spki_sha256.is_empty() {
             match &cfg.relay_ca_cert {
                 Some(path) => {
                     let (bytes, fp) =
                         crate::tls::cert::read_canonical_file(path).with_context(|| {
                             format!("failed to read relay CA cert '{}'", path.display())
                         })?;
-                    (Some(bytes), Some(fp.sha256))
+                    Some((bytes, fp.sha256))
                 }
-                None => (None, None),
+                None => None,
             }
         } else {
-            (None, None)
+            None
+        };
+        Self::get_or_build_from_loaded_ca(cache, cfg, loaded_ca)
+    }
+
+    async fn get_or_build_async(
+        cache: &mut Option<Self>,
+        cfg: &RelayHostConfig,
+    ) -> Result<TlsConnector> {
+        let loaded_ca = if cfg.relay_spki_sha256.is_empty() {
+            match &cfg.relay_ca_cert {
+                Some(path) => {
+                    let p = path.clone();
+                    let (bytes, fp) = tokio::task::spawn_blocking(move || {
+                        crate::tls::cert::read_canonical_file(&p).with_context(|| {
+                            format!("failed to read relay CA cert '{}'", p.display())
+                        })
+                    })
+                    .await
+                    .context("relay CA loader task panicked")??;
+                    Some((bytes, fp.sha256))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        Self::get_or_build_from_loaded_ca(cache, cfg, loaded_ca)
+    }
+
+    fn get_or_build_from_loaded_ca(
+        cache: &mut Option<Self>,
+        cfg: &RelayHostConfig,
+        loaded_ca: Option<(Vec<u8>, [u8; 32])>,
+    ) -> Result<TlsConnector> {
+        let (ca_bytes, ca_fp) = match loaded_ca {
+            Some((b, fp)) => (Some(b), Some(fp)),
+            None => (None, None),
         };
         if let Some(existing) = cache.as_ref()
             && existing.ca_fingerprint == ca_fp
@@ -153,27 +190,46 @@ impl CachedHostAuthKey {
         })
     }
 
-    fn refresh_if_changed(&mut self, alg: AuthAlgorithm, path: &std::path::Path, node_id: &str) {
-        let Ok((bytes, fp)) = crate::tls::cert::read_canonical_file(path) else {
-            return;
-        };
-        if fp.sha256 == self.fingerprint {
-            return;
-        }
-        match HostAuthKey::from_raw_bytes(alg, &bytes, &path.display().to_string()) {
-            Ok(new_key) => {
-                self.key = Arc::new(new_key);
-                self.fingerprint = fp.sha256;
-                log_util::log_info(
-                    &format!("relay/{node_id}"),
-                    &format!("reloaded rotated auth key '{}'", path.display()),
-                );
+    async fn refresh_if_changed_async(
+        &mut self,
+        alg: AuthAlgorithm,
+        path: &std::path::Path,
+        node_id: &str,
+    ) {
+        let prev_fp = self.fingerprint;
+        let p = path.to_path_buf();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let Ok((bytes, fp)) = crate::tls::cert::read_canonical_file(&p) else {
+                return None;
+            };
+            if fp.sha256 == prev_fp {
+                return None;
             }
-            Err(err) => {
-                log_util::log_warn(
-                    &format!("relay/{node_id}"),
-                    &format!("keeping previous auth key after reload failure: {err}"),
-                );
+            Some((
+                HostAuthKey::from_raw_bytes(alg, &bytes, &p.display().to_string()),
+                fp.sha256,
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((parsed, new_fp)) = outcome {
+            match parsed {
+                Ok(new_key) => {
+                    self.key = Arc::new(new_key);
+                    self.fingerprint = new_fp;
+                    log_util::log_info(
+                        &format!("relay/{node_id}"),
+                        &format!("reloaded rotated auth key '{}'", path.display()),
+                    );
+                }
+                Err(err) => {
+                    log_util::log_warn(
+                        &format!("relay/{node_id}"),
+                        &format!("keeping previous auth key after reload failure: {err}"),
+                    );
+                }
             }
         }
     }
@@ -289,7 +345,9 @@ pub async fn run_relay_host_with_epoch_store<A: StreamAcceptor>(
         if stop.is_cancelled() {
             break;
         }
-        cached_key.refresh_if_changed(cfg.auth_alg, &cfg.key_file, &cfg.node_id);
+        cached_key
+            .refresh_if_changed_async(cfg.auth_alg, &cfg.key_file, &cfg.node_id)
+            .await;
         status.set("connecting", None, true);
         let started = Instant::now();
         match run_single_session_internal(
@@ -398,6 +456,10 @@ async fn run_single_session_internal<A: StreamAcceptor>(
     stop: &CancellationToken,
     status: &ConnectStatus,
 ) -> Result<()> {
+    let server_name = ServerName::try_from(cfg.control_sni.clone())
+        .map_err(|_| anyhow::anyhow!("invalid control_sni for TLS handshake"))?;
+    let connector = CachedTlsConnector::get_or_build_async(tls_cache, cfg).await?;
+
     let dialer = Dialer::from_proxy(cfg.proxy.clone());
     let tcp = tokio::time::timeout(
         SESSION_HANDSHAKE_TIMEOUT,
@@ -406,10 +468,6 @@ async fn run_single_session_internal<A: StreamAcceptor>(
     .await
     .context("relay dial timed out")??;
     configure_tcp_stream(&tcp);
-
-    let connector = CachedTlsConnector::get_or_build(tls_cache, cfg)?;
-    let server_name = ServerName::try_from(cfg.control_sni.clone())
-        .map_err(|_| anyhow::anyhow!("invalid control_sni for TLS handshake"))?;
     let tls = tokio::time::timeout(
         SESSION_HANDSHAKE_TIMEOUT,
         connector.connect(server_name, tcp),
@@ -435,7 +493,7 @@ async fn run_single_session_internal<A: StreamAcceptor>(
             )
             .await
             .context("control auth timed out")??;
-            record_accepted_epoch(cfg, epoch_hint, epoch_store, status, accepted);
+            record_accepted_epoch(cfg, epoch_hint, epoch_store, status, accepted).await;
             status.set("connected", None, false);
             let session_stop = stop.child_token();
             let ka_task =
@@ -483,7 +541,7 @@ async fn run_single_session_internal<A: StreamAcceptor>(
             )
             .await
             .context("control auth timed out")??;
-            record_accepted_epoch(cfg, epoch_hint, epoch_store, status, accepted);
+            record_accepted_epoch(cfg, epoch_hint, epoch_store, status, accepted).await;
             status.set("connected", None, false);
             let session_stop = stop.child_token();
             let mut active_forwards = JoinSet::new();
@@ -547,7 +605,7 @@ async fn run_single_session_internal<A: StreamAcceptor>(
     }
 }
 
-fn record_accepted_epoch(
+async fn record_accepted_epoch(
     cfg: &RelayHostConfig,
     epoch_hint: &AtomicU64,
     epoch_store: Option<&EpochStore>,
@@ -557,7 +615,9 @@ fn record_accepted_epoch(
     let _ = epoch_hint.fetch_max(accepted, Ordering::AcqRel);
     status.set_epoch(accepted);
     if let Some(store) = epoch_store
-        && let Err(err) = store.record(&cfg.control_sni, &cfg.node_id, &cfg.sni_label, accepted)
+        && let Err(err) = store
+            .record_async(&cfg.control_sni, &cfg.node_id, &cfg.sni_label, accepted)
+            .await
     {
         log_util::log_warn(
             &format!("relay/{}", cfg.node_id),
@@ -629,12 +689,14 @@ where
                     epoch_hint.store(current, Ordering::Release);
                     status.set_epoch(current);
                     if let Some(store) = epoch_store
-                        && let Err(err) = store.sync_server_epoch(
-                            &cfg.control_sni,
-                            &cfg.node_id,
-                            &cfg.sni_label,
-                            current,
-                        )
+                        && let Err(err) = store
+                            .sync_server_epoch_async(
+                                &cfg.control_sni,
+                                &cfg.node_id,
+                                &cfg.sni_label,
+                                current,
+                            )
+                            .await
                     {
                         log_util::log_warn(
                             &format!("relay/{}", cfg.node_id),

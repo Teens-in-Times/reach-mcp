@@ -94,19 +94,43 @@ impl Drop for ActiveStreamGuard {
 pub struct ConnectStatus {
     inner: Arc<Mutex<EndpointSnapshot>>,
     metrics: Arc<EndpointMetrics>,
-    notify: Option<Arc<Notify>>,
+    urgent_notify: Option<Arc<Notify>>,
+    error_notify: Option<Arc<Notify>>,
+    change_seq: Option<Arc<AtomicU64>>,
 }
 
 impl ConnectStatus {
     pub fn new(name: impl Into<String>, enabled: bool) -> Self {
-        Self::new_inner(name, enabled, None)
+        Self::new_inner(name, enabled, None, None, None)
     }
 
     pub fn with_notifier(name: impl Into<String>, enabled: bool, notify: Arc<Notify>) -> Self {
-        Self::new_inner(name, enabled, Some(notify))
+        Self::new_inner(name, enabled, Some(Arc::clone(&notify)), Some(notify), None)
     }
 
-    fn new_inner(name: impl Into<String>, enabled: bool, notify: Option<Arc<Notify>>) -> Self {
+    pub(crate) fn with_dual_notifiers(
+        name: impl Into<String>,
+        enabled: bool,
+        urgent_notify: Arc<Notify>,
+        error_notify: Arc<Notify>,
+        change_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self::new_inner(
+            name,
+            enabled,
+            Some(urgent_notify),
+            Some(error_notify),
+            Some(change_seq),
+        )
+    }
+
+    fn new_inner(
+        name: impl Into<String>,
+        enabled: bool,
+        urgent_notify: Option<Arc<Notify>>,
+        error_notify: Option<Arc<Notify>>,
+        change_seq: Option<Arc<AtomicU64>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(EndpointSnapshot {
                 name: name.into(),
@@ -126,7 +150,9 @@ impl ConnectStatus {
                 cert_expires_at_unix: None,
             })),
             metrics: Arc::new(EndpointMetrics::default()),
-            notify,
+            urgent_notify,
+            error_notify,
+            change_seq,
         }
     }
 
@@ -156,12 +182,18 @@ impl ConnectStatus {
 
     pub fn set_epoch(&self, epoch: u64) {
         self.metrics.current_epoch.store(epoch, Ordering::Relaxed);
+        if let Some(seq) = &self.change_seq {
+            seq.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn set_cert_expires_at(&self, unix_secs: Option<u64>) {
         self.metrics
             .cert_expires_at_unix
             .store(unix_secs.unwrap_or(0), Ordering::Relaxed);
+        if let Some(seq) = &self.change_seq {
+            seq.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn record_error_without_state_change(&self, raw_error: String) {
@@ -172,7 +204,10 @@ impl ConnectStatus {
             s.updated_at_unix = now_unix();
             s.updated_ms = now_ms();
         }
-        if let Some(notify) = &self.notify {
+        if let Some(seq) = &self.change_seq {
+            seq.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(notify) = &self.error_notify {
             notify.notify_one();
         }
     }
@@ -218,7 +253,10 @@ impl ConnectStatus {
             s.updated_at_unix = now_s;
             s.updated_ms = now_ms();
         }
-        if let Some(notify) = &self.notify {
+        if let Some(seq) = &self.change_seq {
+            seq.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(notify) = &self.urgent_notify {
             notify.notify_one();
         }
     }

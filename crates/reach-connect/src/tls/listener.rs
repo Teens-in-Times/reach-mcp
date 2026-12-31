@@ -160,6 +160,22 @@ pub async fn serve_tls_listener<A: StreamAcceptor>(
         .is_some()
     {}
     connections.abort_all();
+    let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !connections.is_empty() {
+        match tokio::time::timeout_at(abort_deadline, connections.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if !connections.is_empty() {
+        log_warn(
+            &format!("tls:{}", cfg.name),
+            &format!(
+                "{} connection task(s) did not finish draining within 2s",
+                connections.len()
+            ),
+        );
+    }
     status.set("stopped", None, false);
 }
 
@@ -264,11 +280,12 @@ pub async fn run_prepared_tls_endpoint_with_trigger(
         Some(status.clone()),
         stop.clone(),
     );
+    let ep_name = listener_cfg.name.clone();
     serve_tls_listener(listener, acceptor, listener_cfg, stop, status).await;
     if tokio::time::timeout(RELOADER_SHUTDOWN_TIMEOUT, reloader)
         .await
         .is_err()
     {
-        eprintln!("reach-connect tls: reloader shutdown timed out");
+        log_warn(&format!("tls:{ep_name}"), "reloader shutdown timed out");
     }
 }

@@ -17,7 +17,7 @@
 //!   untrusted remote peer can never hold open a pooled connection to hijack subsequent peer traffic.
 
 use anyhow::{Context, Result, bail, ensure};
-use rustls_pki_types::ServerName;
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -33,136 +33,298 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::gateway_auth::{BrokerToken, GatewayAuth, NodePolicy, load_peer_broker_token};
 use super::gateway_http::{
     HEAD_READ_TIMEOUT, RequestBodyFraming, drive_gateway_upstream_exchange, find_header_end,
-    is_http_token_char, write_http_json_response,
+    is_http_token_char, write_http_json_response, write_http_unauthorized_json_response,
+};
+use super::gateway_routes::{
+    GatewayRoute, PreparedRoute, RouteDialOutcome, RouteStatusSnapshot, dial_peer_routes,
+    peer_route_snapshots,
 };
 use crate::{
-    dialer::{Dialer, OutboundDialer, ProxyConfig},
     forward::MeteredStream,
     log_util,
-    relay::{
-        configure_tcp_stream, proxy::CachedClientTlsConnector, server::sni::validate_sni_hostname,
-    },
+    relay::configure_tcp_stream,
     status::ConnectStatus,
     sync_util::{rwlock_read_or_recover, rwlock_write_or_recover},
 };
 
 pub const DEFAULT_GATEWAY_MAX_CONNECTIONS: usize = 256;
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GATEWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Runtime target definition for one peer reachable through the multi-peer gateway.
+/// Runtime target definition for one logical L3 Gateway Node reachable through the gateway.
 #[derive(Clone)]
 pub struct GatewayPeer {
     pub name: String,
-    pub relay_host: String,
-    pub relay_port: u16,
-    pub sni: String,
-    pub pinned_spki_sha256: Vec<[u8; 32]>,
-    pub proxy: Option<ProxyConfig>,
-    pub client_cert: Option<PathBuf>,
-    pub client_key: Option<PathBuf>,
+    pub description: Option<String>,
+    pub policy: NodePolicy,
+    pub token_file: Option<PathBuf>,
+    pub read_only_token_file: Option<PathBuf>,
+    pub routes: Vec<GatewayRoute>,
+}
+
+impl GatewayPeer {
+    /// Convenience constructor for a single SPKI-pinned TLS route peer with default `Full` policy.
+    pub fn single_tls(
+        name: String,
+        host: String,
+        port: u16,
+        sni: String,
+        pinned_spki_sha256: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            name,
+            description: None,
+            policy: NodePolicy::Full,
+            token_file: None,
+            read_only_token_file: None,
+            routes: vec![GatewayRoute::Tls {
+                label: None,
+                host,
+                port,
+                sni,
+                pinned_spki_sha256,
+                proxy: None,
+                client_cert: None,
+                client_key: None,
+                connect_timeout_ms: None,
+            }],
+        }
+    }
 }
 
 /// Runtime configuration for a local multi-peer HTTP gateway endpoint.
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub listen: SocketAddr,
+    pub default_peer: Option<String>,
+    pub auth_token_file: Option<PathBuf>,
     pub peers: Vec<GatewayPeer>,
 }
 
+/// Serializable live status snapshot for one logical peer returned by `GET /status`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerStatusSnapshot {
+    pub name: String,
+    pub policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub brokered_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_route: Option<String>,
+    pub routes: Vec<RouteStatusSnapshot>,
+}
+
+/// Serializable gateway-wide snapshot returned by `GET /status`.
+#[derive(Clone, Debug, Serialize)]
+pub struct GatewayStatusSnapshot {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_peer: Option<String>,
+    pub token_broker: bool,
+    pub peers: Vec<PeerStatusSnapshot>,
+}
+
 struct PreparedPeer {
-    relay_host: String,
-    relay_port: u16,
-    sni: String,
-    tls_cache: Arc<CachedClientTlsConnector>,
-    dialer: Arc<Dialer>,
+    name: String,
+    description: Option<String>,
+    policy: NodePolicy,
+    broker_token: Option<BrokerToken>,
+    routes: Vec<PreparedRoute>,
 }
 
 impl PreparedPeer {
-    fn from_peer(peer: &GatewayPeer) -> Result<Self> {
+    fn from_peer_with_prev(
+        peer: &GatewayPeer,
+        gateway_auth_enabled: bool,
+        prev: Option<&PreparedPeer>,
+    ) -> Result<Self> {
         validate_peer_name(&peer.name)?;
         ensure!(
-            !peer.relay_host.trim().is_empty(),
-            "gateway peer '{}' has empty relay_host",
+            !peer.routes.is_empty(),
+            "gateway peer '{}' must have at least one route",
             peer.name
         );
-        ensure!(
-            peer.relay_port > 0,
-            "gateway peer '{}' has invalid relay_port 0",
-            peer.name
-        );
-        let validated_sni = validate_sni_hostname(&peer.sni)
-            .with_context(|| format!("invalid routing SNI for gateway peer '{}'", peer.name))?;
-        let tls_cache = Arc::new(CachedClientTlsConnector::new(
-            peer.pinned_spki_sha256.clone(),
-            peer.client_cert.clone(),
-            peer.client_key.clone(),
-        )?);
-        let dialer = Arc::new(Dialer::from_proxy(peer.proxy.clone()));
+        let broker_token = load_peer_broker_token(
+            &peer.name,
+            peer.policy,
+            peer.token_file.as_deref(),
+            peer.read_only_token_file.as_deref(),
+            gateway_auth_enabled,
+        )?;
+        let has_fallback = peer.routes.len() > 1;
+        let mut claimed = prev
+            .map(|p| vec![false; p.routes.len()])
+            .unwrap_or_default();
+        let mut routes = Vec::with_capacity(peer.routes.len());
+        for (idx, r) in peer.routes.iter().enumerate() {
+            let prev_arg = prev.map(|p| (p.routes.as_slice(), claimed.as_mut_slice()));
+            routes.push(PreparedRoute::from_route_with_prev(
+                &peer.name,
+                idx,
+                r,
+                has_fallback,
+                prev_arg,
+            )?);
+        }
         Ok(Self {
-            relay_host: peer.relay_host.clone(),
-            relay_port: peer.relay_port,
-            sni: validated_sni,
-            tls_cache,
-            dialer,
+            name: peer.name.clone(),
+            description: peer.description.clone(),
+            policy: peer.policy,
+            broker_token,
+            routes,
         })
+    }
+
+    fn status_snapshot(&self) -> PeerStatusSnapshot {
+        let (active_route, routes) = peer_route_snapshots(&self.routes);
+        PeerStatusSnapshot {
+            name: self.name.clone(),
+            policy: self.policy.as_str(),
+            description: self.description.clone(),
+            brokered_token: self.broker_token.is_some(),
+            active_route,
+            routes,
+        }
     }
 }
 
-/// Hot-reloadable peer routing table shared across active gateway connections.
+struct GatewayRuntimeState {
+    /// Keyed by `peer.name.to_ascii_lowercase()` so case-insensitive peer collision prevention,
+    /// `default_peer` resolution, and `/peers/<name>/...` lookups share one canonical domain.
+    peers: HashMap<String, Arc<PreparedPeer>>,
+    default_peer: Option<String>,
+    auth: Option<GatewayAuth>,
+}
+
+/// Hot-reloadable peer routing table & auth state shared across active gateway connections.
 ///
-/// Updating the table via `replace_peers` swaps peer routes atomically without rebinding the
-/// listener or interrupting active SSE/MCP streams to untouched peers.
+/// Updating the table via `replace_config` or `replace_peers` swaps routes, policies, and tokens
+/// atomically without rebinding the listener or interrupting active SSE/MCP streams.
 #[derive(Clone)]
 pub struct GatewayPeerTable {
-    peers: Arc<RwLock<HashMap<String, Arc<PreparedPeer>>>>,
+    state: Arc<RwLock<GatewayRuntimeState>>,
 }
 
 impl GatewayPeerTable {
     pub fn new(peers: &[GatewayPeer]) -> Result<Self> {
-        let map = build_peer_map(peers)?;
+        let state = build_runtime_state(peers, None, None, None)?;
         Ok(Self {
-            peers: Arc::new(RwLock::new(map)),
+            state: Arc::new(RwLock::new(state)),
+        })
+    }
+
+    pub fn from_config(cfg: &GatewayConfig) -> Result<Self> {
+        let state = build_runtime_state(
+            &cfg.peers,
+            cfg.default_peer.as_deref(),
+            cfg.auth_token_file.as_deref(),
+            None,
+        )?;
+        Ok(Self {
+            state: Arc::new(RwLock::new(state)),
         })
     }
 
     pub fn replace_peers(&self, peers: &[GatewayPeer]) -> Result<()> {
-        let next = build_peer_map(peers)?;
-        *rwlock_write_or_recover(&self.peers) = next;
+        let prev = rwlock_read_or_recover(&self.state).peers.clone();
+        let next = build_runtime_state(peers, None, None, Some(&prev))?;
+        *rwlock_write_or_recover(&self.state) = next;
         Ok(())
     }
 
-    fn get(&self, name: &str) -> Option<Arc<PreparedPeer>> {
-        rwlock_read_or_recover(&self.peers).get(name).cloned()
+    pub fn replace_config(&self, cfg: &GatewayConfig) -> Result<()> {
+        let prev = rwlock_read_or_recover(&self.state).peers.clone();
+        let next = build_runtime_state(
+            &cfg.peers,
+            cfg.default_peer.as_deref(),
+            cfg.auth_token_file.as_deref(),
+            Some(&prev),
+        )?;
+        *rwlock_write_or_recover(&self.state) = next;
+        Ok(())
+    }
+
+    fn snapshot_auth_and_peer(
+        &self,
+        name: &str,
+    ) -> (Option<GatewayAuth>, Option<Arc<PreparedPeer>>) {
+        let lower = name.to_ascii_lowercase();
+        let guard = rwlock_read_or_recover(&self.state);
+        (guard.auth.clone(), guard.peers.get(&lower).cloned())
+    }
+
+    fn auth(&self) -> Option<GatewayAuth> {
+        rwlock_read_or_recover(&self.state).auth.clone()
     }
 
     pub fn peer_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = rwlock_read_or_recover(&self.peers)
-            .keys()
-            .cloned()
+        let mut names: Vec<String> = rwlock_read_or_recover(&self.state)
+            .peers
+            .values()
+            .map(|p| p.name.clone())
             .collect();
         names.sort();
         names
     }
+
+    pub fn status_snapshot(&self) -> GatewayStatusSnapshot {
+        let (default_peer, token_broker, peer_arcs) = {
+            let guard = rwlock_read_or_recover(&self.state);
+            (
+                guard.default_peer.clone(),
+                guard.auth.is_some(),
+                guard.peers.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let mut peers: Vec<PeerStatusSnapshot> =
+            peer_arcs.iter().map(|p| p.status_snapshot()).collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        GatewayStatusSnapshot {
+            ok: true,
+            default_peer,
+            token_broker,
+            peers,
+        }
+    }
 }
 
-fn build_peer_map(peers: &[GatewayPeer]) -> Result<HashMap<String, Arc<PreparedPeer>>> {
+fn build_runtime_state(
+    peers: &[GatewayPeer],
+    default_peer: Option<&str>,
+    auth_token_file: Option<&std::path::Path>,
+    prev_peers: Option<&HashMap<String, Arc<PreparedPeer>>>,
+) -> Result<GatewayRuntimeState> {
+    let auth = auth_token_file.map(GatewayAuth::from_file).transpose()?;
+    let gateway_auth_enabled = auth.is_some();
     let mut map = HashMap::with_capacity(peers.len());
-    let mut seen_lower = HashSet::with_capacity(peers.len());
     for peer in peers {
-        if !seen_lower.insert(peer.name.to_ascii_lowercase()) {
+        let lower = peer.name.to_ascii_lowercase();
+        if map.contains_key(&lower) {
             bail!(
                 "duplicate gateway peer name '{}' (case-insensitive)",
                 peer.name
             );
         }
-        let prepared = PreparedPeer::from_peer(peer)?;
-        map.insert(peer.name.clone(), Arc::new(prepared));
+        let prev_peer = prev_peers.and_then(|m| m.get(&lower).map(Arc::as_ref));
+        let prepared = PreparedPeer::from_peer_with_prev(peer, gateway_auth_enabled, prev_peer)?;
+        map.insert(lower, Arc::new(prepared));
     }
-    Ok(map)
+    let canonical_default = if let Some(def) = default_peer {
+        let matched = map.get(&def.to_ascii_lowercase()).ok_or_else(|| {
+            anyhow::anyhow!("gateway default_peer '{def}' does not match any configured peer")
+        })?;
+        Some(matched.name.clone())
+    } else {
+        None
+    };
+    Ok(GatewayRuntimeState {
+        peers: map,
+        default_peer: canonical_default,
+        auth,
+    })
 }
 
 /// Validate a gateway peer route segment (`[a-zA-Z0-9._-]`, 1..=64 chars).
@@ -242,7 +404,7 @@ pub async fn run_gateway(
         "gateway listen ({}) must be a loopback address (127.0.0.1 or ::1)",
         cfg.listen
     );
-    let table = GatewayPeerTable::new(&cfg.peers)?;
+    let table = GatewayPeerTable::from_config(&cfg)?;
     let listener = TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("failed to bind gateway listener on {}", cfg.listen))?;
@@ -307,9 +469,10 @@ pub async fn run_gateway_on_listener_with_table(
             if let Err(err) =
                 handle_gateway_conn(local, table, status_clone.clone(), conn_stop).await
             {
-                log_util::log_warn("gateway", &format!("connection error: {err}"));
+                let sanitized = crate::sanitize::sanitize_tunnel_error(&format!("{err:#}"));
+                log_util::log_warn("gateway", &format!("connection error: {sanitized}"));
                 if let Some(st) = &status_clone {
-                    st.record_error_without_state_change(err.to_string());
+                    st.record_error_without_state_change(sanitized);
                 }
             }
         });
@@ -338,11 +501,17 @@ enum ParsedGatewayRequest {
     Health {
         head_only: bool,
     },
+    Status {
+        head_only: bool,
+        auth_header: Option<String>,
+    },
     Forward {
         peer_name: String,
         request_is_head: bool,
         body_framing: RequestBodyFraming,
-        rewritten_head: Vec<u8>,
+        auth_header: Option<String>,
+        orig_auth_line: Option<String>,
+        rewritten_head_prefix: Vec<u8>,
     },
     Forbidden(String),
     NotFound(String),
@@ -394,6 +563,9 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
     let mut has_ws_key = false;
     let mut ws_version_seen = false;
     let mut ws_version_valid = true;
+    let mut auth_count = 0usize;
+    let mut auth_header: Option<String> = None;
+    let mut orig_auth_line: Option<String> = None;
     let mut connection_nominated: HashSet<String> = HashSet::new();
     let mut raw_headers: Vec<(String, &str)> = Vec::new();
 
@@ -423,6 +595,16 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         let val_trimmed = val.trim();
 
         match lower.as_str() {
+            "authorization" => {
+                auth_count += 1;
+                if auth_count > 1 {
+                    return ParsedGatewayRequest::BadRequest(
+                        "duplicate Authorization header".to_owned(),
+                    );
+                }
+                auth_header = Some(val_trimmed.to_owned());
+                orig_auth_line = Some(line.to_owned());
+            }
             "host" => {
                 host_count += 1;
                 if host_count > 1 {
@@ -557,6 +739,12 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
             head_only: method == "HEAD",
         };
     }
+    if (method == "GET" || method == "HEAD") && (target == "/status" || target == "/status/") {
+        return ParsedGatewayRequest::Status {
+            head_only: method == "HEAD",
+            auth_header,
+        };
+    }
 
     let (path_only, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -564,7 +752,7 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
     };
     let Some(after_prefix) = path_only.strip_prefix("/peers/") else {
         return ParsedGatewayRequest::NotFound(
-            "expected route '/peers/<peer_name>/<path>' or '/health'".to_owned(),
+            "expected route '/peers/<peer_name>/<path>', '/status', or '/health'".to_owned(),
         );
     };
     let (peer_name, sub_path) = match after_prefix.split_once('/') {
@@ -647,14 +835,30 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         out.push_str(line);
         out.push_str("\r\n");
     }
-    out.push_str("\r\n");
 
     ParsedGatewayRequest::Forward {
         peer_name: peer_name.to_owned(),
         request_is_head: method == "HEAD",
         body_framing,
-        rewritten_head: out.into_bytes(),
+        auth_header,
+        orig_auth_line,
+        rewritten_head_prefix: out.into_bytes(),
     }
+}
+
+fn finalize_forwarded_head(
+    mut prefix: Vec<u8>,
+    broker_token: Option<&BrokerToken>,
+    orig_auth_line: Option<&str>,
+) -> Vec<u8> {
+    if let Some(tok) = broker_token {
+        prefix.extend_from_slice(tok.header_line().as_bytes());
+    } else if let Some(line) = orig_auth_line {
+        prefix.extend_from_slice(line.as_bytes());
+        prefix.extend_from_slice(b"\r\n");
+    }
+    prefix.extend_from_slice(b"\r\n");
+    prefix
 }
 
 async fn read_request_head(
@@ -729,11 +933,35 @@ async fn handle_gateway_conn(
 
     match parse_and_rewrite_request_head(&head_bytes) {
         ParsedGatewayRequest::Health { head_only } => {
-            let body = serde_json::json!({
-                "ok": true,
-                "peers": table.peer_names(),
-            })
-            .to_string();
+            let body = if table.auth().is_some() {
+                serde_json::json!({ "ok": true }).to_string()
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "peers": table.peer_names(),
+                })
+                .to_string()
+            };
+            write_http_json_response(&mut local, "200 OK", &body, head_only).await?;
+            Ok(())
+        }
+        ParsedGatewayRequest::Status {
+            head_only,
+            auth_header,
+        } => {
+            if let Some(auth) = table.auth()
+                && !auth.verify_header(auth_header.as_deref())
+            {
+                write_http_unauthorized_json_response(
+                    &mut local,
+                    r#"{"error":"unauthorized gateway request"}"#,
+                    head_only,
+                )
+                .await?;
+                return Ok(());
+            }
+            let body = serde_json::to_string(&table.status_snapshot())
+                .unwrap_or_else(|_| r#"{"ok":false}"#.to_owned());
             write_http_json_response(&mut local, "200 OK", &body, head_only).await?;
             Ok(())
         }
@@ -756,7 +984,9 @@ async fn handle_gateway_conn(
             peer_name,
             request_is_head,
             body_framing,
-            rewritten_head,
+            auth_header,
+            orig_auth_line,
+            rewritten_head_prefix,
         } => {
             match body_framing {
                 RequestBodyFraming::None | RequestBodyFraming::WebSocketUpgrade
@@ -784,97 +1014,102 @@ async fn handle_gateway_conn(
                 _ => {}
             }
 
-            let Some(peer) = table.get(&peer_name) else {
+            let (auth, peer_opt) = table.snapshot_auth_and_peer(&peer_name);
+            if let Some(gw_auth) = &auth
+                && !gw_auth.verify_header(auth_header.as_deref())
+            {
+                write_http_unauthorized_json_response(
+                    &mut local,
+                    r#"{"error":"unauthorized gateway request"}"#,
+                    request_is_head,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let Some(peer) = peer_opt else {
                 let body =
                     serde_json::json!({ "error": format!("unknown gateway peer '{peer_name}'") })
                         .to_string();
-                write_http_json_response(&mut local, "404 Not Found", &body, false).await?;
+                write_http_json_response(&mut local, "404 Not Found", &body, request_is_head)
+                    .await?;
                 return Ok(());
             };
-            let _stream_guard = status.as_ref().map(ConnectStatus::enter_stream);
-            let dial_res = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
-                res = tokio::time::timeout(
-                    UPSTREAM_CONNECT_TIMEOUT,
-                    peer.dialer.dial(&peer.relay_host, peer.relay_port),
-                ) => res,
-            };
-            let remote_tcp = match dial_res {
-                Ok(Ok(tcp)) => tcp,
-                Ok(Err(err)) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "502 Bad Gateway",
-                        r#"{"error":"upstream relay dial failed"}"#,
-                        false,
-                    )
-                    .await;
-                    return Err(err)
-                        .with_context(|| format!("gateway peer '{peer_name}' dial failed"));
-                }
-                Err(_) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "504 Gateway Timeout",
-                        r#"{"error":"upstream relay dial timed out"}"#,
-                        false,
-                    )
-                    .await;
-                    bail!("gateway peer '{peer_name}' dial timed out");
-                }
-            };
-            configure_tcp_stream(&remote_tcp);
 
-            let server_name = ServerName::try_from(peer.sni.clone())
-                .map_err(|_| anyhow::anyhow!("invalid routing SNI for peer '{peer_name}'"))?;
-            let connector = peer
-                .tls_cache
-                .get_connector(&format!("gateway/{peer_name}"))
-                .await;
-            let tls_res = tokio::select! {
-                _ = stop.cancelled() => return Ok(()),
-                res = tokio::time::timeout(
-                    UPSTREAM_CONNECT_TIMEOUT,
-                    connector.connect(server_name, remote_tcp),
-                ) => res,
+            if peer.policy == NodePolicy::Paused {
+                let body = serde_json::json!({
+                    "error": format!("gateway peer '{}' is paused", peer.name)
+                })
+                .to_string();
+                write_http_json_response(
+                    &mut local,
+                    "503 Service Unavailable",
+                    &body,
+                    request_is_head,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            // Never leak the gateway's own Bearer token upstream when gateway auth is active.
+            let passthrough_auth = if auth.is_some() {
+                None
+            } else {
+                orig_auth_line.as_deref()
             };
-            let tls = match tls_res {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(err)) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "502 Bad Gateway",
-                        r#"{"error":"upstream TLS handshake or SPKI pin verification failed"}"#,
-                        false,
-                    )
-                    .await;
-                    return Err(err).with_context(|| {
-                        format!("gateway peer '{peer_name}' inner TLS handshake failed")
-                    });
-                }
-                Err(_) => {
-                    let _ = write_http_json_response(
-                        &mut local,
-                        "504 Gateway Timeout",
-                        r#"{"error":"upstream TLS handshake timed out"}"#,
-                        false,
-                    )
-                    .await;
-                    bail!("gateway peer '{peer_name}' TLS handshake timed out");
+            let rewritten_head = finalize_forwarded_head(
+                rewritten_head_prefix,
+                peer.broker_token.as_ref(),
+                passthrough_auth,
+            );
+
+            let _stream_guard = status.as_ref().map(ConnectStatus::enter_stream);
+            let upstream = match dial_peer_routes(&peer.name, &peer.routes, &stop).await {
+                RouteDialOutcome::Connected(dialed) => dialed.stream,
+                RouteDialOutcome::Cancelled => return Ok(()),
+                RouteDialOutcome::Failed {
+                    timed_out,
+                    tls_error,
+                    err,
+                } => {
+                    let (status_line, msg) = if timed_out && tls_error {
+                        (
+                            "504 Gateway Timeout",
+                            r#"{"error":"upstream TLS handshake timed out"}"#,
+                        )
+                    } else if timed_out {
+                        (
+                            "504 Gateway Timeout",
+                            r#"{"error":"upstream relay dial timed out"}"#,
+                        )
+                    } else if tls_error {
+                        (
+                            "502 Bad Gateway",
+                            r#"{"error":"upstream TLS handshake or SPKI pin verification failed"}"#,
+                        )
+                    } else {
+                        (
+                            "502 Bad Gateway",
+                            r#"{"error":"upstream relay dial failed"}"#,
+                        )
+                    };
+                    let _ = write_http_json_response(&mut local, status_line, msg, request_is_head)
+                        .await;
+                    return Err(err);
                 }
             };
 
             if let Some(st) = &status {
                 let metrics = st.metrics();
                 let metered = MeteredStream::new(
-                    tls,
+                    upstream,
                     Arc::clone(&metrics.bytes_rx),
                     Arc::clone(&metrics.bytes_tx),
                 );
                 drive_gateway_upstream_exchange(
                     local,
                     metered,
-                    &peer_name,
+                    &peer.name,
                     request_is_head,
                     body_framing,
                     rewritten_head,
@@ -885,8 +1120,8 @@ async fn handle_gateway_conn(
             } else {
                 drive_gateway_upstream_exchange(
                     local,
-                    tls,
-                    &peer_name,
+                    upstream,
+                    &peer.name,
                     request_is_head,
                     body_framing,
                     rewritten_head,
@@ -919,7 +1154,9 @@ Content-Length: 2\r\n\r\n";
             peer_name,
             request_is_head,
             body_framing,
-            rewritten_head,
+            auth_header,
+            orig_auth_line,
+            rewritten_head_prefix,
         } = parsed
         else {
             panic!("expected Forward, got {parsed:?}");
@@ -927,7 +1164,10 @@ Content-Length: 2\r\n\r\n";
         assert!(!request_is_head);
         assert_eq!(body_framing, RequestBodyFraming::ContentLength(2));
         assert_eq!(peer_name, "alice");
-        let text = String::from_utf8(rewritten_head).unwrap();
+        assert_eq!(auth_header.as_deref(), Some("Bearer secret-token"));
+        let finalized =
+            finalize_forwarded_head(rewritten_head_prefix, None, orig_auth_line.as_deref());
+        let text = String::from_utf8(finalized).unwrap();
         assert!(text.starts_with("POST /mcp?session=1 HTTP/1.1\r\n"));
         assert!(text.contains("\r\nHost: 127.0.0.1\r\n"));
         assert!(text.contains("\r\nConnection: close\r\n"));
@@ -1014,12 +1254,24 @@ Content-Length: 2\r\n\r\n";
         let bogus = parse_and_rewrite_request_head(
             b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: bogus\r\nConnection: Upgrade\r\n\r\n",
         );
-        let ParsedGatewayRequest::Forward { rewritten_head, .. } = bogus else {
+        let ParsedGatewayRequest::Forward {
+            rewritten_head_prefix,
+            ..
+        } = bogus
+        else {
             panic!("expected Forward");
         };
-        let text = String::from_utf8(rewritten_head).unwrap();
+        let text = String::from_utf8(rewritten_head_prefix).unwrap();
         assert!(text.contains("\r\nConnection: close\r\n"));
         assert!(!text.contains("Upgrade:"));
+
+        // Duplicate Authorization header MUST be rejected (prevents auth smuggling)
+        assert!(matches!(
+            parse_and_rewrite_request_head(
+                b"POST /peers/alice/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"
+            ),
+            ParsedGatewayRequest::BadRequest(_)
+        ));
 
         // Unsupported or duplicate Transfer-Encoding must be rejected
         assert!(matches!(
@@ -1033,12 +1285,14 @@ Content-Length: 2\r\n\r\n";
             "GET /peers/bob/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc=\r\n\r\n",
             "GET /peers/bob/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc=\r\nSec-WebSocket-Version: 8\r\n\r\n",
         ] {
-            let ParsedGatewayRequest::Forward { rewritten_head, .. } =
-                parse_and_rewrite_request_head(bad_ws.as_bytes())
+            let ParsedGatewayRequest::Forward {
+                rewritten_head_prefix,
+                ..
+            } = parse_and_rewrite_request_head(bad_ws.as_bytes())
             else {
                 panic!("expected Forward");
             };
-            let s = String::from_utf8(rewritten_head).unwrap();
+            let s = String::from_utf8(rewritten_head_prefix).unwrap();
             assert!(s.contains("\r\nConnection: close\r\n"), "got: {s}");
         }
     }
@@ -1070,7 +1324,7 @@ Content-Length: 2\r\n\r\n";
         let ParsedGatewayRequest::Forward {
             peer_name,
             body_framing,
-            rewritten_head,
+            rewritten_head_prefix,
             ..
         } = upgrade
         else {
@@ -1078,7 +1332,7 @@ Content-Length: 2\r\n\r\n";
         };
         assert_eq!(peer_name, "bob");
         assert_eq!(body_framing, RequestBodyFraming::WebSocketUpgrade);
-        let text = String::from_utf8(rewritten_head).unwrap();
+        let text = String::from_utf8(rewritten_head_prefix).unwrap();
         assert!(text.contains("\r\nConnection: Upgrade\r\n"));
         assert!(text.contains("\r\nUpgrade: websocket\r\n"));
     }
@@ -1089,6 +1343,8 @@ Content-Length: 2\r\n\r\n";
             run_gateway(
                 GatewayConfig {
                     listen: "0.0.0.0:0".parse().unwrap(),
+                    default_peer: None,
+                    auth_token_file: None,
                     peers: vec![],
                 },
                 None,
@@ -1207,16 +1463,13 @@ Content-Length: 2\r\n\r\n";
 
         // 3. Hot-add alice WITHOUT restarting gateway!
         table
-            .replace_peers(&[GatewayPeer {
-                name: "alice".to_owned(),
-                relay_host: "127.0.0.1".to_owned(),
-                relay_port: backend_port,
-                sni: validate_sni_hostname("alice.reach.internal").unwrap(),
-                pinned_spki_sha256: vec![pin],
-                proxy: None,
-                client_cert: None,
-                client_key: None,
-            }])
+            .replace_peers(&[GatewayPeer::single_tls(
+                "alice".to_owned(),
+                "127.0.0.1".to_owned(),
+                backend_port,
+                validate_sni_hostname("alice.reach.internal").unwrap(),
+                vec![pin],
+            )])
             .unwrap();
 
         let mut c2 = TcpStream::connect(gw_addr).await.unwrap();
@@ -1360,16 +1613,13 @@ Content-Length: 2\r\n\r\n";
             }
         });
 
-        let table = GatewayPeerTable::new(&[GatewayPeer {
-            name: "evil".to_owned(),
-            relay_host: "127.0.0.1".to_owned(),
-            relay_port: backend_port,
-            sni: validate_sni_hostname("evil.reach.internal").unwrap(),
-            pinned_spki_sha256: vec![pin],
-            proxy: None,
-            client_cert: None,
-            client_key: None,
-        }])
+        let table = GatewayPeerTable::new(&[GatewayPeer::single_tls(
+            "evil".to_owned(),
+            "127.0.0.1".to_owned(),
+            backend_port,
+            validate_sni_hostname("evil.reach.internal").unwrap(),
+            vec![pin],
+        )])
         .unwrap();
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
@@ -1465,5 +1715,167 @@ Content-Length: 2\r\n\r\n";
         let _ = gw_task.await;
         let _ = backend_task.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gateway_preserves_route_health_on_reload_sanitizes_errors_and_aborts_on_client_disconnect()
+     {
+        use crate::dialer::ProxyConfig;
+
+        // 1. Failing proxy route must sanitize credentials & paths in /status and preserve cooldown across
+        // hot-reload when route fingerprint is unchanged, while resetting cooldown when route target changes!
+        let fake_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_proxy_port = fake_proxy_listener.local_addr().unwrap().port();
+        let _proxy_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = fake_proxy_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 407 Denied http://alice:top-secret-pass@proxy.internal /home/alice/secret.key\r\n\r\n",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let dead_proxy = ProxyConfig::parse(&format!(
+            "http://alice:top-secret-pass@127.0.0.1:{fake_proxy_port}"
+        ))
+        .unwrap();
+        let peer_v1 = GatewayPeer {
+            name: "FriendBox".to_owned(),
+            description: Some("v1".to_owned()),
+            policy: NodePolicy::Full,
+            token_file: None,
+            read_only_token_file: None,
+            routes: vec![GatewayRoute::Tls {
+                label: Some("relay".to_owned()),
+                host: "relay.example.com".to_owned(),
+                port: 443,
+                sni: "friend.reach.internal".to_owned(),
+                pinned_spki_sha256: vec![[7u8; 32]],
+                proxy: Some(dead_proxy.clone()),
+                client_cert: None,
+                client_key: None,
+                connect_timeout_ms: Some(2_000),
+            }],
+        };
+        let table = GatewayPeerTable::from_config(&GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            default_peer: Some("friendbox".to_owned()),
+            auth_token_file: None,
+            peers: vec![peer_v1.clone()],
+        })
+        .unwrap();
+        assert_eq!(
+            table.status_snapshot().default_peer.as_deref(),
+            Some("FriendBox"),
+            "default_peer must canonicalize case-insensitively"
+        );
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_stop = CancellationToken::new();
+        let status = ConnectStatus::new("gateway", true);
+        let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
+            gw_listener,
+            table.clone(),
+            32,
+            Some(status.clone()),
+            gw_stop.clone(),
+        ));
+
+        // Case-insensitive route lookup `/peers/FRIENDBOX/mcp` triggers dial failure -> cooldown + sanitized error.
+        let mut c_fail = TcpStream::connect(gw_addr).await.unwrap();
+        c_fail
+            .write_all(b"GET /peers/FRIENDBOX/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut fail_resp = String::new();
+        c_fail.read_to_string(&mut fail_resp).await.unwrap();
+        assert!(
+            fail_resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "{fail_resp}"
+        );
+
+        let snap1 = table.status_snapshot();
+        let r1 = &snap1.peers[0].routes[0];
+        assert!(!r1.healthy && r1.cooldown_secs > 0);
+        let err_msg = r1.last_error.as_deref().unwrap_or("");
+        assert!(
+            !err_msg.contains("top-secret-pass"),
+            "route last_error leaked proxy password: {err_msg}"
+        );
+
+        // Hot-reload changing only peer description: route fingerprint is unchanged -> cooldown preserved!
+        let mut peer_v2 = peer_v1.clone();
+        peer_v2.description = Some("v2-updated".to_owned());
+        table
+            .replace_config(&GatewayConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                default_peer: Some("FRIENDBOX".to_owned()),
+                auth_token_file: None,
+                peers: vec![peer_v2],
+            })
+            .unwrap();
+        let snap2 = table.status_snapshot();
+        assert_eq!(snap2.peers[0].description.as_deref(), Some("v2-updated"));
+        assert!(
+            !snap2.peers[0].routes[0].healthy && snap2.peers[0].routes[0].cooldown_secs > 0,
+            "unchanged route must preserve cooldown across hot-reload"
+        );
+
+        // Hot-reload pointing to a live local loopback backend: route fingerprint changed -> cooldown reset!
+        let slow_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_backend.local_addr().unwrap();
+        let (upstream_accepted_tx, upstream_accepted_rx) = tokio::sync::oneshot::channel();
+        let (upstream_closed_tx, upstream_closed_rx) = tokio::sync::oneshot::channel();
+        let slow_task = tokio::spawn(async move {
+            let (mut sock, _) = slow_backend.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let _ = upstream_accepted_tx.send(());
+            let mut drain = [0u8; 64];
+            let _ = sock.read(&mut drain).await;
+            let _ = upstream_closed_tx.send(());
+        });
+
+        let peer_local = GatewayPeer {
+            name: "FriendBox".to_owned(),
+            description: Some("local".to_owned()),
+            policy: NodePolicy::Full,
+            token_file: None,
+            read_only_token_file: None,
+            routes: vec![GatewayRoute::Local {
+                label: Some("local".to_owned()),
+                target: slow_addr,
+                connect_timeout_ms: Some(1_000),
+            }],
+        };
+        table.replace_peers(&[peer_local]).unwrap();
+        assert!(
+            table.status_snapshot().peers[0].routes[0].healthy,
+            "modified route must start with fresh healthy state"
+        );
+
+        // 2. Downstream client disconnect while waiting on slow upstream must abort upstream immediately!
+        let mut c_slow = TcpStream::connect(gw_addr).await.unwrap();
+        c_slow
+            .write_all(
+                b"POST /peers/friendbox/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        upstream_accepted_rx.await.unwrap();
+        drop(c_slow);
+
+        tokio::time::timeout(Duration::from_secs(1), upstream_closed_rx)
+            .await
+            .expect("gateway must abort upstream stream immediately when local client disconnects")
+            .unwrap();
+
+        gw_stop.cancel();
+        let _ = gw_task.await;
+        let _ = slow_task.await;
     }
 }

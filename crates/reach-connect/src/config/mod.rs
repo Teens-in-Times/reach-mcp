@@ -2,9 +2,11 @@
 mod endpoints;
 mod validate;
 
+pub use crate::relay::gateway_auth::NodePolicy;
 pub use endpoints::{
     DEFAULT_RELAY_MAX_STREAMS, DEFAULT_RELAY_PORT, EndpointConfig, GatewayEndpointConfig,
-    GatewayPeerConfig, MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
+    GatewayLocalRouteConfig, GatewayPeerConfig, GatewayRouteConfig, GatewayTlsRouteConfig,
+    MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
     RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
 };
 
@@ -87,9 +89,18 @@ impl ConnectConfig {
                     resolve_opt_rel_path(base_dir, &mut proxy.client_key);
                 }
                 EndpointConfig::Gateway(gw) => {
+                    resolve_opt_rel_path(base_dir, &mut gw.auth_token_file);
                     for peer in &mut gw.peers {
                         resolve_opt_rel_path(base_dir, &mut peer.client_cert);
                         resolve_opt_rel_path(base_dir, &mut peer.client_key);
+                        resolve_opt_rel_path(base_dir, &mut peer.token_file);
+                        resolve_opt_rel_path(base_dir, &mut peer.read_only_token_file);
+                        for route in &mut peer.routes {
+                            if let GatewayRouteConfig::Tls(t) = route {
+                                resolve_opt_rel_path(base_dir, &mut t.client_cert);
+                                resolve_opt_rel_path(base_dir, &mut t.client_key);
+                            }
+                        }
                     }
                 }
             }
@@ -446,5 +457,144 @@ mod tests {
                 "must reject endpoint name {bad_ep}"
             );
         }
+    }
+
+    #[test]
+    fn gateway_v2_multi_route_local_and_token_broker_validation() {
+        let pin_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pin_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // 1. Valid multi-route + local loopback + fail-closed Token Broker + default_peer.
+        let valid: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "name": "gateway",
+                "listen": "127.0.0.1:42400",
+                "default_peer": "laptop",
+                "auth_token_file": "keys/gw.token",
+                "peers": [
+                    {
+                        "name": "laptop",
+                        "description": "Local PC",
+                        "token_file": "keys/laptop.token",
+                        "routes": [
+                            { "kind": "local", "label": "loopback", "target": "127.0.0.1:42373" }
+                        ]
+                    },
+                    {
+                        "name": "desktop",
+                        "policy": "read_only",
+                        "token_file": "keys/desk-full.token",
+                        "read_only_token_file": "keys/desk-ro.token",
+                        "client_cert": "certs/client.crt",
+                        "client_key": "certs/client.key",
+                        "routes": [
+                            { "kind": "tls", "label": "lan", "host": "192.168.101.11", "port": 8443, "sni": "desk.local", "pinned_spki_sha256": pin_a, "connect_timeout_ms": 1500 },
+                            { "kind": "tls", "label": "relay", "host": "5.253.17.46", "port": 443, "sni": "desktop.reach.internal", "pinned_spki_sha256": pin_b }
+                        ]
+                    },
+                    {
+                        "name": "offline-box",
+                        "policy": "paused",
+                        "routes": [
+                            { "kind": "local", "target": "127.0.0.1:42373" }
+                        ]
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        valid.validate().unwrap();
+
+        // 2. Reject non-loopback Local route target.
+        let bad_local: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [{
+                    "name": "lan-plain",
+                    "routes": [{ "kind": "local", "target": "192.168.101.11:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(bad_local.validate().is_err());
+
+        // 3. Reject mixing routes[] with legacy relay_host.
+        let mixed: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [{
+                    "name": "dup",
+                    "relay_host": "1.2.3.4",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(mixed.validate().is_err());
+
+        // 4. Fail-closed Token Broker: token_file without gateway auth_token_file MUST fail.
+        let broker_no_auth: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [{
+                    "name": "laptop",
+                    "token_file": "keys/laptop.token",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(broker_no_auth.validate().is_err());
+
+        // 5. Fail-closed Token Broker: gateway auth_token_file with peer missing token_file MUST fail.
+        let auth_no_peer_tok: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "auth_token_file": "keys/gw.token",
+                "peers": [{
+                    "name": "laptop",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(auth_no_peer_tok.validate().is_err());
+
+        // 6. Fail-closed ReadOnly policy: read_only with token_file but NO read_only_token_file MUST fail.
+        let ro_missing_tok: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "auth_token_file": "keys/gw.token",
+                "peers": [{
+                    "name": "desktop",
+                    "policy": "read_only",
+                    "token_file": "keys/desk-full.token",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(ro_missing_tok.validate().is_err());
+
+        // 7. Unknown default_peer MUST fail.
+        let bad_default: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "default_peer": "nonexistent",
+                "peers": [{
+                    "name": "laptop",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(bad_default.validate().is_err());
     }
 }

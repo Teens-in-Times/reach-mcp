@@ -1,263 +1,145 @@
-/* Architectural Schematic Topology Canvas & CSP-Safe Pure SVG Telemetry Visualizations */
+/* Reach Workbench — live topology canvas and CSP-safe native SVG telemetry visualizations. */
 
+/* ── Architectural topology schematic ────────────────────────────────── */
 .topo-canvas {
-  padding: 16px;
-  border-radius: 13px;
-  background-color: var(--surface);
-  background-image:
-    radial-gradient(640px 220px at 50% 0%, var(--accent-soft), transparent 72%),
-    radial-gradient(var(--grid-dot) 1px, transparent 1px);
-  background-size: 100% 100%, 18px 18px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background-color: var(--surface-2);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
   border: 1px solid var(--line);
 }
-
 .topo-flow {
   display: grid;
-  grid-template-columns: minmax(0, 1.05fr) 36px minmax(0, 1.12fr) 36px minmax(0, 1.08fr) 36px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.05fr) 42px minmax(0, 1.14fr) 42px minmax(0, 1.08fr) 42px minmax(0, 1fr);
   align-items: stretch;
   gap: 0;
 }
-
 .topo-node {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px 15px;
-  border-radius: 12px;
-  background: var(--paper);
+  gap: 6px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
   border: 1px solid var(--line);
-  box-shadow: var(--shadow-xs);
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
 }
-
 .topo-node.clickable { cursor: pointer; }
-.topo-node.clickable:hover {
-  border-color: var(--accent-border);
-  box-shadow: var(--shadow-hover);
-  transform: translateY(-2px);
-}
-
+.topo-node.clickable:hover { border-color: var(--accent-border); background: var(--surface); }
 .topo-node.online { border-color: var(--ok-border); }
-.topo-node.core {
-  border-color: var(--accent-border);
-  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--paper) 65%);
-}
+.topo-node.core { border-color: var(--accent-border); background: var(--accent-soft); }
 .topo-node.warn { border-color: var(--warn-border); }
 
-.topo-stage-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.topo-stage-tag {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-  text-transform: uppercase;
-  white-space: nowrap;
-}
-
-.topo-node-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.topo-node-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 650;
-}
-
+.topo-stage-row { display: flex; align-items: center; justify-content: space-between; gap: 5px; min-height: 18px; }
+.topo-stage-tag { font-family: var(--font-mono); font-size: 9px; font-weight: 600; letter-spacing: 0.06em; color: var(--muted); text-transform: uppercase; white-space: nowrap; }
+.topo-node-head { display: flex; align-items: center; gap: 7px; }
+.topo-node-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; }
 .topo-node-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
+  width: 23px;
+  height: 23px;
+  border-radius: var(--radius-sm);
   display: inline-grid;
   place-items: center;
   background: var(--accent-soft);
   color: var(--accent-text);
   flex-shrink: 0;
+  border: 1px solid var(--accent-border);
 }
-
-.topo-node.online .topo-node-icon { background: var(--ok-bg); color: var(--ok); }
-.topo-node.warn .topo-node-icon { background: var(--warn-bg); color: var(--warn); }
-
-.topo-node-metric {
-  font-size: 18px;
-  font-weight: 750;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-.topo-node-sub {
-  font-size: 11.5px;
-  color: var(--ink-soft);
-  overflow-wrap: anywhere;
-}
-
-.topo-ep-list { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
-
+.topo-node-icon .ico { width: 13px; height: 13px; }
+.topo-node.online .topo-node-icon { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+.topo-node.warn .topo-node-icon { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
+.topo-node-metric { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; color: var(--ink); }
+.topo-node-sub { font-size: 11px; color: var(--ink-soft); overflow-wrap: anywhere; line-height: 1.45; }
+.topo-ep-list { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
 .topo-ep-chip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 4px 8px;
-  border-radius: 7px;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
   border: 1px solid var(--line-soft);
-  font-size: 11px;
+  font-size: 10.5px;
   font-family: var(--font-mono);
 }
 
 .topo-link { display: grid; place-items: center; }
-.topo-link svg { width: 40px; height: 28px; overflow: visible; }
-.topo-link-track { stroke: var(--line-strong); stroke-width: 1.8; fill: none; }
-.topo-link-flow { stroke: var(--accent); stroke-width: 2.2; stroke-dasharray: 5 8; stroke-linecap: round; fill: none; }
+.topo-link svg { width: 42px; height: 28px; overflow: visible; }
+.topo-link-track { stroke: var(--line-strong); stroke-width: 1.4; fill: none; }
+.topo-link-flow { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 8; stroke-linecap: round; fill: none; }
 .topo-link-arrow { fill: var(--muted); }
-
 .topo-link.online .topo-link-flow { stroke: var(--ok-dot); animation: dash-flow 1.3s linear infinite; }
 .topo-link.online .topo-link-arrow { fill: var(--ok-dot); }
 .topo-link.active .topo-link-flow { stroke: var(--accent); animation: dash-flow 1.6s linear infinite; }
 .topo-link.active .topo-link-arrow { fill: var(--accent); }
 .topo-link.idle .topo-link-flow { stroke: var(--muted); opacity: 0.35; }
 
-/* Telemetry KPIs & Cards */
-.metrics-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
+/* ── Telemetry KPIs & cards ──────────────────────────────────────────── */
+.metrics-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin-bottom: 10px; }
 .metrics-kpi-card {
-  padding: 13px 15px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-
-.metrics-kpi-card strong { font-size: 21px; font-weight: 750; letter-spacing: -0.025em; }
-.metrics-kpi-sub { font-size: 11.5px; color: var(--muted); }
-
-.metrics-card {
-  padding: 16px 18px;
-  border-radius: 12px;
-  background: var(--surface);
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
   border: 1px solid var(--line);
 }
+.metrics-kpi-card .meta-label { font-size: 9.5px; }
+.metrics-kpi-card strong { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink); }
+.metrics-kpi-sub { font-size: 11px; color: var(--muted); }
 
-.metrics-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 12px;
-  flex-wrap: wrap;
-}
-
-.metrics-card-title { font-size: 13px; font-weight: 650; color: var(--ink); margin-bottom: 10px; }
+.metrics-card { padding: 12px 14px; border-radius: var(--radius-md); background: var(--bg); border: 1px solid var(--line); }
+.metrics-card-head { display: flex; align-items: center; justify-content: space-between; gap: 9px; margin-bottom: 10px; flex-wrap: wrap; }
+.metrics-card-title { font-size: 12px; font-weight: 600; color: var(--ink); margin-bottom: 9px; }
 .metrics-card-head .metrics-card-title { margin-bottom: 0; }
+.metrics-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
 
-.metrics-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 14px;
-}
-
-/* Radial SVG Gauges */
-.gauge-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
+/* ── Radial SVG gauges ───────────────────────────────────────────────── */
+.gauge-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin-bottom: 10px; }
 .gauge-card {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: var(--surface);
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
   border: 1px solid var(--line);
 }
-
-.gauge-svg { width: 66px; height: 66px; flex-shrink: 0; }
-.gauge-track { fill: none; stroke: var(--line); stroke-width: 6; }
-.gauge-fill { fill: none; stroke-width: 6; stroke-linecap: round; transition: stroke-dashoffset 0.5s ease; }
+.gauge-svg { width: 60px; height: 60px; flex-shrink: 0; }
+.gauge-track { fill: none; stroke: var(--line); stroke-width: 6.5; }
+.gauge-fill { fill: none; stroke-width: 6.5; stroke-linecap: round; transition: stroke-dashoffset 0.5s var(--ease-smooth); }
 .gauge-fill.ok { stroke: var(--ok-dot); }
 .gauge-fill.accent { stroke: var(--accent); }
 .gauge-fill.cyan { stroke: var(--cyan-dot); }
 .gauge-fill.warn { stroke: var(--warn-dot); }
-.gauge-fill.err { stroke: var(--danger); }
+.gauge-fill.err { stroke: var(--danger-dot); }
+.gauge-val { font-size: 12px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
+.gauge-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.gauge-meta strong { font-size: 12.5px; font-weight: 600; }
+.gauge-meta span { font-size: 11px; color: var(--muted); }
 
-.gauge-val { font-size: 12px; font-weight: 750; fill: var(--ink); font-variant-numeric: tabular-nums; }
-.gauge-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.gauge-meta strong { font-size: 13.5px; font-weight: 650; }
-.gauge-meta span { font-size: 11.5px; color: var(--muted); }
-
-/* CSP-Safe Pure SVG Stacked Bar & Horizontal Bar Chart */
-.stacked-svg {
-  display: block;
-  width: 100%;
-  height: 12px;
-  border-radius: 999px;
-  overflow: hidden;
-  margin-bottom: 12px;
-}
-
+/* ── Stacked bar & horizontal bar chart ──────────────────────────────── */
+.stacked-svg { display: block; width: 100%; height: 11px; border-radius: var(--radius-pill); overflow: hidden; margin-bottom: 10px; }
 .stacked-track { fill: var(--surface-strong); }
 .stacked-seg.ok { fill: var(--ok-dot); }
 .stacked-seg.warn { fill: var(--warn-dot); }
-.stacked-seg.err { fill: var(--danger); }
+.stacked-seg.err { fill: var(--danger-dot); }
 .stacked-seg.muted { fill: var(--muted); }
 
-.bar-chart { display: flex; flex-direction: column; gap: 10px; }
-
-.bar-row {
-  display: grid;
-  grid-template-columns: 138px minmax(0, 1fr) 120px;
-  align-items: center;
-  gap: 11px;
-  font-size: 12px;
-}
-
-.bar-label { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.bar-chart { display: flex; flex-direction: column; gap: 7px; }
+.bar-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) 130px; align-items: center; gap: 10px; font-size: 11.5px; }
+.bar-label { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .bar-label code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-
-.bar-svg {
-  display: block;
-  width: 100%;
-  height: 10px;
-  border-radius: 999px;
-  overflow: hidden;
-}
-
+.bar-svg { display: block; width: 100%; height: 9px; border-radius: var(--radius-pill); overflow: hidden; }
 .bar-svg-track { fill: var(--surface-strong); }
 .bar-svg-fill.inner { fill: var(--accent); }
 .bar-svg-fill.outer { fill: var(--ok-dot); }
 .bar-val { text-align: right; color: var(--ink-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
-
-/* Structured Ergonomics Mini-Grid */
-.erg-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
+.erg-grid { display: flex; flex-wrap: wrap; gap: 5px; }
 
 @media (max-width: 1120px) {
   .topo-flow { grid-template-columns: 1fr; gap: 6px; }
@@ -266,5 +148,9 @@
 }
 
 @media (max-width: 640px) {
-  .bar-row { grid-template-columns: 96px minmax(0, 1fr) 88px; }
+  .topo-canvas { padding: 10px; }
+  .metrics-card { padding: 10px 11px; }
+  .gauge-card { padding: 9px 11px; }
+  .bar-row { grid-template-columns: 92px minmax(0, 1fr) 86px; gap: 7px; }
+  .gauge-svg { width: 52px; height: 52px; }
 }
