@@ -159,15 +159,18 @@ impl PreparedPeer {
             .map(|p| vec![false; p.routes.len()])
             .unwrap_or_default();
         let mut routes = Vec::with_capacity(peer.routes.len());
+        let mut seen_labels = HashSet::with_capacity(peer.routes.len());
         for (idx, r) in peer.routes.iter().enumerate() {
             let prev_arg = prev.map(|p| (p.routes.as_slice(), claimed.as_mut_slice()));
-            routes.push(PreparedRoute::from_route_with_prev(
-                &peer.name,
-                idx,
-                r,
-                has_fallback,
-                prev_arg,
-            )?);
+            let prepared =
+                PreparedRoute::from_route_with_prev(&peer.name, idx, r, has_fallback, prev_arg)?;
+            ensure!(
+                seen_labels.insert(prepared.label().to_ascii_lowercase()),
+                "gateway peer '{}' has duplicate route label '{}' (case-insensitive)",
+                peer.name,
+                prepared.label()
+            );
+            routes.push(prepared);
         }
         Ok(Self {
             name: peer.name.clone(),

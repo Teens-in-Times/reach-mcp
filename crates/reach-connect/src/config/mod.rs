@@ -596,5 +596,37 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_default.validate().is_err());
+
+        // 8. Fail-closed ReadOnly policy without Token Broker MUST fail (prevents unbrokered full-access passthrough).
+        let unbrokered_ro: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [{
+                    "name": "laptop",
+                    "policy": "read_only",
+                    "routes": [{ "kind": "local", "target": "127.0.0.1:42373" }]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(unbrokered_ro.validate().is_err());
+
+        // 9. Duplicate route labels (explicit or colliding with auto-generated default labels) MUST fail.
+        let dup_route_labels: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "gateway",
+                "listen": "127.0.0.1:42400",
+                "peers": [{
+                    "name": "desktop",
+                    "routes": [
+                        { "kind": "tls", "label": "tls-2", "host": "192.168.1.10", "port": 8443, "sni": "desk.local", "pinned_spki_sha256": pin_a },
+                        { "kind": "tls", "host": "5.253.17.46", "port": 443, "sni": "desktop.reach.internal", "pinned_spki_sha256": pin_b }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        assert!(dup_route_labels.validate().is_err());
     }
 }

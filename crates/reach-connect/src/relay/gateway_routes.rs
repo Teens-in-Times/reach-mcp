@@ -338,12 +338,7 @@ impl PreparedRoute {
                     "gateway peer '{peer_name}' local route target port must be positive"
                 );
                 let timeout = resolve_connect_timeout(*connect_timeout_ms, true)?;
-                let route_label = label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("local-{}", idx + 1));
+                let route_label = resolve_route_label(peer_name, idx, label.as_deref(), "local")?;
                 let dial_label: Arc<str> = Arc::from(format!("gateway/{peer_name}/{route_label}"));
                 let fingerprint = RouteFingerprint::Local {
                     target: *target,
@@ -392,12 +387,7 @@ impl PreparedRoute {
                 })?;
                 let fast_default = has_fallback && is_fast_lan_or_overlay_host(host);
                 let timeout = resolve_connect_timeout(*connect_timeout_ms, fast_default)?;
-                let route_label = label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("tls-{}", idx + 1));
+                let route_label = resolve_route_label(peer_name, idx, label.as_deref(), "tls")?;
                 let dial_label: Arc<str> = Arc::from(format!("gateway/{peer_name}/{route_label}"));
                 let proxy_fp = proxy.as_ref().map(ProxyFingerprint::from_proxy);
 
@@ -496,6 +486,10 @@ impl PreparedRoute {
         }
     }
 
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+
     fn snapshot(&self, now: Instant) -> RouteStatusSnapshot {
         let guard = lock_or_recover(&self.health);
         let cooldown_secs = guard.cooldown_remaining_secs(now);
@@ -509,6 +503,31 @@ impl PreparedRoute {
             last_ok_unix: guard.last_ok_unix,
             last_error: guard.last_error.clone(),
         }
+    }
+}
+
+fn resolve_route_label(
+    peer_name: &str,
+    idx: usize,
+    raw: Option<&str>,
+    default_prefix: &str,
+) -> Result<String> {
+    match raw {
+        Some(lbl) => {
+            let trimmed = lbl.trim();
+            ensure!(
+                !trimmed.is_empty(),
+                "gateway peer '{peer_name}' route #{} label must not be empty",
+                idx + 1
+            );
+            ensure!(
+                !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f),
+                "gateway peer '{peer_name}' route #{} label '{trimmed}' must not contain whitespace or control bytes",
+                idx + 1
+            );
+            Ok(trimmed.to_owned())
+        }
+        None => Ok(format!("{default_prefix}-{}", idx + 1)),
     }
 }
 

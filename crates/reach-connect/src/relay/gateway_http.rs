@@ -779,6 +779,14 @@ enum ExchangeFault {
     Upstream(anyhow::Error),
 }
 
+/// Drive a single strictly-framed HTTP/1.1 request/response (or WebSocket upgrade) exchange.
+///
+/// Transport contract:
+/// - Enforces one request per downstream TCP connection (`Connection: close`) and rejects any
+///   pipelined trailing bytes beyond the framed request body.
+/// - Does not support downstream TCP half-close (`SHUT_WR` before reading the response): once the
+///   request body completes, an EOF (`Ok(0)`) or error on `local_rd` is treated as immediate client
+///   disconnect so aborted MCP tool calls and closed SSE streams cancel slow upstreams promptly.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + Unpin>(
     mut local: TcpStream,
@@ -992,6 +1000,9 @@ pub(super) async fn drive_gateway_upstream_exchange<U: AsyncRead + AsyncWrite + 
 
         match phase1 {
             Ok(Some(mut local_rd)) => {
+                // Standard HTTP/MCP clients keep both socket halves open until the response ends,
+                // while socket close with an empty recv buffer emits FIN (`Ok(0)`). Treating `Ok(0)`
+                // as immediate client abort tears down slow upstream executions without delay.
                 let mut probe = [0u8; 16];
                 tokio::select! {
                     resp_res = &mut resp_fut => resp_res.map_err(ExchangeFault::Upstream),

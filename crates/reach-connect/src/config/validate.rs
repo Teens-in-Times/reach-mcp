@@ -554,11 +554,41 @@ impl GatewayPeerConfig {
             self.relay_host.is_none() && self.relay_port.is_none(),
             "{peer_ctx}: cannot combine `routes` with legacy `relay_host`/`relay_port`"
         );
+        let mut seen_labels = std::collections::BTreeSet::new();
+        let mut check_route_label = |route_ctx: &str,
+                                     raw: Option<&str>,
+                                     prefix: &str,
+                                     idx: usize|
+         -> Result<Option<String>> {
+            let (clean_opt, effective) = match raw {
+                Some(lbl) => {
+                    let trimmed = lbl.trim();
+                    ensure!(
+                        !trimmed.is_empty(),
+                        "{route_ctx}: route label must not be empty"
+                    );
+                    ensure!(
+                        !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f),
+                        "{route_ctx}: route label '{trimmed}' must not contain whitespace or control bytes"
+                    );
+                    (Some(trimmed.to_owned()), trimmed.to_owned())
+                }
+                None => (None, format!("{prefix}-{}", idx + 1)),
+            };
+            ensure!(
+                seen_labels.insert(effective.to_ascii_lowercase()),
+                "{route_ctx}: duplicate route label '{effective}' in peer '{}' (case-insensitive)",
+                self.name
+            );
+            Ok(clean_opt)
+        };
         let mut out = Vec::with_capacity(self.routes.len());
         for (idx, route) in self.routes.iter().enumerate() {
             let route_ctx = format!("{peer_ctx}, route #{}", idx + 1);
             match route {
                 GatewayRouteConfig::Local(local) => {
+                    let clean_label =
+                        check_route_label(&route_ctx, local.label.as_deref(), "local", idx)?;
                     ensure!(
                         local.target.ip().is_loopback(),
                         "{route_ctx}: local route target ({}) must be a loopback address (127.0.0.1 or ::1)",
@@ -570,12 +600,14 @@ impl GatewayPeerConfig {
                     );
                     validate_opt_timeout_ms(&route_ctx, local.connect_timeout_ms)?;
                     out.push(GatewayRoute::Local {
-                        label: local.label.clone(),
+                        label: clean_label,
                         target: local.target,
                         connect_timeout_ms: local.connect_timeout_ms,
                     });
                 }
                 GatewayRouteConfig::Tls(tls) => {
+                    let clean_label =
+                        check_route_label(&route_ctx, tls.label.as_deref(), "tls", idx)?;
                     validate_host_field(endpoint_name, "route host", &tls.host)?;
                     ensure!(tls.port > 0, "{route_ctx}: port must be positive");
                     validate_opt_timeout_ms(&route_ctx, tls.connect_timeout_ms)?;
@@ -615,7 +647,7 @@ impl GatewayPeerConfig {
                         .transpose()
                         .with_context(|| format!("{route_ctx}: invalid proxy URI"))?;
                     out.push(GatewayRoute::Tls {
-                        label: tls.label.clone(),
+                        label: clean_label,
                         host: tls.host.clone(),
                         port: tls.port,
                         sni: eff_sni.to_owned(),
@@ -657,11 +689,9 @@ impl GatewayPeerConfig {
         match self.policy {
             NodePolicy::Paused => {}
             NodePolicy::ReadOnly => {
-                if self.read_only_token_file.is_none()
-                    && (gateway_auth_enabled || self.token_file.is_some())
-                {
+                if self.read_only_token_file.is_none() {
                     anyhow::bail!(
-                        "{peer_ctx}: policy 'read_only' requires `read_only_token_file` when Token Broker is enabled"
+                        "{peer_ctx}: policy 'read_only' requires `read_only_token_file` and gateway `auth_token_file`"
                     );
                 }
             }

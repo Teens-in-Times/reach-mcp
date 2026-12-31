@@ -174,12 +174,21 @@ function updateTabHeader() {
   if ($("topbar-subtitle")) $("topbar-subtitle").textContent = t(meta.subtitle);
 }
 
-function switchLocale(locale) {
+let lockedNotice = null;
+
+function renderLockedNotice() {
+  const msgEl = $("login-message");
+  if (!msgEl || !lockedNotice) return;
+  msgEl.textContent = lockedNotice.raw !== undefined ? lockedNotice.raw : t(lockedNotice.key, lockedNotice.vars);
+}
+
+export function switchLocale(locale) {
   if (locale !== "en" && locale !== "zh") return;
   if (locale === getLocale()) return;
   const snap = snapshotViewState();
   setLocale(locale);
   applyStaticI18n();
+  renderLockedNotice();
   updateTabHeader();
   syncLocaleButtons();
   syncChromeIcons();
@@ -217,21 +226,26 @@ export function selectTab(tabName, { updateHash = true } = {}) {
   }
 }
 
-function setWorkspaceVisible(visible, lockedMsg = "") {
+function setWorkspaceVisible(visible, notice = null) {
   if ($("locked")) $("locked").hidden = visible;
   if ($("workspace")) $("workspace").hidden = !visible;
   if ($("logout")) $("logout").hidden = !visible;
-  if (!visible) {
-    for (const id of DIALOG_IDS) closeDialog(id);
-    $("token-dialog-body")?.replaceChildren?.();
-    if (lockedMsg && $("login-message")) $("login-message").textContent = lockedMsg;
+  if (visible) {
+    lockedNotice = null;
+    return;
+  }
+  for (const id of DIALOG_IDS) closeDialog(id);
+  $("token-dialog-body")?.replaceChildren?.();
+  if (notice) {
+    lockedNotice = typeof notice === "string" ? { key: notice } : notice;
+    renderLockedNotice();
   }
 }
 
 function handleAuthError(err, fallbackMsg, silent = false) {
   if (err?.status === 401) {
     clearClientSession();
-    setWorkspaceVisible(false, t("登录已过期，请在本机重新运行 reach ui 获取新链接。"));
+    setWorkspaceVisible(false, { key: "登录已过期，请在本机重新运行 reach ui 获取新链接。" });
   } else if (!silent) showToast(err?.message || fallbackMsg, "err");
 }
 
@@ -313,7 +327,7 @@ export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetch
     await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
     clearClientSession();
     updateRestartBanner();
-    setWorkspaceVisible(false, t("Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。"));
+    setWorkspaceVisible(false, { key: "Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。" });
   } catch (err) { showToast(err.message || t("重启失败"), "err"); }
 }
 
@@ -323,15 +337,15 @@ export async function handleCoreUpgrade(payload = { core_only: true }, { maxAtte
     const ver = res.nextVersion ? ` v${res.nextVersion}` : "";
     clearClientSession();
     updateRestartBanner();
-    let msg;
+    let notice;
     if (res.likelyRolledBack) {
-      msg = t("Reach Core 已重启上线，但版本仍为{ver}（目标 v{target}），可能已触发自动回滚。请重新运行 reach ui 登录后在设置页或 state/upgrade-status.json 查看详情。", { ver, target: res.targetVersion });
+      notice = { key: "Reach Core 已重启上线，但版本仍为{ver}（目标 v{target}），可能已触发自动回滚。请重新运行 reach ui 登录后在设置页或 state/upgrade-status.json 查看详情。", vars: { ver, target: res.targetVersion } };
     } else if (res.unchangedVersion) {
-      msg = t("Reach Core 已重启上线，当前版本仍为{ver}（可能是同版本重装或已自动回滚）。请重新运行 reach ui 登录查看升级状态。", { ver });
+      notice = { key: "Reach Core 已重启上线，当前版本仍为{ver}（可能是同版本重装或已自动回滚）。请重新运行 reach ui 登录查看升级状态。", vars: { ver } };
     } else {
-      msg = t("Reach Core 已升级至{ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。", { ver });
+      notice = { key: "Reach Core 已升级至{ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。", vars: { ver } };
     }
-    setWorkspaceVisible(false, msg);
+    setWorkspaceVisible(false, notice);
     return true;
   } catch (err) {
     showToast(err.message || t("版本升级失败"), "err");
@@ -346,7 +360,7 @@ export async function handleCoreRollback(payload = { core_only: true }, { maxAtt
     const ver = health?.version ? ` v${health.version}` : "";
     clearClientSession();
     updateRestartBanner();
-    setWorkspaceVisible(false, t("Reach Core 已回滚至{ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。", { ver }));
+    setWorkspaceVisible(false, { key: "Reach Core 已回滚至{ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。", vars: { ver } });
     return true;
   } catch (err) {
     showToast(err.message || t("版本回滚失败"), "err");
@@ -476,7 +490,7 @@ export async function bootstrap() {
   $("logout")?.addEventListener("click", async () => {
     try { await logoutSession(); }
     catch { /* ignore transient logout errors; session is already cleared */ }
-    finally { setWorkspaceVisible(false, t("已退出登录。如需重新进入，请在本机运行 reach ui。")); }
+    finally { setWorkspaceVisible(false, { key: "已退出登录。如需重新进入，请在本机运行 reach ui。" }); }
   });
   $("banner-restart-btn")?.addEventListener("click", () => void handleCoreRestart());
   $("banner-dismiss-btn")?.addEventListener("click", () => { store.restartPending = false; updateRestartBanner(); });
@@ -493,7 +507,9 @@ export async function bootstrap() {
     try {
       globalThis.history?.replaceState?.(null, "", "#overview");
       await loginWithTicket(hash.slice("#ticket=".length).trim());
-    } catch (err) { return setWorkspaceVisible(false, err.message || t("登录链接已失效，请重新运行 reach ui。")); }
+    } catch (err) {
+      return setWorkspaceVisible(false, err?.message ? { raw: err.message } : { key: "登录链接已失效，请重新运行 reach ui。" });
+    }
   } else loadStoredSession();
   if (!store.session) return setWorkspaceVisible(false);
 

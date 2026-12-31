@@ -15,11 +15,73 @@ const LAB_DIR = path.join(ROOT, "target", "ui-lab");
 const LAB_BIN = path.join(LAB_DIR, process.platform === "win32" ? "reach-lab.exe" : "reach-lab");
 const LAB_WEB = path.join(LAB_DIR, "web");
 const LAB_HOME = path.join(LAB_DIR, "home");
+const SELF_FILE = fileURLToPath(import.meta.url);
 const MCP_PORT = 46173;
 const BACKEND_PORT = 46174;
-const DEV_PORT = 46380;
-const UPSTREAM_ORIGIN = `http://127.0.0.1:${BACKEND_PORT}`;
+export const DEV_PORT = 46380;
+export const UPSTREAM_ORIGIN = `http://127.0.0.1:${BACKEND_PORT}`;
+const ALLOWED_DEV_HOSTS = new Set([
+  `127.0.0.1:${DEV_PORT}`,
+  `localhost:${DEV_PORT}`,
+  `[::1]:${DEV_PORT}`,
+]);
+const ALLOWED_DEV_ORIGINS = new Set([
+  `http://127.0.0.1:${DEV_PORT}`,
+  `http://localhost:${DEV_PORT}`,
+  `http://[::1]:${DEV_PORT}`,
+]);
 const args = new Set(process.argv.slice(2));
+
+export function isAllowedDevHost(hostHeader) {
+  return typeof hostHeader === "string" && ALLOWED_DEV_HOSTS.has(hostHeader.trim().toLowerCase());
+}
+
+export function isSameOriginBrowserRequest(headers = {}) {
+  const sfs = headers["sec-fetch-site"];
+  if (Array.isArray(sfs)) return false;
+  if (typeof sfs === "string") {
+    const norm = sfs.trim().toLowerCase();
+    if (norm !== "none" && norm !== "same-origin") return false;
+  }
+  const origin = headers.origin;
+  if (Array.isArray(origin)) return false;
+  if (typeof origin === "string" && !ALLOWED_DEV_ORIGINS.has(origin.trim().toLowerCase())) {
+    return false;
+  }
+  return true;
+}
+
+export function rewriteProxyHeaders(rawHeaders = {}) {
+  const headers = { ...rawHeaders };
+  headers.host = `127.0.0.1:${BACKEND_PORT}`;
+  if (typeof headers.origin === "string") {
+    const normOrigin = headers.origin.trim().toLowerCase();
+    if (ALLOWED_DEV_ORIGINS.has(normOrigin)) {
+      headers.origin = UPSTREAM_ORIGIN;
+    }
+  }
+  if (typeof headers.referer === "string") {
+    const ref = headers.referer.trim();
+    const lowerRef = ref.toLowerCase();
+    for (const allowedOrigin of ALLOWED_DEV_ORIGINS) {
+      if (lowerRef === allowedOrigin || lowerRef.startsWith(`${allowedOrigin}/`)) {
+        headers.referer = `${UPSTREAM_ORIGIN}${ref.slice(allowedOrigin.length)}`;
+        break;
+      }
+    }
+  }
+  return headers;
+}
+
+export function buildBrowserOpenCommand(targetUrl, platform = process.platform) {
+  if (platform === "win32") {
+    return { cmd: "cmd.exe", args: ["/d", "/s", "/c", "start", "", targetUrl] };
+  }
+  if (platform === "darwin") {
+    return { cmd: "open", args: [targetUrl] };
+  }
+  return { cmd: "xdg-open", args: [targetUrl] };
+}
 
 const SECURITY_HEADERS = {
   "content-security-policy":
@@ -215,6 +277,14 @@ function issueLoginUrl() {
 }
 
 const server = http.createServer((req, res) => {
+  // Enforce loopback Host allowlist before serving dev routes or proxying to Reach Core
+  // (prevents DNS-rebinding bypass of reach-core's admin Host check).
+  if (!isAllowedDevHost(req.headers.host)) {
+    res.writeHead(403, { "content-type": "application/json; charset=utf-8", ...SECURITY_HEADERS });
+    res.end(JSON.stringify({ error: "Unexpected preview host" }));
+    return;
+  }
+
   const url = new URL(req.url, `http://127.0.0.1:${DEV_PORT}`);
 
   if (url.pathname === "/__live.js") {
@@ -228,6 +298,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname === "/__events") {
+    if (!isSameOriginBrowserRequest(req.headers)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+      res.end("Cross-origin event stream forbidden.");
+      return;
+    }
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store",
@@ -241,6 +316,16 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname === "/__login" || url.pathname === "/__fresh-login") {
+    if (req.method !== "GET") {
+      res.writeHead(405, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+      res.end("Method Not Allowed");
+      return;
+    }
+    if (!isSameOriginBrowserRequest(req.headers)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
+      res.end("Cross-site ticket issuance is forbidden.");
+      return;
+    }
     const ticket = issueLoginUrl();
     if (!ticket) {
       res.writeHead(500, { "content-type": "text/plain; charset=utf-8", ...SECURITY_HEADERS });
@@ -275,10 +360,7 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  const headers = { ...req.headers };
-  headers.host = `127.0.0.1:${BACKEND_PORT}`;
-  if (typeof headers.origin === "string") headers.origin = headers.origin.replace(`:${DEV_PORT}`, `:${BACKEND_PORT}`);
-  if (typeof headers.referer === "string") headers.referer = headers.referer.replace(`:${DEV_PORT}`, `:${BACKEND_PORT}`);
+  const headers = rewriteProxyHeaders(req.headers);
 
   const upstream = http.request(
     { host: "127.0.0.1", port: BACKEND_PORT, method: req.method, path: req.url, headers },
@@ -342,7 +424,8 @@ async function main() {
   console.log(`[ui-dev] login    ${loginUrl}  (auto-issues a fresh ticket)`);
   if (args.has("--open")) {
     try {
-      spawn("pwsh", ["-NoProfile", "-Command", `Start-Process '${loginUrl}'`], {
+      const openSpec = buildBrowserOpenCommand(loginUrl);
+      spawn(openSpec.cmd, openSpec.args, {
         stdio: "ignore",
         windowsHide: true,
         detached: true,
@@ -353,10 +436,13 @@ async function main() {
   }
 }
 
-process.on("SIGINT", () => void shutdown(0));
-process.on("SIGTERM", () => void shutdown(0));
+const isEntrypoint = Boolean(process.argv[1] && path.resolve(process.argv[1]) === SELF_FILE);
+if (isEntrypoint) {
+  process.on("SIGINT", () => void shutdown(0));
+  process.on("SIGTERM", () => void shutdown(0));
 
-main().catch((err) => {
-  console.error(`[ui-dev] ${err.message}`);
-  void shutdown(1);
-});
+  main().catch((err) => {
+    console.error(`[ui-dev] ${err.message}`);
+    void shutdown(1);
+  });
+}

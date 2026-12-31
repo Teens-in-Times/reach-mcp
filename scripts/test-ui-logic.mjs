@@ -1099,3 +1099,93 @@ test("self-upgrade UI: settings upgrade card renders status/rollback, preserves 
   assert.equal(rbRes.nextVersion, "0.4.5");
   assert.deepEqual(htmlSinks, []);
 });
+
+test("ui-dev security & platform helpers: Host allowlist, Sec-Fetch-Site guard, Origin rewrite, and cross-platform --open", async () => {
+  const {
+    DEV_PORT,
+    UPSTREAM_ORIGIN,
+    buildBrowserOpenCommand,
+    isAllowedDevHost,
+    isSameOriginBrowserRequest,
+    rewriteProxyHeaders,
+  } = await import("./ui-dev.mjs");
+
+  assert.equal(isAllowedDevHost(`127.0.0.1:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`LOCALHOST:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`[::1]:${DEV_PORT}`), true);
+  assert.equal(isAllowedDevHost(`attacker.example:${DEV_PORT}`), false);
+  assert.equal(isAllowedDevHost("127.0.0.1:9999"), false);
+  assert.equal(isAllowedDevHost(""), false);
+
+  assert.equal(isSameOriginBrowserRequest({}), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "none" }), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "same-origin", origin: `http://127.0.0.1:${DEV_PORT}` }), true);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "cross-site" }), false);
+  assert.equal(isSameOriginBrowserRequest({ "sec-fetch-site": "same-site" }), false);
+  assert.equal(isSameOriginBrowserRequest({ origin: `http://evil.test:${DEV_PORT}` }), false);
+
+  // Trusted dev Origin/Referer are mapped to UPSTREAM_ORIGIN; untrusted Origin is preserved so backend rejects it.
+  const trusted = rewriteProxyHeaders({
+    host: `localhost:${DEV_PORT}`,
+    origin: `http://localhost:${DEV_PORT}`,
+    referer: `http://localhost:${DEV_PORT}/#connect`,
+  });
+  assert.equal(trusted.host, UPSTREAM_ORIGIN.replace("http://", ""));
+  assert.equal(trusted.origin, UPSTREAM_ORIGIN);
+  assert.equal(trusted.referer, `${UPSTREAM_ORIGIN}/#connect`);
+
+  const untrusted = rewriteProxyHeaders({
+    host: `127.0.0.1:${DEV_PORT}`,
+    origin: `http://evil.test:${DEV_PORT}`,
+  });
+  assert.equal(untrusted.origin, `http://evil.test:${DEV_PORT}`);
+
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "win32"), {
+    cmd: "cmd.exe",
+    args: ["/d", "/s", "/c", "start", "", "http://127.0.0.1:46380/__login"],
+  });
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "darwin"), {
+    cmd: "open",
+    args: ["http://127.0.0.1:46380/__login"],
+  });
+  assert.deepEqual(buildBrowserOpenCommand("http://127.0.0.1:46380/__login", "linux"), {
+    cmd: "xdg-open",
+    args: ["http://127.0.0.1:46380/__login"],
+  });
+});
+
+test("lock-screen locale toggle preserves and translates active session-expired/restart notices instead of wiping #login-message", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const msgNode = byId.get("login-message");
+  msgNode.setAttribute("data-i18n", "登录链接有效 3 分钟，单次兑换后立即销毁。");
+  msgNode.textContent = "登录链接有效 3 分钟，单次兑换后立即销毁。";
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store } = await importWebModule("state.js");
+  const { loadState, switchLocale } = await importWebModule("app.js");
+
+  setLocale("zh");
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+
+  // Simulate 401 session expiry transitioning to locked screen with dynamic notice.
+  await loadState({
+    fetchFn: async () => ({
+      ok: false,
+      status: 401,
+      headers: { get: () => "application/json" },
+      json: async () => ({ error: "unauthorized" }),
+    }),
+  });
+  assert.ok(msgNode.textContent.includes("登录已过期"), `got zh: ${msgNode.textContent}`);
+
+  // Switching to English on the lock screen must translate the expiry notice rather than resetting to default static i18n!
+  switchLocale("en");
+  assert.ok(msgNode.textContent.includes("Session expired"), `got en: ${msgNode.textContent}`);
+  switchLocale("zh");
+  assert.ok(msgNode.textContent.includes("登录已过期"), `got zh back: ${msgNode.textContent}`);
+  assert.deepEqual(htmlSinks, []);
+});

@@ -158,19 +158,24 @@ pub fn load_peer_broker_token(
     match policy {
         NodePolicy::Paused => Ok(None),
         NodePolicy::ReadOnly => {
-            if let Some(ro_path) = read_only_token_file {
-                let label = format!("gateway peer '{peer_name}' read_only_token_file");
-                return Ok(Some(BrokerToken::from_file(ro_path, &label)?));
-            }
-            if token_file.is_some() || gateway_auth_enabled {
+            let Some(ro_path) = read_only_token_file else {
                 bail!(
                     "gateway peer '{peer_name}' has policy 'read_only' without read_only_token_file"
                 );
-            }
-            Ok(None)
+            };
+            ensure!(
+                gateway_auth_enabled,
+                "gateway peer '{peer_name}' cannot use 'read_only' policy without gateway auth_token_file enabled"
+            );
+            let label = format!("gateway peer '{peer_name}' read_only_token_file");
+            Ok(Some(BrokerToken::from_file(ro_path, &label)?))
         }
         NodePolicy::Full => {
             if let Some(tok_path) = token_file {
+                ensure!(
+                    gateway_auth_enabled,
+                    "gateway peer '{peer_name}' cannot broker token_file without gateway auth_token_file enabled"
+                );
                 let label = format!("gateway peer '{peer_name}' token_file");
                 return Ok(Some(BrokerToken::from_file(tok_path, &label)?));
             }
@@ -186,6 +191,32 @@ pub fn load_peer_broker_token(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn load_peer_broker_token_fails_closed_for_unbrokered_read_only() {
+        let dir = std::env::temp_dir().join(format!("reach-gw-auth-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ro_path = dir.join("ro.token");
+        std::fs::write(&ro_path, "ro-secret-token\n").unwrap();
+
+        // ReadOnly without read_only_token_file MUST fail even when gateway auth is disabled.
+        assert!(load_peer_broker_token("desk", NodePolicy::ReadOnly, None, None, false).is_err());
+        // ReadOnly with read_only_token_file MUST also fail if gateway auth is disabled.
+        assert!(
+            load_peer_broker_token("desk", NodePolicy::ReadOnly, None, Some(&ro_path), false)
+                .is_err()
+        );
+        // ReadOnly succeeds only when both read_only_token_file and gateway auth are enabled.
+        let tok = load_peer_broker_token("desk", NodePolicy::ReadOnly, None, Some(&ro_path), true)
+            .unwrap()
+            .expect("broker token");
+        assert_eq!(
+            tok.header_line(),
+            "Authorization: Bearer ro-secret-token\r\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     #[test]
