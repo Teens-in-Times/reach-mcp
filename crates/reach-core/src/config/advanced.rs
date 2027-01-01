@@ -48,6 +48,10 @@ pub struct AdvancedConfig {
     pub durability: Durability,
     #[serde(default = "default_protect_sensitive_paths")]
     pub protect_sensitive_paths: bool,
+    #[serde(default)]
+    pub protect_sensitive_reads: bool,
+    #[serde(default)]
+    pub redact_secrets: bool,
 }
 
 impl Default for AdvancedConfig {
@@ -60,6 +64,8 @@ impl Default for AdvancedConfig {
             max_memory_mb: None,
             durability: Durability::Balanced,
             protect_sensitive_paths: true,
+            protect_sensitive_reads: false,
+            redact_secrets: false,
         }
     }
 }

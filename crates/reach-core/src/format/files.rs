@@ -171,14 +171,9 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
         }
         ReadEntry::Audio(a) => {
             let sha = crate::changes::short_hash(&a.sha256);
-            let ticket = a
-                .download_path
-                .as_deref()
-                .map(|p| format!(", ticket:{p}"))
-                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "{} [audio {}, {}B, sha256:{sha}{ticket}]",
+                "{} [audio {}, {}B, sha256:{sha}]",
                 display_path(&a.path),
                 a.mime_type,
                 a.bytes
@@ -186,14 +181,9 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
         }
         ReadEntry::Blob(b) => {
             let sha = crate::changes::short_hash(&b.sha256);
-            let ticket = b
-                .download_path
-                .as_deref()
-                .map(|p| format!(", ticket:{p}"))
-                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "{} [blob {}, {}B, sha256:{sha}{ticket}]",
+                "{} [blob {}, {}B, sha256:{sha}]",
                 display_path(&b.path),
                 b.mime_type,
                 b.bytes
@@ -205,14 +195,9 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
             } else {
                 format!(", sha256:{}", m.sha256_prefix)
             };
-            let ticket = m
-                .download_path
-                .as_deref()
-                .map(|p| format!(", ticket:{p}"))
-                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "{} [{} {}, {}B{sha}{ticket}]
+                "{} [{} {}, {}B{sha}]
 {}",
                 display_path(&m.path),
                 m.kind,
@@ -228,14 +213,9 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
                 format!(", sha256:{}", c.sha256_prefix)
             };
             let eof = if c.eof { ", eof" } else { "" };
-            let ticket = c
-                .download_path
-                .as_deref()
-                .map(|p| format!(", ticket:{p}"))
-                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "{} [binary_chunk {}, {}+{}/{}B{eof}{sha}{ticket}]",
+                "{} [binary_chunk {}, {}+{}/{}B{eof}{sha}]",
                 display_path(&c.path),
                 c.mime_type,
                 c.byte_offset,

@@ -8,11 +8,8 @@
     "grep",
     "write",
     "edit",
-    "apply_patch",
     "delete",
-    "rename",
     "transfer",
-    "git",
     "shell",
     "recover",
     "proc_open",
@@ -30,6 +27,13 @@
       terminal_resize: "tools.terminal_resize was removed in v2.0. Use tools.proc_send({ id, resize: { cols, rows } }).",
       terminal_close: "tools.terminal_close was removed in v2.0. Use tools.proc_send({ id, close: true }) or outer Cancel({ id }).",
       terminals: "tools.terminals was removed in v2.0. Use outer Wait({}) to list active cells and persistent procs.",
+      git: "tools.git was removed; run git commands via tools.shell([\"git\", ...]).",
+      apply_patch: "tools.apply_patch was removed; use tools.edit({ path, edits }) or tools.edit({ files: [...] }).",
+      applypatch: "tools.apply_patch was removed; use tools.edit({ path, edits }) or tools.edit({ files: [...] }).",
+      patch: "tools.patch / tools.apply_patch was removed; use tools.edit({ path, edits }) or tools.edit({ files: [...] }).",
+      rename: "tools.rename was removed; move/rename files via tools.shell(...) (or write+delete).",
+      mv: "tools.mv / tools.rename was removed; move/rename files via tools.shell(...) (or write+delete).",
+      move: "tools.move / tools.rename was removed; move/rename files via tools.shell(...) (or write+delete).",
     },
     null,
   );
@@ -65,9 +69,6 @@
       remove: ["delete"],
       unlink: ["delete"],
       del: ["delete"],
-      mv: ["rename"],
-      move: ["rename"],
-      patch: ["apply_patch"],
       write_file: ["write"],
       writefile: ["write"],
       save: ["write"],
@@ -81,19 +82,16 @@
   const MKDIR_ALIASES = new NativeSet(["mkdir", "makedirs", "create_dir"]);
   const TOOL_EXAMPLES = setPrototypeOf(
     {
-      read: 'await tools.read("src/main.rs:1-40,120-160") // or tools.read("src", { outline: true, match: "fn run_" }) / { path, diff: true }; return PNG/JPEG/GIF/WebP to render (auto-resized <=1568px by default; adjust via max_image_dim)',
+      read: 'await tools.read("src/main.rs:1-40,120-160") // or tools.read("src", { outline: true, pattern: "fn run_" }) / { path, diff: true }; return PNG/JPEG/GIF/WebP to render (auto-resized <=1568px by default; adjust via max_image_dim)',
       glob: 'await tools.glob("src/**/*.rs") // m.path is directly passable to tools.read(m.path)',
       grep: 'await tools.grep({ pattern: "fn main", path: "src", fixed_strings: true, context: 2 }) // m.path is directly passable to tools.read(m.path)',
       write: 'await tools.write({ path: "dir/file.txt", content: "hello\\n" }) // auto-creates parent dirs',
       edit: 'await tools.edit({ path: "a.rs", old_string: "old", new_string: "new" }) // or { files: [{ path, edits: [{ old_string, new_string }] }] }',
       delete: 'await tools.delete("tmp/old.txt") // or { path: "tmp/old.txt", if_exists: true } / { path: "tmp/empty", empty_dir: true }',
-      rename: 'await tools.rename("old.txt", "sub/new.txt") // auto-creates parent dirs',
       shell: 'await tools.shell("cargo test") // or ["git", "status"]',
       proc_open: 'await tools.proc_open({ command: "python -i", pty: false }) // pty:true only for TUI',
       proc_read: 'await tools.proc_read({ id, wait_ms: 2000, wait_for: ">>>", view: "stream" })',
       proc_send: 'await tools.proc_send({ id, text: "help\\n", wait_ms: 2000, wait_for: ">>>" }) // or { id, close: true }',
-      apply_patch: 'await tools.apply_patch(INPUTS.p) // or { patch: INPUTS.p, preview: true }',
-      git: 'await tools.git("status") // or tools.git("diff", "src", { staged: true }) / { op: "log", limit: 10 }',
       transfer: 'await tools.transfer("download_ticket", "out.zip") // or tools.transfer("revoke", "rt_...") / { action: "upload_hint", path: "in.bin" }',
       recover: 'await tools.recover({ last: true }) // inspect first; add restore: true to revert, or tools.recover("id_prefix", { restore: true })',
       info: "await tools.info()",
@@ -150,96 +148,6 @@
       }
       throw new NativeTypeError(`tools.${toolName}() expects ${expected}`);
     }
-
-  const EDIT_FIELD_ALIASES = setPrototypeOf(
-    {
-      old_string: setPrototypeOf(["old_text", "oldText", "oldString"], null),
-      new_string: setPrototypeOf(["new_text", "newText", "newString"], null),
-      start_line: setPrototypeOf(["startLine"], null),
-      end_line: setPrototypeOf(["endLine"], null),
-      replace_all: setPrototypeOf(["replaceAll"], null),
-    },
-    null,
-  );
-  const EDIT_CANONICAL_KEYS = setPrototypeOf(
-    ["old_string", "new_string", "start_line", "end_line", "replace_all"],
-    null,
-  );
-
-  function normalizeEditOpAliases(op, label) {
-    if (!isPlainOptsObject(op)) return op;
-    const out = setPrototypeOf({}, null);
-    const keys = objectKeys(op);
-    for (let i = 0; i < keys.length; i++) {
-      const k = own(keys, i);
-      out[k] = own(op, k);
-    }
-    for (let c = 0; c < EDIT_CANONICAL_KEYS.length; c++) {
-      const canonical = own(EDIT_CANONICAL_KEYS, c);
-      const aliases = own(EDIT_FIELD_ALIASES, canonical);
-      const hasCanonical = apply(hasOwn, out, [canonical]);
-      let foundAlias = null;
-      for (let a = 0; a < aliases.length; a++) {
-        const alias = own(aliases, a);
-        if (apply(hasOwn, out, [alias])) {
-          if (hasCanonical) {
-            throw new NativeTypeError(
-              `${label}: conflicting arguments: both '${canonical}' and '${alias}' were provided`,
-            );
-          }
-          if (foundAlias !== null) {
-            throw new NativeTypeError(
-              `${label}: conflicting arguments: both '${foundAlias}' and '${alias}' normalize to '${canonical}'`,
-            );
-          }
-          foundAlias = alias;
-        }
-      }
-      if (foundAlias !== null) {
-        out[canonical] = own(out, foundAlias);
-        delete out[foundAlias];
-      }
-    }
-    return out;
-  }
-
-  function normalizeEditPayload(payload) {
-    if (!isPlainOptsObject(payload)) return payload;
-    const norm = normalizeEditOpAliases(payload, "tools.edit()");
-    if (apply(hasOwn, norm, ["edits"]) && isArray(own(norm, "edits"))) {
-      const edits = own(norm, "edits");
-      const nextEdits = setPrototypeOf([], null);
-      for (let i = 0; i < edits.length; i++) {
-        const item = apply(hasOwn, edits, [i]) ? own(edits, i) : undefined;
-        nextEdits[i] = normalizeEditOpAliases(item, `tools.edit().edits[${i}]`);
-      }
-      norm.edits = nextEdits;
-    }
-    if (apply(hasOwn, norm, ["files"]) && isArray(own(norm, "files"))) {
-      const files = own(norm, "files");
-      const nextFiles = setPrototypeOf([], null);
-      for (let i = 0; i < files.length; i++) {
-        const f = apply(hasOwn, files, [i]) ? own(files, i) : undefined;
-        if (isPlainOptsObject(f)) {
-          const fCopy = normalizeEditOpAliases(f, `tools.edit().files[${i}]`);
-          if (apply(hasOwn, fCopy, ["edits"]) && isArray(own(fCopy, "edits"))) {
-            const fEdits = own(fCopy, "edits");
-            const nextFEdits = setPrototypeOf([], null);
-            for (let j = 0; j < fEdits.length; j++) {
-              const item = apply(hasOwn, fEdits, [j]) ? own(fEdits, j) : undefined;
-              nextFEdits[j] = normalizeEditOpAliases(item, `tools.edit().files[${i}].edits[${j}]`);
-            }
-            fCopy.edits = nextFEdits;
-          }
-          nextFiles[i] = fCopy;
-        } else {
-          nextFiles[i] = f;
-        }
-      }
-      norm.files = nextFiles;
-    }
-    return norm;
-  }
 
   function normalizeToolPayload(toolName, args) {
     let payload = args.length > 0 ? args[0] : undefined;
@@ -319,16 +227,6 @@
         } else {
           assertObjectOrNullish(payload, "delete", "a string path or plain object");
         }
-      } else if (toolName === "rename") {
-        if (args.length >= 2 && typeof args[0] === "string" && typeof args[1] === "string") {
-          payload = mergePositionalOpts(
-            { from: args[0], to: args[1] },
-            args.length >= 3 ? args[2] : undefined,
-            "rename",
-          );
-        } else {
-          assertObjectOrNullish(payload, "rename", "(from, to) strings or a plain object");
-        }
       } else if (toolName === "write") {
         if (typeof payload === "string") {
           if (args.length < 2 || typeof args[1] !== "string") {
@@ -384,9 +282,6 @@
         } else {
           assertObjectOrNullish(payload, "edit", "positional string arguments or a plain object");
         }
-        if (isPlainOptsObject(payload)) {
-          payload = normalizeEditPayload(payload);
-        }
       } else if (toolName === "proc_open") {
         if (typeof payload === "string") {
           payload = mergePositionalOpts(
@@ -430,34 +325,6 @@
           }
         } else {
           assertObjectOrNullish(payload, "proc_send", "a string id or plain object");
-        }
-      } else if (toolName === "git") {
-        if (typeof payload === "string") {
-          if (args.length >= 2 && typeof args[1] === "string") {
-            payload = mergePositionalOpts(
-              { op: payload, path: args[1] },
-              args.length >= 3 ? args[2] : undefined,
-              "git",
-            );
-          } else {
-            payload = mergePositionalOpts(
-              { op: payload },
-              args.length >= 2 ? args[1] : undefined,
-              "git",
-            );
-          }
-        } else {
-          assertObjectOrNullish(payload, "git", "a string op or plain object");
-        }
-      } else if (toolName === "apply_patch") {
-        if (typeof payload === "string") {
-          payload = mergePositionalOpts(
-            { patch: payload },
-            args.length >= 2 ? args[1] : undefined,
-            "apply_patch",
-          );
-        } else {
-          assertObjectOrNullish(payload, "apply_patch", "a patch string or plain object");
         }
       } else if (toolName === "transfer") {
         if (typeof payload === "string") {

@@ -109,6 +109,7 @@ impl Credential {
             max_output_tokens: self.max_output_tokens,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
         }
     }
 }
@@ -136,6 +137,7 @@ pub struct Principal {
     pub max_output_tokens: Option<usize>,
     pub request_max_output_tokens: Option<usize>,
     pub client_default_max_output_tokens: Option<usize>,
+    pub client_max_output_tokens_cap: Option<usize>,
 }
 
 impl Principal {
@@ -177,12 +179,40 @@ impl Principal {
         raw.clamp(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS)
     }
 
-    /// Cap an explicit per-call `max_output_tokens` at the credential cap when one is configured.
+    /// Cap an explicit per-call `max_output_tokens` at the credential cap (when configured)
+    /// and, when no operator override raises the budget, at the detected coding-agent host
+    /// ceiling (`client_max_output_tokens_cap`) so LLMs cannot blow past their client's hard
+    /// truncation cliff (e.g., Antigravity/Codex 10 KiB, Gemini CLI 40k chars, Claude 50k chars).
     pub fn cap_explicit_max_output_tokens(&self, explicit: Option<usize>) -> Option<usize> {
-        match (explicit, self.max_output_tokens) {
-            (Some(v), Some(cap)) => Some(v.min(cap)),
-            (v, _) => v,
+        self.cap_explicit_max_output_tokens_with_default(
+            explicit,
+            crate::types::DEFAULT_MAX_OUTPUT_TOKENS,
+        )
+    }
+
+    /// Returns the effective per-call `max_output_tokens` ceiling for this session when bounded
+    /// by a credential cap or detected coding-agent harness ceiling (monotonically preserving
+    /// operator overrides via `request_max_output_tokens` or non-default `server_default`).
+    pub fn effective_max_output_tokens_cap(&self, server_default: usize) -> Option<usize> {
+        if let Some(cap) = self.max_output_tokens {
+            return Some(cap);
         }
+        self.client_max_output_tokens_cap
+            .map(|host_cap| host_cap.max(self.effective_max_output_tokens(server_default)))
+    }
+
+    /// Like [`Self::cap_explicit_max_output_tokens`], while monotonically respecting an explicit
+    /// non-default server `advanced.default_max_output_tokens`.
+    pub fn cap_explicit_max_output_tokens_with_default(
+        &self,
+        explicit: Option<usize>,
+        server_default: usize,
+    ) -> Option<usize> {
+        let mut val = explicit?;
+        if let Some(cap) = self.effective_max_output_tokens_cap(server_default) {
+            val = val.min(cap);
+        }
+        Some(val)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -210,6 +240,7 @@ impl Principal {
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
         }
     }
 
@@ -231,6 +262,7 @@ impl Principal {
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
         }
     }
 }

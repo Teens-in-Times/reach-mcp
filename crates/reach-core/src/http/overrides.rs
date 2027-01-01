@@ -13,6 +13,11 @@ pub(super) struct RequestDefaultCwd(pub(super) Option<std::path::PathBuf>);
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RequestMaxOutputTokens(pub(super) Option<usize>);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RequestCallLimitMs(
+    pub(super) Option<Option<super::deadline::HostDeadlinePolicy>>,
+);
+
 /// Extract a single named query parameter with strict fail-closed key matching:
 /// percent-decodes every query key (rejecting malformed `%` escapes with `key_err`) and compares
 /// case-insensitively (`%6dode=`, `Mode=`, `MODE=` all match `"mode"` and trigger duplicate or
@@ -243,42 +248,221 @@ pub(super) fn extract_request_max_output_tokens(
     Ok(None)
 }
 
-fn is_antigravity_name(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let is_agy_token = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| t == "agy");
-    lower.contains("antigravity") || is_agy_token
+fn parse_request_call_limit_ms(
+    raw: &str,
+    err_msg: &'static str,
+) -> std::result::Result<Option<Option<super::deadline::HostDeadlinePolicy>>, &'static str> {
+    const MAX_CALL_LIMIT_MS: u64 = 3_600_000;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_msg);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        return Ok(Some(None));
+    }
+    let val = trimmed.parse::<u64>().map_err(|_| err_msg)?;
+    if val <= super::deadline::HOST_DEADLINE_RESERVE_MS || val > MAX_CALL_LIMIT_MS {
+        return Err(err_msg);
+    }
+    Ok(Some(Some(super::deadline::HostDeadlinePolicy {
+        limit_ms: val,
+        reserve_ms: super::deadline::HOST_DEADLINE_RESERVE_MS,
+    })))
 }
 
-fn match_client_max_output_tokens(raw: &str) -> Option<usize> {
-    if is_antigravity_name(raw) {
-        Some(2_200)
-    } else {
-        let lower = raw.to_ascii_lowercase();
-        if lower.contains("claude-code") || lower.contains("claude") {
-            Some(6_000)
-        } else {
-            None
+pub(super) fn extract_request_call_limit_ms(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<Option<super::deadline::HostDeadlinePolicy>>, &'static str> {
+    const HEADER_ERR: &str = "Invalid X-Reach-Call-Limit-Ms header; expected 'auto', 'off', or an integer 5001..=3600000";
+    const QUERY_ERR: &str = "Invalid call_limit_ms query parameter; expected 'auto', 'off', or an integer 5001..=3600000";
+    const DUP_ERR: &str = "Duplicate call_limit_ms query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
+
+    let mut header_values = headers.get_all("x-reach-call-limit-ms").iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Call-Limit-Ms header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        return parse_request_call_limit_ms(s, HEADER_ERR);
+    }
+    if let Some(v) = extract_single_query_param(uri, "call_limit_ms", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_call_limit_ms(&decoded, QUERY_ERR);
+    }
+    Ok(None)
+}
+
+/// Identified MCP coding-agent family for differentiated output budgeting & truncation ceilings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CodingAgentKind {
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    GeminiCli,
+    Cursor,
+    IdeAgent,
+    Generic,
+}
+
+/// Differentiated default output budget and automatic LLM per-call ceiling for a coding agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AgentTruncProfile {
+    pub(crate) kind: CodingAgentKind,
+    pub(crate) default_max_output_tokens: Option<usize>,
+    pub(crate) per_call_cap_tokens: Option<usize>,
+    pub(crate) is_antigravity: bool,
+}
+
+impl AgentTruncProfile {
+    pub(crate) const fn for_kind(kind: CodingAgentKind) -> Self {
+        match kind {
+            // Antigravity CLI hard-truncates tool outputs at 10 KiB & times out at 180 s.
+            // Hard-clamping per-call LLM budgets to 2,200 tokens keeps responses under the
+            // 9,200 B JSON-escaped wire cap so Reach's 7-Class digest + _out_N always wins.
+            CodingAgentKind::Antigravity => Self {
+                kind,
+                default_max_output_tokens: Some(2_200),
+                per_call_cap_tokens: Some(2_200),
+                is_antigravity: true,
+            },
+            // OpenAI Codex CLI middle-truncates tool outputs at ~10 KiB / 256 lines.
+            CodingAgentKind::Codex => Self {
+                kind,
+                default_max_output_tokens: Some(2_200),
+                per_call_cap_tokens: Some(2_200),
+                is_antigravity: false,
+            },
+            // Claude Code warns at 10k tokens and offloads to disk at 50k chars (~12.5k tokens).
+            CodingAgentKind::ClaudeCode => Self {
+                kind,
+                default_max_output_tokens: Some(6_000),
+                per_call_cap_tokens: Some(10_000),
+                is_antigravity: false,
+            },
+            // Gemini CLI offloads to a temp file past 40,000 chars (~10k tokens).
+            CodingAgentKind::GeminiCli => Self {
+                kind,
+                default_max_output_tokens: Some(8_000),
+                per_call_cap_tokens: Some(9_500),
+                is_antigravity: false,
+            },
+            // Cursor spills large MCP outputs into temporary workspace files (~32 KiB).
+            CodingAgentKind::Cursor => Self {
+                kind,
+                default_max_output_tokens: Some(6_000),
+                per_call_cap_tokens: Some(8_000),
+                is_antigravity: false,
+            },
+            // Windsurf / Cline / Roo Code / OpenCode / VS Code Copilot / Zed.
+            CodingAgentKind::IdeAgent => Self {
+                kind,
+                default_max_output_tokens: Some(6_000),
+                per_call_cap_tokens: Some(8_000),
+                is_antigravity: false,
+            },
+            CodingAgentKind::Generic => Self {
+                kind,
+                default_max_output_tokens: None,
+                per_call_cap_tokens: None,
+                is_antigravity: false,
+            },
         }
     }
 }
 
+fn has_ident_token(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == needle)
+}
+
+fn is_antigravity_name(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("antigravity") || has_ident_token(&lower, "agy")
+}
+
+fn match_coding_agent_str(raw: &str) -> Option<CodingAgentKind> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("antigravity") || has_ident_token(&lower, "agy") {
+        return Some(CodingAgentKind::Antigravity);
+    }
+    if lower.contains("openai-codex") || has_ident_token(&lower, "codex") {
+        return Some(CodingAgentKind::Codex);
+    }
+    if lower.contains("claude-code") || has_ident_token(&lower, "claude") {
+        return Some(CodingAgentKind::ClaudeCode);
+    }
+    if lower.contains("gemini-cli")
+        || lower.contains("gemini_cli")
+        || has_ident_token(&lower, "gemini")
+    {
+        return Some(CodingAgentKind::GeminiCli);
+    }
+    if has_ident_token(&lower, "cursor") {
+        return Some(CodingAgentKind::Cursor);
+    }
+    if lower.contains("windsurf")
+        || lower.contains("codeium")
+        || lower.contains("opencode")
+        || lower.contains("roo-code")
+        || lower.contains("roo_code")
+        || lower.contains("roocode")
+        || lower.contains("copilot")
+        || lower.contains("vscode")
+        || lower.contains("vs-code")
+        || lower.contains("visual studio code")
+        || has_ident_token(&lower, "cline")
+        || has_ident_token(&lower, "zed")
+    {
+        return Some(CodingAgentKind::IdeAgent);
+    }
+    None
+}
+
+/// Detect the coding agent profile from MCP `initialize` `clientInfo.name`, fallback
+/// `clientInfo.title`, and optional HTTP `User-Agent` header.
+pub(crate) fn detect_agent_profile(
+    client_name: &str,
+    client_title: Option<&str>,
+    user_agent: Option<&str>,
+) -> AgentTruncProfile {
+    let kind = match_coding_agent_str(client_name)
+        .or_else(|| client_title.and_then(match_coding_agent_str))
+        .or_else(|| user_agent.and_then(match_coding_agent_str))
+        .unwrap_or(CodingAgentKind::Generic);
+    let mut profile = AgentTruncProfile::for_kind(kind);
+    if is_antigravity_name(client_name)
+        || client_title.is_some_and(is_antigravity_name)
+        || user_agent.is_some_and(is_antigravity_name)
+    {
+        profile.is_antigravity = true;
+    }
+    profile
+}
+
 /// Returns true when MCP `initialize` `clientInfo.name` (or fallback `title`) identifies Antigravity.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_antigravity_client(name: &str, title: Option<&str>) -> bool {
     is_antigravity_name(name) || title.is_some_and(is_antigravity_name)
 }
 
 /// Host-adaptive default output token cap derived from MCP `initialize` `clientInfo.name`
 /// (with fallback to `clientInfo.title` when `name` does not match).
-/// Only takes effect when server config, credential cap, HTTP override, and per-call args
-/// do not explicitly specify a budget.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn client_default_max_output_tokens(
     client_name: &str,
     client_title: Option<&str>,
 ) -> Option<usize> {
-    match_client_max_output_tokens(client_name)
-        .or_else(|| client_title.and_then(match_client_max_output_tokens))
+    detect_agent_profile(client_name, client_title, None).default_max_output_tokens
 }
 
 pub(super) fn attach_signature(
@@ -314,9 +498,62 @@ pub(super) fn reject_duplicate_aliases(
 #[cfg(test)]
 mod tests {
     use super::{
-        client_default_max_output_tokens, extract_request_max_output_tokens,
-        extract_request_prompt_mode, extract_request_tool_surface, is_antigravity_client,
+        CodingAgentKind, client_default_max_output_tokens, detect_agent_profile,
+        extract_request_max_output_tokens, extract_request_prompt_mode,
+        extract_request_tool_surface, is_antigravity_client,
     };
+
+    #[test]
+    fn detect_agent_profile_differentiates_coding_agents_and_ua_fallback() {
+        let agy = detect_agent_profile("agy-cli", None, None);
+        assert_eq!(agy.kind, CodingAgentKind::Antigravity);
+        assert_eq!(agy.default_max_output_tokens, Some(2_200));
+        assert_eq!(agy.per_call_cap_tokens, Some(2_200));
+        assert!(agy.is_antigravity);
+
+        let codex = detect_agent_profile("openai-codex", None, None);
+        assert_eq!(codex.kind, CodingAgentKind::Codex);
+        assert_eq!(codex.default_max_output_tokens, Some(2_200));
+        assert_eq!(codex.per_call_cap_tokens, Some(2_200));
+        assert!(!codex.is_antigravity);
+
+        let claude = detect_agent_profile("claude-code", None, None);
+        assert_eq!(claude.kind, CodingAgentKind::ClaudeCode);
+        assert_eq!(claude.default_max_output_tokens, Some(6_000));
+        assert_eq!(claude.per_call_cap_tokens, Some(10_000));
+
+        let gemini = detect_agent_profile("gemini-cli", None, None);
+        assert_eq!(gemini.kind, CodingAgentKind::GeminiCli);
+        assert_eq!(gemini.default_max_output_tokens, Some(8_000));
+        assert_eq!(gemini.per_call_cap_tokens, Some(9_500));
+
+        let cursor = detect_agent_profile("Cursor", None, None);
+        assert_eq!(cursor.kind, CodingAgentKind::Cursor);
+        assert_eq!(cursor.default_max_output_tokens, Some(6_000));
+        assert_eq!(cursor.per_call_cap_tokens, Some(8_000));
+
+        let windsurf = detect_agent_profile("windsurf-mcp", None, None);
+        assert_eq!(windsurf.kind, CodingAgentKind::IdeAgent);
+        assert_eq!(windsurf.default_max_output_tokens, Some(6_000));
+        assert_eq!(windsurf.per_call_cap_tokens, Some(8_000));
+
+        let vscode = detect_agent_profile("Visual Studio Code", None, None);
+        assert_eq!(vscode.kind, CodingAgentKind::IdeAgent);
+        assert_eq!(vscode.default_max_output_tokens, Some(6_000));
+        assert_eq!(vscode.per_call_cap_tokens, Some(8_000));
+
+        // User-Agent fallback when clientInfo is absent/generic.
+        let ua_codex = detect_agent_profile("mcp-client", None, Some("codex/0.9.1"));
+        assert_eq!(ua_codex.kind, CodingAgentKind::Codex);
+        assert_eq!(ua_codex.per_call_cap_tokens, Some(2_200));
+
+        // Generic clients remain unclamped and avoid substring false positives.
+        let generic = detect_agent_profile("custom-runner", None, Some("reqwest/0.12"));
+        assert_eq!(generic.kind, CodingAgentKind::Generic);
+        assert_eq!(generic.default_max_output_tokens, None);
+        assert_eq!(generic.per_call_cap_tokens, None);
+        assert!(!generic.is_antigravity);
+    }
 
     #[test]
     fn client_default_max_output_tokens_respects_agy_token_boundaries() {
@@ -386,5 +623,21 @@ mod tests {
 
         let u_bad_pct: axum::http::Uri = "/mcp?%ZZ=1".parse().unwrap();
         assert!(extract_request_max_output_tokens(&headers, &u_bad_pct).is_err());
+
+        let u_lim: axum::http::Uri = "/mcp?call_limit_ms=25000".parse().unwrap();
+        assert_eq!(
+            super::extract_request_call_limit_ms(&headers, &u_lim)
+                .unwrap()
+                .flatten()
+                .map(|p| p.limit_ms),
+            Some(25_000)
+        );
+        let u_lim_off: axum::http::Uri = "/mcp?call_limit_ms=off".parse().unwrap();
+        assert_eq!(
+            super::extract_request_call_limit_ms(&headers, &u_lim_off),
+            Ok(Some(None))
+        );
+        let u_lim_bad: axum::http::Uri = "/mcp?call_limit_ms=3000".parse().unwrap();
+        assert!(super::extract_request_call_limit_ms(&headers, &u_lim_bad).is_err());
     }
 }

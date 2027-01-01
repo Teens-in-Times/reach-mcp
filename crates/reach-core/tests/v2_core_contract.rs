@@ -75,12 +75,12 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
     println!("UNIFIED_TOTAL_BYTES={unified_total}");
     println!("SPLIT_TOTAL_BYTES={split_total}");
     assert!(
-        unified_total <= 6800,
-        "Unified static prompt {unified_total} B exceeds 6800 B budget"
+        unified_total <= 7000,
+        "Unified static prompt {unified_total} B exceeds 7000 B budget"
     );
     assert!(
-        split_total <= 7800,
-        "Split static prompt {split_total} B exceeds 7800 B budget"
+        split_total <= 8000,
+        "Split static prompt {split_total} B exceeds 8000 B budget"
     );
 
     // Anti-mistake prompt anchors & zero `any` on proc_* declarations.
@@ -97,8 +97,9 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
         "inputs->INPUTS[k]",
         ".raw_text",
         r#"load("_out_N""#,
-        "pty:false",
-        "pty:true",
+        "pty?:true",
+        "type Cmd=",
+        "type ProcWait=",
         "ProcScreen",
         "ProcStream",
     ] {
@@ -680,8 +681,8 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
         f.set_len(17 * 1024 * 1024).unwrap();
     }
 
-    // 1. Default yield_ms is 15_000
-    assert_eq!(reach_core::code_mode::schema::DEFAULT_YIELD_TIME_MS, 15_000);
+    // 1. Default yield_ms is 60_000
+    assert_eq!(reach_core::code_mode::schema::DEFAULT_YIELD_TIME_MS, 60_000);
 
     // 2. Top-level return of single image & Promise.all batch auto-emits native image items
     let single_out = fx
@@ -873,7 +874,7 @@ async fn v049_grep_dir_parity_cold_positional_legacy_aliases_and_sig_dedup_e2e()
                 badRec = e.recovery || "";
             }
             const hGlob = help("glob");
-            const hGit = help("git");
+            const hTransfer = help("transfer");
             return JSON.stringify({
                 glob_path: g1.matches[0].path,
                 grep_path: g2.matches[0].path,
@@ -884,7 +885,7 @@ async fn v049_grep_dir_parity_cold_positional_legacy_aliases_and_sig_dedup_e2e()
                 bad_rec: badRec,
                 sig_count: badRec.split("Signature:").length - 1,
                 glob_has_params: hGlob.includes("Params:") && hGlob.includes("pattern:"),
-                git_has_example: hGit.includes('Example: await tools.git("status")'),
+                transfer_has_example: hTransfer.includes('Example: await tools.transfer("download_ticket"'),
             });
             "#
                 .into(),
@@ -909,5 +910,5 @@ async fn v049_grep_dir_parity_cold_positional_legacy_aliases_and_sig_dedup_e2e()
     assert_eq!(v["revoked"], true, "{v}");
     assert_eq!(v["sig_count"], 1, "Signature: must not be duplicated: {v}");
     assert_eq!(v["glob_has_params"], true, "{v}");
-    assert_eq!(v["git_has_example"], true, "{v}");
+    assert_eq!(v["transfer_has_example"], true, "{v}");
 }

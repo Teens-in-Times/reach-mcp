@@ -50,14 +50,16 @@ impl Hand {
     /// Open all stateful subsystems cleanly under one instance with zero global mutable caches.
     pub fn open(config: Config) -> anyhow::Result<Self> {
         let code_mode = crate::code_mode::CodeMode::new()
-            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens));
+            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens))
+            .with_redact_secrets(config.advanced.redact_secrets);
         Self::open_inner(config, code_mode)
     }
 
     /// Open `Hand` with an explicit `reach` worker executable path for Code Mode subprocesses.
     pub fn open_with_worker(config: Config, worker_exe: PathBuf) -> anyhow::Result<Self> {
         let code_mode = crate::code_mode::CodeMode::with_worker_exe(worker_exe)
-            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens));
+            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens))
+            .with_redact_secrets(config.advanced.redact_secrets);
         Self::open_inner(config, code_mode)
     }
 

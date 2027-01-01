@@ -66,6 +66,12 @@ pub fn diff_config_fields(old: &Config, new: &Config) -> (Vec<String>, bool) {
     if old.advanced.protect_sensitive_paths != new.advanced.protect_sensitive_paths {
         changed.push("advanced.protect_sensitive_paths".to_owned());
     }
+    if old.advanced.protect_sensitive_reads != new.advanced.protect_sensitive_reads {
+        changed.push("advanced.protect_sensitive_reads".to_owned());
+    }
+    if old.advanced.redact_secrets != new.advanced.redact_secrets {
+        changed.push("advanced.redact_secrets".to_owned());
+    }
     let restart_required = !changed.is_empty();
     (changed, restart_required)
 }

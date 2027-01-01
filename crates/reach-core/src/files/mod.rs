@@ -1,7 +1,6 @@
 //! File reading, editing, snapshot caching, and parallel workspace search.
 mod cache;
 mod edit;
-pub(crate) mod git;
 mod read;
 #[cfg(test)]
 pub(crate) use read::media::path_to_file_uri;
@@ -14,7 +13,7 @@ pub use edit::drafts::{
     EditDraftStore, StagedPrecheck, format_staged_draft_error, parse_draft_patch,
     precheck_single_file_edits,
 };
-pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
+pub use edit::{plan_delete, plan_edit, plan_write};
 #[cfg(test)]
 pub use read::read_one;
 pub use read::read_one_with_cache;
@@ -273,8 +272,6 @@ pub struct AudioFile {
     pub bytes: usize,
     pub sha256: String,
     pub data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_path: Option<String>,
 }
 impl std::fmt::Debug for AudioFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -285,7 +282,6 @@ impl std::fmt::Debug for AudioFile {
             .field("bytes", &self.bytes)
             .field("sha256", &self.sha256)
             .field("data_len", &self.data.len())
-            .field("download_path", &self.download_path)
             .finish()
     }
 }
@@ -298,8 +294,6 @@ pub struct BlobFile {
     pub bytes: usize,
     pub sha256: String,
     pub data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_path: Option<String>,
 }
 impl std::fmt::Debug for BlobFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -311,7 +305,6 @@ impl std::fmt::Debug for BlobFile {
             .field("bytes", &self.bytes)
             .field("sha256", &self.sha256)
             .field("data_len", &self.data.len())
-            .field("download_path", &self.download_path)
             .finish()
     }
 }
@@ -324,8 +317,6 @@ pub struct MediaMeta {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256_prefix: String,
     pub hint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_path: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BinaryChunk {
@@ -338,8 +329,6 @@ pub struct BinaryChunk {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256_prefix: String,
     pub data_base64: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_path: Option<String>,
 }
 impl std::fmt::Debug for BinaryChunk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -352,7 +341,6 @@ impl std::fmt::Debug for BinaryChunk {
             .field("eof", &self.eof)
             .field("sha256_prefix", &self.sha256_prefix)
             .field("data_base64_len", &self.data_base64.len())
-            .field("download_path", &self.download_path)
             .finish()
     }
 }

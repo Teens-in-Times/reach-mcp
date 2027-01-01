@@ -221,10 +221,10 @@ fn make_cell_origin<'s>(scope: &v8::PinScope<'s, '_>) -> Result<v8::ScriptOrigin
     ))
 }
 
-fn compile_cell_script<'s>(
+fn compile_js_candidates<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_text: &str,
-) -> Result<v8::Local<'s, v8::Script>, String> {
+) -> Result<Option<v8::Local<'s, v8::Script>>, String> {
     for candidate in [
         wrap_cell_expression_fn(source_text),
         crate::code_mode::common::wrap_cell_tail_return_fn(source_text),
@@ -236,37 +236,71 @@ fn compile_cell_script<'s>(
         if let Some(src) = v8::String::new(&tc, &format!("{candidate}()")) {
             let origin = make_cell_origin(&tc)?;
             if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
-                return Ok(script);
+                return Ok(Some(script));
             }
         }
         if tc.has_terminated() || !tc.can_continue() {
             return Err(host_bridge::TERMINATED_ERROR_TEXT.to_string());
         }
     }
-    tc!(tc = scope);
-    let src = v8::String::new(&tc, &format!("{}()", wrap_cell_statement_fn(source_text)))
-        .ok_or("failed to allocate script source")?;
-    let origin = make_cell_origin(&tc)?;
-    v8::Script::compile(&tc, src, Some(&origin)).ok_or_else(|| {
+    Ok(None)
+}
+
+fn compile_cell_script<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+) -> Result<v8::Local<'s, v8::Script>, String> {
+    if let Some(script) = compile_js_candidates(scope, source_text)? {
+        return Ok(script);
+    }
+    let first_err = {
+        tc!(tc = scope);
+        let src = v8::String::new(&tc, &format!("{}()", wrap_cell_statement_fn(source_text)))
+            .ok_or("failed to allocate script source")?;
+        let origin = make_cell_origin(&tc)?;
+        if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
+            return Ok(script);
+        }
         let loc = tc.message().and_then(|msg| {
             let line = msg.get_line_number(&tc)?;
             let col = Some(msg.get_start_column().saturating_add(1));
             Some((line, col))
         });
         let base = extract_catch!(tc);
-        if base.contains("SyntaxError")
-            && let Some((line, col)) = loc
-        {
-            crate::code_mode::common::format_syntax_error_with_location(
-                &base,
-                source_text,
-                line,
-                col,
-            )
-        } else {
-            base
+        (base, loc)
+    };
+
+    // Fallback on SyntaxError only: strip TypeScript type annotations via 0-offset space masking
+    // so valid JS pays zero overhead and line/column numbers stay untouched.
+    if first_err.0.contains("SyntaxError")
+        && let Some(stripped) = crate::code_mode::common::strip_typescript_annotations(source_text)
+    {
+        if let Some(script) = compile_js_candidates(scope, &stripped)? {
+            return Ok(script);
         }
-    })
+        tc!(immut tc = scope);
+        if let Some(src) = v8::String::new(&tc, &format!("{}()", wrap_cell_statement_fn(&stripped)))
+        {
+            let origin = make_cell_origin(&tc)?;
+            if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
+                return Ok(script);
+            }
+        }
+    }
+
+    let (base, loc) = first_err;
+    if base.contains("SyntaxError")
+        && let Some((line, col)) = loc
+    {
+        Err(crate::code_mode::common::format_syntax_error_with_location(
+            &base,
+            source_text,
+            line,
+            col,
+        ))
+    } else {
+        Err(base)
+    }
 }
 
 pub(super) fn evaluate_main_script(

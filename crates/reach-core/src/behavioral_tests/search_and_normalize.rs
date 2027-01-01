@@ -488,21 +488,6 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
     assert_eq!(del["status"], "completed", "{del}");
     assert!(!h.root.join("sub/del.txt").exists());
 
-    let old_sha = crate::files::hash(b"move me\n");
-    let ren = reply_json(
-        &h.hand
-            .execute_for(
-                &full,
-                "Rename",
-                json!({ "src": "sub/old.txt", "dest": "sub/new.txt", "sha256": &old_sha[..16] }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(ren["status"], "completed", "{ren}");
-    assert!(!h.root.join("sub/old.txt").exists());
-    assert!(h.root.join("sub/new.txt").exists());
-
     // 2. Conflict rejection when canonical and alias (or two aliases) are passed together.
     for (op, args) in [
         (
@@ -547,7 +532,7 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
     let crate::operation::Operation::Shell(sh_args) = decoded_sh else {
         panic!("expected Sh");
     };
-    assert_eq!(sh_args.timeout_s.unwrap().get(), 30);
+    assert_eq!(sh_args.timeout_ms.unwrap().get(), 30_000);
 
     let sh_out = reply_json(
         &h.hand
@@ -590,21 +575,52 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
         old_err.recovery
     );
 
-    let overwrite_err = h
+    // `overwrite: true` (or `Overwrite: true`) is silently accepted as harmless intent while
+    // strictly enforcing OCC on unread existing files (`Conflict`, never bypassing OCC).
+    std::fs::write(h.root.join("sub/unread_for_overwrite.txt"), "initial\n").unwrap();
+    let overwrite_occ_err = h
         .call_err(
             &full,
             "Write",
-            json!({ "path": "sub/other.txt", "content": "x", "overwrite": true }),
+            json!({ "path": "sub/unread_for_overwrite.txt", "content": "x", "overwrite": true }),
         )
         .await;
-    assert_eq!(overwrite_err.code, Code::InvalidArguments);
+    assert_eq!(overwrite_occ_err.code, Code::Conflict);
+
+    // After reading `sub/unread_for_overwrite.txt`, `Write` with `Overwrite: true` succeeds.
+    let _ = h
+        .hand
+        .execute_for(
+            &full,
+            "Read",
+            json!({ "path": "sub/unread_for_overwrite.txt" }),
+        )
+        .await
+        .expect("read before overwrite");
+    let overwrite_ok = h
+        .hand
+        .execute_for(
+            &full,
+            "Write",
+            json!({ "path": "sub/unread_for_overwrite.txt", "content": "updated_via_overwrite\n", "Overwrite": true }),
+        )
+        .await
+        .expect("write with Overwrite: true after read");
+    assert!(!overwrite_ok.execution_failed());
+
+    // `overwrite: false` fails closed with InvalidArguments (never silently overwrites).
+    let overwrite_false_err = h
+        .call_err(
+            &full,
+            "Write",
+            json!({ "path": "sub/unread_for_overwrite.txt", "content": "nope", "overwrite": false }),
+        )
+        .await;
+    assert_eq!(overwrite_false_err.code, Code::InvalidArguments);
     assert!(
-        overwrite_err
-            .recovery
-            .contains("OCC instead of `overwrite`")
-            && overwrite_err.recovery.contains("expected_sha256"),
-        "unexpected recovery for `overwrite`: {}",
-        overwrite_err.recovery
+        overwrite_false_err.message.contains("overwrite: false"),
+        "unexpected error for `overwrite: false`: {}",
+        overwrite_false_err.message
     );
 
     // 5. Upper-bound clamps succeed (`limit=5000`, `depth=10`) while lower-bound illegals fail (`limit=0`, `depth=0`, `context=-1`).

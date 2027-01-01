@@ -903,48 +903,7 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         vec!["src/lib.rs".to_owned()]
     );
 
-    // C1. Cross-directory file `Rename` (`src/pkg/mod_a.rs` -> `src/moved/mod_a.rs`) + `Recover` rollback!
-    let ren_file = fx
-        .exec_ok(
-            &alice,
-            "Rename",
-            json!({ "from": "src/pkg/mod_a.rs", "to": "src/moved/mod_a.rs" }),
-        )
-        .await;
-    let ren_file_id = ren_file["id"].as_str().expect("rename file id").to_owned();
-    assert_eq!(
-        sorted_match_paths(
-            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
-                .await
-        ),
-        vec![
-            "src/lib.rs".to_owned(),
-            "src/moved/mod_a.rs".to_owned(),
-            "src/pkg/mod_b.rs".to_owned(),
-        ]
-    );
-    assert_eq!(
-        match_paths(
-            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
-                .await
-        ),
-        vec!["src/moved/mod_a.rs".to_owned()]
-    );
-    fx.exec_ok(
-        &alice,
-        "Recover",
-        json!({ "id": ren_file_id, "restore": true }),
-    )
-    .await;
-    assert_eq!(
-        match_paths(
-            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
-                .await
-        ),
-        vec!["src/pkg/mod_a.rs".to_owned()]
-    );
-
-    // C2. Entire populated subdirectory rename on disk (`src/pkg` -> `src/pkg_v2`) + rename back!
+    // C. Entire populated subdirectory rename on disk (`src/pkg` -> `src/pkg_v2`) + rename back!
     fs::rename(root.join("src/pkg"), root.join("src/pkg_v2")).expect("rename populated subdir");
     assert_eq!(
         sorted_match_paths(
@@ -973,70 +932,49 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         vec!["src/pkg/mod_a.rs".to_owned()]
     );
 
-    // D. `ApplyPatch` covering `Update File`, `Add File`, `Move to:`, and `Delete File` + `Recover`!
+    // D. Multi-file atomic `Edit({ files: [...] })` + `Recover` rollback!
     let lib_sha = sha8(&fx.workspace.read_bytes("src/lib.rs"));
     let mod_a_sha = sha8(&fx.workspace.read_bytes("src/pkg/mod_a.rs"));
-    let mod_b_sha = sha8(&fx.workspace.read_bytes("src/pkg/mod_b.rs"));
-    let patch_text = format!(
-        concat!(
-            "*** Begin Patch\n",
-            "*** Update File: src/lib.rs @{lib_sha}\n",
-            "@@\n",
-            "-pub fn initial_sym() -> i32 {{\n",
-            "+pub fn patched_lib_sym() -> i32 {{\n",
-            "     1\n",
-            " }}\n",
-            "*** Add File: src/patched.rs\n",
-            "+pub fn brand_new_patch_sym() {{}}\n",
-            "*** Update File: src/pkg/mod_a.rs @{mod_a_sha}\n",
-            "*** Move to: src/pkg/mod_a_moved.rs\n",
-            "@@\n",
-            "-pub fn pkg_alpha() {{}}\n",
-            "+pub fn pkg_alpha_moved() {{}}\n",
-            "*** Delete File: src/pkg/mod_b.rs @{mod_b_sha}\n",
-            "*** End Patch\n",
-        ),
-        lib_sha = lib_sha,
-        mod_a_sha = mod_a_sha,
-        mod_b_sha = mod_b_sha
-    );
-    let patch_reply = fx
-        .exec_ok(&alice, "ApplyPatch", json!({ "patch": patch_text }))
-        .await;
-    let patch_id = patch_reply["id"].as_str().expect("patch id").to_owned();
-
-    assert_eq!(
-        sorted_match_paths(
-            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
-                .await
-        ),
-        vec![
-            "src/lib.rs".to_owned(),
-            "src/patched.rs".to_owned(),
-            "src/pkg/mod_a_moved.rs".to_owned(),
-        ]
-    );
-    assert!(
-        match_paths(
-            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_beta" }))
-                .await
+    let edit_reply = fx
+        .exec_ok(
+            &alice,
+            "Edit",
+            json!({
+                "files": [
+                    {
+                        "path": "src/lib.rs",
+                        "old_string": "pub fn initial_sym() -> i32 {",
+                        "new_string": "pub fn patched_lib_sym() -> i32 {",
+                        "expected_sha256": lib_sha
+                    },
+                    {
+                        "path": "src/pkg/mod_a.rs",
+                        "old_string": "pub fn pkg_alpha() {}",
+                        "new_string": "pub fn pkg_alpha_moved() {}",
+                        "expected_sha256": mod_a_sha
+                    }
+                ]
+            }),
         )
-        .is_empty()
+        .await;
+    let edit_id = edit_reply["id"].as_str().expect("edit id").to_owned();
+    assert_eq!(
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "patched_lib_sym" }))
+                .await
+        ),
+        vec!["src/lib.rs".to_owned()]
     );
     assert_eq!(
         match_paths(
             &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha_moved" }))
                 .await
         ),
-        vec!["src/pkg/mod_a_moved.rs".to_owned()]
+        vec!["src/pkg/mod_a.rs".to_owned()]
     );
 
-    fx.exec_ok(
-        &alice,
-        "Recover",
-        json!({ "id": patch_id, "restore": true }),
-    )
-    .await;
+    fx.exec_ok(&alice, "Recover", json!({ "id": edit_id, "restore": true }))
+        .await;
     assert_eq!(
         sorted_match_paths(
             &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))

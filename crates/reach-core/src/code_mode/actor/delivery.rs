@@ -1,7 +1,9 @@
 //! Observer delivery, terminal parking, and deferred spill commit/rollback state flow.
 use super::{
     CellActor,
-    payload::{PendingSpill, drain_raw_snapshot, items_byte_len, prepare_delivery_snapshot},
+    payload::{
+        PendingSpill, drain_raw_snapshot, items_byte_len, prepare_delivery_snapshot_with_redaction,
+    },
 };
 use crate::{
     audit::telemetry::CellOutcome,
@@ -95,7 +97,13 @@ impl CellActor {
         let raw = drain_raw_snapshot(&mut self.out);
         let runtime_truncated = raw.runtime_truncated;
         let (items, truncated, pending_spill, rollback_snapshot) =
-            prepare_delivery_snapshot(&self.stores, &self.store_key, raw, max_tokens);
+            prepare_delivery_snapshot_with_redaction(
+                &self.stores,
+                &self.store_key,
+                raw,
+                max_tokens,
+                self.redact_secrets,
+            );
         (
             items,
             truncated,
@@ -150,6 +158,10 @@ impl CellActor {
             live_tail,
         }) {
             Ok(()) => {
+                if pending_spill.is_some() {
+                    self.spilled_any = true;
+                }
+                self.returned_bytes_total = self.returned_bytes_total.saturating_add(bytes);
                 self.commit_pending_spill(pending_spill);
                 self.cell_id_delivered = true;
                 let tel = self.hand.audit().telemetry();
@@ -221,6 +233,42 @@ impl CellActor {
             .audit()
             .telemetry()
             .record_cell_outcome(outcome, truncated);
+        let calls = lock_or_recover(&self.recorded_calls).clone();
+        let raw_intermediate_bytes: usize = calls
+            .iter()
+            .map(|c| c.raw_bytes)
+            .fold(0usize, usize::saturating_add)
+            .max(self.returned_bytes_total);
+        self.telemetry
+            .record(crate::code_mode::telemetry::CellTelemetryRecord {
+                cell_id: self.cell_id.clone(),
+                principal: self.initial_principal.id.clone(),
+                read_only: self.read_only,
+                ok: status == CellStatus::Completed,
+                spilled: self.spilled_any,
+                duration_ms: self.started_at.elapsed().as_millis() as u64,
+                tool_call_count: calls.len(),
+                raw_intermediate_bytes,
+                returned_bytes: self.returned_bytes_total,
+                estimated_tokens_saved: 0,
+                ts_unix: crate::util::now_secs(),
+                calls,
+            });
+    }
+
+    pub(super) fn scrub_error(&self, msg: String) -> String {
+        if self.redact_secrets {
+            crate::util::redact::redact_secrets(&msg).into_owned()
+        } else {
+            msg
+        }
+    }
+
+    pub(super) fn record_delivered_bytes(&mut self, bytes: usize, spilled: bool) {
+        if spilled {
+            self.spilled_any = true;
+        }
+        self.returned_bytes_total = self.returned_bytes_total.saturating_add(bytes);
     }
 
     /// Always deliver an already-reached terminal state to an attached observer first.
@@ -236,7 +284,7 @@ impl CellActor {
             return !self.cell_id_delivered;
         }
         let term_status = term.status;
-        let term_error = term.error.clone();
+        let term_error = term.error.clone().map(|e| self.scrub_error(e));
         let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
             self.drain_snapshot_deferred(obs.max_tokens);
         let bytes = items_byte_len(&items);
@@ -251,6 +299,7 @@ impl CellActor {
             live_tail: None,
         }) {
             Ok(()) => {
+                self.record_delivered_bytes(bytes, pending_spill.is_some());
                 self.commit_pending_spill(pending_spill);
                 self.hand
                     .audit()
@@ -285,7 +334,7 @@ impl CellActor {
             return;
         };
         let status = term.status;
-        let error = term.error.clone();
+        let error = term.error.clone().map(|e| self.scrub_error(e));
         let error_for_consumed = error.clone();
         let finished_at = term.at;
         if !self.cell_id_delivered {
@@ -296,6 +345,36 @@ impl CellActor {
         let raw = drain_raw_snapshot(&mut self.out);
         let approx_bytes = raw.approx_bytes();
         let ttl = self.finished_cell_ttl;
+        // Defer cell telemetry recording into `FinishedCell` so `returned_bytes` and `spilled`
+        // reflect the exact budgeted delivery when `Wait({ id })` consumes it (or actual yielded
+        // bytes if it expires/evicts unconsumed).
+        let pending_telemetry = if !self.outcome_recorded {
+            let calls = lock_or_recover(&self.recorded_calls).clone();
+            let raw_intermediate_bytes: usize = calls
+                .iter()
+                .map(|c| c.raw_bytes)
+                .fold(0usize, usize::saturating_add)
+                .max(self.returned_bytes_total.saturating_add(approx_bytes));
+            Some(crate::code_mode::finished::PendingParkedTelemetry::new(
+                Arc::clone(&self.telemetry),
+                crate::code_mode::telemetry::CellTelemetryRecord {
+                    cell_id: self.cell_id.clone(),
+                    principal: self.initial_principal.id.clone(),
+                    read_only: self.read_only,
+                    ok: status == CellStatus::Completed,
+                    spilled: self.spilled_any,
+                    duration_ms: self.started_at.elapsed().as_millis() as u64,
+                    tool_call_count: calls.len(),
+                    raw_intermediate_bytes,
+                    returned_bytes: self.returned_bytes_total,
+                    estimated_tokens_saved: 0,
+                    ts_unix: crate::util::now_secs(),
+                    calls,
+                },
+            ))
+        } else {
+            None
+        };
         {
             let mut reg = lock_or_recover(&self.finished_cells);
             reg.insert(
@@ -308,6 +387,7 @@ impl CellActor {
                     approx_bytes,
                     finished_at,
                     audit: Some(Arc::clone(self.hand.audit())),
+                    pending_telemetry,
                 },
                 ttl,
             );
@@ -338,14 +418,20 @@ impl CellActor {
                     ttl,
                 )
             };
-            let Some(fc) = maybe_fc else {
+            let Some(mut fc) = maybe_fc else {
                 let _ =
                     reply.send(self.already_finished_output(status, error_for_consumed.as_deref()));
                 continue;
             };
             let fc_runtime_truncated = fc.raw.runtime_truncated;
             let (items, truncated, pending_spill, rollback_snapshot) =
-                prepare_delivery_snapshot(&self.stores, &fc.owner, fc.raw, max_tokens);
+                prepare_delivery_snapshot_with_redaction(
+                    &self.stores,
+                    &fc.owner,
+                    fc.raw,
+                    max_tokens,
+                    self.redact_secrets,
+                );
             let bytes = items_byte_len(&items);
             match reply.send(CellOutput {
                 cell_id: fc.cell_id.clone(),
@@ -358,11 +444,28 @@ impl CellActor {
                 live_tail: None,
             }) {
                 Ok(()) => {
+                    let did_spill = pending_spill.is_some();
+                    self.record_delivered_bytes(bytes, did_spill);
                     self.commit_pending_spill(pending_spill);
                     if let Some(ref audit) = fc.audit {
                         audit.telemetry().record_cell_output_bytes(bytes as u64);
                     }
-                    self.record_terminal_outcome(fc.status, truncated);
+                    if let Some(mut pt) = fc.pending_telemetry.take() {
+                        pt.finish_consumed(bytes, did_spill);
+                        self.outcome_recorded = true;
+                        let outcome = match fc.status {
+                            CellStatus::Completed => CellOutcome::Completed,
+                            CellStatus::Failed => CellOutcome::Failed,
+                            CellStatus::Terminated => CellOutcome::Cancelled,
+                            CellStatus::Yielded => CellOutcome::Yielded,
+                        };
+                        self.hand
+                            .audit()
+                            .telemetry()
+                            .record_cell_outcome(outcome, truncated);
+                    } else {
+                        self.record_terminal_outcome(fc.status, truncated);
+                    }
                 }
                 Err(failed_output) => {
                     if let Some(p) = pending_spill {
@@ -387,13 +490,28 @@ impl CellActor {
                             approx_bytes: restored_bytes,
                             finished_at: fc.finished_at,
                             audit: fc.audit,
+                            pending_telemetry: fc.pending_telemetry,
                         },
                         ttl,
                     );
                 }
             }
         }
-        self.record_terminal_outcome(status, false);
+        if !self.outcome_recorded {
+            // Outcome audit counter recorded here; per-cell telemetry ring stays owned by
+            // `FinishedCell.pending_telemetry` until consumed or evicted (never double-counted).
+            self.outcome_recorded = true;
+            let outcome = match status {
+                CellStatus::Completed => CellOutcome::Completed,
+                CellStatus::Failed => CellOutcome::Failed,
+                CellStatus::Terminated => CellOutcome::Cancelled,
+                CellStatus::Yielded => CellOutcome::Yielded,
+            };
+            self.hand
+                .audit()
+                .telemetry()
+                .record_cell_outcome(outcome, false);
+        }
     }
 
     pub(super) fn handle_deadline_expired(
@@ -422,6 +540,7 @@ impl CellActor {
                 live_tail: None,
             }) {
                 Ok(()) => {
+                    self.record_delivered_bytes(bytes, pending_spill.is_some());
                     self.commit_pending_spill(pending_spill);
                     self.hand
                         .audit()
@@ -470,7 +589,7 @@ impl CellActor {
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
         let (status, error) = match &self.terminal {
-            Some(term) => (term.status, term.error.clone()),
+            Some(term) => (term.status, term.error.clone().map(|e| self.scrub_error(e))),
             None => (CellStatus::Terminated, None),
         };
         let mut delivered = false;
@@ -493,6 +612,7 @@ impl CellActor {
                     live_tail: None,
                 }) {
                     Ok(()) => {
+                        self.record_delivered_bytes(bytes, pending_spill.is_some());
                         self.commit_pending_spill(pending_spill);
                         self.hand
                             .audit()
@@ -538,6 +658,7 @@ impl CellActor {
                 live_tail: None,
             }) {
                 Ok(()) => {
+                    self.record_delivered_bytes(bytes, pending_spill.is_some());
                     self.commit_pending_spill(pending_spill);
                     self.hand
                         .audit()
@@ -653,6 +774,7 @@ mod tests {
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
         };
@@ -686,6 +808,8 @@ mod tests {
             started_at: tokio::time::Instant::now(),
             stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),
+            redact_secrets: false,
+            telemetry: Arc::new(crate::code_mode::telemetry::CellTelemetryStore::default()),
         });
         actor.cell_id_delivered = cell_id_delivered;
         actor.out.push(common::OutputItem::Text {
@@ -814,6 +938,7 @@ mod tests {
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
         };
@@ -847,6 +972,8 @@ mod tests {
             started_at: tokio::time::Instant::now(),
             stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),
+            redact_secrets: false,
+            telemetry: Arc::new(crate::code_mode::telemetry::CellTelemetryStore::default()),
         });
         drop(obs_rx);
         let _ = actor.observer.take();

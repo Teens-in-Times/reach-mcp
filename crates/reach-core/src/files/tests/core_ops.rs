@@ -405,6 +405,7 @@ fn read_auto_full_json_up_to_256k_and_double_prefix_not_found_hint_respects_poli
         request_default_cwd: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     };
     let restricted = Policy::with_base(&base, &cfg, &p).unwrap();
     let r_denied_dup: ReadArgs = serde_json::from_value(serde_json::json!({
@@ -651,6 +652,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
     };
@@ -798,18 +800,6 @@ fn edit_bom_overlap_crlf_and_rename_order() {
     .unwrap();
     changes::execute(&plan_edit(d.path(), &edit_crlf, &policy).unwrap(), false).unwrap();
     assert_eq!(fs::read(&crlf_file).unwrap(), b"one\r\nTWO\r\nthree\r\n");
-
-    // plan_rename orders changes as [Create(to), Delete(from)]
-    let rename_args: crate::operation::RenameArgs = serde_json::from_value(serde_json::json!({
-        "from": "overlap.txt",
-        "to": "renamed.txt",
-        "expected_sha256": hash(b"aaa\n")
-    }))
-    .unwrap();
-    let planned = plan_rename(d.path(), &rename_args, &policy).unwrap();
-    assert_eq!(planned.len(), 2);
-    assert!(planned[0].before.is_none() && planned[0].after.is_some());
-    assert!(planned[1].before.is_some() && planned[1].after.is_none());
 }
 
 #[test]

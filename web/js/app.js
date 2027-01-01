@@ -221,8 +221,15 @@ export function selectTab(tabName, { updateHash = true } = {}) {
     try { globalThis.history?.replaceState?.(null, "", `#${next}`); } catch { globalThis.location.hash = `#${next}`; }
   }
   renderActiveTab();
-  if (next === "connect" && !store.connectData) void loadConnectData();
-  if (next === "runtime") { void loadLogs(); void loadRecentChanges(); }
+  if (next === "connect") {
+    if (!store.connectData) void loadConnectData();
+    void loadGatewayStatus({ silent: true });
+  }
+  if (next === "runtime") {
+    void loadLogs();
+    void loadRecentChanges();
+    void loadRuntimeCells({ silent: true, fromPoll: true });
+  }
   if (next === "settings") {
     if (!store.configData) void loadConfigData();
     void loadMetrics();
@@ -252,7 +259,7 @@ function handleAuthError(err, fallbackMsg, silent = false) {
   } else if (!silent) showToast(err?.message || fallbackMsg, "err");
 }
 
-let stateSeq = 0, configSeq = 0, connectSeq = 0, metricsSeq = 0;
+let stateSeq = 0, configSeq = 0, connectSeq = 0, gatewaySeq = 0, runtimeCellsSeq = 0, metricsSeq = 0;
 
 export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch } = {}) {
   const epoch = store.authEpoch, seq = ++stateSeq;
@@ -265,9 +272,13 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
     updateChromeMetadata();
     updateRestartBanner();
     renderActiveTab({ fromPoll });
+    if (fromPoll && store.activeTab === "connect") {
+      void loadGatewayStatus({ silent: true, fromPoll: true });
+    }
     if (fromPoll && store.activeTab === "runtime") {
       if (store.logs.autoFollow) void loadLogs({ silent: true, fromPoll: true });
       void loadRecentChanges();
+      void loadRuntimeCells({ silent: true, fromPoll: true });
     }
     if (fromPoll && store.activeTab === "settings") void loadMetrics({ silent: true, fromPoll: true });
   } catch (err) {
@@ -285,6 +296,32 @@ async function loadConnectData() {
   const epoch = store.authEpoch, seq = ++connectSeq;
   try { const data = await apiRequest("/api/connect/config"); if (epoch === store.authEpoch && seq === connectSeq) { store.connectData = data; if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); } }
   catch (err) { if (epoch === store.authEpoch && seq === connectSeq) handleAuthError(err, t("读取 connect 状态失败")); }
+}
+
+async function loadGatewayStatus({ silent = false, fromPoll = false } = {}) {
+  const epoch = store.authEpoch, seq = ++gatewaySeq;
+  try {
+    const data = await apiRequest("/api/connect/gateway/status");
+    if (epoch === store.authEpoch && seq === gatewaySeq) {
+      store.gatewayStatus = data;
+      if (store.activeTab === "connect") renderActiveTab({ fromPoll });
+    }
+  } catch (err) {
+    if (epoch === store.authEpoch && seq === gatewaySeq) handleAuthError(err, t("读取网关状态失败"), silent);
+  }
+}
+
+async function loadRuntimeCells({ silent = false, fromPoll = false } = {}) {
+  const epoch = store.authEpoch, seq = ++runtimeCellsSeq;
+  try {
+    const data = await apiRequest("/api/runtime/cells");
+    if (epoch === store.authEpoch && seq === runtimeCellsSeq) {
+      store.runtimeCells = data;
+      if (store.activeTab === "runtime") renderActiveTab({ fromPoll });
+    }
+  } catch (err) {
+    if (epoch === store.authEpoch && seq === runtimeCellsSeq) handleAuthError(err, t("读取 Cell 遥测失败"), silent);
+  }
 }
 
 async function loadMetrics({ silent = false, fromPoll = false } = {}) {
@@ -320,8 +357,8 @@ async function loadRecentChanges() {
 
 function refreshCurrentView() {
   void loadState();
-  if (store.activeTab === "connect") void loadConnectData();
-  if (store.activeTab === "runtime") { void loadLogs(); void loadRecentChanges(); }
+  if (store.activeTab === "connect") { void loadConnectData(); void loadGatewayStatus({ silent: true }); }
+  if (store.activeTab === "runtime") { void loadLogs(); void loadRecentChanges(); void loadRuntimeCells({ silent: true }); }
   if (store.activeTab === "settings") void loadMetrics();
 }
 
@@ -385,7 +422,7 @@ async function postAndReload(url, okMsg, alsoConnect = false) {
     const res = await apiRequest(url, { method: "POST", body: {} });
     if (epoch !== store.authEpoch) return null;
     if (okMsg) showToast(okMsg, "ok");
-    await (alsoConnect ? Promise.all([loadState(), loadConnectData()]) : loadState());
+    await (alsoConnect ? Promise.all([loadState(), loadConnectData(), loadGatewayStatus({ silent: true })]) : loadState());
     return epoch === store.authEpoch ? res : null;
   } catch (err) {
     if (epoch === store.authEpoch) handleAuthError(err, t("操作失败"));
@@ -403,9 +440,10 @@ export const actions = {
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, t("reach-connect {action} 已执行", { action }), true),
   onSaveConnectConfig: async (cfg) => {
     const epoch = store.authEpoch;
-    await apiRequest("/api/connect/config", { method: "PUT", body: cfg });
-    if (epoch !== store.authEpoch) return;
-    await Promise.all([loadState(), loadConnectData()]);
+    const res = await apiRequest("/api/connect/config", { method: "PUT", body: cfg });
+    if (epoch !== store.authEpoch) return null;
+    await Promise.all([loadState(), loadConnectData(), loadGatewayStatus({ silent: true })]);
+    return epoch === store.authEpoch ? res : null;
   },
   onKeygen: (body) => apiRequest("/api/connect/keygen", { method: "POST", body }),
   onIssue: async (payload) => {

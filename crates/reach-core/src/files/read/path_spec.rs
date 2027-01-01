@@ -428,7 +428,7 @@ pub(super) fn validate_opts(a: &ReadOpts<'_>, spec: &PathSpec) -> Result<Option<
     }
     if a.symbol_match.is_some() && !a.outline {
         return Err(Failure::invalid(
-            "`match` can only be used with `outline: true`",
+            "`pattern` (alias `match`) can only be used with `outline: true`",
         ));
     }
     let compiled_matcher = compile_outline_matcher(a.symbol_match)?;

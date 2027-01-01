@@ -20,20 +20,40 @@ mod shell_hints;
 
 pub(crate) use super::shell_helpers::clean_piped_output;
 use super::shell_helpers::{
-    SH_INLINE_STREAM_LIMIT, SH_JSON_INLINE_LIMIT, SH_QUIET_TAIL_LINES, combine_spill_streams,
-    head_tail_truncate, is_port_in_use_error, is_valid_json_stdout, last_n_lines,
-    strip_powershell_posix_env_prefix, tail_utf8,
+    SH_INLINE_STREAM_LIMIT, SH_JSON_COMPACT_EXEMPT_LIMIT, SH_JSON_INLINE_LIMIT,
+    SH_QUIET_TAIL_LINES, combine_spill_streams, head_tail_truncate, is_port_in_use_error,
+    is_valid_json_stdout, is_valid_ndjson_stdout, last_n_lines, strip_powershell_posix_env_prefix,
+    tail_utf8,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellCompactMode {
+    Off,
+    /// Implicit default when `compact` is omitted: engages at `>= 2 KiB` on non-JSON output.
+    DefaultAuto,
+    /// Explicit `compact: "auto"`: engages at `>= 512 B` on non-JSON output.
+    ExplicitAuto,
+}
+
+impl ShellCompactMode {
+    const fn min_bytes(self) -> Option<usize> {
+        match self {
+            Self::Off => None,
+            Self::DefaultAuto => Some(crate::process::COMPACT_DEFAULT_AUTO_MIN_BYTES),
+            Self::ExplicitAuto => Some(crate::process::COMPACT_EXPLICIT_AUTO_MIN_BYTES),
+        }
+    }
+}
 
 struct PreparedShell {
     req: ShRequest,
     cwd: PathBuf,
     effective_shell: Option<crate::config::ShellKind>,
     cmd_text: Option<String>,
-    compact_hint: String,
+    compact_argv: Option<Vec<String>>,
     quiet: bool,
     raw_ansi: bool,
-    compact_auto: bool,
+    compact_mode: ShellCompactMode,
     timeout_s: u64,
 }
 
@@ -78,12 +98,20 @@ impl Context<'_> {
         .map_err(Failure::from)?;
         drop(_watcher_guard);
 
+        let compact_hint = match (
+            prepared.cmd_text.as_deref(),
+            prepared.compact_argv.as_deref(),
+        ) {
+            (Some(cmd), _) => crate::process::ShellCommandHint::Shell(cmd),
+            (None, Some(argv)) => crate::process::ShellCommandHint::Argv(argv),
+            (None, None) => crate::process::ShellCommandHint::Shell(""),
+        };
         let streams = self.finalize_shell_streams(
             &outcome,
             prepared.quiet,
             prepared.raw_ansi,
-            prepared.compact_auto,
-            &prepared.compact_hint,
+            prepared.compact_mode,
+            compact_hint,
         );
         let (hint, error_context) = self
             .collect_failure_diagnostics(
@@ -129,7 +157,11 @@ impl Context<'_> {
         }
         validate_sh_args(&a)?;
         let cwd = self.cwd(a.cwd.clone()).await?;
-        let timeout_s = a.timeout_s.map(|n| n.get()).unwrap_or(300).clamp(1, 86400);
+        let timeout_s = a
+            .timeout_ms
+            .map(|n| n.get().div_ceil(1_000))
+            .unwrap_or(300)
+            .clamp(1, 86_400);
         let effective_shell = a
             .command
             .as_ref()
@@ -147,30 +179,19 @@ impl Context<'_> {
             other => other,
         };
         let cmd_text = command.clone();
-        let compact_hint = cmd_text
-            .clone()
-            .unwrap_or_else(|| a.argv.as_ref().map(|v| v.join(" ")).unwrap_or_default());
+        let argv_vec = a.argv.map(|s| s.to_vec());
+        let compact_argv = argv_vec.clone();
         let quiet = a.quiet;
         let raw_ansi = a.raw_ansi;
-        let compact_auto = match a
-            .compact
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            None => false,
-            Some(v) if v.eq_ignore_ascii_case("off") => false,
-            Some(v) if v.eq_ignore_ascii_case("auto") => true,
-            Some(other) => {
-                return Err(Failure::invalid(format!(
-                    "invalid sh `compact` value '{other}'; expected 'auto' or 'off'"
-                )));
-            }
+        let compact_mode = match a.compact {
+            None => ShellCompactMode::DefaultAuto,
+            Some(false) => ShellCompactMode::Off,
+            Some(true) => ShellCompactMode::ExplicitAuto,
         };
         let req = ShRequest {
             cwd: cwd.clone(),
             command,
-            argv: a.argv.map(|s| s.to_vec()),
+            argv: argv_vec,
             env,
             stdin: a.stdin,
             shell: a.shell,
@@ -181,10 +202,10 @@ impl Context<'_> {
             cwd,
             effective_shell,
             cmd_text,
-            compact_hint,
+            compact_argv,
             quiet,
             raw_ansi,
-            compact_auto,
+            compact_mode,
             timeout_s,
         })
     }
@@ -194,8 +215,8 @@ impl Context<'_> {
         outcome: &ShRunOutcome,
         quiet: bool,
         raw_ansi: bool,
-        compact_auto: bool,
-        command_hint: &str,
+        compact_mode: ShellCompactMode,
+        command_hint: crate::process::ShellCommandHint<'_>,
     ) -> FormattedStreams {
         let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
         let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
@@ -230,12 +251,7 @@ impl Context<'_> {
             } else {
                 raw_stdout.clone()
             };
-            if let Some(key) = self
-                .hand
-                .code_mode
-                .spill_text(&self.principal.credential_id, &raw_spill)
-            {
-                self.hand.audit.telemetry().record_spill_to_store();
+            if let Some(key) = self.spill_shell_stream(&raw_spill) {
                 spill_key = Some(key);
             } else {
                 truncated = true;
@@ -243,32 +259,58 @@ impl Context<'_> {
             stdout = last_n_lines(&stdout, SH_QUIET_TAIL_LINES);
             quiet_applied = true;
         }
-        if !quiet_applied && compact_auto && !outcome.timed_out && !outcome.cancelled {
-            let comp_out = crate::process::compact_shell_stream(
-                command_hint,
-                &stdout,
-                outcome.exit_code,
-                false,
-            );
-            let comp_err = crate::process::compact_shell_stream(
+        // Preserve valid JSON and NDJSON stdout untouched (e.g. `gh --json`, `cargo metadata`,
+        // `cargo test --message-format=json`, `jq -c`) so `r.json()` / `JSON.parse()` line loops
+        // never break under default `"auto"` compaction.
+        let stdout_is_valid_json = !quiet_applied
+            && stdout.len() <= SH_JSON_COMPACT_EXEMPT_LIMIT
+            && is_valid_json_stdout(&stdout);
+        let stdout_is_exempt_ndjson = !quiet_applied
+            && !stdout_is_valid_json
+            && compact_mode == ShellCompactMode::DefaultAuto
+            && stdout.len() <= SH_JSON_COMPACT_EXEMPT_LIMIT
+            && is_valid_ndjson_stdout(&stdout);
+        if !quiet_applied
+            && let Some(min_bytes) = compact_mode.min_bytes()
+            && !outcome.timed_out
+            && !outcome.cancelled
+        {
+            let comp_out = (!stdout_is_valid_json && !stdout_is_exempt_ndjson).then(|| {
+                crate::process::compact_shell_stream_for_hint(
+                    command_hint,
+                    &stdout,
+                    outcome.exit_code,
+                    false,
+                    min_bytes,
+                )
+            });
+            let comp_err = crate::process::compact_shell_stream_for_hint(
                 command_hint,
                 &stderr,
                 outcome.exit_code,
                 true,
+                min_bytes,
             );
-            let saved = comp_out.bytes_saved.saturating_add(comp_err.bytes_saved);
-            if comp_out.compacted || comp_err.compacted {
-                let raw_spill = combine_spill_streams(&raw_stdout, &raw_stderr);
-                if let Some(key) = self
-                    .hand
-                    .code_mode
-                    .spill_text(&self.principal.credential_id, &raw_spill)
-                {
-                    self.hand.audit.telemetry().record_spill_to_store();
+            let out_compacted = comp_out.as_ref().is_some_and(|c| c.compacted);
+            let saved = comp_out
+                .as_ref()
+                .map_or(0, |c| c.bytes_saved)
+                .saturating_add(comp_err.bytes_saved);
+            if out_compacted || comp_err.compacted {
+                let raw_spill = if comp_err.compacted || stderr.len() > SH_INLINE_STREAM_LIMIT {
+                    combine_spill_streams(&raw_stdout, &raw_stderr)
+                } else {
+                    raw_stdout.clone()
+                };
+                if let Some(key) = self.spill_shell_stream(&raw_spill) {
                     spill_key = Some(key);
+                } else {
+                    truncated = true;
                 }
-                if comp_out.compacted {
-                    stdout = comp_out.text;
+                if let Some(co) = comp_out
+                    && co.compacted
+                {
+                    stdout = co.text;
                     if let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stdout.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
@@ -278,9 +320,7 @@ impl Context<'_> {
                 }
                 if comp_err.compacted {
                     stderr = comp_err.text;
-                    if !comp_out.compacted
-                        && let Some(ref key) = spill_key
-                    {
+                    if !out_compacted && let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stderr.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
                             stderr.push_str(&hint_line);
@@ -295,11 +335,9 @@ impl Context<'_> {
                 }
             }
         }
-        let json_inline_passthrough = !quiet_applied
-            && !compact_auto
+        let json_inline_passthrough = stdout_is_valid_json
             && stdout.len() > SH_INLINE_STREAM_LIMIT
-            && stdout.len() <= SH_JSON_INLINE_LIMIT
-            && is_valid_json_stdout(&stdout);
+            && stdout.len() <= SH_JSON_INLINE_LIMIT;
         let stdout_limit = if json_inline_passthrough {
             SH_JSON_INLINE_LIMIT
         } else {
@@ -314,12 +352,7 @@ impl Context<'_> {
             } else {
                 combine_spill_streams(&raw_stdout, &raw_stderr)
             };
-            if let Some(key) = self
-                .hand
-                .code_mode
-                .spill_text(&self.principal.credential_id, &raw_spill)
-            {
-                self.hand.audit.telemetry().record_spill_to_store();
+            if let Some(key) = self.spill_shell_stream(&raw_spill) {
                 spill_key = Some(key);
             }
         }
@@ -346,6 +379,20 @@ impl Context<'_> {
             spill_key,
             truncated,
         }
+    }
+
+    fn spill_shell_stream(&self, raw: &str) -> Option<String> {
+        let scrubbed = if self.hand.config.advanced.redact_secrets {
+            crate::util::redact::redact_secrets(raw)
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        let key = self
+            .hand
+            .code_mode
+            .spill_text(&self.principal.credential_id, &scrubbed)?;
+        self.hand.audit.telemetry().record_spill_to_store();
+        Some(key)
     }
 
     fn check_port_in_use_hint(&self, streams: &FormattedStreams) -> Option<String> {
@@ -532,7 +579,7 @@ fn map_outcome_error(
                     "silent/possibly hung"
                 }
             ),
-            "Increase timeout_s or use proc_open for long-running processes.",
+            "Increase timeout_ms or use proc_open for long-running processes.",
         ))
     } else if cancelled {
         Some(Failure::new(

@@ -125,10 +125,7 @@ impl CellActor {
             );
             return;
         };
-        let is_durable_task = matches!(
-            op_name.as_str(),
-            "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
-        );
+        let is_durable_task = matches!(op_name.as_str(), "Edit" | "Write" | "Delete" | "Recover");
         let call = NestedToolCall {
             cell_id: self.cell_id.clone(),
             id,
@@ -151,6 +148,7 @@ impl CellActor {
             default_cwd: self.cell_cwd.clone(),
             active_live_tail: Arc::clone(&self.active_live_tail),
             is_durable_task,
+            recorded_calls: Arc::clone(&self.recorded_calls),
         };
         self.tool_tasks.retain(|t| !t.is_finished());
         self.tool_tasks.push(tokio::spawn(execute_nested_tool_call(
@@ -201,7 +199,8 @@ impl CellActor {
             .store(encode_cell_status(status), Ordering::Release);
         self.terminal = Some(TerminalState {
             status,
-            error: error_text.map(|e| crate::code_mode::output::bound_error_text(&e)),
+            error: error_text
+                .map(|e| self.scrub_error(crate::code_mode::output::bound_error_text(&e))),
             at: tokio::time::Instant::now(),
         });
     }
@@ -221,7 +220,7 @@ impl CellActor {
             .store(encode_cell_status(CellStatus::Failed), Ordering::Release);
         self.terminal = Some(TerminalState {
             status: CellStatus::Failed,
-            error: Some(crate::code_mode::output::bound_error_text(&msg)),
+            error: Some(self.scrub_error(crate::code_mode::output::bound_error_text(&msg))),
             at: tokio::time::Instant::now(),
         });
     }
@@ -274,6 +273,7 @@ impl CellActor {
                     live_tail: None,
                 }) {
                     Ok(()) => {
+                        self.record_delivered_bytes(bytes, pending_spill.is_some());
                         self.commit_pending_spill(pending_spill);
                         self.hand
                             .audit()
@@ -312,6 +312,7 @@ impl CellActor {
                 live_tail,
             }) {
                 Ok(()) => {
+                    self.record_delivered_bytes(bytes, pending_spill.is_some());
                     self.commit_pending_spill(pending_spill);
                     let tel = self.hand.audit().telemetry();
                     tel.record_cell_output_bytes((bytes) as u64);

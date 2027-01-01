@@ -4,6 +4,134 @@
   // returned Image/Audio/Blob objects.
   let explicitTextCalled = false;
   let explicitMediaCalled = false;
+  const pendingReadRoadmaps = setPrototypeOf([], null);
+  const MAX_TRACKED_READ_ROADMAPS = 6;
+  const MAX_AUTO_ROADMAP_FILES = 2;
+  const MAX_AUTO_ROADMAP_LINE_CHARS = 400;
+
+  function shortRoadmapLabel(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) return "file";
+    const i1 = apply(strLastIndexOf, rawPath, ["/"]);
+    const i2 = apply(strLastIndexOf, rawPath, ["\\"]);
+    const idx = i1 > i2 ? i1 : i2;
+    return idx >= 0 && idx + 1 < rawPath.length ? apply(strSlice, rawPath, [idx + 1]) : rawPath;
+  }
+
+  function releaseRoadmapEntry(entry) {
+    entry.rendered = true;
+    entry.res = null;
+    entry.text = "";
+    entry.syms = null;
+  }
+
+  function trackPendingNextSymbols(res) {
+    if (!res || typeof res !== "object") {
+      return;
+    }
+    const rText = own(res, "text");
+    const nextSyms = own(res, "next_symbols");
+    if (
+      typeof rText !== "string" ||
+      rText.length < 32 ||
+      !apply(strIncludes, rText, ["\n"]) ||
+      !isArray(nextSyms) ||
+      nextSyms.length === 0
+    ) {
+      return;
+    }
+    const symsClean = setPrototypeOf([], null);
+    for (let i = 0; i < nextSyms.length; i++) {
+      const s = own(nextSyms, i);
+      if (typeof s === "string" && s.length > 0) {
+        symsClean[symsClean.length] = s;
+      }
+    }
+    if (symsClean.length === 0) return;
+    const label = shortRoadmapLabel(own(res, "path"));
+    let freeIdx = -1;
+    for (let i = 0; i < pendingReadRoadmaps.length; i++) {
+      const entry = own(pendingReadRoadmaps, i);
+      if (!entry || entry.rendered) {
+        if (freeIdx < 0) freeIdx = i;
+        continue;
+      }
+      if (entry.label === label && entry.text === rText) {
+        entry.res = res;
+        entry.syms = symsClean;
+        return;
+      }
+    }
+    const slot = setPrototypeOf(
+      {
+        res,
+        label,
+        text: rText,
+        syms: symsClean,
+        rendered: false,
+      },
+      null,
+    );
+    if (freeIdx >= 0) {
+      pendingReadRoadmaps[freeIdx] = slot;
+    } else if (pendingReadRoadmaps.length < MAX_TRACKED_READ_ROADMAPS) {
+      pendingReadRoadmaps[pendingReadRoadmaps.length] = slot;
+    }
+  }
+
+  function markNextSymbolsRendered(res) {
+    const renderedText = res && typeof res === "object" ? own(res, "text") : undefined;
+    const renderedLabel =
+      res && typeof res === "object" ? shortRoadmapLabel(own(res, "path")) : undefined;
+    for (let i = 0; i < pendingReadRoadmaps.length; i++) {
+      const entry = own(pendingReadRoadmaps, i);
+      if (!entry || entry.rendered) continue;
+      if (
+        entry.res === res ||
+        (typeof renderedText === "string" &&
+          entry.label === renderedLabel &&
+          entry.text === renderedText)
+      ) {
+        releaseRoadmapEntry(entry);
+      }
+    }
+  }
+
+  function appendUnrenderedNextSymbols(str) {
+    if (pendingReadRoadmaps.length === 0 || typeof str !== "string" || str.length < 32) {
+      return str;
+    }
+    if (!apply(strIncludes, str, ["\n"])) {
+      return str;
+    }
+    const trimmed = apply(strTrim, str, []);
+    if (
+      (apply(strStartsWith, trimmed, ["{"]) && apply(strEndsWith, trimmed, ["}"])) ||
+      (apply(strStartsWith, trimmed, ["["]) && apply(strEndsWith, trimmed, ["]"]))
+    ) {
+      return str;
+    }
+    const notes = setPrototypeOf([], null);
+    for (let i = 0; i < pendingReadRoadmaps.length && notes.length < MAX_AUTO_ROADMAP_FILES; i++) {
+      const entry = own(pendingReadRoadmaps, i);
+      if (!entry || entry.rendered) continue;
+      if (apply(strIncludes, str, [entry.text])) {
+        let line = `[next symbols (${entry.label}): ${apply(arrJoin, entry.syms, [", "])}]`;
+        if (line.length > MAX_AUTO_ROADMAP_LINE_CHARS) {
+          let cut = MAX_AUTO_ROADMAP_LINE_CHARS - 2;
+          const prevCode = apply(strCharCodeAt, line, [cut - 1]);
+          if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+            cut -= 1;
+          }
+          line = `${apply(strSlice, line, [0, cut])}…]`;
+        }
+        releaseRoadmapEntry(entry);
+        notes[notes.length] = line;
+      }
+    }
+    if (notes.length === 0) return str;
+    const sep = apply(strEndsWith, str, ["\n"]) ? "" : "\n";
+    return `${str}${sep}${apply(arrJoin, notes, ["\n"])}`;
+  }
 
   function isImageBlock(val) {
     if (!val || typeof val !== "object") return false;
@@ -382,17 +510,19 @@
   }
 
   function emitSingleValue(v) {
+    if (typeof v === "string") {
+      return emitText(appendUnrenderedNextSymbols(v));
+    }
     if (
       v === null ||
       v === undefined ||
-      typeof v === "string" ||
       typeof v === "boolean" ||
       typeof v === "number" ||
       typeof v === "bigint"
     ) {
       return emitText(v);
     }
-    return emitText(formatArg(v));
+    return emitText(appendUnrenderedNextSymbols(formatArg(v)));
   }
 
   // Variadic text(...args): single-arg primitive keeps direct zero-overcopy native fast path;
@@ -405,7 +535,7 @@
     if (args.length === 1) {
       return emitSingleValue(args[0]);
     }
-    return emitText(formatArgs(args));
+    return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
   };
 
   // Silent defensive alias for models that reach for `print(...)`.
@@ -415,22 +545,22 @@
   globalThis.console = freeze({
     log: (...args) => {
       explicitTextCalled = true;
-      return emitText(formatArgs(args));
+      return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
     },
     info: (...args) => {
       explicitTextCalled = true;
-      return emitText(formatArgs(args));
+      return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
     },
     warn: (...args) => {
       explicitTextCalled = true;
-      return emitText(formatArgs(args));
+      return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
     },
     error: (...args) => {
       explicitTextCalled = true;
-      return emitText(formatArgs(args));
+      return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
     },
     debug: (...args) => {
       explicitTextCalled = true;
-      return emitText(formatArgs(args));
+      return emitText(appendUnrenderedNextSymbols(formatArgs(args)));
     },
   });

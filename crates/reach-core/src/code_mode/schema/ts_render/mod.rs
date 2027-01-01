@@ -35,27 +35,42 @@ pub(super) fn format_signature(
             Some(OperationKind::Read) => {
                 return format!("{js_name}(a:string|({{path:string}}&ReadOpts)):Promise<{ts_ret}>");
             }
+            Some(OperationKind::Glob) => {
+                return format!(
+                    "{js_name}(a:string|{{pattern:string;path?:string;limit?:number;include_ignored?:boolean}}):Promise<{ts_ret}>"
+                );
+            }
+            Some(OperationKind::Grep) => {
+                return format!(
+                    "{js_name}(a:string|{{pattern:string;path?:string;glob?:string/*or type:rust|ts|py...*/;limit?:number;fixed_strings?:boolean;case_insensitive?:boolean;files_only?:boolean;context?:number;include_ignored?:boolean/*more: help()*/}}):Promise<{ts_ret}>"
+                );
+            }
             Some(OperationKind::Shell) => {
                 return format!(
-                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:ShellKind;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean;compact?:\"auto\"}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|string[]|(Cmd&{{stdin?:string;timeout_ms?:number;compact?:boolean/*more: help()*/}})):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::Edit) => {
                 return format!("{js_name}(a:FileEdit|{{files:FileEdit[]}}):Promise<{ts_ret}>");
             }
+            Some(OperationKind::Delete) => {
+                return format!(
+                    "{js_name}(a:string|{{path:string;expected_sha256?:string;empty_dir?:boolean;if_exists?:boolean}}):Promise<{ts_ret}>"
+                );
+            }
             Some(OperationKind::ProcOpen) => {
                 return format!(
-                    "{js_name}(a:{{command?:string;argv?:string[];pty?:boolean;rows?:number;cols?:number;shell?:ShellKind;env?:Record<string,string>}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|string[]|(Cmd&{{pty?:boolean;rows?:number;cols?:number}})):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcRead) => {
                 return format!(
-                    "{js_name}(a:{{id:string;wait_ms?:number;wait_for?:string;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;scrollback?:number/*more: help()*/}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|(ProcWait&{{cursor?:number;scrollback?:number/*more: help()*/}})):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcSend) => {
                 return format!(
-                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;close?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;wait_for?:string/*more: help()*/}}):Promise<{ts_ret}>"
+                    "{js_name}(a:ProcWait&{{text?:string;key?:string;eof?:boolean;close?:boolean/*more: help()*/}}):Promise<{ts_ret}>"
                 );
             }
             _ => {}

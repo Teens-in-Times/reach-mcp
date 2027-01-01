@@ -24,7 +24,6 @@ pub(super) struct WaitConfig<'a> {
     pub(super) expected_screen: Option<&'a str>,
     pub(super) since_screen_omitted: bool,
     pub(super) start_row_omitted: bool,
-    pub(super) screen_requested: bool,
     pub(super) scan_stream_only_for_wait: bool,
     pub(super) idle_s: u64,
     pub(super) deadline: tokio::time::Instant,
@@ -97,15 +96,10 @@ impl<'a> WaitConfig<'a> {
             scrollback: a.scrollback.map(|n| n.get() as u16).unwrap_or(0),
             limit: a.limit.map(|n| n.get() as usize).unwrap_or(12000),
             encoding: a.encoding,
-            view: if a.screen && a.view.is_none() {
-                Some(View::Screen)
-            } else {
-                a.view
-            },
+            view: a.view,
             expected_screen: a.expected_screen.as_deref(),
             since_screen_omitted: a.since_screen.is_none(),
             start_row_omitted: a.start_row.is_none(),
-            screen_requested: a.screen,
             scan_stream_only_for_wait,
             idle_s,
             deadline,
@@ -116,10 +110,8 @@ impl<'a> WaitConfig<'a> {
     pub(super) fn wants(&self, pty: bool) -> (bool, bool, View) {
         let default_view = if pty { View::Screen } else { View::Stream };
         let view = self.view.unwrap_or(default_view);
-        let want_screen =
-            (pty || self.screen_requested) && matches!(view, View::Screen | View::Both);
-        let want_stream =
-            (!pty && !self.screen_requested) || matches!(view, View::Stream | View::Both);
+        let want_screen = matches!(view, View::Screen | View::Both);
+        let want_stream = matches!(view, View::Stream | View::Both);
         (want_screen, want_stream, view)
     }
 }

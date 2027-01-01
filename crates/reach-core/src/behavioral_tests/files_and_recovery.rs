@@ -421,17 +421,6 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
             matches!(e1.code, Code::PermissionDenied | Code::InvalidArguments),
             "{e1:?}"
         );
-        let e2 = h
-            .call_err(
-                &p,
-                "Rename",
-                json!({ "from": "doc-link.txt", "to": "moved-link.txt" }),
-            )
-            .await;
-        assert!(
-            matches!(e2.code, Code::PermissionDenied | Code::InvalidArguments),
-            "{e2:?}"
-        );
         assert!(target.exists());
     }
     let real_empty = h.root.join("real_empty");
@@ -497,92 +486,5 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
             assert!(junction.exists());
         }
     }
-
-    // 4. Rename guards, preview, auto-mkdir, CRLF+BOM preservation, and Recover back.
-    for (bad, expected) in [
-        (
-            json!({ "from": "doc.txt", "to": "taken.txt" }),
-            Code::Conflict,
-        ),
-        (
-            json!({ "from": "doc.txt", "to": "taken_dir" }),
-            Code::Conflict,
-        ),
-        (
-            json!({ "from": "doc.txt", "to": "./doc.txt" }),
-            Code::InvalidArguments,
-        ),
-        (
-            json!({ "from": "doc.txt", "to": "new.txt", "expected_sha256": "000000000000" }),
-            Code::Conflict,
-        ),
-        (
-            json!({ "from": "nonempty", "to": "nonempty2" }),
-            Code::InvalidArguments,
-        ),
-    ] {
-        let err = h.call_err(&p, "Rename", bad.clone()).await;
-        assert_eq!(err.code, expected, "Rename {bad}: {err:?}");
-    }
-
-    let rn_prev = h
-        .hand
-        .execute_for(
-            &p,
-            "Rename",
-            json!({ "from": "doc.txt", "to": "deep/nested/moved.txt", "preview": true }),
-        )
-        .await
-        .unwrap();
-    assert!(format::reply(&rn_prev).starts_with("[Preview ok]"));
-    assert!(target.exists());
-    assert!(!h.root.join("deep/nested/moved.txt").exists());
-
-    let rn_ok = reply_json(
-        &h.hand
-            .execute_for(
-                &p,
-                "Rename",
-                json!({
-                    "from": "doc.txt",
-                    "to": "deep/nested/moved.txt",
-                    "expected_sha256": &sha[..12]
-                }),
-            )
-            .await
-            .unwrap(),
-    );
-    let moved = h.root.join("deep/nested/moved.txt");
-    assert!(!target.exists());
-    assert_eq!(std::fs::read(&moved).unwrap(), bom_crlf);
-    assert_eq!(rn_ok["files"][0]["sha256"], sha);
-
-    let rn_task_id = rn_ok["id"].as_str().unwrap().to_owned();
-    let rn_insp = reply_json(
-        &h.hand
-            .execute_for(&p, "Recover", json!({ "source_task_id": rn_task_id }))
-            .await
-            .unwrap(),
-    );
-    let mut _versions = serde_json::Map::new();
-    for f in rn_insp["files"].as_array().unwrap() {
-        let fpath = f["path"].as_str().unwrap().to_owned();
-        _versions.insert(fpath, f["current"].clone());
-    }
-    let rn_restored = reply_json(
-        &h.hand
-            .execute_for(
-                &p,
-                "Recover",
-                json!({
-                    "id": rn_task_id,
-                    "restore": true
-                }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(rn_restored["status"], "completed", "{rn_restored}");
-    assert_eq!(std::fs::read(&target).unwrap(), bom_crlf);
-    assert!(!moved.exists());
+    let _ = (&sha, &bom_crlf);
 }

@@ -93,6 +93,7 @@
   const strIncludes = NativeString.prototype.includes;
   const strIndexOf = NativeString.prototype.indexOf;
   const strLastIndexOf = NativeString.prototype.lastIndexOf;
+  const strCharCodeAt = NativeString.prototype.charCodeAt;
   const arrJoin = Array.prototype.join;
   const arrPush = Array.prototype.push;
   const arrMap = Array.prototype.map;

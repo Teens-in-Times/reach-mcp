@@ -22,12 +22,14 @@ type RegexCacheMap = LruCache<RegexCacheKey, (regex::Regex, bool)>;
 
 static SPILL_REGEX_CACHE: OnceLock<Mutex<RegexCacheMap>> = OnceLock::new();
 
-/// Per-spill-slot lazy cache holding the decoded UTF-8 payload (`Arc<str>`) and full-document
-/// `DocProfile` (`Arc<DocProfile>`). Automatically dropped when the owning `_out_N` slot evicts.
+/// Per-spill-slot lazy cache holding the decoded UTF-8 payload (`Arc<str>`), full-document
+/// `DocProfile` (`Arc<DocProfile>`), and parsed JSON tree (`Arc<serde_json::Value>`).
+/// Automatically dropped when the owning `_out_N` slot evicts.
 #[derive(Default)]
 pub(crate) struct SpillDecodedCache {
     decoded: OnceLock<Result<Arc<str>, ()>>,
     full_profile: OnceLock<Arc<DocProfile>>,
+    parsed_json: OnceLock<Result<Arc<serde_json::Value>, ()>>,
 }
 
 impl std::fmt::Debug for SpillDecodedCache {
@@ -35,6 +37,7 @@ impl std::fmt::Debug for SpillDecodedCache {
         f.debug_struct("SpillDecodedCache")
             .field("has_decoded", &self.decoded.get().is_some())
             .field("has_profile", &self.full_profile.get().is_some())
+            .field("has_json", &self.parsed_json.get().is_some())
             .finish()
     }
 }
@@ -51,6 +54,21 @@ impl SpillDecodedCache {
         }
     }
 
+    /// Decode a stored value as JSON for `load(key, { jq })`, supporting BOTH spilled JSON strings
+    /// (`_out_N`) and structured `store()` JSON objects/arrays without copying the full value into V8.
+    pub(crate) fn decode_json(&self, raw_json: &str) -> Result<Arc<serde_json::Value>, String> {
+        match self
+            .parsed_json
+            .get_or_init(|| parse_stored_json_value(raw_json, Some(self)).map(Arc::new))
+        {
+            Ok(v) => Ok(Arc::clone(v)),
+            Err(()) => Err(
+                "load(key, { jq }) requires the stored value to be JSON or a JSON-encoded string"
+                    .to_string(),
+            ),
+        }
+    }
+
     pub(crate) fn full_doc_profile(&self, text: &str) -> Arc<DocProfile> {
         Arc::clone(
             self.full_profile
@@ -59,11 +77,30 @@ impl SpillDecodedCache {
     }
 }
 
+fn parse_stored_json_value(
+    raw_json: &str,
+    cache: Option<&SpillDecodedCache>,
+) -> Result<serde_json::Value, ()> {
+    let trimmed = raw_json.trim_start();
+    if trimmed.starts_with('"') {
+        let inner = match cache {
+            Some(c) => c.decode_str(raw_json).map_err(|_| ())?,
+            None => serde_json::from_str::<String>(raw_json)
+                .map(Arc::<str>::from)
+                .map_err(|_| ())?,
+        };
+        serde_json::from_str::<serde_json::Value>(&inner).map_err(|_| ())
+    } else {
+        serde_json::from_str::<serde_json::Value>(raw_json).map_err(|_| ())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SpillQueryOpts {
     pub(crate) section: Option<String>,
     pub(crate) query: Option<String>,
     pub(crate) grep: Option<String>,
+    pub(crate) jq: Option<String>,
     pub(crate) fixed_strings: bool,
     pub(crate) case_insensitive: bool,
     pub(crate) context: usize,
@@ -231,12 +268,141 @@ pub(crate) fn query_stored_raw(raw_json: &str, opts: &SpillQueryOpts) -> Result<
     query_stored_cached(raw_json, None, opts)
 }
 
+fn paginate_plain_text(working: &str, opts: &SpillQueryOpts) -> String {
+    if working.is_empty() || opts.limit == Some(0) || opts.tail == Some(0) {
+        return String::new();
+    }
+    let trimmed_eof = working.strip_suffix('\n').unwrap_or(working);
+    let bytes = trimmed_eof.as_bytes();
+    let total = memchr::memchr_iter(b'\n', bytes).count() + 1;
+    let (start_idx, end_limit) = compute_window_bounds(total, opts);
+    if start_idx >= total {
+        return String::new();
+    }
+    let mut byte_pos = if start_idx == 0 {
+        0
+    } else {
+        match memchr::memchr_iter(b'\n', bytes).nth(start_idx - 1) {
+            Some(nl) => nl + 1,
+            None => return String::new(),
+        }
+    };
+    let body_budget = MAX_SPILL_QUERY_BYTES.saturating_sub(FOOTER_RESERVE_BYTES);
+    let mut out = String::with_capacity(4096);
+    let mut taken = 0usize;
+    let mut hit_byte_cap = false;
+    let mut line_truncated = false;
+    let max_lines = end_limit - start_idx;
+
+    for _ in 0..max_lines {
+        let (line_end, next_pos, at_eof) = match memchr::memchr(b'\n', &bytes[byte_pos..]) {
+            Some(rel) => (byte_pos + rel, byte_pos + rel + 1, false),
+            None => (bytes.len(), bytes.len(), true),
+        };
+        let raw_line = trimmed_eof[byte_pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&trimmed_eof[byte_pos..line_end]);
+        if !emit_virtual_line(
+            &mut out,
+            0,
+            body_budget,
+            &mut taken,
+            &mut hit_byte_cap,
+            &mut line_truncated,
+            None,
+            raw_line,
+        ) {
+            break;
+        }
+        if at_eof {
+            break;
+        }
+        byte_pos = next_pos;
+    }
+    append_truncation_footer(
+        &mut out,
+        start_idx,
+        taken,
+        total,
+        hit_byte_cap,
+        line_truncated,
+    );
+    out
+}
+
 /// Query a JSON-encoded stored value using an optional lazy per-slot [`SpillDecodedCache`].
 pub(crate) fn query_stored_cached(
     raw_json: &str,
     cache: Option<&SpillDecodedCache>,
     opts: &SpillQueryOpts,
 ) -> Result<String, String> {
+    if let Some(ref jq_expr) = opts.jq {
+        if opts.query.is_some() || opts.grep.is_some() {
+            return Err("load() option `jq` cannot be combined with `query` or `grep`".to_string());
+        }
+        if opts.fixed_strings || opts.case_insensitive || opts.context > 0 {
+            return Err(
+                "load() options `fixed_strings`, `case_insensitive`, and `context` do not apply to `jq`"
+                    .to_string(),
+            );
+        }
+        if let Some(ref target) = opts.section {
+            let cached_arc;
+            let owned_text;
+            let text: &str = match cache {
+                Some(c) => {
+                    cached_arc = c.decode_str(raw_json)?;
+                    &cached_arc
+                }
+                None => {
+                    owned_text = serde_json::from_str::<String>(raw_json).map_err(|_| {
+                        "load(key, { section, jq }) requires the stored value to be a string"
+                            .to_string()
+                    })?;
+                    &owned_text
+                }
+            };
+            let target_json =
+                serde_json::to_string(target).unwrap_or_else(|_| format!("\"{target}\""));
+            let Some(secs) = sections::parse_sections_with_min(text, 1) else {
+                return Ok(format!(
+                    "[section {target_json} not found; available: (none)]"
+                ));
+            };
+            let Some(found) = secs.iter().find(|s| s.name == target.as_str()) else {
+                let mut msg = format!("[section {target_json} not found; available: ");
+                for (idx, sec) in secs.iter().enumerate() {
+                    let sep = if idx == 0 { "" } else { ", " };
+                    if msg.len() + sep.len() + sec.name.len() + 6 > MAX_SPILL_QUERY_BYTES {
+                        msg.push_str(", ...");
+                        break;
+                    }
+                    msg.push_str(sep);
+                    msg.push_str(sec.name);
+                }
+                msg.push(']');
+                return Ok(msg);
+            };
+            let json_val: serde_json::Value = serde_json::from_str(found.body.trim()).map_err(
+                |_| {
+                    format!(
+                        "load(key, {{ section: {target_json}, jq }}) requires that section to contain valid JSON"
+                    )
+                },
+            )?;
+            let extracted = super::jq::eval_jq_to_text(&json_val, jq_expr)?;
+            return Ok(paginate_plain_text(&extracted, opts));
+        }
+        let json_val = match cache {
+            Some(c) => c.decode_json(raw_json)?,
+            None => Arc::new(parse_stored_json_value(raw_json, None).map_err(|()| {
+                "load(key, { jq }) requires the stored value to be JSON or a JSON-encoded string"
+                    .to_string()
+            })?),
+        };
+        let extracted = super::jq::eval_jq_to_text(&json_val, jq_expr)?;
+        return Ok(paginate_plain_text(&extracted, opts));
+    }
     if opts.query.is_some() && opts.grep.is_some() {
         return Err(
             "load() options `query` and `grep` are mutually exclusive; pass `query` for BM25 ranking or `grep` for regex/literal filtering"
@@ -265,11 +431,12 @@ pub(crate) fn query_stored_cached(
     };
 
     let (working, is_full_doc): (&str, bool) = if let Some(ref target) = opts.section {
+        let target_json = serde_json::to_string(target).unwrap_or_else(|_| format!("\"{target}\""));
         match sections::parse_sections_with_min(text, 1) {
             Some(secs) => match secs.iter().find(|s| s.name == target.as_str()) {
                 Some(found) => (found.body, false),
                 None => {
-                    let mut msg = format!("[section \"{target}\" not found; available: ");
+                    let mut msg = format!("[section {target_json} not found; available: ");
                     for (idx, sec) in secs.iter().enumerate() {
                         let sep = if idx == 0 { "" } else { ", " };
                         if msg.len() + sep.len() + sec.name.len() + 6 > MAX_SPILL_QUERY_BYTES {
@@ -285,7 +452,7 @@ pub(crate) fn query_stored_cached(
             },
             None => {
                 return Ok(format!(
-                    "[section \"{target}\" not found; available: (none)]"
+                    "[section {target_json} not found; available: (none)]"
                 ));
             }
         }
@@ -315,65 +482,7 @@ pub(crate) fn query_stored_cached(
 
     // Plain pagination / `tail` without `grep`: zero `Vec<&str>` line allocation.
     let Some(ref pattern) = opts.grep else {
-        if working.is_empty() || opts.limit == Some(0) || opts.tail == Some(0) {
-            return Ok(String::new());
-        }
-        let trimmed_eof = working.strip_suffix('\n').unwrap_or(working);
-        let bytes = trimmed_eof.as_bytes();
-        let total = memchr::memchr_iter(b'\n', bytes).count() + 1;
-        let (start_idx, end_limit) = compute_window_bounds(total, opts);
-        if start_idx >= total {
-            return Ok(String::new());
-        }
-        let mut byte_pos = if start_idx == 0 {
-            0
-        } else {
-            match memchr::memchr_iter(b'\n', bytes).nth(start_idx - 1) {
-                Some(nl) => nl + 1,
-                None => return Ok(String::new()),
-            }
-        };
-        let body_budget = MAX_SPILL_QUERY_BYTES.saturating_sub(FOOTER_RESERVE_BYTES);
-        let mut out = String::with_capacity(4096);
-        let mut taken = 0usize;
-        let mut hit_byte_cap = false;
-        let mut line_truncated = false;
-        let max_lines = end_limit - start_idx;
-
-        for _ in 0..max_lines {
-            let (line_end, next_pos, at_eof) = match memchr::memchr(b'\n', &bytes[byte_pos..]) {
-                Some(rel) => (byte_pos + rel, byte_pos + rel + 1, false),
-                None => (bytes.len(), bytes.len(), true),
-            };
-            let raw_line = trimmed_eof[byte_pos..line_end]
-                .strip_suffix('\r')
-                .unwrap_or(&trimmed_eof[byte_pos..line_end]);
-            if !emit_virtual_line(
-                &mut out,
-                0,
-                body_budget,
-                &mut taken,
-                &mut hit_byte_cap,
-                &mut line_truncated,
-                None,
-                raw_line,
-            ) {
-                break;
-            }
-            if at_eof {
-                break;
-            }
-            byte_pos = next_pos;
-        }
-        append_truncation_footer(
-            &mut out,
-            start_idx,
-            taken,
-            total,
-            hit_byte_cap,
-            line_truncated,
-        );
-        return Ok(out);
+        return Ok(paginate_plain_text(working, opts));
     };
 
     // Regex / literal `grep` path.

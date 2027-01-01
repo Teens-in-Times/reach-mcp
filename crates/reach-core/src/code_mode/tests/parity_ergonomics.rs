@@ -151,7 +151,6 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
                     const gl = await tools.glob("*.txt");
                     const sh = await tools.sh("echo shortcut_ok");
                     await tools.delete("tmp.txt");
-                    await tools.rename("a.txt", "renamed.txt");
                     return {
                         r1: r1.text,
                         rmCount: rm.length,
@@ -177,8 +176,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
     assert!(rendered.contains("\"globCount\":3"), "{rendered}");
     assert!(rendered.contains("shortcut_ok"), "{rendered}");
     assert!(!env.dir.path().join("tmp.txt").exists());
-    assert!(!env.dir.path().join("a.txt").exists());
-    assert!(env.dir.path().join("renamed.txt").exists());
+    assert!(env.dir.path().join("a.txt").exists());
 
     // When `read_many` is absent from enabled_tools, `tools.read(["a.txt", "b.txt"])` throws TypeError.
     let only_read: Vec<schema::ToolSpecEntry> = schema::build_specs(&catalog::tools())
@@ -240,7 +238,7 @@ async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
             false,
             ExecArgs {
                 code: r#"
-                    const probes = ["cat", "rg", "bash", "rm", "mv", "ls", "unknown_xyz"];
+                    const probes = ["cat", "rg", "bash", "rm", "ls", "mv", "move", "patch", "applyPatch", "unknown_xyz"];
                     const results = {};
                     for (const name of probes) {
                         try {
@@ -266,9 +264,24 @@ async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
     let (_, body) = rendered.split_once("Output:\n").expect("Output section");
     let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
 
-    // v0.4.4 / v0.4.6: 1:1 aliases and dir-list aliases transparently forward when target tool is available.
-    for alias in ["cat", "rg", "bash", "rm", "mv", "ls"] {
+    // Signature-compatible 1:1 aliases and dir-list aliases transparently forward when target tool is available.
+    for alias in ["cat", "rg", "bash", "rm", "ls"] {
         assert_eq!(v[alias]["ok"], true, "{alias}: {}", v[alias]);
+    }
+    // Removed tool aliases (`mv`, `move`, `patch`, `applyPatch`) must throw migration TypeError
+    // instead of forwarding incompatible arguments into `shell` or `edit`.
+    for (removed, expected_target) in [
+        ("mv", "tools.shell"),
+        ("move", "tools.shell"),
+        ("patch", "tools.edit"),
+        ("applyPatch", "tools.edit"),
+    ] {
+        assert_eq!(v[removed]["isTypeError"], true, "{removed}: {}", v[removed]);
+        let msg = v[removed]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("removed") && msg.contains(expected_target),
+            "tools.{removed} expected migration hint mentioning `{expected_target}`, got `{msg}`"
+        );
     }
     assert_eq!(
         v["unknown_xyz"]["isTypeError"], true,

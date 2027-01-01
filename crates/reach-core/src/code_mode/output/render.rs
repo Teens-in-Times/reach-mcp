@@ -66,8 +66,7 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
         )
     };
     if max_bytes < max_marker_len + 2 {
-        let end = floor_char_boundary(s, max_bytes);
-        return s[..end].to_owned();
+        return super::digest::close_and_trim_fence_bounded(s, max_bytes);
     }
     let fence_idx = super::wire_fence::FenceIndex::build(s);
     let mut content_budget = max_bytes - max_marker_len;

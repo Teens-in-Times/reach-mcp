@@ -27,6 +27,11 @@ pub(super) async fn health() -> Json<Value> {
     }))
 }
 
+pub(super) async fn runtime_cells(State(admin): State<Admin>) -> ApiResult {
+    let snap = admin.hand.code_mode.telemetry_snapshot(50);
+    Ok(Json(json!(snap)))
+}
+
 pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
     let store = admin.hand.auth_cache.load().await.map_err(internal)?;
     let clients: Vec<_> = store

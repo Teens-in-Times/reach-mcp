@@ -25,6 +25,8 @@ const RESTART_REQUIRED_FIELDS: &[&str] = &[
     "advanced.max_memory_mb",
     "advanced.durability",
     "advanced.protect_sensitive_paths",
+    "advanced.protect_sensitive_reads",
+    "advanced.redact_secrets",
 ];
 
 fn home_from_admin(admin: &Admin) -> ReachHome {

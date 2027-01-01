@@ -87,7 +87,7 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
     assert_eq!(gh.len(), 16);
     assert_eq!(gh.as_str(), tf.sha256.as_str());
 
-    // 7-char prefix is rejected by Edit, Write, ApplyPatch, and since_sha256.
+    // 7-char prefix is rejected by Edit, Write, and since_sha256.
     let bad7 = &tf.sha256[..7];
     let bad_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
         "path": "ver.txt",
@@ -117,7 +117,7 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
         err_since.message
     );
 
-    // 8-char, 12-char, and 64-char prefixes are all accepted by since_sha256, Edit, Write, ApplyPatch.
+    // 8-char, 12-char, and 64-char prefixes are all accepted by since_sha256, Edit, Write.
     for len in [8usize, 12, 16, 64] {
         let prefix = &full_ver_sha[..len];
         let ok_since: ReadArgs = serde_json::from_value(serde_json::json!({
@@ -149,44 +149,7 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
         }))
         .unwrap();
         assert!(plan_write(d.path(), &ok_write, &policy).is_ok());
-
-        let ok_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
-            "patch": format!(
-                "*** Begin Patch\n*** Update File: ver.txt @{prefix}\n@@\n-hello world\n+hello reach\n*** End Patch"
-            )
-        }))
-        .unwrap();
-        assert!(crate::patch::plan(d.path(), &ok_patch, &policy).is_ok());
     }
-
-    // ApplyPatch rejects inline 7-char hash (not recognized as valid @<8+hex>) and 7-char expected_sha256.
-    let bad_inline_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
-        "patch": format!(
-            "*** Begin Patch\n*** Update File: ver.txt @{bad7}\n@@\n-hello world\n+hello reach\n*** End Patch"
-        )
-    }))
-    .unwrap();
-    assert!(crate::patch::plan(d.path(), &bad_inline_patch, &policy).is_err());
-
-    let bad_map_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
-        "patch": "*** Begin Patch\n*** Update File: ver.txt\n@@\n-hello world\n+hello reach\n*** End Patch",
-        "expected_sha256": { "ver.txt": bad7 }
-    }))
-    .unwrap();
-    assert!(crate::patch::plan(d.path(), &bad_map_patch, &policy).is_err());
-
-    let missing_hash_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
-        "patch": "*** Begin Patch\n*** Update File: ver.txt\n@@\n-hello world\n+hello reach\n*** End Patch"
-    }))
-    .unwrap();
-    let patch_err = crate::patch::plan(d.path(), &missing_hash_patch, &policy)
-        .err()
-        .expect("expected error");
-    assert!(
-        patch_err.message.contains("@<8+hex>"),
-        "expected @<8+hex> hint: {}",
-        patch_err.message
-    );
 }
 
 #[test]
@@ -359,6 +322,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
     };

@@ -44,12 +44,6 @@ pub(super) fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
                     err.recovery =
                         "Verify expected_sha256 and target state before retrying.".into();
                 }
-            } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
-                err.message = "Patch context did not match current file".into();
-                err.recovery = "Verify expected_sha256 and patch context before retrying.".into();
-            } else if matches!(work, Work::Mutation(Mutation::Rename(_))) {
-                err.message = "Rename conflict against current workspace state".into();
-                err.recovery = "Verify expected_sha256 and target paths before retrying.".into();
             } else if matches!(work, Work::Mutation(Mutation::Delete(_))) {
                 err.message = "Delete conflict against current workspace state".into();
                 err.recovery = "Verify expected_sha256 and target state before retrying.".into();
@@ -95,7 +89,7 @@ pub(in crate::engine) fn scrub_write_only_receipt(
         f.edit_spans = None;
         f.seam_preview = None;
         // Unconditionally zero line counts for `!can_read` callers across all mutations
-        // (both preview and committed Edit/Write/ApplyPatch/Delete/Recover) so line deltas
+        // (both preview and committed Edit/Write/Delete/Recover) so line deltas
         // never leak original file line counts or occurrence counts.
         f.added_lines = 0;
         f.removed_lines = 0;

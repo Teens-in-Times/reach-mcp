@@ -308,12 +308,9 @@ pub enum Reply {
     Recover(RecoveryReply),
     Info(Info),
     Transfer(TransferReply),
-    Git(crate::files::git::GitReply),
     Write(MutationReply),
     Edit(MutationReply),
     Delete(MutationReply),
-    Rename(MutationReply),
-    ApplyPatch(MutationReply),
 }
 
 impl Reply {
@@ -323,20 +320,13 @@ impl Reply {
             Self::ProcOpen(r) => terminal_failed(r),
             Self::ProcSend(r) => proc_send_failed(r),
             Self::Recover(r) => recovery_failed(r),
-            Self::Write(r)
-            | Self::Edit(r)
-            | Self::ApplyPatch(r)
-            | Self::Delete(r)
-            | Self::Rename(r) => r.failed(),
+            Self::Write(r) | Self::Edit(r) | Self::Delete(r) => r.failed(),
             Self::ProcRead(r) => {
                 r.error.is_some() || r.state == crate::terminal::State::Interrupted
             }
-            Self::Read(_)
-            | Self::Glob(_)
-            | Self::Grep(_)
-            | Self::Info(_)
-            | Self::Transfer(_)
-            | Self::Git(_) => false,
+            Self::Read(_) | Self::Glob(_) | Self::Grep(_) | Self::Info(_) | Self::Transfer(_) => {
+                false
+            }
         }
     }
 

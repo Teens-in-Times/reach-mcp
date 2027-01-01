@@ -15,12 +15,24 @@ use super::{
     clean_path, is_symlink_or_reparse, normalize,
     path_key::{
         CURRENT_EXE_PATHS, POLICY_HOOK_DENIED_PREFIX, Prefix, exe_denied_paths, path_key,
-        sensitive_mutation_rule,
+        sensitive_mutation_rule, sensitive_read_rule,
     },
 };
 
-type PolicyCacheKey = (crate::types::PathMode, Vec<PathBuf>, Vec<PathBuf>, bool);
-type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>, bool);
+type PolicyCacheKey = (
+    crate::types::PathMode,
+    Vec<PathBuf>,
+    Vec<PathBuf>,
+    bool,
+    bool,
+);
+type CachedPolicy = (
+    Arc<Vec<Prefix>>,
+    Arc<Vec<PathBuf>>,
+    Arc<Vec<Prefix>>,
+    bool,
+    bool,
+);
 
 /// Returns `true` iff every component of `path` exists on disk, contains no `.` or `..` segments,
 /// and is neither a symlink nor a Windows reparse point. Only entries satisfying this invariant
@@ -57,6 +69,7 @@ pub struct BasePolicy {
     pub(super) denied: Arc<Vec<Prefix>>,
     root_cache: Arc<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>>,
     protect_sensitive_paths: bool,
+    protect_sensitive_reads: bool,
 }
 
 impl BasePolicy {
@@ -90,6 +103,7 @@ impl BasePolicy {
             denied: prefixes,
             root_cache: Arc::new(Mutex::new(HashMap::new())),
             protect_sensitive_paths: config.advanced.protect_sensitive_paths,
+            protect_sensitive_reads: config.advanced.protect_sensitive_reads,
         })
     }
 
@@ -111,6 +125,7 @@ pub struct Policy {
     display_roots: Arc<Vec<PathBuf>>,
     denied: Arc<Vec<Prefix>>,
     protect_sensitive_paths: bool,
+    protect_sensitive_reads: bool,
 }
 
 impl Policy {
@@ -123,6 +138,7 @@ impl Policy {
             roots: Arc::new(vec![Prefix::from_path(&canon)]),
             denied: Arc::new(vec![]),
             protect_sensitive_paths: true,
+            protect_sensitive_reads: false,
         }
     }
 
@@ -138,6 +154,7 @@ impl Policy {
     ) -> Result<Self> {
         let path_mode = p.path_mode;
         let protect_sensitive_paths = base.protect_sensitive_paths;
+        let protect_sensitive_reads = base.protect_sensitive_reads;
         let raw_roots: &[PathBuf] = match path_mode {
             crate::types::PathMode::Allow => {
                 if p.roots.is_empty() {
@@ -168,13 +185,19 @@ impl Policy {
                 raw_roots.to_vec(),
                 raw_denied.to_vec(),
                 protect_sensitive_paths,
+                protect_sensitive_reads,
             )
         });
         if let Some(key) = cache_key.as_ref()
-            && let Some((roots, display_roots, denied, cached_protect_sensitive)) =
-                crate::util::lock_reset_on_poison(&base.root_cache)
-                    .get(key)
-                    .cloned()
+            && let Some((
+                roots,
+                display_roots,
+                denied,
+                cached_protect_sensitive,
+                cached_protect_reads,
+            )) = crate::util::lock_reset_on_poison(&base.root_cache)
+                .get(key)
+                .cloned()
         {
             return Ok(Self {
                 path_mode,
@@ -182,6 +205,7 @@ impl Policy {
                 display_roots,
                 denied,
                 protect_sensitive_paths: cached_protect_sensitive,
+                protect_sensitive_reads: cached_protect_reads,
             });
         }
         let mut roots = Vec::with_capacity(raw_roots.len());
@@ -216,6 +240,7 @@ impl Policy {
                     Arc::clone(&display_roots),
                     Arc::clone(&denied),
                     protect_sensitive_paths,
+                    protect_sensitive_reads,
                 ),
             );
         }
@@ -225,6 +250,7 @@ impl Policy {
             display_roots,
             denied,
             protect_sensitive_paths,
+            protect_sensitive_reads,
         })
     }
 
@@ -264,6 +290,15 @@ impl Policy {
                 format!(
                     "Granted roots: [{granted}]. Use a path inside a granted root, or update path policy via Web UI / `reach token update`."
                 ),
+            ));
+        }
+        if self.protect_sensitive_reads
+            && let Some(rule) = sensitive_read_rule(path)
+        {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                format!("Access denied to sensitive credential path ({rule})"),
+                "Refusing to expose sensitive credentials while advanced.protect_sensitive_reads is enabled.",
             ));
         }
         Ok(())
@@ -415,6 +450,9 @@ impl Policy {
     /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
     /// When false, non-symlink descendants of `canon_dir` cannot hit any denied path or escape the root.
     pub fn has_denied_descendant(&self, canon_dir: &Path) -> bool {
+        if self.protect_sensitive_reads {
+            return true;
+        }
         if self.denied.is_empty() {
             return false;
         }
@@ -426,6 +464,12 @@ impl Policy {
         let key = path_key(path);
         let in_roots = self.path_mode != crate::types::PathMode::Allow
             || self.roots.iter().any(|root| root.contains(&key));
-        in_roots && !self.denied.iter().any(|denied| denied.contains(&key))
+        if !in_roots || self.denied.iter().any(|denied| denied.contains(&key)) {
+            return false;
+        }
+        if self.protect_sensitive_reads && sensitive_read_rule(path).is_some() {
+            return false;
+        }
+        true
     }
 }

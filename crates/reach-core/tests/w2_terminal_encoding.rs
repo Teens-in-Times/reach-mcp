@@ -1298,21 +1298,6 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
     .await;
     let expected_cp1252 = b"Quote: \x93caf\xe9\x94 \x97 \x8075\r\n";
     assert_eq!(fx.workspace.read_bytes("notes_cp1252.txt"), expected_cp1252);
-
-    fx.exec_ok(
-        &rw,
-        "Rename",
-        json!({
-            "from": "notes_cp1252.txt",
-            "to": "notes_cp1252_renamed.txt"
-        }),
-    )
-    .await;
-    assert!(!fx.workspace.join("notes_cp1252.txt").exists());
-    assert_eq!(
-        fx.workspace.read_bytes("notes_cp1252_renamed.txt"),
-        expected_cp1252
-    );
 }
 
 #[cfg(windows)]

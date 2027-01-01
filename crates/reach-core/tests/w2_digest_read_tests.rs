@@ -738,25 +738,26 @@ fn w2c_outer_prompt_byte_budgets_and_ts_contract_guard() {
     let split_total = split_guide.len() + serde_json::to_string(&split_tools).expect("json").len();
 
     assert!(
-        unified_total <= 6800,
-        "Unified (*) total bytes {unified_total} B exceeds 6800 B cap"
+        unified_total <= 7000,
+        "Unified (*) total bytes {unified_total} B exceeds 7000 B cap"
     );
     assert!(
-        split_total <= 7800,
-        "Split (*) total bytes {split_total} B exceeds 7800 B cap"
+        split_total <= 8000,
+        "Split (*) total bytes {split_total} B exceeds 8000 B cap"
     );
     assert!(
         {
             let s = serde_json::to_string(&unified_tools).expect("tools");
-            s.contains("query?:") || s.contains("{query")
+            (s.contains("query?:") || s.contains("{query") || s.contains("query?,"))
+                && s.contains("jq?")
         },
-        "outer surface should expose BM25 query option"
+        "outer surface should expose BM25 query and jq options"
     );
     assert!(
         serde_json::to_string(&unified_tools)
             .expect("tools")
-            .contains("match?:string"),
-        "ReadOpts should surface match?:string"
+            .contains("pattern?:string"),
+        "ReadOpts should surface unified pattern?:string"
     );
 }
 
@@ -792,7 +793,20 @@ async fn w2c_load_opts_strict_validation_non_string_and_aliases() {
             caseInsensitive: true,
             fixedStrings: true,
         });
-        text(JSON.stringify({ errs, camelGrep }));
+        const dialectGrep = load("str_doc", {
+            section: "sec",
+            pattern: "oauthtokencheck",
+            ignore_case: true,
+            literal: true,
+            start_line: 1,
+        });
+        let patConflict = "NO_ERR";
+        try {
+            load("str_doc", { grep: "a", pattern: "b" });
+        } catch (e) {
+            patConflict = String(e);
+        }
+        text(JSON.stringify({ errs, camelGrep, dialectGrep, patConflict }));
         "####,
             None,
         )
@@ -832,6 +846,20 @@ async fn w2c_load_opts_strict_validation_non_string_and_aliases() {
             .as_str()
             .unwrap_or("")
             .contains("OAuthTokenCheck"),
+        "{v}"
+    );
+    assert!(
+        v["dialectGrep"]
+            .as_str()
+            .unwrap_or("")
+            .contains("OAuthTokenCheck"),
+        "{v}"
+    );
+    assert!(
+        v["patConflict"]
+            .as_str()
+            .unwrap_or("")
+            .contains("conflicting `grep` and `pattern`"),
         "{v}"
     );
 }

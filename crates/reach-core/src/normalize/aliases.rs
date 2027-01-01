@@ -141,7 +141,11 @@ fn normalize_grep_type(
     let Some(raw) = map.get("type") else {
         return Ok(());
     };
-    if map.contains_key("glob") {
+    if raw.is_null() {
+        map.remove("type");
+        return Ok(());
+    }
+    if map.get("glob").is_some_and(|v| !v.is_null()) {
         return Err(Failure::invalid(
             "Conflicting arguments: both `glob` and `type` were provided",
         ));
@@ -178,6 +182,7 @@ pub(super) fn normalize_aliases(
                     ("path", &["file_path", "file"]),
                     ("offset", &["start_line"]),
                     ("limit", &["max_lines", "lines", "num_lines", "count"]),
+                    ("pattern", &["match", "symbol_match"]),
                 ],
                 None,
                 &cc,
@@ -186,11 +191,14 @@ pub(super) fn normalize_aliases(
             if let Some(n) = map.get("tail").and_then(|v| v.as_u64())
                 && n >= 1
             {
-                if map.contains_key("limit") || map.contains_key("end_line") {
+                if map.get("limit").is_some_and(|v| !v.is_null())
+                    || map.get("end_line").is_some_and(|v| !v.is_null())
+                {
                     return Err(Failure::invalid(
                         "Conflicting arguments: provide either numeric `tail` or `limit`/`end_line` (or an alias), not both",
                     ));
                 }
+                map.remove("end_line");
                 map.insert("tail".to_owned(), Value::Bool(true));
                 map.insert("limit".to_owned(), Value::Number(n.into()));
             }
@@ -225,28 +233,9 @@ pub(super) fn normalize_aliases(
             normalize_grep_type(map, &cc, stats)?;
         }
         OperationKind::Shell => {
-            normalize_shell_timeout_ms(map, &cc, stats)?;
-            if map
-                .get("timeout_s")
-                .or_else(|| map.get("timeout_seconds"))
-                .or_else(|| map.get("timeout"))
-                .or_else(|| map.get("wait_seconds"))
-                .is_some_and(|v| is_number_gt(v, 86_400))
-            {
-                return Err(Failure::invalid(
-                    "`timeout_s` is in seconds with a maximum of 86400 (not milliseconds).",
-                ));
-            }
-            apply_aliases(
-                map,
-                &[
-                    ("command", &["cmd"]),
-                    ("timeout_s", &["timeout_seconds", "timeout", "wait_seconds"]),
-                ],
-                None,
-                &cc,
-                stats,
-            )?;
+            apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
+            normalize_shell_timeout(map, &cc, stats)?;
+            normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcOpen => {
             apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
@@ -264,7 +253,10 @@ pub(super) fn normalize_aliases(
         OperationKind::ProcSend => {
             apply_aliases(
                 map,
-                &[("id", &["terminal_id", "proc_id"])],
+                &[
+                    ("id", &["terminal_id", "proc_id"]),
+                    ("text", &["input", "content"]),
+                ],
                 None,
                 &cc,
                 stats,
@@ -312,32 +304,24 @@ pub(super) fn normalize_aliases(
                 }
             }
         }
-        OperationKind::Write => apply_aliases(
-            map,
-            &[
-                ("path", &["file_path", "file"]),
-                ("content", &["text"]),
-                ("expected_sha256", &["sha256"]),
-            ],
-            None,
-            &cc,
-            stats,
-        )?,
+        OperationKind::Write => {
+            apply_aliases(
+                map,
+                &[
+                    ("path", &["file_path", "file"]),
+                    ("content", &["text"]),
+                    ("expected_sha256", &["sha256"]),
+                ],
+                None,
+                &cc,
+                stats,
+            )?;
+            normalize_write_overwrite(map, &cc, stats)?;
+        }
         OperationKind::Delete => apply_aliases(
             map,
             &[
                 ("path", &["file_path", "file"]),
-                ("expected_sha256", &["sha256"]),
-            ],
-            None,
-            &cc,
-            stats,
-        )?,
-        OperationKind::Rename => apply_aliases(
-            map,
-            &[
-                ("from", &["src", "source", "old_path"]),
-                ("to", &["dst", "dest", "destination", "new_path"]),
                 ("expected_sha256", &["sha256"]),
             ],
             None,
@@ -353,25 +337,43 @@ pub(super) fn normalize_aliases(
                 stats,
             )?;
         }
-        OperationKind::ApplyPatch => {
-            apply_aliases(map, &[("expected_sha256", &["sha256"])], None, &cc, stats)?
-        }
         OperationKind::Transfer => {
             apply_aliases(map, &[("path", &["file_path", "file"])], None, &cc, stats)?
         }
-        OperationKind::Git => apply_aliases(
-            map,
-            &[
-                ("path", &["file_path", "file"]),
-                ("limit", &["max_count", "count", "n"]),
-            ],
-            None,
-            &cc,
-            stats,
-        )?,
         OperationKind::Info => {}
     }
     Ok(())
+}
+
+fn normalize_write_overwrite(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("overwrite") else {
+        return Ok(());
+    };
+    match raw {
+        Value::Bool(true) => {
+            // Silently accept harmless `overwrite: true` (models routinely pass it from other
+            // file tools) while keeping strict OCC enforcement completely intact downstream.
+            map.remove("overwrite");
+            if !camel_rewritten.contains("overwrite") {
+                stats.alias_rewrites += 1;
+            }
+            Ok(())
+        }
+        Value::Bool(false) => Err(Failure::new(
+            crate::error::Code::InvalidArguments,
+            "tools.write does not support `overwrite: false`",
+            "Existing files are already OCC-protected (unread files fail with Conflict); omit `overwrite` or check existence via tools.read first.",
+        )),
+        _ => Err(Failure::new(
+            crate::error::Code::InvalidArguments,
+            "tools.write `overwrite` must be a boolean",
+            "tools.write uses OCC instead of `overwrite`: read the file first (auto-caches SHA-256) or pass `expected_sha256` from the conflict error.",
+        )),
+    }
 }
 
 fn apply_aliases(
@@ -418,46 +420,124 @@ fn apply_aliases(
     Ok(())
 }
 
-fn normalize_shell_timeout_ms(
+fn normalize_shell_timeout(
     map: &mut Map<String, Value>,
     camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
+    // Strip explicit JSON `null` timeout keys (matching `Option<Number>` nullability).
+    for key in [
+        "timeout_ms",
+        "wait_ms",
+        "timeout_s",
+        "timeout_seconds",
+        "timeout",
+        "wait_seconds",
+    ] {
+        if map.get(key).is_some_and(Value::is_null) {
+            map.remove(key);
+        }
+    }
     let ms_keys: Vec<&str> = ["timeout_ms", "wait_ms"]
         .into_iter()
         .filter(|k| map.contains_key(*k))
         .collect();
-    if ms_keys.is_empty() {
-        return Ok(());
-    }
+    let sec_keys: Vec<&str> = ["timeout_s", "timeout_seconds", "timeout", "wait_seconds"]
+        .into_iter()
+        .filter(|k| map.contains_key(*k))
+        .collect();
     if ms_keys.len() > 1 {
         return Err(Failure::invalid(
             "Conflicting arguments: provide either `timeout_ms` or `wait_ms`, not both.",
         ));
     }
-    let ms_key = ms_keys[0];
-    for sec_key in ["timeout_s", "timeout_seconds", "timeout", "wait_seconds"] {
-        if map.contains_key(sec_key) {
+    if sec_keys.len() > 1 {
+        return Err(Failure::invalid(format!(
+            "Conflicting arguments: multiple aliases for `timeout_ms` were provided (`{}` and `{}`)",
+            sec_keys[0], sec_keys[1]
+        )));
+    }
+    if let (Some(&ms_key), Some(&sec_key)) = (ms_keys.first(), sec_keys.first()) {
+        return Err(Failure::invalid(format!(
+            "Conflicting arguments: both `{sec_key}` and `{ms_key}` were provided."
+        )));
+    }
+    if let Some(&ms_key) = ms_keys.first() {
+        let Some(ms) = map.get(ms_key).and_then(Value::as_u64).filter(|&n| n >= 1) else {
             return Err(Failure::invalid(format!(
-                "Conflicting arguments: both `{sec_key}` and `{ms_key}` were provided."
+                "`{ms_key}` must be a positive integer in milliseconds (1..=86400000)."
+            )));
+        };
+        if ms > 86_400_000 {
+            return Err(Failure::invalid(format!(
+                "`{ms_key}` exceeds the maximum of 86400000 ms (86400 seconds)."
             )));
         }
+        if ms_key != "timeout_ms" {
+            map.remove(ms_key);
+            map.insert("timeout_ms".to_owned(), Value::from(ms));
+            if !camel_rewritten.contains(ms_key) {
+                stats.alias_rewrites += 1;
+            }
+        }
+        return Ok(());
     }
-    let Some(ms) = map.get(ms_key).and_then(Value::as_u64).filter(|&n| n >= 1) else {
-        return Err(Failure::invalid(format!(
-            "`{ms_key}` must be a positive integer in milliseconds (1..=86400000)."
-        )));
+    if let Some(&sec_key) = sec_keys.first() {
+        if map.get(sec_key).is_some_and(|v| is_number_gt(v, 86_400)) {
+            return Err(Failure::invalid(format!(
+                "`{sec_key}` is in seconds with a maximum of 86400 (pass milliseconds via `timeout_ms`)."
+            )));
+        }
+        let Some(secs) = map.get(sec_key).and_then(Value::as_u64).filter(|&n| n >= 1) else {
+            return Err(Failure::invalid(format!(
+                "`{sec_key}` must be a positive integer in seconds (1..=86400)."
+            )));
+        };
+        map.remove(sec_key);
+        map.insert(
+            "timeout_ms".to_owned(),
+            Value::from(secs.saturating_mul(1_000)),
+        );
+        if !camel_rewritten.contains(sec_key) {
+            stats.alias_rewrites += 1;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_shell_compact(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("compact") else {
+        return Ok(());
     };
-    if ms > 86_400_000 {
-        return Err(Failure::invalid(format!(
-            "`{ms_key}` exceeds the maximum of 86400000 ms (86400 seconds)."
-        )));
+    if raw.is_null() || raw.is_boolean() {
+        return Ok(());
     }
-    map.remove(ms_key);
-    let secs = ms.div_ceil(1000).clamp(1, 86_400);
-    map.insert("timeout_s".to_owned(), Value::from(secs));
-    if !camel_rewritten.contains(ms_key) {
-        stats.alias_rewrites += 1;
+    let Some(s) = raw.as_str() else {
+        return Err(Failure::invalid(
+            "invalid sh `compact` value; expected boolean (`true`/`false`) or `'auto'`/`'off'`",
+        ));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        map.remove("compact");
+    } else if trimmed.eq_ignore_ascii_case("auto") {
+        map.insert("compact".to_owned(), Value::Bool(true));
+        if !camel_rewritten.contains("compact") {
+            stats.alias_rewrites += 1;
+        }
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        map.insert("compact".to_owned(), Value::Bool(false));
+        if !camel_rewritten.contains("compact") {
+            stats.alias_rewrites += 1;
+        }
+    } else {
+        return Err(Failure::invalid(format!(
+            "invalid sh `compact` value '{trimmed}'; expected boolean (`true`/`false`) or `'auto'`/`'off'`"
+        )));
     }
     Ok(())
 }
@@ -470,7 +550,11 @@ fn normalize_end_line(
     let Some(end_val) = map.get("end_line") else {
         return Ok(());
     };
-    if map.contains_key("limit") {
+    if end_val.is_null() {
+        map.remove("end_line");
+        return Ok(());
+    }
+    if map.get("limit").is_some_and(|v| !v.is_null()) {
         return Err(Failure::invalid(
             "Conflicting arguments: provide either limit or end_line, not both",
         ));
@@ -636,10 +720,6 @@ pub(super) fn clamp_upper_bounds(
         OperationKind::Transfer => {
             clamp_upper_positive_u64(map, "ttl_s", 900, stats);
         }
-        OperationKind::Git => {
-            clamp_upper_positive_u64(map, "limit", 100, stats);
-            clamp_upper_positive_u64(map, "unified", 20, stats);
-        }
         OperationKind::ProcRead | OperationKind::ProcSend => {
             clamp_upper_positive_u64(map, "wait_ms", 300_000, stats);
         }
@@ -649,9 +729,7 @@ pub(super) fn clamp_upper_bounds(
         | OperationKind::Info
         | OperationKind::Write
         | OperationKind::Edit
-        | OperationKind::ApplyPatch
-        | OperationKind::Delete
-        | OperationKind::Rename => {}
+        | OperationKind::Delete => {}
     }
 }
 
@@ -715,14 +793,5 @@ mod r3_fix_e_tests {
         assert_eq!(open_map.get("argv"), Some(&json!(["python", "-i"])));
         assert!(!open_map.contains_key("program"));
         assert!(!open_map.contains_key("args"));
-
-        let mut git_map = json!({ "op": "log", "file": "src/lib.rs", "max_count": 500 })
-            .as_object()
-            .cloned()
-            .expect("object");
-        normalize_aliases(OperationKind::Git, &mut git_map, &mut stats).expect("git aliases");
-        clamp_upper_bounds(OperationKind::Git, &mut git_map, &mut stats);
-        assert_eq!(git_map.get("path"), Some(&json!("src/lib.rs")));
-        assert_eq!(git_map.get("limit"), Some(&json!(100)));
     }
 }

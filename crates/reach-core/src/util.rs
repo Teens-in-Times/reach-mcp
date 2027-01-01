@@ -1,5 +1,6 @@
 //! Small pure helpers shared across modules (serde skip predicates, clocks, bounded text, lock recovery).
 pub mod encoding;
+pub mod redact;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};

@@ -67,7 +67,6 @@ pub(super) fn read_binary_chunk(
         eof,
         sha256_prefix,
         data_base64,
-        download_path: None,
     }))
 }
 
@@ -94,7 +93,6 @@ pub(super) fn read_inline_blob(path: &Path, canon_path: &Path) -> Result<ReadEnt
         bytes,
         sha256,
         data,
-        download_path: None,
     }))
 }
 
@@ -116,7 +114,6 @@ pub(super) fn read_non_text_media_from_bytes(path: &Path, buf: &[u8]) -> Option<
                 bytes,
                 sha256,
                 data,
-                download_path: None,
             }));
         }
     }
@@ -130,7 +127,6 @@ pub(super) fn read_non_text_media_from_bytes(path: &Path, buf: &[u8]) -> Option<
         total_bytes,
         sha256_prefix: sha_prefix(&full_sha),
         hint,
-        download_path: None,
     }))
 }
 
@@ -157,7 +153,6 @@ pub(super) fn read_non_text_media_from_reader<R: Read + Seek>(
             bytes,
             sha256,
             data,
-            download_path: None,
         }));
     }
 
@@ -171,7 +166,6 @@ pub(super) fn read_non_text_media_from_reader<R: Read + Seek>(
         total_bytes,
         sha256_prefix: sha_prefix(&full_sha),
         hint,
-        download_path: None,
     }))
 }
 

@@ -31,8 +31,6 @@ pub struct Image {
     pub original_height: Option<u32>,
     #[serde(default, skip_serializing)]
     pub resized: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_path: Option<String>,
     #[serde(skip)]
     pub data: String,
 }
@@ -49,7 +47,6 @@ impl std::fmt::Debug for Image {
             .field("original_width", &self.original_width)
             .field("original_height", &self.original_height)
             .field("resized", &self.resized)
-            .field("download_path", &self.download_path)
             .field("data", &format!("<{} b64 bytes>", self.data.len()))
             .finish()
     }
@@ -364,7 +361,6 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         original_width,
         original_height,
         resized,
-        download_path: None,
         data: base64::engine::general_purpose::STANDARD.encode(out_bytes),
     })
 }
@@ -565,7 +561,6 @@ mod tests {
             original_width: None,
             original_height: None,
             resized: false,
-            download_path: None,
             data: "SUPER_SECRET_BASE64".to_owned(),
         };
         let dbg = format!("{img:?}");

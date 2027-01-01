@@ -142,7 +142,20 @@
       const errMsg = own(err, "message");
       if (typeof errMsg === "string" && errMsg.length > 0) out += `\n[error] ${errMsg}`;
       const spillHint = formatSpillHint(r, "shell spill");
-      if (spillHint) out += `\n${spillHint}`;
+      if (spillHint) {
+        const spillKey = own(r, "spill_key");
+        const compactTag =
+          typeof spillKey === "string" && spillKey.length > 0
+            ? `[compacted; full output: load(${jsonStringify(spillKey)})]`
+            : "";
+        const alreadyMentioned =
+          compactTag.length > 0 &&
+          ((typeof stdout === "string" && apply(strIncludes, stdout, [compactTag])) ||
+            (typeof stderr === "string" && apply(strIncludes, stderr, [compactTag])));
+        if (!alreadyMentioned) {
+          out += `\n${spillHint}`;
+        }
+      }
       return out;
   }
 
@@ -176,6 +189,7 @@
             if (typeof s === "string" && s.length > 0) pushNull(symsClean, s);
           }
           if (symsClean.length > 0) {
+            markNextSymbolsRendered(r);
             body += `\n[next symbols: ${apply(arrJoin, symsClean, [", "])}]`;
           }
         }
@@ -207,7 +221,6 @@
         const shaShort = typeof rSha === "string" && rSha.length > 0 ? apply(strSlice, rSha, [0, 8]) : "";
         const shaPref = own(r, "sha256_prefix");
         const shaTag = shaShort || (typeof shaPref === "string" && shaPref.length > 0 ? apply(strSlice, shaPref, [0, 8]) : "");
-        const ticket = own(r, "download_path");
         const bytes = own(r, "bytes");
         const totalBytes = own(r, "total_bytes");
         if (kind === "audio" && typeof own(r, "data") === "string") {
@@ -215,7 +228,6 @@
           pushNull(meta, mimeType);
           if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
           if (shaTag) pushNull(meta, `sha256:${shaTag}`);
-          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
           return `${rPath} [audio ${apply(arrJoin, meta, [", "])}]`;
         }
         if (kind === "blob" && typeof own(r, "data") === "string") {
@@ -223,7 +235,6 @@
           pushNull(meta, mimeType);
           if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
           if (shaTag) pushNull(meta, `sha256:${shaTag}`);
-          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
           return `${rPath} [blob ${apply(arrJoin, meta, [", "])}]`;
         }
         if (typeof own(r, "data_base64") === "string") {
@@ -233,7 +244,6 @@
           if (typeof off === "number" && typeof bytes === "number") pushNull(meta, `${off}+${bytes}/${totalBytes}B`);
           if (own(r, "eof") === true) pushNull(meta, "eof");
           if (shaTag) pushNull(meta, `sha256:${shaTag}`);
-          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
           return `${rPath} [binary_chunk ${apply(arrJoin, meta, [", "])}]`;
         }
         if (kind === "audio" || kind === "video" || kind === "binary") {
@@ -241,7 +251,6 @@
           pushNull(meta, mimeType);
           if (typeof totalBytes === "number") pushNull(meta, `${totalBytes}B`);
           if (shaTag) pushNull(meta, `sha256:${shaTag}`);
-          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
           const hint = own(r, "hint");
           const base = `${rPath} [${kind} ${apply(arrJoin, meta, [", "])}]`;
           return typeof hint === "string" && hint.length > 0 ? `${base}
@@ -254,7 +263,6 @@ ${hint}` : base;
         if (typeof w === "number" && typeof h === "number") pushNull(meta, `${w}x${h}`);
         if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
         if (rSha) pushNull(meta, rSha);
-        if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
         if (own(r, "data_omitted") === true) pushNull(meta, "data_omitted");
         return `${rPath} [image ${apply(arrJoin, meta, [" "])}]`;
       }

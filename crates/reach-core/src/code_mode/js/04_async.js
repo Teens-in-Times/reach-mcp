@@ -45,7 +45,8 @@
       const entry = own(entries, i);
       const safeKey = apply(regexReplace, SECTION_KEY_NL_RE, [own(entry, "k"), " "]);
       const val = own(entry, "val");
-      const body = typeof val === "string" ? val : formatArg(val);
+      const rawBody = typeof val === "string" ? val : formatArg(val);
+      const body = appendUnrenderedNextSymbols(rawBody);
       pushNull(sections, `=== ${safeKey} ===\n${body}`);
     }
     return apply(arrJoin, sections, ["\n\n"]);
@@ -103,7 +104,7 @@
         } else {
           state.nodes++;
           const sanitized = scanMediaTree(el, 1, state);
-          pushNull(summaryParts, formatArg(sanitized));
+          pushNull(summaryParts, appendUnrenderedNextSymbols(formatArg(sanitized)));
         }
       }
       if (imgs.length === 0) {
@@ -121,7 +122,10 @@
       const sanitized = scanMediaTree(value, 0, state);
       const sectioned = formatPlainObjectSections(sanitized, value, imgs.length > 0);
       if (imgs.length > 0) {
-        return emitCollectedMedia(imgs, sectioned !== undefined ? sectioned : formatArg(sanitized));
+        return emitCollectedMedia(
+          imgs,
+          sectioned !== undefined ? sectioned : appendUnrenderedNextSymbols(formatArg(sanitized)),
+        );
       }
       if (sectioned !== undefined) {
         return emitText(sectioned);

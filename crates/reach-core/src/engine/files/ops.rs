@@ -16,19 +16,15 @@ use std::path::Path;
 
 #[derive(Clone, Copy)]
 enum MutationInvalidationKind {
-    Rename,
     Delete,
-    FileWriteOrPatch,
+    FileWriteOrEdit,
 }
 
 impl MutationInvalidationKind {
     fn of(m: &Mutation) -> Self {
         match m {
-            Mutation::Rename(_) => Self::Rename,
             Mutation::Delete(_) => Self::Delete,
-            Mutation::Write(_) | Mutation::Edit(_) | Mutation::ApplyPatch(_) => {
-                Self::FileWriteOrPatch
-            }
+            Mutation::Write(_) | Mutation::Edit(_) => Self::FileWriteOrEdit,
         }
     }
 }
@@ -50,9 +46,8 @@ fn invalidate_receipt_paths(
             std::borrow::Cow::Borrowed(f.path.as_path())
         };
         match kind {
-            MutationInvalidationKind::Rename => ws.invalidate_tree(&resolved),
             MutationInvalidationKind::Delete => ws.invalidate_file_mutation(&resolved, true),
-            MutationInvalidationKind::FileWriteOrPatch => {
+            MutationInvalidationKind::FileWriteOrEdit => {
                 let created_or_deleted =
                     f.before_sha256.is_none() || f.sha256.is_none() || !receipt.success;
                 ws.invalidate_file_mutation(&resolved, created_or_deleted);
@@ -91,22 +86,9 @@ fn invalidate_mutation_reply(
 impl Context<'_> {
     pub(crate) async fn read(self, a: ReadArgs) -> Result<file_ops::ReadEntry> {
         let snapshots = self.hand.snapshots.clone();
-        let tickets = self.hand.transfer_tickets.clone();
         let req_cwd = a.cwd.clone();
         self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
-            let mut entry =
-                file_ops::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))?;
-            if a.download_ticket {
-                crate::engine::transfer::attach_download_ticket_if_requested(
-                    &mut entry,
-                    cwd,
-                    &a.path,
-                    policy,
-                    &tickets,
-                    &principal.credential_id,
-                );
-            }
-            Ok(entry)
+            file_ops::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
         })
         .await
     }

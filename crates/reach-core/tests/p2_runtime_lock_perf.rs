@@ -318,8 +318,8 @@ return JSON.stringify({
         "PR #12 load(key, {{ grep, tail: 2 }}) semantics broken: {t1_str}"
     );
 
-    // Push 4 more spills (`_out_2`..=`_out_5`) and verify `_out_1` is evicted from StoreRegistry.
-    for i in 2..=5 {
+    // Push 12 more spills (`_out_2`..=`_out_13`) and verify `_out_1` is evicted from StoreRegistry.
+    for i in 2..=13 {
         let k = cm
             .spill_text(&principal.credential_id, &format!("evict-payload-{i}"))
             .expect("spill");
@@ -327,7 +327,7 @@ return JSON.stringify({
     }
     assert!(
         cm.load_spill(&principal.credential_id, "_out_1").is_none(),
-        "FIFO spill slot _out_1 must be evicted once _out_5 enters"
+        "FIFO spill slot _out_1 must be evicted once _out_13 enters"
     );
 }
 

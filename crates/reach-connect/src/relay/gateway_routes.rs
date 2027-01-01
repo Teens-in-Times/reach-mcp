@@ -111,14 +111,73 @@ impl AsyncWrite for GatewayUpstreamStream {
 struct RouteHealthState {
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
+    half_open_in_flight: bool,
     last_rtt_ms: Option<u64>,
     last_ok_unix: Option<u64>,
     last_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeClaim {
+    /// Circuit is closed (healthy) — dial immediately.
+    Closed,
+    /// Circuit cooldown elapsed and this caller owns the single half-open probe slot.
+    HalfOpenProbe,
+    /// Circuit is open (in cooldown) — defer behind healthy routes.
+    Open,
+    /// Another concurrent request is already probing this half-open route — defer.
+    HalfOpenBusy,
+}
+
+/// RAII guard ensuring `half_open_in_flight` is cleared even if a dial future is cancelled or dropped.
+struct HalfOpenProbeGuard {
+    health: Arc<Mutex<RouteHealthState>>,
+    armed: bool,
+}
+
+impl HalfOpenProbeGuard {
+    fn new(health: Arc<Mutex<RouteHealthState>>) -> Self {
+        Self {
+            health,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            lock_or_recover(&self.health).half_open_in_flight = false;
+        }
+    }
+}
+
 impl RouteHealthState {
-    fn is_in_cooldown(&self, now: Instant) -> bool {
-        self.cooldown_until.is_some_and(|until| now < until)
+    fn circuit_state(&self, now: Instant) -> &'static str {
+        match self.cooldown_until {
+            None => "closed",
+            Some(until) if now < until => "open",
+            Some(_) => "half_open",
+        }
+    }
+
+    fn try_claim_probe(&mut self, now: Instant) -> ProbeClaim {
+        match self.cooldown_until {
+            None => ProbeClaim::Closed,
+            Some(until) if now < until => ProbeClaim::Open,
+            Some(_) => {
+                if self.half_open_in_flight {
+                    ProbeClaim::HalfOpenBusy
+                } else {
+                    self.half_open_in_flight = true;
+                    ProbeClaim::HalfOpenProbe
+                }
+            }
+        }
     }
 
     fn cooldown_remaining_secs(&self, now: Instant) -> u64 {
@@ -130,6 +189,7 @@ impl RouteHealthState {
     fn record_success(&mut self, rtt_ms: u64) {
         self.consecutive_failures = 0;
         self.cooldown_until = None;
+        self.half_open_in_flight = false;
         self.last_rtt_ms = Some(rtt_ms);
         self.last_ok_unix = Some(now_unix());
         self.last_error = None;
@@ -142,6 +202,7 @@ impl RouteHealthState {
             .saturating_mul(1u32 << shift)
             .min(MAX_COOLDOWN);
         self.cooldown_until = Some(Instant::now() + backoff);
+        self.half_open_in_flight = false;
         self.last_error = Some(crate::sanitize::sanitize_tunnel_error(raw_err));
     }
 }
@@ -253,6 +314,7 @@ pub struct RouteStatusSnapshot {
     pub kind: &'static str,
     pub target: String,
     pub healthy: bool,
+    pub circuit_state: &'static str,
     pub cooldown_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_rtt_ms: Option<u64>,
@@ -493,11 +555,13 @@ impl PreparedRoute {
     fn snapshot(&self, now: Instant) -> RouteStatusSnapshot {
         let guard = lock_or_recover(&self.health);
         let cooldown_secs = guard.cooldown_remaining_secs(now);
+        let circuit_state = guard.circuit_state(now);
         RouteStatusSnapshot {
             label: self.label.clone(),
             kind: self.kind_name,
             target: self.target_display.clone(),
-            healthy: cooldown_secs == 0,
+            healthy: circuit_state == "closed",
+            circuit_state,
             cooldown_secs,
             last_rtt_ms: guard.last_rtt_ms,
             last_ok_unix: guard.last_ok_unix,
@@ -561,38 +625,63 @@ pub(super) async fn dial_peer_routes(
     }
 
     let now = Instant::now();
-    let mut order: Vec<usize> = Vec::with_capacity(routes.len());
-    let mut cooled: Vec<usize> = Vec::new();
+    // Preserve configured priority order across closed AND half-open routes so primary routes
+    // recover automatically once cooldown expires (instead of being permanently stranded behind
+    // a closed fallback). Only still-open routes are deferred behind them.
+    let mut primary_order: Vec<usize> = Vec::with_capacity(routes.len());
+    let mut open_order: Vec<usize> = Vec::new();
     for (idx, r) in routes.iter().enumerate() {
-        if lock_or_recover(&r.health).is_in_cooldown(now) {
-            cooled.push(idx);
-        } else {
-            order.push(idx);
+        match lock_or_recover(&r.health).circuit_state(now) {
+            "closed" | "half_open" => primary_order.push(idx),
+            _ => open_order.push(idx),
         }
     }
-    order.extend(cooled);
+    let mut order: Vec<usize> = Vec::with_capacity(routes.len());
+    order.extend(primary_order);
+    order.extend(open_order);
 
     let mut last_timed_out = false;
     let mut last_tls_error = false;
     let mut last_err: Option<anyhow::Error> = None;
     let mut hard_tls_err: Option<anyhow::Error> = None;
+    let mut saw_half_open_busy = false;
 
     for idx in order {
         let route = &routes[idx];
+        // Lazily claim at most one half-open probe right before dialing this route so secondary
+        // half-open routes are not needlessly blocked and concurrent callers never stampede a
+        // route whose recovery probe is already in flight.
+        let mut probe_guard = match lock_or_recover(&route.health).try_claim_probe(Instant::now()) {
+            ProbeClaim::Closed | ProbeClaim::Open => None,
+            ProbeClaim::HalfOpenProbe => Some(HalfOpenProbeGuard::new(Arc::clone(&route.health))),
+            ProbeClaim::HalfOpenBusy => {
+                saw_half_open_busy = true;
+                continue;
+            }
+        };
         let started = Instant::now();
         match dial_single_route(peer_name, route, stop).await {
             RouteDialOutcome::Connected(dialed) => {
                 let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 lock_or_recover(&route.health).record_success(rtt_ms);
+                if let Some(g) = probe_guard.as_mut() {
+                    g.disarm();
+                }
                 return RouteDialOutcome::Connected(dialed);
             }
-            RouteDialOutcome::Cancelled => return RouteDialOutcome::Cancelled,
+            RouteDialOutcome::Cancelled => {
+                // Dropping `probe_guard` automatically releases `half_open_in_flight`.
+                return RouteDialOutcome::Cancelled;
+            }
             RouteDialOutcome::Failed {
                 timed_out,
                 tls_error,
                 err,
             } => {
                 lock_or_recover(&route.health).record_failure(&format!("{err:#}"));
+                if let Some(g) = probe_guard.as_mut() {
+                    g.disarm();
+                }
                 if tls_error && !timed_out && hard_tls_err.is_none() {
                     hard_tls_err = Some(anyhow!("{err:#}"));
                 }
@@ -608,6 +697,16 @@ pub(super) async fn dial_peer_routes(
             timed_out: false,
             tls_error: true,
             err: tls_err,
+        };
+    }
+
+    if last_err.is_none() && saw_half_open_busy {
+        return RouteDialOutcome::Failed {
+            timed_out: false,
+            tls_error: false,
+            err: anyhow!(
+                "gateway peer '{peer_name}' half-open recovery probe already in progress; retry shortly"
+            ),
         };
     }
 
@@ -824,5 +923,146 @@ mod tests {
             _ => panic!("expected RouteDialOutcome::Failed"),
         }
         let _ = fake_task.await;
+    }
+
+    #[test]
+    fn half_open_single_probe_blocks_thundering_herd_and_releases_on_drop() {
+        let health = Arc::new(Mutex::new(RouteHealthState::default()));
+        let now = Instant::now();
+
+        // Closed initially
+        assert_eq!(lock_or_recover(&health).circuit_state(now), "closed");
+        assert_eq!(
+            lock_or_recover(&health).try_claim_probe(now),
+            ProbeClaim::Closed
+        );
+
+        // Transition to open on failure
+        lock_or_recover(&health).record_failure("connect timeout");
+        let after_fail = Instant::now();
+        assert_eq!(lock_or_recover(&health).circuit_state(after_fail), "open");
+        assert_eq!(
+            lock_or_recover(&health).try_claim_probe(after_fail),
+            ProbeClaim::Open
+        );
+
+        // Fast-forward past cooldown into half_open
+        let past_cooldown = after_fail + MAX_COOLDOWN + Duration::from_secs(1);
+        assert_eq!(
+            lock_or_recover(&health).circuit_state(past_cooldown),
+            "half_open"
+        );
+        assert_eq!(
+            lock_or_recover(&health).try_claim_probe(past_cooldown),
+            ProbeClaim::HalfOpenProbe
+        );
+        let guard = HalfOpenProbeGuard::new(Arc::clone(&health));
+        // Second concurrent caller sees HalfOpenBusy instead of piling on.
+        assert_eq!(
+            lock_or_recover(&health).try_claim_probe(past_cooldown),
+            ProbeClaim::HalfOpenBusy
+        );
+        // Dropping guard without completing releases the half-open slot.
+        drop(guard);
+        assert_eq!(
+            lock_or_recover(&health).try_claim_probe(past_cooldown),
+            ProbeClaim::HalfOpenProbe
+        );
+        // Probe success closes circuit.
+        lock_or_recover(&health).record_success(4);
+        assert_eq!(
+            lock_or_recover(&health).circuit_state(Instant::now()),
+            "closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_peer_routes_blocks_concurrent_half_open_stampede() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let raw_route = GatewayRoute::Local {
+            target: dead_addr,
+            label: Some("local".to_owned()),
+            connect_timeout_ms: Some(250),
+        };
+        let routes = vec![
+            PreparedRoute::from_route_with_prev("stampede-peer", 0, &raw_route, true, None)
+                .unwrap(),
+        ];
+
+        // Simulate expired cooldown (half_open) with an active recovery probe in flight.
+        {
+            let mut h = lock_or_recover(&routes[0].health);
+            h.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            h.half_open_in_flight = true;
+        }
+        // Unprobed half_open route must NOT claim `healthy: true`.
+        let snap = routes[0].snapshot(Instant::now());
+        assert_eq!(snap.circuit_state, "half_open");
+        assert!(
+            !snap.healthy,
+            "half_open route must not report healthy=true"
+        );
+
+        let stop = CancellationToken::new();
+        match dial_peer_routes("stampede-peer", &routes, &stop).await {
+            RouteDialOutcome::Failed { err, .. } => {
+                assert!(
+                    err.to_string().contains("half-open recovery probe"),
+                    "concurrent caller must fail fast on HalfOpenBusy: {err:#}"
+                );
+            }
+            _ => panic!("expected fail-fast error while half-open probe is in flight"),
+        }
+    }
+
+    #[tokio::test]
+    async fn half_open_primary_route_is_probed_ahead_of_closed_fallback_and_recovers() {
+        let lan = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = lan.local_addr().unwrap();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+
+        let lan_accept = tokio::spawn(async move { lan.accept().await });
+        let raw_routes = [
+            GatewayRoute::Local {
+                target: lan_addr,
+                label: Some("lan".to_owned()),
+                connect_timeout_ms: Some(500),
+            },
+            GatewayRoute::Local {
+                target: relay_addr,
+                label: Some("relay".to_owned()),
+                connect_timeout_ms: Some(500),
+            },
+        ];
+        let routes: Vec<PreparedRoute> = raw_routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| PreparedRoute::from_route_with_prev("desk", i, r, true, None).unwrap())
+            .collect();
+
+        // Simulate primary `lan` cooldown expired (`half_open`) while fallback `relay` stays `closed`.
+        {
+            let mut h = lock_or_recover(&routes[0].health);
+            h.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+
+        let stop = CancellationToken::new();
+        match dial_peer_routes("desk", &routes, &stop).await {
+            RouteDialOutcome::Connected(dialed) => {
+                assert_eq!(
+                    dialed.route_label, "lan",
+                    "half-open primary route must be probed before closed fallback"
+                );
+            }
+            _ => panic!("expected half-open primary route recovery"),
+        }
+        let snap = routes[0].snapshot(Instant::now());
+        assert_eq!(snap.circuit_state, "closed");
+        assert!(snap.healthy);
+        let _ = lan_accept.await;
     }
 }

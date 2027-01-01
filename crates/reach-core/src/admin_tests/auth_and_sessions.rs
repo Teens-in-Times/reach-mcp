@@ -248,12 +248,11 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         f.hand
             .execute_for(
                 &p,
-                "ApplyPatch",
-                json!({"patch":"*** Begin Patch\n*** Add File: .private/new\n+bad\n*** End Patch"})
+                "Edit",
+                json!({"files":[{"path":".private/new","old_string":"a","new_string":"bad"}]})
             )
             .await
-            .unwrap()
-            .execution_failed()
+            .is_err()
     );
     assert!(!f.config.auth_file.parent().unwrap().join("new").exists());
 }

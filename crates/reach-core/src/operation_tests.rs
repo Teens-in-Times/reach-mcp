@@ -1,17 +1,14 @@
 use super::*;
 
 #[test]
-fn v32_operation_registry_has_16_ops_11_hot_5_cold() {
-    assert_eq!(OperationKind::ALL.len(), 16);
+fn v32_operation_registry_has_13_ops_10_hot_3_cold() {
+    assert_eq!(OperationKind::ALL.len(), 13);
     let cold: Vec<&str> = OperationKind::ALL
         .iter()
         .filter(|k| k.is_cold())
         .map(|k| k.js_name())
         .collect();
-    assert_eq!(
-        cold,
-        vec!["recover", "info", "transfer", "git", "apply_patch"]
-    );
+    assert_eq!(cold, vec!["recover", "info", "transfer"]);
     assert!(OperationKind::ProcRead.is_read_only());
     assert!(!OperationKind::Shell.is_read_only());
     assert_eq!(OperationKind::from_name("Sh"), Some(OperationKind::Shell));

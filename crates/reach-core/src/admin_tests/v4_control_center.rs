@@ -59,10 +59,12 @@ async fn v4_routes_enforce_auth_csrf_host_origin_and_body_limits() {
         ("PUT", "/api/config", Some("{}".to_owned())),
         ("GET", "/api/connect/config", None),
         ("PUT", "/api/connect/config", Some("{}".to_owned())),
+        ("GET", "/api/connect/gateway/status", None),
         ("POST", "/api/connect/start", Some("{}".to_owned())),
         ("POST", "/api/connect/stop", Some("{}".to_owned())),
         ("POST", "/api/connect/restart", Some("{}".to_owned())),
         ("POST", "/api/connect/keygen", Some("{}".to_owned())),
+        ("GET", "/api/runtime/cells", None),
         ("GET", "/api/logs/core", None),
         ("POST", "/api/service/restart", Some("{}".to_owned())),
         ("POST", "/api/service/upgrade", Some("{}".to_owned())),
@@ -872,4 +874,142 @@ async fn connect_config_get_reports_symlink_as_nonexistent() {
     assert_eq!(st, StatusCode::OK);
     let val: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(val["config_exists"], false);
+}
+
+#[tokio::test]
+async fn runtime_cells_and_gateway_status_bridge_enforce_auth_and_loopback_only() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let auth_hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    // 1. GET /api/runtime/cells returns structured summary + cells ring snapshot.
+    let (st_cells, raw_cells, _) =
+        request_with_method(&f, "GET", "/api/runtime/cells", None, auth_hdrs()).await;
+    assert_eq!(
+        st_cells,
+        StatusCode::OK,
+        "runtime cells failed: {raw_cells}"
+    );
+    let cells_val: Value = serde_json::from_str(&raw_cells).unwrap();
+    assert_eq!(cells_val["summary"]["total_cells"], 0);
+    assert!(cells_val["cells"].is_array());
+
+    // 2. Spin up a mock loopback gateway /status server verifying Bearer auth.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let authorized = req_text
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: bearer gw-bridge-secret"));
+        let (status_line, body) = if authorized {
+            (
+                "HTTP/1.1 200 OK",
+                json!({
+                    "name": "gw-loop",
+                    "listen": gw_addr.to_string(),
+                    "default_peer": "desktop",
+                    "fleet_enabled": true,
+                    "fleet_mode": "auto_default",
+                    "fleet_surface": "split",
+                    "peers": [
+                        {
+                            "name": "desktop",
+                            "policy": "full",
+                            "lease_epoch": 2,
+                            "routes": [
+                                {
+                                    "label": "lan",
+                                    "kind": "tls",
+                                    "target": "192.168.1.50:8443",
+                                    "healthy": true,
+                                    "circuit_state": "closed",
+                                    "last_rtt_ms": 4,
+                                    "cooldown_secs": 0
+                                }
+                            ]
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 401 Unauthorized",
+                r#"{"error":"unauthorized"}"#.to_owned(),
+            )
+        };
+        let resp = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let home = ReachHome::new(f.config.home_dir.clone());
+    std::fs::create_dir_all(home.root().join("keys")).unwrap();
+    std::fs::write(
+        home.root().join("keys").join("gw.tok"),
+        "gw-bridge-secret\n",
+    )
+    .unwrap();
+    let connect_cfg = json!({
+        "target": "127.0.0.1:42373",
+        "endpoints": [
+            {
+                "kind": "gateway",
+                "name": "gw-loop",
+                "listen": gw_addr.to_string(),
+                "auth_token_file": "keys/gw.tok",
+                "peers": []
+            },
+            {
+                "kind": "gateway",
+                "name": "gw-remote",
+                "listen": "198.51.100.1:42400",
+                "peers": []
+            }
+        ]
+    });
+    std::fs::write(
+        home.connect_config_file(),
+        serde_json::to_vec_pretty(&connect_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let (st_gw, raw_gw, _) =
+        request_with_method(&f, "GET", "/api/connect/gateway/status", None, auth_hdrs()).await;
+    mock_task.await.unwrap();
+    assert_eq!(st_gw, StatusCode::OK, "gateway status failed: {raw_gw}");
+    assert!(
+        !raw_gw.contains("gw-bridge-secret"),
+        "gateway auth token must never leak in API response"
+    );
+    let gw_val: Value = serde_json::from_str(&raw_gw).unwrap();
+    let gws = gw_val["gateways"].as_array().unwrap();
+    assert_eq!(gws.len(), 2);
+    assert_eq!(gws[0]["name"], "gw-loop");
+    assert_eq!(gws[0]["reachable"], true);
+    assert_eq!(gws[0]["status"]["fleet_enabled"], true);
+    assert_eq!(gws[0]["status"]["peers"][0]["name"], "desktop");
+    assert_eq!(gws[0]["status"]["peers"][0]["lease_epoch"], 2);
+    assert_eq!(gws[1]["name"], "gw-remote");
+    assert_eq!(gws[1]["reachable"], false);
+    assert!(
+        gws[1]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-loopback")
+    );
 }

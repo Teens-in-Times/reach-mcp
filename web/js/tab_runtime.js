@@ -1,8 +1,103 @@
-// Tab 4: Runtime & Logs — Persistent terminals, recent file changes rollback, active/recent tasks, and log viewer.
+// Tab 4: Runtime & Logs — Persistent terminals, Code Mode cell telemetry, file rollback, tasks, and log viewer.
 import { $, button, confirmAction, el, emptyBox, pill, pillDot, sectionCard } from "./dom.js";
 import { t } from "./i18n.js";
 import { buildLogViewerBody, renderLogViewportInto } from "./log_viewer.js";
-import { store } from "./state.js";
+import { formatBytes, formatDurationMs, formatPercent, store } from "./state.js";
+
+function cellKpi(label, value, sub) {
+  return el(
+    "div",
+    "metrics-kpi-card",
+    el("span", "meta-label", label),
+    el("strong", {}, String(value)),
+    sub ? el("span", "metrics-kpi-sub", sub) : null,
+  );
+}
+
+function buildCellTelemetryBody(snap) {
+  const summary = snap?.summary || null;
+  const cells = Array.isArray(snap?.cells) ? snap.cells : [];
+  if (!summary && cells.length === 0) {
+    return [emptyBox(t("暂无已完成的代码沙箱 Cell 遥测记录。"))];
+  }
+  const rawBytes = Number(summary?.total_raw_intermediate_bytes || 0);
+  const retBytes = Number(summary?.total_returned_bytes || 0);
+  const ratio = rawBytes > 0 ? Math.max(0, (rawBytes - retBytes) / rawBytes) : 0;
+
+  const kpiGrid = el(
+    "div",
+    "metrics-kpi-grid",
+    cellKpi(
+      t("累计完成 Cell"),
+      summary?.total_cells ?? cells.length,
+      t("成功 {ok} · 失败 {fail}", { ok: summary?.successful_cells ?? 0, fail: summary?.failed_cells ?? 0 }),
+    ),
+    cellKpi(
+      t("内部工具扇出"),
+      summary?.total_inner_tool_calls ?? 0,
+      t("已折叠 {n} 轮往返", { n: summary?.total_turns_collapsed ?? 0 }),
+    ),
+    cellKpi(
+      t("估算节省 Token"),
+      summary?.total_estimated_tokens_saved ?? 0,
+      `${formatBytes(rawBytes)} -> ${formatBytes(retBytes)}`,
+    ),
+    cellKpi(
+      t("中间态压缩率"),
+      rawBytes > 0 ? formatPercent(ratio) : "--",
+      t("最近保留 {n} 条 Cell", { n: cells.length }),
+    ),
+  );
+
+  if (cells.length === 0) {
+    return [kpiGrid, emptyBox(t("暂无已完成的代码沙箱 Cell 遥测记录。"))];
+  }
+
+  const tbody = el("tbody");
+  for (const c of cells.slice(0, 15)) {
+    const toolsSummary = Array.isArray(c.calls) && c.calls.length > 0
+      ? `${c.tool_call_count ?? c.calls.length} (${c.calls.slice(0, 3).map((x) => x.tool).join(", ")}${c.calls.length > 3 ? "…" : ""})`
+      : String(c.tool_call_count ?? 0);
+    tbody.append(
+      el(
+        "tr",
+        {},
+        el("td", {}, el("code", "small", c.cell_id || "--")),
+        el("td", {}, c.principal || "--"),
+        el("td", {}, toolsSummary),
+        el("td", "num", `${formatBytes(c.raw_intermediate_bytes || 0)} -> ${formatBytes(c.returned_bytes || 0)}`),
+        el("td", "num", pill(`~${c.estimated_tokens_saved ?? 0} tok`, (c.estimated_tokens_saved || 0) > 0 ? "ok" : "")),
+        el("td", "num", formatDurationMs(c.duration_ms || 0)),
+        el("td", {}, pill(c.ok ? (c.spilled ? "OK · spill" : "OK") : "ERR", c.ok ? (c.spilled ? "warn" : "ok") : "err")),
+      ),
+    );
+  }
+  const table = el(
+    "div",
+    "data-table-wrap",
+    el(
+      "table",
+      "data-table",
+      el(
+        "thead",
+        {},
+        el(
+          "tr",
+          {},
+          el("th", {}, "Cell ID"),
+          el("th", {}, "Principal"),
+          el("th", {}, t("内部调用")),
+          el("th", {}, t("中间 -> 返回")),
+          el("th", {}, t("省 Token")),
+          el("th", {}, t("耗时")),
+          el("th", {}, t("状态")),
+        ),
+      ),
+      tbody,
+    ),
+  );
+  return [kpiGrid, table];
+}
 
 function buildTerminalsTable(terminals, onClose) {
   if (!terminals || terminals.length === 0) return emptyBox(t("暂无活跃或近期持久终端。"));
@@ -141,18 +236,28 @@ export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
   const st = store.state || {};
   const logState = store.logs;
   const groups = Array.isArray(store.recentChanges) ? store.recentChanges : [];
+  const cellSnap = store.runtimeCells || null;
 
   if (fromPoll && $("runtime-terminals-wrap") && $("runtime-tasks-wrap")) {
     if ($("runtime-terminals-pill")) $("runtime-terminals-pill").textContent = t("活跃 {n}", { n: st.active_terminals ?? 0 });
     if ($("runtime-tasks-pill")) $("runtime-tasks-pill").textContent = t("活跃 {n}", { n: st.active_tasks ?? 0 });
     if ($("runtime-changes-pill")) $("runtime-changes-pill").textContent = t("{n} 组", { n: groups.length });
+    if ($("runtime-cells-pill")) $("runtime-cells-pill").textContent = t("已省 ~{n} tok", { n: cellSnap?.summary?.total_estimated_tokens_saved ?? 0 });
     if ($("runtime-rollback-last-btn")) $("runtime-rollback-last-btn").disabled = groups.length === 0 || Boolean(store.rollbackInFlight);
     $("runtime-terminals-wrap").replaceChildren(buildTerminalsTable(st.terminals || [], actions.onCloseTerminal));
+    if ($("runtime-cells-wrap")) $("runtime-cells-wrap").replaceChildren(...buildCellTelemetryBody(cellSnap));
     if ($("runtime-changes-wrap")) $("runtime-changes-wrap").replaceChildren(buildRecentChangesTable(groups, actions.onRollbackChanges));
     $("runtime-tasks-wrap").replaceChildren(buildTasksTable(st.tasks || [], actions.onCancelTask));
     if (logState.autoFollow && $("log-viewport")) renderLogViewportInto($("log-viewport"));
     return;
   }
+
+  const cellsCard = sectionCard(
+    t("Code Mode Cell 压缩与省 Token 遥测"),
+    t("实时追踪每个代码沙箱 Cell 的内部工具扇出、原始中间字节与最终返回压缩比（纯内存 100 条环形缓存）。"),
+    [el("span", { id: "runtime-cells-pill", class: "pill ok" }, t("已省 ~{n} tok", { n: cellSnap?.summary?.total_estimated_tokens_saved ?? 0 }))],
+    [el("div", { id: "runtime-cells-wrap" }, ...buildCellTelemetryBody(cellSnap))],
+  );
 
   const terminalsCard = sectionCard(
     t("持久进程 / 终端"),
@@ -196,5 +301,5 @@ export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
     buildLogViewerBody(actions),
   );
 
-  root.replaceChildren(terminalsCard, changesCard, tasksCard, logsCard);
+  root.replaceChildren(terminalsCard, cellsCard, changesCard, tasksCard, logsCard);
 }

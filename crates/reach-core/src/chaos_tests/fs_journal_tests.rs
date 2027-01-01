@@ -7,7 +7,7 @@ use crate::{
     changes::{self, Change, Outcome, Point},
     error::Code,
     files, journal,
-    operation::{DeleteArgs, EditArgs, PatchArgs, WriteArgs},
+    operation::{DeleteArgs, EditArgs, WriteArgs},
     policy::Policy,
     types::Version,
 };
@@ -75,59 +75,6 @@ fn line_split_keep(text: &str) -> Vec<(String, &'static str)> {
             }
         })
         .collect()
-}
-
-fn build_unified_patch(
-    rel: &str,
-    original: &str,
-    target_idx: usize,
-    replacement: &str,
-) -> (String, Vec<u8>) {
-    let orig_lines = line_split_keep(original);
-    assert!(!orig_lines.is_empty());
-    let idx = target_idx % orig_lines.len();
-    let start = idx.saturating_sub(1);
-    let end = (idx + 2).min(orig_lines.len());
-    let hunk_count = end - start;
-    let mut udiff = format!(
-        "--- a/{rel}\n+++ b/{rel}\n@@ -{},{} +{},{} @@\n",
-        start + 1,
-        hunk_count,
-        start + 1,
-        hunk_count
-    );
-    let mut expected = String::new();
-    for (i, (body, ending)) in orig_lines.iter().enumerate() {
-        if i < start || i >= end {
-            expected.push_str(body);
-            expected.push_str(ending);
-        } else if i == idx {
-            udiff.push('-');
-            udiff.push_str(body);
-            udiff.push('\n');
-            if ending.is_empty() {
-                udiff.push_str("\\ No newline at end of file\n");
-            }
-            udiff.push('+');
-            udiff.push_str(replacement);
-            udiff.push('\n');
-            if ending.is_empty() {
-                udiff.push_str("\\ No newline at end of file\n");
-            }
-            expected.push_str(replacement);
-            expected.push_str(ending);
-        } else {
-            udiff.push(' ');
-            udiff.push_str(body);
-            udiff.push('\n');
-            if ending.is_empty() {
-                udiff.push_str("\\ No newline at end of file\n");
-            }
-            expected.push_str(body);
-            expected.push_str(ending);
-        }
-    }
-    (udiff, expected.into_bytes())
 }
 
 fn assert_model_matches_disk(
@@ -417,51 +364,6 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                                 model.insert(rel, disk);
                             }
                         }
-                        4 => {
-                            // Unified diff patch with Unicode/CJK/emoji and preserved line endings.
-                            let lines = line_split_keep(&cur_text);
-                            let idx = rng.next_usize(lines.len());
-                            let target_body = &lines[idx].0;
-                            let is_unique =
-                                lines.iter().filter(|(b, _)| b == target_body).count() == 1;
-                            if is_unique {
-                                let replacement = format!(
-                                    "patch_{iter:03}_{}",
-                                    rng.utf8_text(3, 12).replace(['\r', '\n'], "_")
-                                );
-                                let (udiff, expected) =
-                                    build_unified_patch(&rel, &cur_text, idx, &replacement);
-                                let mut expected_map = BTreeMap::new();
-                                expected_map.insert(rel.clone(), cur_sha[..12].to_owned());
-                                let args = PatchArgs {
-                                    patch: udiff,
-                                    expected_sha256: expected_map,
-                                    preview: false,
-                                    cwd: None,
-                                    operation_id: None,
-                                };
-                                let planned = patch_plan(dir.path(), &args, &policy)
-                                    .unwrap_or_else(|e| {
-                                        panic!(
-                                            "patch plan failed (seed={seed:#x}, iter={iter}): {e}"
-                                        )
-                                    });
-                                let receipt =
-                                    changes::execute(&planned, false).unwrap_or_else(|e| {
-                                        panic!("seed={seed:#x} iter={iter}: execute failed: {e}")
-                                    });
-                                assert!(
-                                    receipt.success,
-                                    "patch execute failed (seed={seed:#x}, iter={iter}): {receipt:?}"
-                                );
-                                assert_eq!(
-                                    receipt.files[0].sha256.as_deref(),
-                                    Some(files::hash(&expected).as_str()),
-                                    "patch sha mismatch (seed={seed:#x}, iter={iter})"
-                                );
-                                model.insert(rel, expected);
-                            }
-                        }
                         _ => {
                             // Delete occasionally to exercise re-creation.
                             if rng.gen_bool(1, 3) {
@@ -498,10 +400,6 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
             assert_model_matches_disk(dir.path(), &model, seed, iter);
         }
     }
-}
-
-fn patch_plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> crate::error::Result<Vec<Change>> {
-    crate::patch::plan(cwd, args, policy)
 }
 
 #[test]

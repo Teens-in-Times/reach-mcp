@@ -479,7 +479,6 @@ async fn stateful_journal_and_multi_cell_rollback_fuzz() {
     let mut stats_edits = 0usize;
     let mut stats_draft_resumes = 0usize;
     let mut stats_deletes = 0usize;
-    let mut stats_renames = 0usize;
     let mut stats_cells = 0usize;
     let mut stats_recovers = 0usize;
     let mut stats_drift_checks = 0usize;
@@ -813,55 +812,6 @@ async fn stateful_journal_and_multi_cell_rollback_fuzz() {
                     model.remove(&rel);
                 }
                 stats_deletes += 1;
-            } else if action < 60 {
-                let src_keys: Vec<String> = model
-                    .keys()
-                    .filter(|k| TEXT_PATHS.contains(&k.as_str()))
-                    .cloned()
-                    .collect();
-                let dst_keys: Vec<String> = TEXT_PATHS
-                    .iter()
-                    .filter(|p| !model.contains_key(**p))
-                    .map(|p| (*p).to_owned())
-                    .collect();
-                if src_keys.is_empty() || dst_keys.is_empty() {
-                    continue;
-                }
-                let from = src_keys[rng.gen_range(src_keys.len())].clone();
-                let to = dst_keys[rng.gen_range(dst_keys.len())].clone();
-                let before = model.get(&from).cloned().expect("src exists");
-                let pre_model = model.clone();
-                let pre_markers = extract_secret_markers(&pre_model);
-                let expected_sha = seed_read_if_rw(&hand, principal, &from, &model).await;
-                let mut args = json!({"from": from, "to": to});
-                if let Some(sha) = expected_sha {
-                    args["expected_sha256"] = json!(sha);
-                }
-                let res = call_op(&hand, principal, "Rename", args, None).await;
-                check_wo_result(
-                    seed,
-                    step,
-                    "rename",
-                    principal,
-                    &res,
-                    &pre_model,
-                    &pre_markers,
-                );
-                if is_wo {
-                    stats_wo_calls += 1;
-                }
-                let reply = res.expect("rename should succeed");
-                assert!(!reply.execution_failed());
-                let mut g = RecoveryGroupModel {
-                    cell_id: None,
-                    changes: BTreeMap::new(),
-                };
-                g.record_change(&from, Some(before.clone()), None);
-                g.record_change(&to, None, Some(before.clone()));
-                push_group(&mut history, &principal.id, g);
-                model.remove(&from);
-                model.insert(to, before);
-                stats_renames += 1;
             } else if action < 76 {
                 let cell_id = format!("c_{}", rng.hex6());
                 let p1 = (*rng.pick(TEXT_PATHS)).to_owned();
@@ -1061,7 +1011,6 @@ async fn stateful_journal_and_multi_cell_rollback_fuzz() {
         ("edits", stats_edits),
         ("draft_resumes", stats_draft_resumes),
         ("deletes", stats_deletes),
-        ("renames", stats_renames),
         ("cells", stats_cells),
         ("recovers", stats_recovers),
         ("drift_checks", stats_drift_checks),
@@ -1078,7 +1027,7 @@ async fn stateful_journal_and_multi_cell_rollback_fuzz() {
     eprintln!(
         "stateful_journal_fuzz (deep={deep}) ok: {seeds} seeds x {steps_per_seed} steps in {elapsed:.2?} \
          (writes={stats_writes}, edits={stats_edits}, draft_resumes={stats_draft_resumes}, \
-          deletes={stats_deletes}, renames={stats_renames}, cells={stats_cells}, \
+          deletes={stats_deletes}, cells={stats_cells}, \
           recovers={stats_recovers}, drift_checks={stats_drift_checks}, reopens={stats_reopens}, \
           wo_calls={stats_wo_calls})"
     );
@@ -1151,19 +1100,6 @@ impl InMemoryWorkspaceOracle {
             delta.insert(rel.to_owned(), before);
             self.record_mutation(delta);
         }
-    }
-
-    fn rename_file(&mut self, from: &str, to: &str) {
-        let src = self.files.remove(from).expect("oracle rename src exists");
-        let dst_before = self.files.insert(to.to_owned(), src);
-
-        let mut delta = BTreeMap::new();
-        delta.insert(
-            from.to_owned(),
-            Some(self.files.get(to).cloned().expect("moved")),
-        );
-        delta.insert(to.to_owned(), dst_before);
-        self.record_mutation(delta);
     }
 
     fn rename_dir_external(&mut self, from_dir: &str, to_dir: &str) {
@@ -1411,7 +1347,6 @@ async fn stateful_workspace_cache_oracle_differential_fuzz() {
     let mut saw_edit = false;
     let mut saw_failed_multifile_edit = false;
     let mut saw_delete = false;
-    let mut saw_rename = false;
     let mut saw_dir_rename = false;
     let mut saw_recover_ok = false;
     let mut saw_recover_conflict = false;
@@ -1664,27 +1599,16 @@ async fn stateful_workspace_cache_oracle_differential_fuzz() {
                 post_stack.push(BTreeMap::from([(rel, None)]));
                 saw_delete = true;
             } else if op < 68 {
-                // Periodically exercise directory rename semantics (`src/sub` <-> `src/sub_moved`):
-                // 1) `Hand::Rename` on a directory source must fail closed without corrupting caches;
-                // 2) Out-of-band `fs::rename` of the directory on disk must cleanly invalidate
-                //    `WorkspaceCache` directory/content stamps!
+                // Periodically exercise out-of-band `fs::rename` of a populated directory
+                // (`src/sub` <-> `src/sub_moved`) to verify `WorkspaceCache` invalidation!
                 let has_sub = oracle.files.keys().any(|k| k.starts_with("src/sub/"));
                 let has_sub_moved = oracle.files.keys().any(|k| k.starts_with("src/sub_moved/"));
-                if (has_sub ^ has_sub_moved) && rng.gen_range(3) == 0 {
+                if (has_sub ^ has_sub_moved) && rng.gen_range(2) == 0 {
                     let (src_dir, dst_dir) = if has_sub {
                         ("src/sub", "src/sub_moved")
                     } else {
                         ("src/sub_moved", "src/sub")
                     };
-                    let rej = fx
-                        .exec_err_ctx(
-                            &alice,
-                            "Rename",
-                            json!({ "from": src_dir, "to": dst_dir }),
-                            &ctx,
-                        )
-                        .await;
-                    assert_eq!(rej.code, "invalid_arguments");
                     let dst_fs = fx.root().join(dst_dir);
                     if dst_fs.exists() {
                         fs::remove_dir(&dst_fs).expect("remove empty previous dst dir");
@@ -1695,50 +1619,6 @@ async fn stateful_workspace_cache_oracle_differential_fuzz() {
                     oracle.assert_coherent(&fx, &alice, &ctx).await;
                     continue;
                 }
-                // Rename regular file across directories
-                let existing: Vec<String> = oracle
-                    .files
-                    .keys()
-                    .filter(|k| *k != ".gitignore")
-                    .cloned()
-                    .collect();
-                let path_pool = active_oracle_paths(&oracle);
-                let free: Vec<&str> = path_pool
-                    .iter()
-                    .copied()
-                    .filter(|p| !oracle.files.contains_key(*p))
-                    .collect();
-                if existing.is_empty() || free.is_empty() {
-                    continue;
-                }
-                let from = existing[rng.gen_range(existing.len())].clone();
-                let to = free[rng.gen_range(free.len())].to_owned();
-                let sha = sha256_hex(&oracle.files[&from].bytes);
-                if oracle.files[&from].is_binary {
-                    let rej = fx
-                        .exec_err_ctx(
-                            &alice,
-                            "Rename",
-                            json!({ "from": from, "to": to, "expected_sha256": &sha[..16] }),
-                            &ctx,
-                        )
-                        .await;
-                    assert_eq!(rej.code, "unsupported_encoding");
-                    oracle.assert_coherent(&fx, &alice, &ctx).await;
-                    continue;
-                }
-                let moved_bytes = oracle.files[&from].bytes.clone();
-                let _ = fx
-                    .exec_ok_ctx(
-                        &alice,
-                        "Rename",
-                        json!({ "from": from, "to": to, "expected_sha256": &sha[..16] }),
-                        &ctx,
-                    )
-                    .await;
-                oracle.rename_file(&from, &to);
-                post_stack.push(BTreeMap::from([(from, None), (to, Some(moved_bytes))]));
-                saw_rename = true;
             } else if op < 78 {
                 // Toggle `.gitignore` (`*.gen\n`) via `Hand::Write` / `Hand::Delete`
                 if oracle.files.contains_key(".gitignore") {
@@ -1900,7 +1780,7 @@ async fn stateful_workspace_cache_oracle_differential_fuzz() {
         }
     }
 
-    assert!(saw_write && saw_edit && saw_failed_multifile_edit && saw_delete && saw_rename);
+    assert!(saw_write && saw_edit && saw_failed_multifile_edit && saw_delete);
     assert!(saw_dir_rename && saw_ext_inode_swap);
     assert!(saw_recover_ok && saw_recover_conflict && saw_ext_same_len && saw_gitignore_flip);
 }

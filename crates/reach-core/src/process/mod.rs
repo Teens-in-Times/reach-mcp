@@ -2,8 +2,17 @@
 mod pwsh_pool;
 mod sh;
 pub(crate) use pwsh_pool::PwshPool;
+#[cfg(test)]
+pub(crate) use sh::compact::compact_shell_stream;
 pub use sh::{LiveTail, LiveTailSnapshot};
-pub(crate) use sh::{ShRequest, ShRunOutcome, compact::compact_shell_stream, run_sh};
+pub(crate) use sh::{
+    ShRequest, ShRunOutcome,
+    compact::{
+        COMPACT_DEFAULT_AUTO_MIN_BYTES, COMPACT_EXPLICIT_AUTO_MIN_BYTES, ShellCommandHint,
+        compact_shell_stream_for_hint,
+    },
+    run_sh,
+};
 
 #[cfg(windows)]
 use crate::config::ShellKind;

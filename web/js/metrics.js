@@ -134,7 +134,7 @@ export function buildMetricsSection(m, { onReset, onRefresh, onChangeChartMetric
     kpiCard(t("单 Cell 平均扇出"), cellsTotal > 0 ? num(m.avg_ops_per_cell).toFixed(2) : "0.00", t("Cell {cells} · 原语 {ops}", { cells: cellsTotal, ops: num(cm.inner_ops_total) })),
     kpiCard(t("单 Cell 均出字节"), cellsTotal > 0 ? formatBytes(avgBytes) : "--", t("累计 {total} · Spill {a}/{b}", { total: formatBytes(outBytes), a: num(cm.spill_to_store_count), b: num(cm.spill_reads_count) })),
     kpiCard(t("OCC 缓存命中率"), occTotal > 0 ? formatPercent(m.occ_hit_rate) : "--", t("命中 {hits} / 总 {total}", { hits: num(erg.occ_cache_hits), total: occTotal })),
-    kpiCard(t("Shell 压缩节省"), formatBytes(erg.shell_compact_bytes_saved), t("Git 调用 {n} · 下载 {m}", { n: num(erg.git_calls), m: num(erg.transfer_downloads) })),
+    kpiCard(t("Shell 压缩节省"), formatBytes(erg.shell_compact_bytes_saved), t("下载 {m} · 策略拦截 {n}", { m: num(erg.transfer_downloads), n: num(erg.policy_hook_denials) })),
   );
 
   const cellCard = el(
@@ -171,7 +171,6 @@ export function buildMetricsSection(m, { onReset, onRefresh, onChangeChartMetric
       pill(t("Sandbox Tip {n}", { n: num(erg.sandbox_tips_emitted) })),
       pill(t("音频输出 {n}", { n: num(erg.media_audio_emits) }), num(erg.media_audio_emits) > 0 ? "cyan" : ""),
       pill(t("流式下载 {n}", { n: num(erg.transfer_downloads) }), num(erg.transfer_downloads) > 0 ? "cyan" : ""),
-      pill(t("Git 只读调用 {n}", { n: num(erg.git_calls) }), num(erg.git_calls) > 0 ? "accent" : ""),
       pill(t("Shell 压缩节省 {n}", { n: formatBytes(erg.shell_compact_bytes_saved) }), num(erg.shell_compact_bytes_saved) > 0 ? "ok" : ""),
       pill(t("Proc 游标缺口 {n}", { n: num(erg.proc_cursor_gap_events) }), num(erg.proc_cursor_gap_events) > 0 ? "warn" : ""),
       pill(t("进度通知 {n}", { n: num(erg.progress_notifications_sent) })),

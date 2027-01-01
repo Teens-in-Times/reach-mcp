@@ -1,15 +1,26 @@
-// Tab 3: Connect — Live endpoint status, lifecycle controls, visual connect.json cards, and Keygen studio.
+// Tab 3: Connect — Live endpoint status, Gateway node governance, visual connect.json cards, and Keygen studio.
 import {
+  bumpGatewayPeerLeaseEpoch,
   defaultEndpointTemplate,
   openEndpointModal,
   removeEndpointFromConfig,
+  setGatewayDefaultPeer,
+  setGatewayPeerPolicy,
   upsertEndpointInConfig,
 } from "./connect_editor.js";
 import { $, button, confirmAction, copyText, dataTable, el, emptyBox, pill, pillDot, sectionCard, segBar, showToast } from "./dom.js";
 import { t } from "./i18n.js";
+import { MCP_CLIENTS, generateMcpConfig } from "./mcp_templates.js";
 import { store } from "./state.js";
 
-export { defaultEndpointTemplate, removeEndpointFromConfig, upsertEndpointInConfig };
+export {
+  bumpGatewayPeerLeaseEpoch,
+  defaultEndpointTemplate,
+  removeEndpointFromConfig,
+  setGatewayDefaultPeer,
+  setGatewayPeerPolicy,
+  upsertEndpointInConfig,
+};
 
 function stateTone(state) {
   if (state === "connected" || state === "listening") return "ok";
@@ -46,6 +57,7 @@ function summarizeEndpoint(ep) {
     if (ep.listen) parts.push(["listen", ep.listen]);
     parts.push(["peers", String(Array.isArray(ep.peers) ? ep.peers.length : 0)]);
     if (ep.default_peer) parts.push(["default", ep.default_peer]);
+    if (ep.fleet?.enabled) parts.push(["fleet", `${ep.fleet.mode || "auto_default"}/${ep.fleet.surface || "split"}`]);
     if (ep.auth_token_file) parts.push(["auth", ep.auth_token_file]);
   }
   if (ep.proxy) parts.push(["proxy", ep.proxy]);
@@ -193,6 +205,262 @@ function buildKeygenSection(actions, binAvail) {
   );
 }
 
+function policyTone(policy) {
+  if (policy === "paused") return "err";
+  if (policy === "read_only") return "warn";
+  return "ok";
+}
+
+function circuitTone(state, healthy) {
+  if (state === "open") return "err";
+  if (state === "half_open") return "warn";
+  return healthy === false ? "warn" : "ok";
+}
+
+function formatRouteHealthBadge(route) {
+  const lbl = route.label || route.kind || "route";
+  const cState = route.circuit_state || (route.healthy === false ? "open" : "closed");
+  const rtt = route.last_rtt_ms != null ? ` ${route.last_rtt_ms}ms` : "";
+  const cdSecs = Number(route.cooldown_secs || 0);
+  const cd = cdSecs > 0 ? ` (${Math.ceil(cdSecs)}s)` : "";
+  return pill(`${lbl}: ${cState}${rtt}${cd}`, circuitTone(cState, route.healthy));
+}
+
+function getGatewayTemplateState(gw) {
+  const key = String(gw.name || "gateway").toLowerCase();
+  if (!store.gatewayTemplates || typeof store.gatewayTemplates !== "object") {
+    store.gatewayTemplates = Object.create(null);
+  }
+  if (!Object.prototype.hasOwnProperty.call(store.gatewayTemplates, key)) {
+    store.gatewayTemplates[key] = {
+      mode: gw.fleet?.enabled ? "fleet" : "pinned",
+      client: "antigravity",
+      peer: gw.default_peer || (Array.isArray(gw.peers) && gw.peers[0]?.name) || "",
+    };
+  }
+  return store.gatewayTemplates[key];
+}
+
+function buildGatewayTemplatesBox(gw) {
+  const peers = Array.isArray(gw.peers) ? gw.peers : [];
+  const tplState = getGatewayTemplateState(gw);
+  const mode = tplState.mode === "pinned" ? "pinned" : "fleet";
+  const clientId = MCP_CLIENTS.some((c) => c.id === tplState.client) ? tplState.client : "antigravity";
+  const defaultPeerName = gw.default_peer || peers[0]?.name || "node";
+  const activePeer = peers.some((p) => p.name === tplState.peer) ? tplState.peer : defaultPeerName;
+
+  const listen = gw.listen || "127.0.0.1:42400";
+  const baseUrl = `http://${listen}`;
+  const preview = el("pre", "code-block");
+  const headLabel = el("span", "mono");
+  let currentContent = "";
+
+  const updatePreview = (nextMode, nextClient, nextPeer) => {
+    const url = nextMode === "fleet" ? `${baseUrl}/fleet/mcp` : `${baseUrl}/peers/${encodeURIComponent(nextPeer || "node")}/mcp`;
+    const serverName = nextMode === "fleet" ? "reach-fleet" : `reach-${nextPeer || "node"}`;
+    const tokenPlaceholder = gw.auth_token_file ? "<GATEWAY_AUTH_TOKEN>" : "<NODE_TOKEN>";
+    const gen = generateMcpConfig(nextClient, { url, serverName, token: tokenPlaceholder });
+    currentContent = gen.content;
+    headLabel.textContent = `${gen.filename} · ${url}`;
+    preview.textContent = gen.content;
+  };
+
+  let curMode = mode;
+  let curClient = clientId;
+  let curPeer = activePeer;
+  const peerSelect = el(
+    "select",
+    {
+      id: `gw-tpl-peer-${gw.name || "gw"}`,
+      hidden: curMode !== "pinned" || peers.length === 0,
+      onChange: (e) => {
+        curPeer = e.target.value;
+        tplState.peer = curPeer;
+        updatePreview(curMode, curClient, curPeer);
+      },
+    },
+    ...(peers.length > 0 ? peers : [{ name: "node" }]).map((p) =>
+      el("option", { value: p.name, selected: p.name === curPeer }, p.name),
+    ),
+  );
+
+  const modeBar = segBar(
+    [
+      { id: "fleet", label: t("Fleet 单入口 (/fleet/mcp)") },
+      { id: "pinned", label: t("单节点直连 (/peers/<node>/mcp)") },
+    ],
+    curMode,
+    (next) => {
+      curMode = next;
+      tplState.mode = next;
+      peerSelect.hidden = curMode !== "pinned" || peers.length === 0;
+      updatePreview(curMode, curClient, curPeer);
+    },
+  );
+
+  const clientBar = segBar(
+    MCP_CLIENTS.map((c) => ({ id: c.id, label: c.label })),
+    curClient,
+    (next) => {
+      curClient = next;
+      tplState.client = next;
+      updatePreview(curMode, curClient, curPeer);
+    },
+  );
+
+  updatePreview(curMode, curClient, curPeer);
+
+  return el(
+    "div",
+    "code-frame",
+    el(
+      "div",
+      "code-frame-head",
+      headLabel,
+      button(t("复制配置"), "term-btn", () => copyText(currentContent, t("已复制 MCP 客户端配置")), { iconName: "copy" }),
+    ),
+    el("div", "filter-bar", modeBar, peerSelect, clientBar),
+    preview,
+  );
+}
+
+function buildGatewayLiveBlock(cfg, gw, gwIdx, live, saveConfig, canMutate) {
+  const livePeers = new Map(
+    (live?.status?.peers || []).map((p) => [String(p.name || "").toLowerCase(), p]),
+  );
+  const peers = Array.isArray(gw.peers) ? gw.peers : [];
+  const fleetEnabled = Boolean(gw.fleet?.enabled);
+  const busy = Boolean(store.connectSaveInFlight);
+
+  const headerPills = [
+    live?.reachable
+      ? pillDot(t("网关在线"), "ok", true)
+      : pill(live?.error ? t("网关离线 ({err})", { err: live.error }) : t("等待网关探测"), "warn"),
+    fleetEnabled
+      ? pill(t("Fleet: {mode}/{surface}", { mode: gw.fleet.mode || "auto_default", surface: gw.fleet.surface || "split" }), "cyan")
+      : pill(t("Fleet 未启用")),
+  ];
+
+  const peerCards =
+    peers.length === 0
+      ? [emptyBox(t("该网关尚未添加节点。可在终端运行 reach-connect peer add <ticket> 导入。"))]
+      : peers.map((peer) => {
+          const pName = peer.name || "peer";
+          const isDefault = String(gw.default_peer || "").toLowerCase() === pName.toLowerCase();
+          const policy = peer.policy || "full";
+          const epoch = Number(peer.lease_epoch || 0);
+          const livePeer = livePeers.get(pName.toLowerCase()) || null;
+          const liveRoutes = Array.isArray(livePeer?.routes) ? livePeer.routes : [];
+          const canReadOnly = Boolean(gw.auth_token_file && peer.read_only_token_file);
+
+          const metaNodes = [];
+          if (peer.description) metaNodes.push(el("span", "meta-tag", peer.description));
+          if (liveRoutes.length > 0) {
+            for (const r of liveRoutes) metaNodes.push(formatRouteHealthBadge(r));
+          } else {
+            const routeCount = Array.isArray(peer.routes) && peer.routes.length > 0 ? peer.routes.length : 1;
+            metaNodes.push(el("span", "meta-tag", t("{n} 条路由", { n: routeCount })));
+          }
+          if (epoch > 0) metaNodes.push(pill(`epoch=${epoch}`, "accent"));
+
+          const actionBtns = [
+            button(
+              isDefault ? t("当前默认") : t("设为默认"),
+              isDefault ? "quiet btn-sm" : "primary btn-sm",
+              () => saveConfig(setGatewayDefaultPeer(cfg, gwIdx, pName)),
+              { disabled: !canMutate || busy || isDefault },
+            ),
+            button(
+              "Full",
+              policy === "full" ? "primary btn-sm" : "quiet btn-sm",
+              () => saveConfig(setGatewayPeerPolicy(cfg, gwIdx, pName, "full")),
+              { disabled: !canMutate || busy || policy === "full" },
+            ),
+            button(
+              t("只读"),
+              policy === "read_only" ? "primary btn-sm" : "quiet btn-sm",
+              () => saveConfig(setGatewayPeerPolicy(cfg, gwIdx, pName, "read_only")),
+              {
+                disabled: !canMutate || busy || !canReadOnly || policy === "read_only",
+                title: canReadOnly ? t("切换为只读策略") : t("需同时配置 auth_token_file 与 read_only_token_file"),
+              },
+            ),
+            button(
+              t("暂停"),
+              policy === "paused" ? "danger btn-sm" : "quiet btn-sm",
+              () => saveConfig(setGatewayPeerPolicy(cfg, gwIdx, pName, "paused")),
+              { disabled: !canMutate || busy || policy === "paused" },
+            ),
+            button(
+              t("吊销租约"),
+              "danger btn-sm",
+              async () => {
+                const ok = await confirmAction({
+                  title: t("吊销节点租约：{name}", { name: pName }),
+                  message: t("将把 {name} 的 lease_epoch 递增至 {next} 并热重载网关，所有持有该节点旧租约的 AI 会话需重新 SelectNode。", { name: pName, next: epoch + 1 }),
+                  confirmLabel: t("立即吊销"),
+                  danger: true,
+                });
+                if (ok) saveConfig(bumpGatewayPeerLeaseEpoch(cfg, gwIdx, pName));
+              },
+              { disabled: !canMutate || busy },
+            ),
+          ];
+
+          return el(
+            "div",
+            `row-card tone-${policyTone(policy)}`,
+            el(
+              "div",
+              "row-main",
+              el(
+                "div",
+                "row-title",
+                el("strong", {}, pName),
+                isDefault ? pill(t("默认节点"), "cyan") : null,
+                pill(policy, policyTone(policy)),
+              ),
+              el("div", "row-meta", ...metaNodes),
+            ),
+            el("div", "row-actions", ...actionBtns),
+          );
+        });
+
+  return [
+    el("div", "pill-list", el("strong", {}, `${gw.name} (${gw.listen || "--"})`), ...headerPills),
+    ...peerCards,
+  ];
+}
+
+function buildGatewayGovernanceSection(cfg, endpoints, saveConfig, { binAvail, editable }) {
+  const gwEntries = endpoints
+    .map((ep, idx) => ({ ep, idx }))
+    .filter(({ ep }) => ep?.kind === "gateway");
+  if (gwEntries.length === 0) return null;
+
+  const liveMap = new Map(
+    (store.gatewayStatus?.gateways || []).map((g) => [String(g.name || "").toLowerCase(), g]),
+  );
+  const canMutate = Boolean(binAvail && editable);
+
+  const blocks = gwEntries.map(({ ep: gw, idx: gwIdx }) => {
+    const live = liveMap.get(String(gw.name || "").toLowerCase()) || null;
+    return el(
+      "div",
+      "stack",
+      el("div", { id: `connect-gateway-live-${gwIdx}`, class: "stack" }, ...buildGatewayLiveBlock(cfg, gw, gwIdx, live, saveConfig, canMutate)),
+      buildGatewayTemplatesBox(gw),
+    );
+  });
+
+  return sectionCard(
+    t("Gateway 节点治理与客户端模板"),
+    t("实时查看多路由 RTT 与熔断器状态，一键切换默认节点、策略权限（Full / Read-Only / Paused）或吊销 Fleet 租约并热重载。"),
+    [],
+    blocks,
+  );
+}
+
 export function renderConnectTab(actions = {}, { fromPoll = false, force = false } = {}) {
   const root = $("panel-connect");
   if (!root) return;
@@ -202,14 +470,47 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
   const editable = loaded && !configBroken;
   const binAvail = Boolean(cd?.binary_available ?? store.state?.connect_binary_available);
   const snap = store.state?.connect || cd?.status || null;
+  const cfg = cd?.config || { target: store.state?.listen || "127.0.0.1:42373", endpoints: [] };
+  const endpoints = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
+
+  const saveConfig = async (nextCfg) => {
+    if (!editable) {
+      showToast(t("connect.json 尚未加载完成，请稍后重试"), "err");
+      return false;
+    }
+    if (store.connectSaveInFlight) return false;
+    const epoch = store.authEpoch;
+    store.connectSaveInFlight = true;
+    try {
+      const res = await actions.onSaveConnectConfig?.(nextCfg);
+      if (epoch !== store.authEpoch || !res) return false;
+      showToast(res?.reloaded ? t("connect.json 已保存并热重载") : t("connect.json 已校验并保存"), "ok");
+      return true;
+    } catch (err) {
+      if (epoch === store.authEpoch) showToast(err.message || t("保存 connect.json 失败"), "err");
+      return false;
+    } finally {
+      if (epoch === store.authEpoch) store.connectSaveInFlight = false;
+    }
+  };
 
   if (fromPoll && $("connect-status-table-wrap")) {
     $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap));
+    // Update only live gateway peer health blocks on 5s polls, preserving MCP template <select>/selection.
+    const liveMap = new Map(
+      (store.gatewayStatus?.gateways || []).map((g) => [String(g.name || "").toLowerCase(), g]),
+    );
+    const canMutate = Boolean(binAvail && editable);
+    endpoints.forEach((ep, idx) => {
+      if (ep?.kind !== "gateway") return;
+      const liveWrap = $(`connect-gateway-live-${idx}`);
+      if (liveWrap) {
+        const live = liveMap.get(String(ep.name || "").toLowerCase()) || null;
+        liveWrap.replaceChildren(...buildGatewayLiveBlock(cfg, ep, idx, live, saveConfig, canMutate));
+      }
+    });
     return;
   }
-
-  const cfg = cd?.config || { target: store.state?.listen || "127.0.0.1:42373", endpoints: [] };
-  const endpoints = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
 
   const statusCard = sectionCard(
     t("连接器隧道状态"),
@@ -230,20 +531,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     [el("div", { id: "connect-status-table-wrap" }, renderStatusTable(snap))],
   );
 
-  const saveConfig = async (nextCfg) => {
-    if (!editable) {
-      showToast(t("connect.json 尚未加载完成，请稍后重试"), "err");
-      return false;
-    }
-    try {
-      await actions.onSaveConnectConfig?.(nextCfg);
-      showToast(t("connect.json 已校验并保存"), "ok");
-      return true;
-    } catch (err) {
-      showToast(err.message || t("保存 connect.json 失败"), "err");
-      return false;
-    }
-  };
+  const gatewayCard = buildGatewayGovernanceSection(cfg, endpoints, saveConfig, { binAvail, editable });
 
   let epRows;
   if (!loaded) {
@@ -316,9 +604,11 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     ],
   );
 
-  if (!force && $("connect-status-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
+  if (!force && $("connect-status-wrap") && $("connect-gateway-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
     const prevOpen = Boolean($("connect-raw-details")?.open);
     $("connect-status-wrap").replaceChildren(statusCard);
+    if (gatewayCard) $("connect-gateway-wrap").replaceChildren(gatewayCard);
+    else $("connect-gateway-wrap").replaceChildren();
     $("connect-editor-wrap").replaceChildren(editorCard);
     if (prevOpen && $("connect-raw-details")) $("connect-raw-details").open = true;
     const keygenBtn = $("keygen-submit-btn");
@@ -330,6 +620,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
   }
   root.replaceChildren(
     el("div", { id: "connect-status-wrap" }, statusCard),
+    el("div", { id: "connect-gateway-wrap" }, gatewayCard),
     el("div", { id: "connect-editor-wrap" }, editorCard),
     el("div", { id: "connect-keygen-wrap" }, buildKeygenSection(actions, binAvail)),
   );

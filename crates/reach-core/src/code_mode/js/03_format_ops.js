@@ -232,7 +232,7 @@
     }
     const rStatus = own(r, "status");
     if (
-      (toolName === "edit" || toolName === "write" || toolName === "delete" || toolName === "rename" || toolName === "apply_patch" || toolName === "recover") &&
+      (toolName === "edit" || toolName === "write" || toolName === "delete" || toolName === "recover") &&
       typeof rStatus === "string"
     ) {
       const rOutcome = own(r, "outcome");

@@ -119,6 +119,7 @@ pub(super) struct NestedToolCall {
     pub(super) default_cwd: Option<PathBuf>,
     pub(super) active_live_tail: Arc<Mutex<Vec<Arc<LiveTail>>>>,
     pub(super) is_durable_task: bool,
+    pub(super) recorded_calls: Arc<Mutex<Vec<crate::code_mode::telemetry::InnerToolCallStat>>>,
 }
 
 fn failure_code_and_recovery(f: &Failure) -> (Option<String>, Option<String>) {
@@ -262,6 +263,12 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
         }
     };
     let kib = reply_bytes.div_ceil(1024).clamp(1, call.reply_budget_kib);
+    lock_or_recover(&call.recorded_calls).push(crate::code_mode::telemetry::InnerToolCallStat {
+        tool: call.op_name.clone(),
+        ok: true,
+        duration_ms: call.started.elapsed().as_millis() as u64,
+        raw_bytes: reply_bytes,
+    });
     let permit = match tokio::time::timeout(
         REPLY_BACKPRESSURE_TIMEOUT,
         call.reply_slots.acquire_many(kib as u32),
@@ -334,6 +341,9 @@ pub(super) async fn execute_nested_tool_call(
     }
     if let Some(tokens) = call.fallback_principal.client_default_max_output_tokens {
         p.client_default_max_output_tokens = Some(tokens);
+    }
+    if let Some(cap) = call.fallback_principal.client_max_output_tokens_cap {
+        p.client_max_output_tokens_cap = Some(cap);
     }
     if let Some(ref cwd) = call.fallback_principal.request_default_cwd {
         p.request_default_cwd = Some(cwd.clone());
@@ -422,14 +432,20 @@ pub(super) async fn execute_nested_tool_call(
 
     match res {
         Ok(reply) if reply.execution_failed() => {
+            let formatted = crate::format::reply(&reply);
+            lock_or_recover(&call.recorded_calls).push(
+                crate::code_mode::telemetry::InnerToolCallStat {
+                    tool: call.op_name.clone(),
+                    ok: false,
+                    duration_ms: call.started.elapsed().as_millis() as u64,
+                    raw_bytes: formatted.len(),
+                },
+            );
             let (code, mut recovery) = reply_failure_meta(&reply);
             if code.as_deref() == Some("invalid_arguments") {
                 recovery = append_ts_signature(recovery, call.hand.as_ref(), &call.op_name);
             }
-            let _ = call
-                .tx
-                .send_error(call.id, crate::format::reply(&reply), code, recovery)
-                .await;
+            let _ = call.tx.send_error(call.id, formatted, code, recovery).await;
         }
         Ok(reply) => {
             if let crate::results::Reply::Shell(ref s) = reply
@@ -444,14 +460,20 @@ pub(super) async fn execute_nested_tool_call(
             deliver_tool_reply(&call, reply).await;
         }
         Err(err) => {
+            let formatted = crate::format::failure(&err);
+            lock_or_recover(&call.recorded_calls).push(
+                crate::code_mode::telemetry::InnerToolCallStat {
+                    tool: call.op_name.clone(),
+                    ok: false,
+                    duration_ms: call.started.elapsed().as_millis() as u64,
+                    raw_bytes: formatted.len(),
+                },
+            );
             let (code, mut recovery) = failure_code_and_recovery(&err);
             if err.code == Code::InvalidArguments {
                 recovery = append_ts_signature(recovery, call.hand.as_ref(), &call.op_name);
             }
-            let _ = call
-                .tx
-                .send_error(call.id, crate::format::failure(&err), code, recovery)
-                .await;
+            let _ = call.tx.send_error(call.id, formatted, code, recovery).await;
         }
     }
 }
@@ -498,9 +520,7 @@ pub(super) fn reply_failure_meta(
     match reply {
         crate::results::Reply::Write(m)
         | crate::results::Reply::Edit(m)
-        | crate::results::Reply::ApplyPatch(m)
         | crate::results::Reply::Delete(m)
-        | crate::results::Reply::Rename(m)
         | crate::results::Reply::Recover(crate::results::RecoveryReply::Mutation(m)) => {
             from_mutation(m)
         }

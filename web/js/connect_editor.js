@@ -41,6 +41,44 @@ export function removeEndpointFromConfig(cfg, index) {
   return next;
 }
 
+function cloneConfigForGatewayMutation(cfg, gwIndex) {
+  const cloned = cloneEndpointDraft({
+    target: cfg?.target || store.state?.listen || "127.0.0.1:42373",
+    endpoints: Array.isArray(cfg?.endpoints) ? cfg.endpoints : [],
+  });
+  const gw = cloned.endpoints[gwIndex];
+  if (!gw || gw.kind !== "gateway") return null;
+  if (!Array.isArray(gw.peers)) gw.peers = [];
+  return { next: cloned, gw };
+}
+
+export function setGatewayDefaultPeer(cfg, gwIndex, peerName) {
+  const ctx = cloneConfigForGatewayMutation(cfg, gwIndex);
+  if (!ctx) return cfg;
+  const target = String(peerName || "").trim();
+  ctx.gw.default_peer = target || undefined;
+  return ctx.next;
+}
+
+export function setGatewayPeerPolicy(cfg, gwIndex, peerName, policy) {
+  const ctx = cloneConfigForGatewayMutation(cfg, gwIndex);
+  if (!ctx) return cfg;
+  const peer = ctx.gw.peers.find((p) => String(p?.name || "").toLowerCase() === String(peerName || "").toLowerCase());
+  if (!peer) return cfg;
+  peer.policy = policy;
+  return ctx.next;
+}
+
+export function bumpGatewayPeerLeaseEpoch(cfg, gwIndex, peerName) {
+  const ctx = cloneConfigForGatewayMutation(cfg, gwIndex);
+  if (!ctx) return cfg;
+  const peer = ctx.gw.peers.find((p) => String(p?.name || "").toLowerCase() === String(peerName || "").toLowerCase());
+  if (!peer) return cfg;
+  const cur = Number.isFinite(Number(peer.lease_epoch)) && Number(peer.lease_epoch) >= 0 ? Math.floor(Number(peer.lease_epoch)) : 0;
+  peer.lease_epoch = cur + 1;
+  return ctx.next;
+}
+
 const SPKI_PIN_KEYS = new Set(["relay_spki_sha256", "pinned_spki_sha256"]);
 
 export function formatSpkiPins(val) {
@@ -118,7 +156,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
             : defaultEndpointTemplate(nextKind);
           const carried = {};
           for (const [k, v] of Object.entries(draft)) {
-            if (k === "kind" || k === "transport" || k === "peers" || k === "default_peer" || k === "auth_token_file") continue;
+            if (k === "kind" || k === "transport" || k === "peers" || k === "default_peer" || k === "auth_token_file" || k === "fleet") continue;
             if (k in base && v !== undefined && v !== null && v !== "") carried[k] = v;
           }
           draft = { ...base, ...carried, kind: nextKind };
@@ -207,6 +245,74 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       );
     } else if (draft.kind === "gateway") {
       const peerCount = Array.isArray(draft.peers) ? draft.peers.length : 0;
+      const fleet = draft.fleet && typeof draft.fleet === "object" ? draft.fleet : {};
+      const ensureFleet = () => {
+        if (!draft.fleet || typeof draft.fleet !== "object") {
+          draft.fleet = { enabled: false, mode: "auto_default", surface: "split", lease_ttl_secs: 3600 };
+        }
+        return draft.fleet;
+      };
+      const fleetEnabledEl = el("input", {
+        id: "endpoint-field-fleet-enabled",
+        type: "checkbox",
+        checked: Boolean(fleet.enabled),
+        onChange: (e) => {
+          const f = ensureFleet();
+          f.enabled = Boolean(e.target.checked);
+          draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+        },
+      });
+      const fleetMode = fleet.mode || "auto_default";
+      const fleetModeSelect = el(
+        "select",
+        {
+          id: "endpoint-field-fleet-mode",
+          value: fleetMode,
+          onChange: (e) => {
+            const f = ensureFleet();
+            f.mode = e.target.value;
+            draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+          },
+        },
+        ...["auto_default", "strict"].map((m) => el("option", { value: m, selected: fleetMode === m }, m)),
+      );
+      const fleetSurface = fleet.surface || "split";
+      const fleetSurfaceSelect = el(
+        "select",
+        {
+          id: "endpoint-field-fleet-surface",
+          value: fleetSurface,
+          onChange: (e) => {
+            const f = ensureFleet();
+            f.surface = e.target.value;
+            draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+          },
+        },
+        ...["split", "unified"].map((s) => el("option", { value: s, selected: fleetSurface === s }, s)),
+      );
+      const fleetTtlEl = el("input", {
+        id: "endpoint-field-fleet-ttl",
+        type: "number",
+        min: "60",
+        max: "86400",
+        value: fleet.lease_ttl_secs != null ? String(fleet.lease_ttl_secs) : "3600",
+        onInput: (e) => {
+          const f = ensureFleet();
+          f.lease_ttl_secs = e.target.value === "" ? undefined : Number(e.target.value);
+          draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+        },
+      });
+      const fleetKeyFileEl = el("input", {
+        id: "endpoint-field-fleet-key-file",
+        type: "text",
+        placeholder: "state/fleet-lease.key",
+        value: fleet.lease_key_file ?? "",
+        onInput: (e) => {
+          const f = ensureFleet();
+          f.lease_key_file = e.target.value;
+          draftsByKind.set(draft.kind, cloneEndpointDraft(draft));
+        },
+      });
       coreFields.push(
         fieldInput(t("本机监听 (listen)"), "listen", "text", "127.0.0.1:42400"),
         fieldInput(t("默认节点 (default_peer，可选)"), "default_peer"),
@@ -219,6 +325,15 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       );
       advFields.push(
         fieldInput(t("网关鉴权令牌文件 (auth_token_file，可选)"), "auth_token_file", "text", "keys/gateway.token"),
+        el(
+          "div",
+          "field full",
+          el("label", "checkbox-row", fleetEnabledEl, el("span", {}, t("启用 Fleet 单 MCP 路由 (/fleet/mcp，需配置 auth_token_file)"))),
+        ),
+        el("div", "field", el("label", { for: "endpoint-field-fleet-mode" }, t("Fleet 路由模式 (fleet.mode)")), fleetModeSelect),
+        el("div", "field", el("label", { for: "endpoint-field-fleet-surface" }, t("Fleet 工具面 (fleet.surface)")), fleetSurfaceSelect),
+        el("div", "field", el("label", { for: "endpoint-field-fleet-ttl" }, t("租约有效期秒数 (fleet.lease_ttl_secs)")), fleetTtlEl),
+        el("div", "field", el("label", { for: "endpoint-field-fleet-key-file" }, t("Fleet 签名密钥路径 (fleet.lease_key_file，可选)")), fleetKeyFileEl),
       );
     }
 
@@ -254,7 +369,25 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
     const cleaned = {};
     for (const [k, v] of Object.entries(draft)) {
       if ((draft.kind === "proxy" || draft.kind === "gateway") && k === "target") continue;
-      if (draft.kind !== "gateway" && (k === "peers" || k === "default_peer" || k === "auth_token_file")) continue;
+      if (draft.kind !== "gateway" && (k === "peers" || k === "default_peer" || k === "auth_token_file" || k === "fleet")) continue;
+      if (k === "fleet" && v && typeof v === "object") {
+        if (v.enabled || existing?.fleet) {
+          const cleanedFleet = {
+            enabled: Boolean(v.enabled),
+            mode: v.mode || "auto_default",
+            surface: v.surface || "split",
+          };
+          if (Number.isFinite(Number(v.lease_ttl_secs)) && Number(v.lease_ttl_secs) > 0) {
+            cleanedFleet.lease_ttl_secs = Number(v.lease_ttl_secs);
+          }
+          const keyFile = String(v.lease_key_file ?? "").trim();
+          if (keyFile) {
+            cleanedFleet.lease_key_file = keyFile;
+          }
+          cleaned.fleet = cleanedFleet;
+        }
+        continue;
+      }
       if (SPKI_PIN_KEYS.has(k)) {
         const parsed = parseSpkiPins(v);
         if (parsed !== undefined) cleaned[k] = parsed;

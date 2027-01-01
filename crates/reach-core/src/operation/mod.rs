@@ -347,7 +347,7 @@ macro_rules! operations {
                 match self {$(Self::$name=>$read_only,)+$(Self::$mutation=>false),+}
             }
             pub const fn is_cold(self) -> bool {
-                matches!(self, Self::ApplyPatch | Self::Recover | Self::Info | Self::Transfer | Self::Git)
+                matches!(self, Self::Recover | Self::Info | Self::Transfer)
             }
             pub const fn scope(self) -> &'static str {
                 match self {$(Self::$name=>$scope,)+$(Self::$mutation=>"write"),+}
@@ -406,14 +406,11 @@ operations! {
         Recover(RecoverArgs) => "recover", "write", false, "Inspect or restore a journaled file commit (defaults to latest commit when last:true or id omitted).";
         Info(Empty) => "info", "", true, "Report runtime capabilities, scopes, effective default_cwd, and terminal backend diagnostics.";
         Transfer(TransferArgs) => "transfer", "read", true, "Issue or revoke short-lived streaming HTTP download tickets (/transfer/<ticket>), or return a PUT /files upload URL hint.";
-        Git(GitArgs) => "git", "read", true, "Read-only structured git inspection (status, diff, log, blame) with 15s timeout and non-interactive hardening.";
     }
     mutations {
         Write(WriteArgs) => "write", "Create, overwrite, or append a UTF-8 file (auto-creates parents; existing files require prior read or expected_sha256).", path=path;
         Edit(EditArgs) => "edit", "Edit one file (old_string, line range, symbol, or edits[]) or 1..25 files atomically via files[] with OCC and brace-language dedent fallback.";
         Delete(DeleteArgs) => "delete", "Delete one file (UTF-8 or binary, journaled) or one empty subdirectory (empty_dir:true).", path=path;
-        Rename(RenameArgs) => "rename", "Rename or move one UTF-8 file (refuses overwriting existing targets; journaled).", path=from;
-        ApplyPatch(PatchArgs) => "apply_patch", "Preview or apply a multi-file patch (*** Begin Patch or Unified Diff) with per-file OCC guards.";
     }
 }
 
@@ -427,7 +424,6 @@ pub fn tool_definitions() -> &'static [rmcp::model::Tool] {
 impl Mutation {
     pub fn targets(&self) -> Vec<&str> {
         match self {
-            Self::Rename(a) => vec![a.from.as_str(), a.to.as_str()],
             Self::Edit(a) => {
                 if let Some(files) = &a.files {
                     files.iter().map(|f| f.path.as_str()).collect()

@@ -160,6 +160,7 @@ impl PrincipalBuilder {
                 max_output_tokens: None,
                 request_max_output_tokens: None,
                 client_default_max_output_tokens: None,
+                client_max_output_tokens_cap: None,
             },
         }
     }

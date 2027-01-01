@@ -372,7 +372,7 @@ test("v2.0 migration hints, sh shortcuts, and non-configurable LEAN_FORMAT_SYM",
     },
   };
   const { context, exports } = createSandbox({ tools: rawTools });
-  exports.wrapTools(["shell", "write", "edit", "delete", "rename", "proc_open", "proc_send", "apply_patch", "recover"]);
+  exports.wrapTools(["shell", "write", "edit", "delete", "proc_open", "proc_send", "recover"]);
 
   // Removed v1 ops throw crisp TypeError with v2 guidance
   for (const oldName of [
@@ -800,18 +800,18 @@ test("cd preserves explicit cwd and dir when passed together and shell defaults 
   }
 });
 
-test("help(name) includes Example for all 16 tools and mkdir aliases give friendly guidance under prototype pollution", async () => {
+test("help(name) includes Example for all 13 tools and mkdir/removed aliases give friendly guidance under prototype pollution", async () => {
   const toolNames = [
-    "read", "glob", "grep", "write", "edit", "delete", "rename",
-    "shell", "proc_open", "proc_read", "proc_send", "apply_patch", "git", "transfer", "recover", "info",
+    "read", "glob", "grep", "write", "edit", "delete",
+    "shell", "proc_open", "proc_read", "proc_send", "transfer", "recover", "info",
   ];
   const allTools = toolNames.map((name) => ({
     name,
     signature: `${name}(a)`,
     description: `Desc ${name}`,
     params: [],
-    cold: name === "apply_patch" || name === "git" || name === "transfer" || name === "recover" || name === "info",
-    read_only: name === "read" || name === "glob" || name === "grep" || name === "proc_read" || name === "git" || name === "info",
+    cold: name === "transfer" || name === "recover" || name === "info",
+    read_only: name === "read" || name === "glob" || name === "grep" || name === "proc_read" || name === "info",
   }));
   const { context, exports } = createSandbox({
     tools: {
@@ -830,33 +830,29 @@ test("help(name) includes Example for all 16 tools and mkdir aliases give friend
   assert.match(context.tools.help("proc_send"), /Example: await tools\.proc_send\(.*wait_ms.*wait_for/);
   assert.match(context.tools.help("proc_read"), /Example: await tools\.proc_read\(.*wait_for/);
   assert.match(context.tools.help("write"), /auto-creates parent dirs/);
-  assert.match(context.tools.help("git"), /tools\.git\("status"\)/);
   assert.match(context.tools.help("transfer"), /tools\.transfer\("download_ticket"/);
 
-  // Verify cold-tool positional shorthands (git, apply_patch, transfer, recover) under prototype pollution.
+  // Removed v0.4 tools give actionable migration hints.
+  assert.throws(() => context.tools.git, /tools\.shell/);
+  assert.throws(() => context.tools.apply_patch, /tools\.edit/);
+  assert.throws(() => context.tools.rename, /tools\.shell/);
+
+  // Verify cold-tool positional shorthands (transfer, recover) under prototype pollution.
   const coldCalls = [];
   const coldSb = createSandbox({
     tools: {
-      async git(a) { coldCalls.push(["git", a]); return {}; },
-      async apply_patch(a) { coldCalls.push(["apply_patch", a]); return {}; },
       async transfer(a) { coldCalls.push(["transfer", a]); return {}; },
       async recover(a) { coldCalls.push(["recover", a]); return {}; },
     },
     allTools,
   });
-  coldSb.exports.wrapTools(["apply_patch", "transfer", "recover"]);
+  coldSb.exports.wrapTools(["transfer", "recover"]);
   vm.runInContext('Object.prototype.ticket = "POISON"; Object.prototype.path = "POISON";', coldSb.context);
   try {
-    await vm.runInContext('tools.git("status")', coldSb.context);
-    await vm.runInContext('tools.git("diff", "src/lib.rs", { staged: true })', coldSb.context);
-    await vm.runInContext('tools.apply_patch("*** Begin Patch", { preview: true })', coldSb.context);
     await vm.runInContext('tools.transfer("download_ticket", "out.zip", { ttl_s: 120 })', coldSb.context);
     await vm.runInContext('tools.transfer("revoke", "rt_123")', coldSb.context);
     await vm.runInContext('tools.recover("abc123", { restore: true })', coldSb.context);
     assert.deepEqual(JSON.parse(JSON.stringify(coldCalls)), [
-      ["git", { op: "status" }],
-      ["git", { op: "diff", path: "src/lib.rs", staged: true }],
-      ["apply_patch", { patch: "*** Begin Patch", preview: true }],
       ["transfer", { action: "download_ticket", path: "out.zip", ttl_s: 120 }],
       ["transfer", { action: "revoke", ticket: "rt_123" }],
       ["recover", { id: "abc123", restore: true }],
@@ -1699,7 +1695,6 @@ test("Workstream B regressions: tail+offset raw_text, json() hijack immunity, Te
     "grep",
     "shell",
     "delete",
-    "rename",
     "write",
     "edit",
     "proc_open",
@@ -2701,7 +2696,7 @@ test("v0.4.6: ls/dir/list/readdir transparent forwarding and scope denial", asyn
   assert.throws(() => vm.runInContext("tools.ls", s2.context), (err) => err.name === "TypeError");
 });
 
-test("v0.4.6: edit(path, spec) 2-arg overload and main-path field aliases", async () => {
+test("v0.4.6: edit(path, spec) 2-arg overload merges path and rejects conflicting path/files", async () => {
   const calls = [];
   const { context, exports } = createSandbox({
     tools: {
@@ -2714,35 +2709,18 @@ test("v0.4.6: edit(path, spec) 2-arg overload and main-path field aliases", asyn
   });
   exports.wrapTools([]);
 
-  await context.tools.edit("a.rs", { oldText: "a", newString: "b", startLine: 1, endLine: 2, replaceAll: true });
-  await context.tools.edit({ path: "b.rs", old_text: "x", new_text: "y" });
-  await context.tools.edit({
-    path: "c.rs",
-    edits: [{ oldString: "1", newText: "2", startLine: 3 }],
-  });
-  await context.tools.edit({
-    files: [
-      { path: "d.rs", edits: [{ old_text: "p", new_text: "q", endLine: 5, replaceAll: true }] },
-      { path: "e.rs", oldText: "m", newText: "n", replaceAll: false },
-    ],
-  });
+  await context.tools.edit("a.rs", { old_string: "a", new_string: "b", start_line: 1, end_line: 2, replace_all: true });
+  await context.tools.edit("b.rs", [{ old_string: "1", new_string: "2" }], { preview: true });
+  await context.tools.edit("c.rs", "x", "y", { replace_all: true });
 
   assert.deepEqual(calls, [
     { path: "a.rs", old_string: "a", new_string: "b", start_line: 1, end_line: 2, replace_all: true },
-    { path: "b.rs", old_string: "x", new_string: "y" },
-    { path: "c.rs", edits: [{ old_string: "1", new_string: "2", start_line: 3 }] },
-    {
-      files: [
-        { path: "d.rs", edits: [{ old_string: "p", new_string: "q", end_line: 5, replace_all: true }] },
-        { path: "e.rs", old_string: "m", new_string: "n", replace_all: false },
-      ],
-    },
+    { path: "b.rs", edits: [{ old_string: "1", new_string: "2" }], preview: true },
+    { path: "c.rs", old_string: "x", new_string: "y", replace_all: true },
   ]);
 
   assert.throws(() => context.tools.edit("a.rs", { files: [] }), (err) => err.name === "TypeError");
   assert.throws(() => context.tools.edit("a.rs", { path: "other.rs", old_string: "a", new_string: "b" }), (err) => err.name === "TypeError");
-  assert.throws(() => context.tools.edit({ path: "a.rs", old_string: "a", old_text: "b", new_string: "c" }), (err) => err.name === "TypeError");
-  assert.throws(() => context.tools.edit({ path: "a.rs", oldText: "a", oldString: "b", new_string: "c" }), (err) => err.name === "TypeError");
 });
 
 test("v0.4.6: Promise.allSettled Lean formatting preserves plain arrays and [readRes, { a: 1 }]", async () => {
@@ -2862,7 +2840,7 @@ test("v0.4.6: help() keywords, safer recover example, and path.relative", () => 
     allTools: [
       { name: "recover", signature: "recover(arg)", description: "Restore file snapshot", params: [] },
       { name: "transfer", signature: "transfer(arg)", description: "Move files", params: [] },
-      { name: "git", signature: "git(arg)", description: "Repository VCS", params: [] },
+      { name: "shell", signature: "shell(arg)", description: "Run shell commands", params: [] },
       { name: "grep", signature: "grep(arg)", description: "Search regex patterns", params: [] },
     ],
   });
@@ -2873,7 +2851,7 @@ test("v0.4.6: help() keywords, safer recover example, and path.relative", () => 
   assert.ok(undoHelp.includes("inspect first; add restore: true to revert"));
   assert.ok(context.help("rollback").includes("tools.recover"));
   assert.ok(context.help("download").includes("tools.transfer"));
-  assert.ok(context.help("blame").includes("tools.git"));
+  assert.ok(context.help("blame").includes("tools.shell"));
   assert.ok(context.help("regex").includes("tools.grep"));
   assert.throws(() => vm.runInContext("tools.undo", context), (err) => err.name === "TypeError");
 
@@ -2962,7 +2940,7 @@ test("r1: tools.ls resolves cellCwd at call time, defaults { path: null }, and f
   assert.deepEqual(calls[calls.length - 1], ["read", { path: "*.rs", cwd: "sub" }]);
 });
 
-test("r1: tools.edit alias conflicts for falsy values and rejects 3rd arg on 2-arg form", () => {
+test("r1: tools.edit rejects 3rd arg on 2-arg (path, spec) form", () => {
   const { context, exports } = createSandbox({
     tools: {
       edit: async (arg) => ({ ok: true, arg }),
@@ -2974,24 +2952,6 @@ test("r1: tools.edit alias conflicts for falsy values and rejects 3rd arg on 2-a
   assert.throws(
     () => context.tools.edit("a.rs", { old_string: "a", new_string: "b" }, { preview: true }),
     (err) => err.name === "TypeError" && /takes 2 arguments/i.test(err.message) && err.message.includes("preview"),
-  );
-
-  // Alias conflicts when one value is false / 0 / "" / undefined
-  assert.throws(
-    () => context.tools.edit({ path: "a.rs", replace_all: false, replaceAll: true }),
-    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
-  );
-  assert.throws(
-    () => context.tools.edit({ path: "a.rs", start_line: 0, startLine: 1 }),
-    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
-  );
-  assert.throws(
-    () => context.tools.edit({ path: "a.rs", old_string: "", old_text: "x", new_string: "y" }),
-    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
-  );
-  assert.throws(
-    () => context.tools.edit({ path: "a.rs", old_string: undefined, old_text: "x", new_string: "y" }),
-    (err) => err.name === "TypeError" && /conflicting arguments/i.test(err.message),
   );
 });
 
@@ -3032,4 +2992,153 @@ test("r1: glob formatter UTC boundary dates (leap day, year rollover, diff 0/863
   assert.ok(out.includes("now.txt  (1B, 0s ago)"), out);
   assert.ok(out.includes("diff_86399.txt  (1B, 23h ago)"), out);
   assert.ok(out.includes("diff_86400.txt  (1B, 2025-12-31)"), out);
+});
+
+test("auto-AST roadmap appends [next symbols (file): ...] when r.text is unpacked, skips JSON & avoids duplicate on direct return", async () => {
+  const sampleText = "1: fn alpha() {\n2:   return 1;\n3: }\n4: fn beta() {}\n";
+  const makeReadRes = () => ({
+    path: "src/engine/mux.rs",
+    sha256: "abcdef0123456789",
+    total_lines: 600,
+    text: sampleText,
+    next_offset: 5,
+    truncated: true,
+    next_symbols: ["fn gamma (L205-240)", "struct MuxState (L245-310)"],
+  });
+
+  // 1. Unpacking `text(r.text)` auto-appends roadmap without mutating `r.text` / `r.raw_text`.
+  {
+    const { context, exports, emittedText } = createSandbox({
+      tools: { read: async () => makeReadRes() },
+    });
+    exports.wrapTools([]);
+    const r = await vm.runInContext('tools.read("src/engine/mux.rs")', context);
+    assert.equal(r.text, sampleText);
+    assert.ok(!r.raw_text.includes("next symbols"));
+    vm.runInContext('text(r.text)', Object.assign(context, { r }));
+    assert.equal(emittedText.length, 1);
+    assert.ok(emittedText[0].includes(sampleText), emittedText[0]);
+    assert.ok(
+      emittedText[0].includes("[next symbols (mux.rs): fn gamma (L205-240), struct MuxState (L245-310)]"),
+      emittedText[0],
+    );
+  }
+
+  // 2. Plain-object `{ mux: r.text }` auto-appends roadmap cleanly.
+  {
+    const { context, exports, emittedText } = createSandbox({
+      tools: { read: async () => makeReadRes() },
+    });
+    exports.wrapTools([]);
+    const r = await vm.runInContext('tools.read("src/engine/mux.rs")', context);
+    exports.emitReturnValue(vm.runInContext('({ mux: r.text + "\\n".repeat(4) + "x".repeat(160) })', Object.assign(context, { r })));
+    assert.equal(emittedText.length, 1);
+    assert.ok(emittedText[0].includes("=== mux ==="), emittedText[0]);
+    assert.ok(emittedText[0].includes("[next symbols (mux.rs): fn gamma (L205-240)"), emittedText[0]);
+  }
+
+  // 3. Returning `r` directly renders `[next symbols: ...]` once with zero duplication.
+  {
+    const { context, exports, emittedText } = createSandbox({
+      tools: { read: async () => makeReadRes() },
+    });
+    exports.wrapTools([]);
+    const r = await vm.runInContext('tools.read("src/engine/mux.rs")', context);
+    exports.emitReturnValue(r);
+    assert.equal(emittedText.length, 1);
+    const hits = emittedText[0].match(/\[next symbols/g) || [];
+    assert.equal(hits.length, 1, emittedText[0]);
+  }
+
+  // 4. Pure JSON output (`text(JSON.stringify(...))`) is never polluted.
+  {
+    const { context, exports, emittedText } = createSandbox({
+      tools: { read: async () => makeReadRes() },
+    });
+    exports.wrapTools([]);
+    const r = await vm.runInContext('tools.read("src/engine/mux.rs")', context);
+    vm.runInContext('text(JSON.stringify({ total: r.total_lines, text: r.text }))', Object.assign(context, { r }));
+    const parsed = JSON.parse(emittedText[0]);
+    assert.equal(parsed.total, 600);
+    assert.equal(parsed.text, sampleText);
+  }
+
+  // 5. Multi-section plain object places each `[next symbols (file): ...]` inside its own section, not the last section.
+  {
+    const textA = "1: fn only_in_a() {\n2:   return 111;\n3: }\n" + "// pad_a\n".repeat(16);
+    const textB = "1: fn only_in_b() {\n2:   return 222;\n3: }\n" + "// pad_b\n".repeat(16);
+    const { context, exports, emittedText } = createSandbox({
+      tools: {
+        read: async (a) =>
+          a.path === "a.rs"
+            ? { path: "src/a.rs", text: textA, truncated: true, next_symbols: ["fn after_a (L50-80)"] }
+            : { path: "src/b.rs", text: textB, truncated: true, next_symbols: ["fn after_b (L60-90)"] },
+      },
+    });
+    exports.wrapTools([]);
+    const rA = await vm.runInContext('tools.read("a.rs")', context);
+    const rB = await vm.runInContext('tools.read("b.rs")', context);
+    exports.emitReturnValue(vm.runInContext("({ secA: rA.text, secB: rB.text })", Object.assign(context, { rA, rB })));
+    assert.equal(emittedText.length, 1);
+    const [secA, secB] = emittedText[0].split("\n\n=== secB ===\n");
+    assert.ok(secA.includes("[next symbols (a.rs): fn after_a (L50-80)]"), emittedText[0]);
+    assert.ok(!secA.includes("after_b"), emittedText[0]);
+    assert.ok(secB.includes("[next symbols (b.rs): fn after_b (L60-90)]"), emittedText[0]);
+    assert.ok(!secB.includes("after_a"), emittedText[0]);
+  }
+
+  // 6. Identical double-read + direct return never duplicates `[next symbols]`, and rendered slots reuse past 6 reads.
+  {
+    let idx = 0;
+    const { context, exports, emittedText } = createSandbox({
+      tools: {
+        read: async (a) => {
+          idx += 1;
+          const body = `1: fn f_${a.path}() {\n2:   return ${a.path.length};\n3: }\n4: // line4\n`;
+          return {
+            path: a.path,
+            text: body,
+            truncated: true,
+            next_symbols: [`fn next_${a.path} (L10-20)`],
+          };
+        },
+      },
+    });
+    exports.wrapTools([]);
+    const d1 = await vm.runInContext('tools.read("dup.rs")', context);
+    await vm.runInContext('tools.read("dup.rs")', context);
+    exports.emitReturnValue(d1);
+    assert.equal((emittedText[0].match(/\[next symbols/g) || []).length, 1, emittedText[0]);
+
+    // Render 7 distinct reads via text(r) then unpack an 8th read — reused slot must still append roadmap!
+    for (let i = 1; i <= 7; i++) {
+      const ri = await vm.runInContext(`tools.read("f${i}.rs")`, context);
+      vm.runInContext("text(ri)", Object.assign(context, { ri }));
+    }
+    const r8 = await vm.runInContext('tools.read("eighth.rs")', context);
+    vm.runInContext("text(r8.text)", Object.assign(context, { r8 }));
+    const last = emittedText[emittedText.length - 1];
+    assert.ok(last.includes("[next symbols (eighth.rs): fn next_eighth.rs (L10-20)]"), last);
+  }
+
+  // 7. Compacted shell direct return omits duplicate `[shell spill: ...]` line.
+  {
+    const { context, exports, emittedText } = createSandbox({
+      tools: {
+        shell: async () => ({
+          exit_code: 0,
+          stdout: 'Finished\n[compacted; full output: load("_out_3")]',
+          stderr: "",
+          spill_key: "_out_3",
+          truncated: false,
+        }),
+      },
+    });
+    exports.wrapTools(["shell"]);
+    const sh = await vm.runInContext('tools.shell("cargo check")', context);
+    exports.emitReturnValue(sh);
+    assert.equal(emittedText.length, 1);
+    assert.ok(emittedText[0].includes('[compacted; full output: load("_out_3")]'), emittedText[0]);
+    assert.ok(!emittedText[0].includes("[shell spill:"), emittedText[0]);
+  }
 });

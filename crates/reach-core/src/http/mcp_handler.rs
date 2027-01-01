@@ -1,8 +1,8 @@
 use super::client_profiles::{ClientProfile, ClientProfileStore};
 use super::deadline::HostDeadlinePolicy;
 use super::overrides::{
-    RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface,
-    client_default_max_output_tokens, is_antigravity_client,
+    CodingAgentKind, RequestCallLimitMs, RequestDefaultCwd, RequestMaxOutputTokens,
+    RequestPromptMode, RequestToolSurface, detect_agent_profile,
 };
 use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
@@ -23,6 +23,53 @@ impl McpServer {
             client_profiles,
         }
     }
+
+    /// Hydrate `p`'s coding-agent truncation profile for a request and return whether the
+    /// Antigravity host-deadline clamp applies. In stateless HTTP mode (`peer_is_default`),
+    /// preserves a `User-Agent`-detected coding-agent profile when the shared credential's
+    /// cached profile is merely `Generic`.
+    fn hydrate_client_profile(&self, p: &mut Principal, ctx: &RequestContext<RoleServer>) -> bool {
+        let ua = request_user_agent(ctx);
+        let peer_is_default = ctx
+            .peer
+            .peer_info()
+            .is_none_or(|pi| pi.client_info == Implementation::default());
+        if !peer_is_default {
+            let _ = self.client_profiles.get_and_touch(&p.credential_id);
+            return ctx.peer.peer_info().is_some_and(|pi| {
+                detect_agent_profile(&pi.client_info.name, pi.client_info.title.as_deref(), ua)
+                    .is_antigravity
+            });
+        }
+        let ua_agent = detect_agent_profile("", None, ua);
+        // When a stateless HTTP call carries an explicit coding-agent User-Agent (e.g. Claude Code
+        // or Antigravity sharing one credential), honor the live request's UA profile directly
+        // without clobbering or being clobbered by another client's persisted initialize profile.
+        if ua_agent.kind != CodingAgentKind::Generic {
+            let _ = self.client_profiles.get_and_touch(&p.credential_id);
+            p.client_default_max_output_tokens = ua_agent.default_max_output_tokens;
+            p.client_max_output_tokens_cap = ua_agent.per_call_cap_tokens;
+            return ua_agent.is_antigravity;
+        }
+        if let Some(profile) = self.client_profiles.get_and_touch(&p.credential_id) {
+            let cached_is_specific = profile.client_kind != Some(CodingAgentKind::Generic)
+                || profile.max_output_tokens.is_some()
+                || profile.is_antigravity;
+            if cached_is_specific {
+                p.client_default_max_output_tokens = profile.max_output_tokens;
+                p.client_max_output_tokens_cap = profile.max_output_tokens_cap;
+                return profile.is_antigravity;
+            }
+        }
+        false
+    }
+}
+
+fn request_user_agent(ctx: &RequestContext<RoleServer>) -> Option<&str> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.headers.get(axum::http::header::USER_AGENT))
+        .and_then(|v| v.to_str().ok())
 }
 
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
@@ -64,11 +111,21 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     {
         p.request_max_output_tokens = Some(req_tokens);
     }
+    let ua = request_user_agent(ctx);
     if let Some(peer_info) = ctx.peer.peer_info() {
-        p.client_default_max_output_tokens = client_default_max_output_tokens(
+        let agent = detect_agent_profile(
             &peer_info.client_info.name,
             peer_info.client_info.title.as_deref(),
+            ua,
         );
+        p.client_default_max_output_tokens = agent.default_max_output_tokens;
+        p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+    } else if let Some(ua_str) = ua {
+        let agent = detect_agent_profile("", None, Some(ua_str));
+        if agent.kind != CodingAgentKind::Generic {
+            p.client_default_max_output_tokens = agent.default_max_output_tokens;
+            p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+        }
     }
     Ok(p)
 }
@@ -125,22 +182,13 @@ impl ServerHandler for McpServer {
     ) -> Result<InitializeResult, ErrorData> {
         let p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
-        let client_cap = client_default_max_output_tokens(
+        let agent = detect_agent_profile(
             &request.client_info.name,
             request.client_info.title.as_deref(),
-        );
-        let is_agy = is_antigravity_client(
-            &request.client_info.name,
-            request.client_info.title.as_deref(),
+            request_user_agent(&ctx),
         );
         self.client_profiles
-            .upsert_and_persist(
-                p.credential_id.clone(),
-                ClientProfile {
-                    max_output_tokens: client_cap,
-                    is_antigravity: is_agy,
-                },
-            )
+            .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
             .await;
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
@@ -169,7 +217,8 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let p = principal(&ctx)?;
+        let mut p = principal(&ctx)?;
+        let _ = self.hydrate_client_profile(&mut p, &ctx);
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
             .hand
@@ -185,13 +234,14 @@ impl ServerHandler for McpServer {
         // `ProtocolVersion::V_2026_07_28`, but we intentionally leave `ttl_ms` / `cache_scope`
         // as `None` until Reach advertises `ProtocolVersion::V_2026_07_28`.
         Ok(ListToolsResult {
-            tools: catalog::exposed_with_env_mode_and_surface(
+            tools: catalog::exposed_with_env_mode_surface_and_default_tokens(
                 &p,
                 default_cwd.as_deref(),
                 self.hand.config.shell,
                 mode,
                 host_label.as_deref(),
                 surface,
+                self.hand.config.advanced.default_max_output_tokens,
             ),
             ..Default::default()
         })
@@ -207,26 +257,15 @@ impl ServerHandler for McpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let mut p = principal(&ctx)?;
-        let peer_is_default = ctx
-            .peer
-            .peer_info()
-            .is_none_or(|pi| pi.client_info == Implementation::default());
-        let is_antigravity = if !peer_is_default {
-            // Touch LRU entry for active stateful session so new credential churn cannot evict it.
-            let _ = self.client_profiles.get_and_touch(&p.credential_id);
-            ctx.peer.peer_info().is_some_and(|pi| {
-                is_antigravity_client(&pi.client_info.name, pi.client_info.title.as_deref())
-            })
-        } else {
-            let cached = self.client_profiles.get_and_touch(&p.credential_id);
-            if let Some(profile) = cached {
-                p.client_default_max_output_tokens = profile.max_output_tokens;
-                profile.is_antigravity
-            } else {
-                false
-            }
-        };
-        let host_deadline = if is_antigravity {
+        let is_antigravity = self.hydrate_client_profile(&mut p, &ctx);
+        let explicit_call_limit = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|pt| pt.extensions.get::<RequestCallLimitMs>())
+            .and_then(|r| r.0);
+        let host_deadline = if let Some(explicit_policy) = explicit_call_limit {
+            explicit_policy
+        } else if is_antigravity {
             #[cfg(test)]
             {
                 ctx.extensions
@@ -240,7 +279,7 @@ impl ServerHandler for McpServer {
                 HostDeadlinePolicy::from_env()
             }
         } else {
-            None
+            HostDeadlinePolicy::from_generic_env()
         };
         let started = Instant::now();
         let name = request.name.to_string();
@@ -335,6 +374,11 @@ impl ServerHandler for McpServer {
             started.elapsed().as_millis() as u64,
             outer_err_code,
         );
+        let text = if self.hand.config.advanced.redact_secrets {
+            crate::util::redact::redact_secrets(&text).into_owned()
+        } else {
+            text
+        };
         let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
         blocks.push(ContentBlock::text(text));
         blocks.extend(images);

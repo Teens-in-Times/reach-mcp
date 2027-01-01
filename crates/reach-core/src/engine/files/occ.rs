@@ -41,9 +41,6 @@ pub(super) fn implicit_occ_target(m: &Mutation) -> Option<(Option<&Path>, &str)>
         Mutation::Delete(a) if !a.empty_dir && a.expected_sha256.is_none() => {
             Some((a.cwd.as_deref(), a.path.as_str()))
         }
-        Mutation::Rename(a) if a.expected_sha256.is_none() => {
-            Some((a.cwd.as_deref(), a.from.as_str()))
-        }
         _ => None,
     }
 }
@@ -116,13 +113,6 @@ fn with_implicit_occ<'a>(
                 return std::borrow::Cow::Owned(Work::Mutation(Mutation::Delete(cloned)));
             }
         }
-        Work::Mutation(Mutation::Rename(a)) if a.expected_sha256.is_none() => {
-            if let Some(sha) = lookup_implicit_occ(&a.from, cwd, policy, owner, snapshots, false) {
-                let mut cloned = a.clone();
-                cloned.expected_sha256 = Some(sha);
-                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Rename(cloned)));
-            }
-        }
         _ => {}
     }
     std::borrow::Cow::Borrowed(work)
@@ -179,11 +169,6 @@ fn enrich_conflict_for(
         Work::Mutation(Mutation::Delete(a)) => {
             if let Some(exp) = a.expected_sha256.as_deref() {
                 candidates.push((a.path.as_str(), exp));
-            }
-        }
-        Work::Mutation(Mutation::Rename(a)) => {
-            if let Some(exp) = a.expected_sha256.as_deref() {
-                candidates.push((a.from.as_str(), exp));
             }
         }
         _ => {}

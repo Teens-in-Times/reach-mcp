@@ -66,6 +66,10 @@ impl ReachHome {
         self.state_dir().join("connect-status.json")
     }
 
+    pub fn fleet_lease_key_file(&self) -> PathBuf {
+        self.state_dir().join("fleet-lease.key")
+    }
+
     /// Resolve `(ReachHome, connect_config_path)` using the 4-tier discovery precedence:
     /// 1. Explicit `--home` / `--config` CLI flags (`--config` derives `REACH_HOME` from its parent)
     /// 2. `REACH_HOME` environment variable

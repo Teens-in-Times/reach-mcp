@@ -392,6 +392,7 @@ pub(in crate::files::search) fn search_grep(
 ) -> Result<SearchResult> {
     let max = spec.max;
     let include_ignored = spec.include_ignored;
+    let context_omitted = spec.context_omitted;
     let final_budget = WALK_BUDGET_BASE
         .max(max.saturating_mul(256))
         .min(WALK_BUDGET_MAX);
@@ -477,6 +478,7 @@ pub(in crate::files::search) fn search_grep(
         final_budget,
         overflow,
         !job.files_only && !job.include_symbols,
+        !job.files_only && context_omitted,
     );
     Ok(SearchResult {
         root: crate::util::clean_path(root),
