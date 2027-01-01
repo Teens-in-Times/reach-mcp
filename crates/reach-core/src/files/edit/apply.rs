@@ -9,7 +9,7 @@ use super::{
     batch::{
         apply_batch_line_range_edits, apply_batch_mixed_edits, resolve_batch_symbols, tag_err,
     },
-    matching::{adapt_crlf, apply_single_edit, collect_raw_line_spans},
+    matching::{adapt_crlf, apply_scoped_single_edit, apply_single_edit, collect_raw_line_spans},
 };
 use crate::{
     changes,
@@ -304,11 +304,31 @@ pub(super) fn apply_edit_spec_to_body(
             }
             unreachable!("covered by symbol edit arm above");
         }
-        (_, Some(_), true, _, _) => Err(tag_err(
-            display_label,
-            Failure::invalid("Specify either `old_string` or `start_line`/`end_line`, not both"),
-            None,
-        )),
+        (None, Some(old_string), true, None, Some(new_string)) => {
+            let s = spec
+                .start_line
+                .ok_or_else(|| {
+                    tag_err(
+                        display_label,
+                        Failure::invalid("start_line is required when end_line is set"),
+                        None,
+                    )
+                })?
+                .get() as usize;
+            let e = spec.end_line.map(|n| n.get() as usize).unwrap_or(s);
+            apply_scoped_single_edit(
+                path,
+                body_str,
+                old_string,
+                new_string,
+                s,
+                e,
+                spec.replace_all,
+                before_bytes,
+            )
+            .map(Some)
+            .map_err(|err| tag_err(display_label, err, None))
+        }
         _ => Err(tag_err(
             display_label,
             Failure::invalid(

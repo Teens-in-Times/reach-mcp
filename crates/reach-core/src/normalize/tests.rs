@@ -555,4 +555,30 @@ fn local_harness_gcd_audit_antigravity_codex_and_claudecode_inbound_aliases() {
         )
         .is_err()
     );
+
+    // Grep `limit: 0` mirrors Claude Code `head_limit: 0` ("unlimited" -> 1000 cap).
+    let (Operation::Grep(gr_zero), gr_zero_stats) =
+        Operation::decode_with_stats("Grep", json!({ "pattern": "fn ", "limit": 0 })).unwrap()
+    else {
+        panic!("expected Grep");
+    };
+    assert_eq!(gr_zero.limit.unwrap().get(), 1000);
+    assert_eq!(gr_zero_stats.bound_clamps, 1);
+    assert!(
+        Operation::decode(
+            "Grep",
+            json!({ "pattern": "fn ", "limit": 0, "head_limit": 20 })
+        )
+        .is_err()
+    );
+
+    // Read `limit: 0` stays fail-closed (ambiguous between default read vs metadata_only) with an actionable hint.
+    let read_zero_err =
+        Operation::decode("Read", json!({ "path": "a.rs", "limit": 0 })).unwrap_err();
+    assert!(
+        read_zero_err.recovery.contains("Omit `limit`")
+            && read_zero_err.recovery.contains("metadata_only: true"),
+        "recovery={}",
+        read_zero_err.recovery
+    );
 }

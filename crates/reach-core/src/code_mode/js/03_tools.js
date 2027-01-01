@@ -174,38 +174,48 @@
           }
           const existingCwd = copy.cwd;
           const existingWorkdir = copy.workdir;
+          const existingPascalWorkdir = copy.Workdir;
           const hasCwd = existingCwd !== undefined && existingCwd !== null;
           const hasWorkdir = existingWorkdir !== undefined && existingWorkdir !== null;
-          if (!hasCwd && !hasWorkdir) {
+          const hasPascalWorkdir = existingPascalWorkdir !== undefined && existingPascalWorkdir !== null;
+          const workdirCount = (hasCwd ? 1 : 0) + (hasWorkdir ? 1 : 0) + (hasPascalWorkdir ? 1 : 0);
+          if (workdirCount === 0) {
             copy.cwd = cellCwd;
-          } else if (!hasCwd && hasWorkdir && typeof existingWorkdir === "string") {
-            const trimmed = apply(strTrim, existingWorkdir, []);
-            copy.workdir = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
-          } else if (hasCwd && !hasWorkdir && typeof existingCwd === "string") {
-            const trimmed = apply(strTrim, existingCwd, []);
-            copy.cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+          } else if (workdirCount === 1) {
+            if (hasWorkdir && typeof existingWorkdir === "string") {
+              const trimmed = apply(strTrim, existingWorkdir, []);
+              copy.workdir = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+            } else if (hasPascalWorkdir && typeof existingPascalWorkdir === "string") {
+              const trimmed = apply(strTrim, existingPascalWorkdir, []);
+              copy.Workdir = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+            } else if (hasCwd && typeof existingCwd === "string") {
+              const trimmed = apply(strTrim, existingCwd, []);
+              copy.cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+            }
           }
           payload = copy;
         }
       }
 
-      const wasRawRead =
-        targetName === "read" && payload !== null && typeof payload === "object" && own(payload, "raw") === true;
-      const rawReadOff =
-        payload !== null && typeof payload === "object"
-          ? own(payload, "offset") !== undefined
-            ? own(payload, "offset")
-            : own(payload, "start_line") !== undefined
-              ? own(payload, "start_line")
-              : own(payload, "StartLine")
-          : undefined;
-      const requestedReadOffset =
-        targetName === "read" &&
-        payload !== null &&
-        typeof payload === "object" &&
-        !own(payload, "tail")
-          ? rawReadOff
-          : undefined;
+      const isReadObj = targetName === "read" && payload !== null && typeof payload === "object";
+      const wasRawRead = isReadObj && own(payload, "raw") === true;
+      let requestedReadOffset;
+      if (isReadObj && !own(payload, "tail")) {
+        const off0 = own(payload, "offset");
+        const sl1 = own(payload, "start_line");
+        const sl2 = own(payload, "StartLine");
+        const sl3 = own(payload, "startLine");
+        requestedReadOffset =
+          off0 !== undefined && off0 !== null
+            ? off0
+            : sl1 !== undefined && sl1 !== null
+              ? sl1
+              : sl2 !== undefined && sl2 !== null
+                ? sl2
+                : sl3 !== undefined && sl3 !== null
+                  ? sl3
+                  : undefined;
+      }
       const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
         (res) => {

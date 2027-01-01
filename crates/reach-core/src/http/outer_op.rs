@@ -286,7 +286,7 @@ impl Hand {
         match name {
             "Explore" | "Exec" => {
                 reject_duplicate_aliases(
-                    &arguments,
+                    &mut arguments,
                     &[
                         ("cwd", "workdir"),
                         ("yield_ms", "yield_time_ms"),
@@ -321,7 +321,7 @@ impl Hand {
             }
             "Wait" => {
                 reject_duplicate_aliases(
-                    &arguments,
+                    &mut arguments,
                     &[
                         ("id", "cell_id"),
                         ("id", "proc_id"),
@@ -390,7 +390,7 @@ impl Hand {
             }
             "Cancel" => {
                 reject_duplicate_aliases(
-                    &arguments,
+                    &mut arguments,
                     &[
                         ("id", "cell_id"),
                         ("id", "proc_id"),

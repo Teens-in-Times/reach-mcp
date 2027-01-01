@@ -359,12 +359,25 @@ impl CellActor {
             return;
         }
         let raw = drain_raw_snapshot(&mut self.out);
+        let raw_runtime_truncated = raw.runtime_truncated;
         let approx_bytes = raw.approx_bytes();
         let ttl = self.finished_cell_ttl;
-        // Defer cell telemetry recording into `FinishedCell` so `returned_bytes` and `spilled`
-        // reflect the exact budgeted delivery when `Wait({ id })` consumes it (or actual yielded
-        // bytes if it expires/evicts unconsumed).
+        // Record outcome audit counter once upon terminal parking (recording runtime truncation
+        // immediately, while deferring budget-delivery truncation to Wait consumption), and defer
+        // per-cell ring telemetry into `FinishedCell` until consumed or evicted.
         let pending_telemetry = if !self.outcome_recorded {
+            self.outcome_recorded = true;
+            let outcome = match status {
+                CellStatus::Completed => CellOutcome::Completed,
+                CellStatus::Failed => CellOutcome::Failed,
+                CellStatus::Terminated => CellOutcome::Cancelled,
+                CellStatus::Yielded => CellOutcome::Yielded,
+            };
+            self.hand.audit().telemetry().record_cell_outcome_for_agent(
+                self.initial_principal.client_kind,
+                outcome,
+                raw_runtime_truncated,
+            );
             let calls = lock_or_recover(&self.recorded_calls).clone();
             let raw_intermediate_bytes: usize = calls
                 .iter()
@@ -402,6 +415,7 @@ impl CellActor {
                     error,
                     raw,
                     approx_bytes,
+                    truncated_recorded: raw_runtime_truncated,
                     finished_at,
                     audit: Some(Arc::clone(self.hand.audit())),
                     pending_telemetry,
@@ -466,32 +480,16 @@ impl CellActor {
                     self.record_delivered_bytes(bytes, did_spill);
                     self.commit_pending_spill(pending_spill);
                     let audit = fc.audit.as_deref().unwrap_or_else(|| self.hand.audit());
+                    if truncated && !fc.truncated_recorded {
+                        audit.telemetry().record_output_truncated_cell();
+                    }
                     audit.telemetry().record_cell_delivery_for_agent(
                         fc.client_kind,
                         bytes as u64,
                         saved_bytes,
                     );
-                    let outcome = match fc.status {
-                        CellStatus::Completed => CellOutcome::Completed,
-                        CellStatus::Failed => CellOutcome::Failed,
-                        CellStatus::Terminated => CellOutcome::Cancelled,
-                        CellStatus::Yielded => CellOutcome::Yielded,
-                    };
                     if let Some(mut pt) = fc.pending_telemetry.take() {
                         pt.finish_consumed(bytes, did_spill);
-                        self.outcome_recorded = true;
-                        audit.telemetry().record_cell_outcome_for_agent(
-                            fc.client_kind,
-                            outcome,
-                            truncated,
-                        );
-                    } else if !self.outcome_recorded {
-                        self.outcome_recorded = true;
-                        audit.telemetry().record_cell_outcome_for_agent(
-                            fc.client_kind,
-                            outcome,
-                            truncated,
-                        );
                     }
                 }
                 Err(failed_output) => {
@@ -516,6 +514,7 @@ impl CellActor {
                             error: fc.error,
                             raw: restored,
                             approx_bytes: restored_bytes,
+                            truncated_recorded: fc.truncated_recorded,
                             finished_at: fc.finished_at,
                             audit: fc.audit,
                             pending_telemetry: fc.pending_telemetry,
@@ -524,22 +523,6 @@ impl CellActor {
                     );
                 }
             }
-        }
-        if !self.outcome_recorded {
-            // Outcome audit counter recorded here; per-cell telemetry ring stays owned by
-            // `FinishedCell.pending_telemetry` until consumed or evicted (never double-counted).
-            self.outcome_recorded = true;
-            let outcome = match status {
-                CellStatus::Completed => CellOutcome::Completed,
-                CellStatus::Failed => CellOutcome::Failed,
-                CellStatus::Terminated => CellOutcome::Cancelled,
-                CellStatus::Yielded => CellOutcome::Yielded,
-            };
-            self.hand.audit().telemetry().record_cell_outcome_for_agent(
-                self.initial_principal.client_kind,
-                outcome,
-                false,
-            );
         }
     }
 

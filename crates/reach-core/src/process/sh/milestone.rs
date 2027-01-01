@@ -81,6 +81,16 @@ fn try_extract_building_ratio(line: &str) -> Option<String> {
             && total > 0
             && done <= total
         {
+            let has_zero_padded_month = lhs.len() == 2 && lhs.starts_with('0');
+            let is_unframed_calendar_year = raw_tok == cleaned
+                && rhs.len() == 4
+                && lhs.len() <= 2
+                && (1970..=2100).contains(&total)
+                && done <= 12
+                && !line.contains('[');
+            if has_zero_padded_month || is_unframed_calendar_year {
+                continue;
+            }
             return Some(format!("Building {done}/{total}"));
         }
     }
@@ -202,4 +212,47 @@ pub(crate) fn extract_milestone_from_text(raw: &str) -> Option<String> {
 
 pub(crate) fn format_idle_milestone(idle_secs: u64) -> Option<String> {
     (idle_secs >= IDLE_MILESTONE_THRESHOLD_SECS).then(|| format!("idle {idle_secs}s"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn milestone_extracts_cargo_ninja_tests_and_rejects_calendar_dates() {
+        assert_eq!(
+            extract_milestone_from_text(
+                "\r\x1b[1;32m   Building\x1b[0m [====>  ] 42/88: secret-crate"
+            ),
+            Some("Building 42/88".to_owned())
+        );
+        assert_eq!(
+            extract_milestone_from_text("[12/34] Building CXX object foo/bar.cpp.o"),
+            Some("Building 12/34".to_owned())
+        );
+        assert_eq!(
+            extract_milestone_from_text("building monthly report for 01/2027"),
+            None
+        );
+        assert_eq!(
+            extract_milestone_from_text("building summary 12/2026 completed"),
+            None
+        );
+        assert_eq!(
+            extract_milestone_from_text("test result: ok. 18 passed; 0 failed; 0 ignored"),
+            Some("18 passed".to_owned())
+        );
+        assert_eq!(
+            extract_milestone_from_text("test result: FAILED. 14 passed; 2 failed"),
+            Some("14 passed, 2 failed".to_owned())
+        );
+        assert_eq!(
+            extract_milestone_from_text("Downloading archive... [67%]"),
+            Some("progress 67%".to_owned())
+        );
+        assert_eq!(
+            extract_milestone_from_text("running 9 tests\n\x1b]0;unterminated-secret-window-title"),
+            Some("running 9 tests".to_owned())
+        );
+    }
 }

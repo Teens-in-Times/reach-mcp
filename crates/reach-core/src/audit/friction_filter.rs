@@ -21,6 +21,7 @@ pub(crate) const KNOWN_HARNESS_PROBE_FIELDS: &[&str] = &[
     "insert_line",
     "multi_line",
     "max_results",
+    "max_tokens",
     "recursive",
     "ignore",
     "before_context",
@@ -44,10 +45,34 @@ pub(crate) const KNOWN_HARNESS_PROBE_FIELDS: &[&str] = &[
     "max_depth",
 ];
 
-/// Case-insensitive sensitive substrings unconditionally blocked at Tier-2.
-const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
-    "key", "secret", "token", "pass", "pwd", "auth", "cred", "dsn", "sig", "cookie", "bearer",
-    "private", "ssn",
+/// Case-insensitive sensitive substrings unconditionally blocked at Tier-2 (never appear in benign tool args).
+const UNCONDITIONAL_SENSITIVE_SUBSTRINGS: &[&str] = &[
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "cred",
+    "dsn",
+    "cookie",
+    "bearer",
+    "private",
+    "ssn",
+    "oauth",
+    "apikey",
+    "authtoken",
+    "accesstoken",
+    "idtoken",
+    "refreshtoken",
+    "csrf",
+    "hmac",
+    "jwt",
+    "cvv",
+    "cvc",
+    "totp",
+];
+
+const BENIGN_TOKEN_BUDGET_WORDS: &[&str] = &[
+    "max", "min", "num", "output", "input", "total", "limit", "budget", "count", "token", "tokens",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,26 +102,33 @@ impl BoundedFrictionBuckets {
             if item.count == 0 || !is_valid_ident_shape(&item.op) || item.op.len() > 32 {
                 continue;
             }
-            let valid_field = if sanitize_unknown {
-                item.field == "_other"
-                    || classify_unknown_field_key(&item.op, &item.field, &[]).as_deref()
-                        == Some(item.field.as_str())
+            let normalized_field = if sanitize_unknown {
+                if item.field == "_other" {
+                    Some("_other".to_owned())
+                } else {
+                    classify_unknown_field_key(&item.op, &item.field, &[])
+                }
             } else {
-                is_safe_alias_bucket_key(&item.field)
+                is_safe_alias_bucket_key(&item.field).then(|| item.field.clone())
             };
-            if !valid_field {
+            let Some(target_field) = normalized_field else {
                 continue;
-            }
+            };
             if let Some(existing) = out
                 .entries
                 .iter_mut()
-                .find(|e| e.agent == item.agent && e.op == item.op && e.field == item.field)
+                .find(|e| e.agent == item.agent && e.op == item.op && e.field == target_field)
             {
                 existing.count = existing.count.saturating_add(item.count);
                 continue;
             }
             if out.entries.len() < MAX_FRICTION_KEY_BUCKETS {
-                out.entries.push(item);
+                out.entries.push(FrictionKeyCount {
+                    agent: item.agent,
+                    op: item.op,
+                    field: target_field,
+                    count: item.count,
+                });
             }
         }
         out
@@ -185,10 +217,85 @@ fn is_all_caps_env_like(raw: &str) -> bool {
     has_upper && !has_lower
 }
 
-fn contains_sensitive_substring(lower: &str) -> bool {
-    SENSITIVE_KEY_SUBSTRINGS
+fn split_ident_words_lower(raw: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let is_boundary = i > 0
+            && b.is_ascii_uppercase()
+            && (bytes[i - 1].is_ascii_lowercase()
+                || (i + 1 < bytes.len() && bytes[i + 1].is_ascii_lowercase()));
+        if is_boundary && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(b.to_ascii_lowercase() as char);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_sensitive_ident(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if UNCONDITIONAL_SENSITIVE_SUBSTRINGS
         .iter()
         .any(|sub| lower.contains(sub))
+    {
+        return true;
+    }
+    let words = split_ident_words_lower(raw);
+    if words.iter().any(|w| matches!(w.as_str(), "otp" | "pin")) {
+        return true;
+    }
+    if lower.contains("key") && !matches!(lower.as_str(), "key" | "keys") {
+        return true;
+    }
+    if lower.contains("pwd") && lower != "pwd" {
+        return true;
+    }
+    if lower.contains("token") {
+        let benign_token_budget = words.len() >= 2
+            && words
+                .iter()
+                .any(|w| matches!(w.as_str(), "token" | "tokens"))
+            && words
+                .iter()
+                .all(|w| BENIGN_TOKEN_BUDGET_WORDS.contains(&w.as_str()));
+        if !benign_token_budget {
+            return true;
+        }
+    }
+    if lower.contains("pass")
+        && lower
+            .replace("bypass", "")
+            .replace("passthrough", "")
+            .contains("pass")
+    {
+        return true;
+    }
+    if lower.contains("auth") && lower.replace("author", "").contains("auth") {
+        return true;
+    }
+    if lower.contains("sig")
+        && lower
+            .replace("signal", "")
+            .replace("assign", "")
+            .replace("signature", "")
+            .replace("design", "")
+            .replace("unsigned", "")
+            .contains("sig")
+    {
+        return true;
+    }
+    false
 }
 
 fn eq_ascii_alnum_ignore_case(a: &str, b: &str) -> bool {
@@ -209,9 +316,7 @@ fn is_safe_grep_short_flag(raw: &str) -> bool {
 
 pub(crate) fn is_safe_alias_bucket_key(raw: &str) -> bool {
     is_safe_grep_short_flag(raw)
-        || (is_valid_ident_shape(raw)
-            && !is_all_caps_env_like(raw)
-            && !contains_sensitive_substring(&raw.to_ascii_lowercase()))
+        || (is_valid_ident_shape(raw) && !is_all_caps_env_like(raw) && !is_sensitive_ident(raw))
 }
 
 fn levenshtein_ascii_lower(a_lower: &str, b: &str) -> usize {
@@ -259,12 +364,19 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "pattern",
             "match",
             "symbol_match",
+            "symbol",
+            "max_image_dim",
+            "original_image",
+            "metadata_only",
             "diff",
             "since_sha256",
             "raw",
+            "binary",
             "encoding",
             "byte_offset",
             "content_offset",
+            "max_bytes",
+            "emit_blob",
             "cwd",
             "workdir",
         ],
@@ -296,14 +408,21 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "search_directory",
             "directory_path",
             "glob",
+            "include",
+            "file_glob",
+            "file_pattern",
             "type",
             "limit",
             "head_limit",
+            "max_per_file",
             "output_mode",
             "fixed_strings",
+            "literal",
             "case_insensitive",
             "ignore_case",
             "files_only",
+            "include_symbols",
+            "kind",
             "context",
             "context_lines",
             "include_ignored",
@@ -327,6 +446,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "timeout_s",
             "timeout_seconds",
             "wait_seconds",
+            "quiet",
+            "raw_ansi",
             "compact",
         ],
         "ProcOpen" | "proc_open" => &[
@@ -432,11 +553,14 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "replacement_content",
             "start_line",
             "end_line",
+            "symbol",
             "replace_all",
             "allow_multiple",
             "edits",
             "replacement_chunks",
             "files",
+            "draft_id",
+            "patch",
             "expected_sha256",
             "sha256",
             "preview",
@@ -464,6 +588,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "source_task_id",
             "task_id",
             "last",
+            "restore",
             "preview",
             "cwd",
             "workdir",
@@ -477,10 +602,12 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "target_file",
             "absolute_path",
             "ticket",
+            "ttl_s",
             "ttl_secs",
             "cwd",
             "workdir",
         ],
+        "Info" | "info" => &[],
         "Explore" | "Exec" => &[
             "code",
             "inputs",
@@ -528,16 +655,16 @@ pub(crate) fn classify_unknown_field_key(
     if !is_valid_ident_shape(bad) || is_all_caps_env_like(bad) {
         return None;
     }
-    let lower = bad.to_ascii_lowercase();
-    if contains_sensitive_substring(&lower) {
-        return None;
-    }
     if let Some(&probe) = KNOWN_HARNESS_PROBE_FIELDS
         .iter()
-        .find(|probe| probe.eq_ignore_ascii_case(bad) || eq_ascii_alnum_ignore_case(bad, probe))
+        .find(|probe| eq_ascii_alnum_ignore_case(bad, probe))
     {
         return Some(probe.to_owned());
     }
+    if is_sensitive_ident(bad) {
+        return None;
+    }
+    let lower = bad.to_ascii_lowercase();
     let near_known = serde_candidates
         .iter()
         .chain(known_fields_and_aliases_for_op(op_name).iter())
@@ -571,14 +698,183 @@ pub(crate) fn parse_serde_unknown_field(msg: &str) -> Option<(&str, Vec<&str>)> 
     let after = &rest[end + 1..];
 
     let mut candidates = Vec::new();
-    let mut cursor = after;
-    while let Some(open) = cursor.find('`') {
-        let inner = &cursor[open + 1..];
-        let Some(close) = inner.find('`') else {
-            break;
-        };
-        candidates.push(&inner[..close]);
-        cursor = &inner[close + 1..];
+    if let Some(exp_pos) = after.find("expected ") {
+        let mut cursor = &after[exp_pos..];
+        while let Some(open) = cursor.find('`') {
+            let inner = &cursor[open + 1..];
+            let Some(close) = inner.find('`') else {
+                break;
+            };
+            candidates.push(&inner[..close]);
+            cursor = &inner[close + 1..];
+        }
     }
     Some((bad, candidates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operation::Operation;
+
+    #[test]
+    fn known_fields_cover_every_canonical_operation_schema_property() {
+        for tool in Operation::definitions() {
+            let op_name = tool.name.as_ref();
+            let Some(props) = tool
+                .input_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+            else {
+                continue;
+            };
+            let listed = known_fields_and_aliases_for_op(op_name);
+            for prop_key in props.keys() {
+                assert!(
+                    listed.contains(&prop_key.as_str()),
+                    "Operation `{op_name}` canonical schema property `{prop_key}` is missing from `known_fields_and_aliases_for_op`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn token_aware_filter_allows_benign_reach_and_probe_fields_while_blocking_secrets() {
+        let benign = [
+            ("Shell", "bypass_sandbox", "bypass_sandbox"),
+            ("Shell", "pwd", "pwd"),
+            ("Explore", "max_tokens", "max_tokens"),
+            ("Exec", "maxOutputTokens", "maxOutputTokens"),
+            ("Wait", "max_output_token", "max_output_token"),
+            ("ProcSend", "keys", "keys"),
+            ("Read", "metadata_onli", "metadata_onli"),
+            ("Transfer", "ttl_sec", "ttl_sec"),
+            ("Shell", "quiets", "quiets"),
+            ("Read", "author", "_other"),
+            ("Shell", "signal", "_other"),
+            ("Edit", "assign", "_other"),
+            ("Read", "passthrough", "_other"),
+        ];
+        for (op, field, expected) in benign {
+            assert_eq!(
+                classify_unknown_field_key(op, field, &[]).as_deref(),
+                Some(expected),
+                "expected `{field}` on `{op}` -> Some(\"{expected}\")"
+            );
+        }
+        for safe_alias in [
+            "key",
+            "max_output_tokens",
+            "maxOutputTokens",
+            "StartLine",
+            "Workdir",
+        ] {
+            assert!(
+                is_safe_alias_bucket_key(safe_alias),
+                "expected `{safe_alias}` to pass is_safe_alias_bucket_key"
+            );
+        }
+
+        let blocked = [
+            "api_key",
+            "openAiApiKey",
+            "openaiapikey",
+            "stripe_secret",
+            "stripesecret",
+            "access_token",
+            "accesstoken",
+            "github_token",
+            "token",
+            "db_password",
+            "dbpassword",
+            "user_pwd",
+            "userpwd",
+            "user_pass",
+            "dbpass",
+            "oauth_header",
+            "basic_auth",
+            "auth",
+            "webhook_sig",
+            "webhooksig",
+            "client_cred",
+            "pg_dsn",
+            "session_cookie",
+            "bearer_jwt",
+            "private_key",
+            "holder_ssn",
+            "cvv",
+            "otp",
+            "user_pin",
+        ];
+        for secret_key in blocked {
+            assert_eq!(
+                classify_unknown_field_key("Read", secret_key, &[]),
+                None,
+                "secret-like key `{secret_key}` must be dropped (None)"
+            );
+            assert!(
+                !is_safe_alias_bucket_key(secret_key),
+                "secret-like alias `{secret_key}` must fail is_safe_alias_bucket_key"
+            );
+        }
+    }
+
+    #[test]
+    fn from_persisted_preserves_near_misses_and_folds_unrecognized_into_other() {
+        let persisted = vec![
+            FrictionKeyCount {
+                agent: CodingAgentKind::ClaudeCode,
+                op: "Transfer".into(),
+                field: "ttl_sec".into(),
+                count: 4,
+            },
+            FrictionKeyCount {
+                agent: CodingAgentKind::ClaudeCode,
+                op: "Read".into(),
+                field: "metadata_onli".into(),
+                count: 3,
+            },
+            FrictionKeyCount {
+                agent: CodingAgentKind::ClaudeCode,
+                op: "Read".into(),
+                field: "legacy_removed_widget".into(),
+                count: 5,
+            },
+            FrictionKeyCount {
+                agent: CodingAgentKind::ClaudeCode,
+                op: "Read".into(),
+                field: "_other".into(),
+                count: 2,
+            },
+            FrictionKeyCount {
+                agent: CodingAgentKind::ClaudeCode,
+                op: "Read".into(),
+                field: "openAiApiKey".into(),
+                count: 99,
+            },
+        ];
+        let reloaded = BoundedFrictionBuckets::from_persisted(persisted, true);
+        let top = reloaded.top_n(10);
+        assert!(
+            top.iter()
+                .any(|e| e.op == "Transfer" && e.field == "ttl_sec" && e.count == 4)
+        );
+        assert!(
+            top.iter()
+                .any(|e| e.op == "Read" && e.field == "metadata_onli" && e.count == 3)
+        );
+        assert!(
+            top.iter()
+                .any(|e| e.op == "Read" && e.field == "_other" && e.count == 7)
+        );
+        assert!(!top.iter().any(|e| e.field == "openAiApiKey"));
+    }
+
+    #[test]
+    fn parse_serde_unknown_field_anchors_candidates_after_expected() {
+        let msg = "in `edits[0]`: unknown field `bad_k` (context `not_a_candidate`), expected one of `old_string`, `new_string`";
+        let (bad, cands) = parse_serde_unknown_field(msg).expect("parsed");
+        assert_eq!(bad, "bad_k");
+        assert_eq!(cands, vec!["old_string", "new_string"]);
+    }
 }

@@ -44,11 +44,29 @@ pub(crate) struct PersistedTelemetry {
 /// Load persisted aggregated telemetry from `path`, or initialize fresh empty telemetry
 /// when `path` is missing, unreadable, corrupt, or from a different schema version.
 pub(crate) fn load_or_new(path: &Path) -> Telemetry {
-    if let Ok(bytes) = fs::read(path)
-        && let Ok(parsed) = serde_json::from_slice::<PersistedTelemetry>(&bytes)
-        && parsed.version == TELEMETRY_FILE_VERSION
-    {
-        return Telemetry::from_persisted(parsed);
+    match fs::read(path) {
+        Ok(bytes) if !bytes.is_empty() => {
+            match serde_json::from_slice::<PersistedTelemetry>(&bytes) {
+                Ok(parsed) if parsed.version == TELEMETRY_FILE_VERSION => {
+                    return Telemetry::from_persisted(parsed);
+                }
+                Ok(parsed) => {
+                    eprintln!(
+                        "Ignoring telemetry snapshot at {} due to version mismatch (found v{}, expected v{})",
+                        path.display(),
+                        parsed.version,
+                        TELEMETRY_FILE_VERSION
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "Ignoring corrupt telemetry snapshot at {}; initializing fresh counters",
+                        path.display()
+                    );
+                }
+            }
+        }
+        _ => {}
     }
     Telemetry::new()
 }
@@ -132,13 +150,14 @@ pub(crate) fn write_current_snapshot(telemetry: &Telemetry, path: &Path) -> io::
     let _ = telemetry.take_dirty();
     for _ in 0..3 {
         if let Some((snap_epoch, data)) = telemetry.persisted_snapshot_with_epoch() {
-            return match write_snapshot_atomic(path, telemetry, snap_epoch, &data) {
-                Ok(written) => Ok(written),
+            match write_snapshot_atomic(path, telemetry, snap_epoch, &data) {
+                Ok(true) => return Ok(true),
+                Ok(false) => continue,
                 Err(err) => {
                     telemetry.restore_dirty_if_epoch(snap_epoch);
-                    Err(err)
+                    return Err(err);
                 }
-            };
+            }
         }
     }
     telemetry.mark_dirty();

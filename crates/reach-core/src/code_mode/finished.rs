@@ -61,6 +61,7 @@ pub(super) struct FinishedCell {
     pub(super) error: Option<String>,
     pub(super) raw: RawSnapshot,
     pub(super) approx_bytes: usize,
+    pub(super) truncated_recorded: bool,
     pub(super) finished_at: tokio::time::Instant,
     pub(super) audit: Option<Arc<Audit>>,
     pub(super) pending_telemetry: Option<PendingParkedTelemetry>,

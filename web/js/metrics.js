@@ -21,7 +21,7 @@ function num(v) {
 
 function formatAgentLabel(kind) {
   const key = String(kind || "generic");
-  return AGENT_LABELS[key] || key;
+  return Object.hasOwn(AGENT_LABELS, key) ? AGENT_LABELS[key] : key;
 }
 
 function kpiCard(label, value, sub) {

@@ -204,7 +204,14 @@ fn normalize_grep_head_limit(
             "`head_limit` must be a non-negative integer (0 for max 1000, or 1..=1000)",
         ));
     };
-    let mapped = if n == 0 { 1000 } else { n };
+    let mapped = if n == 0 || n > 1000 {
+        if n > 1000 {
+            stats.bound_clamps += 1;
+        }
+        1000
+    } else {
+        n
+    };
     map.remove("head_limit");
     map.insert("limit".to_owned(), Value::from(mapped));
     if !camel_rewritten.contains("head_limit") {
@@ -368,6 +375,11 @@ pub(super) fn normalize_aliases(
             )?;
             normalize_grep_type(map, &cc, stats)?;
             normalize_grep_head_limit(map, &cc, stats)?;
+            if map.get("limit").and_then(Value::as_u64) == Some(0) {
+                // Mirror Claude Code `head_limit: 0` ("unlimited") when the model uses `limit: 0`.
+                map.insert("limit".to_owned(), Value::from(1000u64));
+                stats.bound_clamps += 1;
+            }
             normalize_grep_output_mode(map, &cc, stats)?;
             normalize_grep_line_numbers_flag(map, stats)?;
         }

@@ -51,6 +51,9 @@ impl CodeMode {
             if did_spill {
                 audit.telemetry().record_spill_to_store();
             }
+            if truncated && !fc.truncated_recorded {
+                audit.telemetry().record_output_truncated_cell();
+            }
             audit.telemetry().record_cell_delivery_for_agent(
                 fc.client_kind,
                 bytes as u64,

@@ -31,6 +31,7 @@ pub(in crate::code_mode) fn non_read_only_js_tools() -> Vec<&'static str> {
 }
 
 pub(super) fn augment_sandbox_error(mut err: String) -> String {
+    let first_line = err.lines().next().unwrap_or("");
     let tip = if err.contains("SyntaxError")
         && err.contains("JSON")
         && (err.contains("Unexpected token ':'") || err.contains("after JSON at position 1"))
@@ -41,6 +42,17 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
     } else if err.contains("SyntaxError") && err.contains("Octal escape") {
         Some(
             "\nTip: Backslash-digit sequences (e.g. Windows paths like \\04) fail in JS template strings; pass multi-line scripts or Windows paths via Exec({ inputs: { ... } }) and read INPUTS.<key>.",
+        )
+    } else if first_line.contains("SyntaxError")
+        && !first_line.contains("JSON")
+        && (err.contains("at line ")
+            || first_line.contains("Unexpected")
+            || first_line.contains("Invalid or unexpected token")
+            || first_line.contains("missing )")
+            || first_line.contains("Unterminated"))
+    {
+        Some(
+            "\nTip: For multiline scripts/markdown or complex quotes, pass raw text via Exec({ inputs: { body: \"...\" } }) and reference INPUTS.body (e.g. tools.write(path, INPUTS.body)) to avoid JS escaping errors.",
         )
     } else if !err.contains("process.exit()")
         && !err.contains("call `exit()`")
@@ -66,6 +78,7 @@ pub(super) fn augment_sandbox_error(mut err: String) -> String {
 pub(in crate::code_mode) fn has_sandbox_tip(error_text: &str) -> bool {
     error_text.contains("\nTip: tools.read().text includes ")
         || error_text.contains("\nTip: Backslash-digit sequences (e.g. Windows paths like \\04)")
+        || error_text.contains("\nTip: For multiline scripts/markdown or complex quotes,")
         || error_text.contains(
             "\nTip: Only process.cwd() and process.platform are available in the sandbox;",
         )
@@ -239,5 +252,29 @@ mod tests {
             "{augmented}"
         );
         assert!(has_sandbox_tip(&augmented));
+    }
+
+    #[test]
+    fn augment_sandbox_error_adds_inputs_tip_for_multiline_js_syntax_errors() {
+        for raw in [
+            "SyntaxError: Unexpected identifier 'fn'\n  at line 132:19\n  > 132 | md.append('JSON fn')",
+            "SyntaxError: missing ) after argument list\n  at line 1:177",
+        ] {
+            let augmented = augment_sandbox_error(raw.to_owned());
+            assert!(
+                augmented.contains("INPUTS.body") && augmented.contains("Exec({ inputs:"),
+                "{augmented}"
+            );
+            assert!(has_sandbox_tip(&augmented));
+        }
+
+        // JSON.parse SyntaxError keeps the JSON-specific tip rather than the multiline JS tip.
+        let json_err =
+            augment_sandbox_error("SyntaxError: Unexpected token ':' in JSON at position 1".into());
+        assert!(
+            json_err.contains("tools.read({ path, raw: true })"),
+            "{json_err}"
+        );
+        assert!(!json_err.contains("INPUTS.body"), "{json_err}");
     }
 }

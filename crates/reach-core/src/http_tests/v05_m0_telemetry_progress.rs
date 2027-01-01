@@ -810,3 +810,168 @@ async fn outer_and_js_bridge_gcd_aliases_workdir_session_id_and_positional_dedup
         "expected workdir/session_id in top_alias_rewrites: {alias_fields:?}"
     );
 }
+
+#[tokio::test]
+async fn review_fixes_parked_truncation_antigravity_scoped_edit_and_null_outer_aliases() {
+    let fx = m0_fixture();
+
+    // 1. P1-2 + P2-4 + P2-5a: Antigravity single-hunk & multi-hunk `ReplacementChunks` carrying
+    //    BOTH `TargetContent` AND `StartLine`..`EndLine` (disambiguating identical blocks and
+    //    surviving multi-hunk line-delta drift), fail-closed Conflict when far out of range,
+    //    outer `workdir: null` tolerance, and `head_limit > 1000` clamp.
+    let mut lines = Vec::new();
+    lines.push("fn alpha() {".to_string());
+    lines.push("    let value = 1;".to_string());
+    lines.push("}".to_string());
+    for i in 0..40 {
+        lines.push(format!("// filler line {i}"));
+    }
+    lines.push("fn beta() {".to_string());
+    lines.push("    let value = 1;".to_string());
+    lines.push("}".to_string());
+    let src_path = fx._root.path().join("scoped.rs");
+    std::fs::write(&src_path, lines.join("\n") + "\n").expect("write scoped.rs");
+
+    let (_, _, agy_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("antigravity-client/1.6.4"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "cwd": fx._root.path().to_string_lossy(),
+                    "workdir": null,
+                    "code": r#"
+                        await tools.read({ TargetFile: "scoped.rs" });
+                        const e1 = await tools.edit({
+                            TargetFile: "scoped.rs",
+                            TargetContent: "    let value = 1;",
+                            ReplacementContent: "    let value = 200;",
+                            StartLine: 44,
+                            EndLine: 46
+                        });
+                        const e2 = await tools.edit({
+                            TargetFile: "scoped.rs",
+                            ReplacementChunks: [
+                                {
+                                    TargetContent: "    let value = 1;",
+                                    ReplacementContent: "    let a = 10;\n    let b = 20;\n    let c = 30;\n    let d = 40;\n    let value = 100;",
+                                    AllowMultiple: false,
+                                    StartLine: 1,
+                                    EndLine: 3
+                                },
+                                {
+                                    TargetContent: "    let value = 200;",
+                                    ReplacementContent: "    let value = 999;",
+                                    AllowMultiple: false,
+                                    StartLine: 44,
+                                    EndLine: 46
+                                }
+                            ]
+                        });
+                        let farRejected = false;
+                        try {
+                            await tools.edit({
+                                TargetFile: "scoped.rs",
+                                TargetContent: "    let value = 999;",
+                                ReplacementContent: "    let value = 0;",
+                                StartLine: 1,
+                                EndLine: 3
+                            });
+                        } catch (_) {
+                            farRejected = true;
+                        }
+                        const g = await tools.grep({ pattern: "value", path: "scoped.rs", head_limit: 5000 });
+                        const finalDoc = await tools.read({ path: "scoped.rs", raw: true });
+                        return { ok1: e1.ok, ok2: e2.ok, farRejected, hits: g.matches.length, text: finalDoc.raw_text };
+                    "#
+                }
+            }
+        }),
+    )
+    .await;
+    let agy_val: Value = serde_json::from_str(&agy_raw).expect("parse agy Exec");
+    assert_ne!(agy_val["result"]["isError"], true, "{agy_raw}");
+    let disk_scoped = std::fs::read_to_string(&src_path).expect("read scoped.rs");
+    assert!(disk_scoped.contains("let value = 100;"), "{disk_scoped}");
+    assert!(disk_scoped.contains("let value = 999;"), "{disk_scoped}");
+    let agy_txt = result_text(&agy_val);
+    assert!(
+        agy_txt.contains("=== farRejected ===\ntrue")
+            || agy_txt.contains("\"farRejected\":true")
+            || agy_txt.contains("farRejected: true"),
+        "{agy_txt}"
+    );
+
+    // 2. P1-1: Background-finished yielded cell consumed via budgeted `Wait` records
+    //    `cells_completed` once AND records deferred `output_truncated_cells` on delivery!
+    let before_snap = fx.hand.audit.telemetry().snapshot();
+    let (_, _, yield_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_b,
+        Some("claude-code/2.1.358"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "yield_ms": 20,
+                    "code": r#"
+                        await new Promise(r => setTimeout(r, 120));
+                        return "Z".repeat(4000);
+                    "#
+                }
+            }
+        }),
+    )
+    .await;
+    let yield_val: Value = serde_json::from_str(&yield_raw).expect("parse yield");
+    let yield_txt = result_text(&yield_val);
+    let cell_id = yield_txt
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|tok| crate::types::is_cell_id(tok))
+        .expect("extract yielded cell id")
+        .to_owned();
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let (_, _, wait_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_b,
+        Some("claude-code/2.1.358"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "Wait",
+                "arguments": {
+                    "id": cell_id,
+                    "session_id": null,
+                    "max_output_tokens": 64
+                }
+            }
+        }),
+    )
+    .await;
+    let wait_val: Value = serde_json::from_str(&wait_raw).expect("parse wait");
+    assert_ne!(wait_val["result"]["isError"], true, "{wait_raw}");
+
+    let after_snap = fx.hand.audit.telemetry().snapshot();
+    assert_eq!(
+        after_snap.code_mode.cells_completed,
+        before_snap.code_mode.cells_completed + 1,
+        "parked cell completion must be counted once"
+    );
+    assert!(
+        after_snap.code_mode.output_truncated_cells > before_snap.code_mode.output_truncated_cells,
+        "budget-truncated Wait delivery from FinishedCell must increment output_truncated_cells"
+    );
+    assert!(after_snap.ergonomics.bound_clamps >= 1);
+}

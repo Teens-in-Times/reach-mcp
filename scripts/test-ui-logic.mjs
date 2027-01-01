@@ -1690,6 +1690,18 @@ test("Gateway v2 governance UI, Fleet modal preservation, Runtime cell telemetry
   assert.equal(byId.get("cfg-protect-sensitive-reads").checked, true);
   assert.equal(byId.get("cfg-redact-secrets").checked, true);
 
+  const { buildMetricsSection } = await importWebModule("metrics.js");
+  const protoMetrics = buildMetricsSection({
+    uptime_ms: 1000,
+    by_agent: {
+      constructor: { cells_total: 1, cells_completed: 1, inner_ops_total: 2, success_rate: 1.0 },
+      toString: { cells_total: 1, cells_completed: 1, inner_ops_total: 1, success_rate: 1.0 },
+    },
+  });
+  const protoText = collectText(protoMetrics);
+  assert.ok(protoText.includes("constructor"), protoText);
+  assert.ok(!protoText.includes("function Object()"), protoText);
+
   clearClientSession();
   assert.equal(store.gatewayStatus, null);
   assert.equal(store.runtimeCells, null);

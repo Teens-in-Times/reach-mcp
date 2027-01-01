@@ -21,10 +21,10 @@ use std::{
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use uuid::Uuid;
 
-pub(super) const MAX_ACTIVE_CELLS_GLOBAL: usize = 16;
-pub(super) const MAX_ACTIVE_CELLS_PER_PRINCIPAL: usize = 8;
+pub(super) const MAX_ACTIVE_CELLS_GLOBAL: usize = 48;
+pub(super) const MAX_ACTIVE_CELLS_PER_PRINCIPAL: usize = 24;
 pub(super) const MAX_CELL_LIFETIME: Duration = Duration::from_secs(600);
-pub(super) const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 32;
+pub(super) const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 64;
 pub(super) const MAX_INFLIGHT_TOOLS_PER_CELL: usize = 8;
 pub(super) const MAX_STORE_BUCKETS_GLOBAL: usize = 16;
 pub(super) const MAX_IMAGES_PER_RESPONSE: usize = 8;

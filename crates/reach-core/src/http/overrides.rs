@@ -411,19 +411,32 @@ pub(super) fn attach_signature(
 }
 
 pub(super) fn reject_duplicate_aliases(
-    arguments: &serde_json::Value,
+    arguments: &mut serde_json::Value,
     pairs: &[(&str, &str)],
     tool_name: &str,
 ) -> crate::error::Result<()> {
-    if let Some(obj) = arguments.as_object() {
+    if let Some(obj) = arguments.as_object_mut() {
         for &(canonical, alias) in pairs {
-            if obj.contains_key(canonical) && obj.contains_key(alias) {
+            let has_canonical = obj.get(canonical).is_some_and(|v| !v.is_null());
+            let has_alias = obj.get(alias).is_some_and(|v| !v.is_null());
+            if has_canonical && has_alias {
                 return Err(attach_signature(
                     crate::error::Failure::invalid(format!(
                         "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
                     )),
                     tool_name,
                 ));
+            }
+        }
+        // Prune null-valued alias keys (or null canonical when a non-null alias is present)
+        // so serde #[serde(alias = "...")] does not fail with `duplicate field` on `null`.
+        for &(canonical, alias) in pairs {
+            if obj.get(alias).is_some_and(serde_json::Value::is_null) {
+                obj.remove(alias);
+            } else if obj.get(alias).is_some()
+                && obj.get(canonical).is_some_and(serde_json::Value::is_null)
+            {
+                obj.remove(canonical);
             }
         }
     }

@@ -164,7 +164,7 @@ impl AgentTelemetryStats {
 }
 
 pub(crate) fn compute_compression_ratio(raw_bytes: u64, out_bytes: u64) -> f64 {
-    if raw_bytes == 0 || out_bytes >= raw_bytes {
+    if raw_bytes == 0 || out_bytes == 0 || out_bytes >= raw_bytes {
         0.0
     } else {
         (1.0 - (out_bytes as f64 / raw_bytes as f64)).clamp(0.0, 1.0)
@@ -721,6 +721,13 @@ impl Telemetry {
         self.mark_dirty();
     }
 
+    pub(crate) fn record_output_truncated_cell(&self) {
+        self.counters
+            .output_truncated_cells
+            .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
+    }
+
     #[cfg(test)]
     pub(crate) fn record_cell_output_bytes(&self, bytes: u64) {
         self.record_cell_delivery_for_agent(CodingAgentKind::Generic, bytes, 0);
@@ -929,17 +936,30 @@ impl Telemetry {
     pub(crate) fn record_shell_compact_bytes_saved_for_agent(
         &self,
         agent: CodingAgentKind,
-        bytes: u64,
+        saved_bytes: u64,
+        direct_delivered_bytes: Option<u64>,
     ) {
-        if bytes == 0 {
+        if saved_bytes == 0 && direct_delivered_bytes.unwrap_or(0) == 0 {
             return;
         }
         let mut state = lock_or_recover(&self.state);
-        self.counters
-            .shell_compact_bytes_saved
-            .fetch_add(bytes, Ordering::Relaxed);
+        if saved_bytes > 0 {
+            self.counters
+                .shell_compact_bytes_saved
+                .fetch_add(saved_bytes, Ordering::Relaxed);
+        }
         let entry = state.by_agent.entry(agent).or_default();
-        entry.raw_output_bytes_total = entry.raw_output_bytes_total.saturating_add(bytes);
+        if let Some(delivered) = direct_delivered_bytes {
+            self.counters
+                .output_bytes_total
+                .fetch_add(delivered, Ordering::Relaxed);
+            entry.output_bytes_total = entry.output_bytes_total.saturating_add(delivered);
+            entry.raw_output_bytes_total = entry
+                .raw_output_bytes_total
+                .saturating_add(delivered.saturating_add(saved_bytes));
+        } else {
+            entry.raw_output_bytes_total = entry.raw_output_bytes_total.saturating_add(saved_bytes);
+        }
         drop(state);
         self.mark_dirty();
     }
@@ -1101,5 +1121,33 @@ mod tests {
                 .iter()
                 .all(|e| e.agent == CodingAgentKind::ClaudeCode && e.count == 2)
         );
+    }
+
+    #[test]
+    fn shell_compact_compression_ratio_preserves_conservation_and_never_inflates_to_100_pct() {
+        let t = Telemetry::new();
+        t.record_shell_compact_bytes_saved_for_agent(CodingAgentKind::Codex, 8_000, None);
+        let inflight = t.snapshot();
+        assert_eq!(inflight.output_bytes_total, 0);
+        assert_eq!(inflight.compression_savings_ratio, 0.0);
+        assert_eq!(
+            inflight.by_agent[&CodingAgentKind::Codex].compression_savings_ratio,
+            0.0
+        );
+
+        t.reset();
+        t.record_shell_compact_bytes_saved_for_agent(
+            CodingAgentKind::ClaudeCode,
+            8_000,
+            Some(2_000),
+        );
+        let direct = t.snapshot();
+        assert_eq!(direct.output_bytes_total, 2_000);
+        assert_eq!(direct.raw_output_bytes_total, 10_000);
+        assert!((direct.compression_savings_ratio - 0.80).abs() < 1e-9);
+        let claude = &direct.by_agent[&CodingAgentKind::ClaudeCode];
+        assert_eq!(claude.stats.output_bytes_total, 2_000);
+        assert_eq!(claude.stats.raw_output_bytes_total, 10_000);
+        assert!((claude.compression_savings_ratio - 0.80).abs() < 1e-9);
     }
 }

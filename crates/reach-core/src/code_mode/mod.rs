@@ -490,7 +490,7 @@ impl CodeMode {
                     format!(
                         "Too many active code-mode cells for this principal (limit {MAX_ACTIVE_CELLS_PER_PRINCIPAL})"
                     ),
-                    "Call Cancel({ id }) on finished or unneeded cells.",
+                    "Wait briefly for concurrent cells to finish, or call Wait({}) / Cancel({ id }) on unneeded cells.",
                 ));
             }
             if let Some(tx) = req_tx.take() {

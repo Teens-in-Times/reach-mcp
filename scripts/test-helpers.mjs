@@ -3190,3 +3190,59 @@ test("v0.5 M0 GCD bridge: cd(dir) merges workdir without injecting conflicting c
   assert.equal(seen[2].args.cwd, "benches");
   assert.equal(seen[2].args.workdir, "examples");
 });
+
+test("v0.5 M0 review fixes: PascalCase Workdir under cd(), null offset fallback to startLine, and full positional dedup", async () => {
+  const seen = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (a) => {
+        seen.push({ op: "read", args: Object.assign({}, a) });
+        return { path: a.path || "x", text: "22: line_twenty_two\n" };
+      },
+      shell: async (a) => {
+        seen.push({ op: "shell", args: Object.assign({}, a) });
+        return { exit_code: 0, stdout: "ok\n", stderr: "" };
+      },
+      glob: async (a) => {
+        seen.push({ op: "glob", args: Object.assign({}, a) });
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      grep: async (a) => {
+        seen.push({ op: "grep", args: Object.assign({}, a) });
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      write: async (a) => {
+        seen.push({ op: "write", args: Object.assign({}, a) });
+        return { status: "committed", ok: true };
+      },
+    },
+  });
+  exports.wrapTools(["shell", "write"]);
+
+  const rawTxt = await vm.runInContext(
+    `
+    (async () => {
+      cd("crates/reach-core");
+      const s = await tools.shell("cargo test", { commandLine: "cargo test", Workdir: "tests" });
+      const r = await tools.read("src/lib.rs", { FilePath: "src/lib.rs", offset: null, startLine: 22 });
+      await tools.glob("*.rs", { glob: "*.rs" });
+      await tools.grep("needle", { query: "needle" });
+      await tools.write("out.txt", "hello", { codeContent: "hello" });
+      return r.raw_text;
+    })()
+    `,
+    context,
+  );
+  assert.equal(rawTxt, "line_twenty_two\n");
+  assert.equal(seen[0].args.commandLine, undefined);
+  assert.equal(seen[0].args.cwd, undefined);
+  assert.ok(
+    seen[0].args.Workdir === "crates/reach-core/tests" ||
+      seen[0].args.Workdir === "crates\\reach-core\\tests",
+    JSON.stringify(seen[0].args),
+  );
+  assert.equal(seen[1].args.FilePath, undefined);
+  assert.equal(seen[2].args.glob, undefined);
+  assert.equal(seen[3].args.query, undefined);
+  assert.equal(seen[4].args.codeContent, undefined);
+});
