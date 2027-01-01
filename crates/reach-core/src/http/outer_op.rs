@@ -288,6 +288,7 @@ impl Hand {
                 reject_duplicate_aliases(
                     &arguments,
                     &[
+                        ("cwd", "workdir"),
                         ("yield_ms", "yield_time_ms"),
                         ("yield_ms", "timeout_ms"),
                         ("yield_ms", "timeout_s"),
@@ -299,7 +300,7 @@ impl Hand {
                 )?;
                 let used_aliases = collect_present_outer_aliases(
                     &arguments,
-                    &["yield_time_ms", "timeout_ms", "timeout_s"],
+                    &["workdir", "yield_time_ms", "timeout_ms", "timeout_s"],
                 );
                 normalize_outer_timeout_s(&mut arguments, "yield_ms", name)?;
                 let args: crate::code_mode::ExecArgs =
@@ -324,7 +325,10 @@ impl Hand {
                     &[
                         ("id", "cell_id"),
                         ("id", "proc_id"),
+                        ("id", "session_id"),
                         ("cell_id", "proc_id"),
+                        ("cell_id", "session_id"),
+                        ("proc_id", "session_id"),
                         ("wait_ms", "yield_time_ms"),
                         ("wait_ms", "timeout_ms"),
                         ("wait_ms", "timeout_s"),
@@ -339,6 +343,7 @@ impl Hand {
                     &[
                         "cell_id",
                         "proc_id",
+                        "session_id",
                         "yield_time_ms",
                         "timeout_ms",
                         "timeout_s",
@@ -386,11 +391,20 @@ impl Hand {
             "Cancel" => {
                 reject_duplicate_aliases(
                     &arguments,
-                    &[("id", "cell_id"), ("id", "proc_id"), ("cell_id", "proc_id")],
+                    &[
+                        ("id", "cell_id"),
+                        ("id", "proc_id"),
+                        ("id", "session_id"),
+                        ("cell_id", "proc_id"),
+                        ("cell_id", "session_id"),
+                        ("proc_id", "session_id"),
+                    ],
                     name,
                 )?;
-                let used_aliases =
-                    collect_present_outer_aliases(&arguments, &["cell_id", "proc_id"]);
+                let used_aliases = collect_present_outer_aliases(
+                    &arguments,
+                    &["cell_id", "proc_id", "session_id"],
+                );
                 let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
                 for alias in used_aliases {
                     self.audit

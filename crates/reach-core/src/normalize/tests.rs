@@ -328,3 +328,231 @@ fn cross_tool_dialect_aliases_for_read_proc_send_and_write_overwrite() {
     .unwrap_err();
     assert_eq!(w_false.code, Code::InvalidArguments);
 }
+
+#[test]
+fn local_harness_gcd_audit_antigravity_codex_and_claudecode_inbound_aliases() {
+    // 1. Antigravity dual-harness (`oneharness` + classic Cascade PascalCase)
+    let (ag_read, ag_r_stats) = Operation::decode_with_stats(
+        "Read",
+        json!({
+            "AbsolutePath": "  src/main.rs  ",
+            "StartLine": 10,
+            "EndLine": 29,
+            "ContentOffset": 128,
+            "workdir": "crates/core"
+        }),
+    )
+    .unwrap();
+    let Operation::Read(r) = ag_read else {
+        panic!("expected Read");
+    };
+    assert_eq!(r.path, "src/main.rs");
+    assert_eq!(r.offset.unwrap().get(), 10);
+    assert_eq!(r.limit.unwrap().get(), 20);
+    assert_eq!(r.byte_offset, Some(128));
+    assert_eq!(r.cwd, Some(std::path::PathBuf::from("crates/core")));
+    assert!(ag_r_stats.alias_rewrites >= 5);
+
+    let (ag_write, _) = Operation::decode_with_stats(
+        "Write",
+        json!({
+            "TargetFile": "src/out.rs",
+            "CodeContent": "fn ok() {}\n",
+            "Overwrite": true,
+            "Append": false
+        }),
+    )
+    .unwrap();
+    let Operation::Write(w) = ag_write else {
+        panic!("expected Write");
+    };
+    assert_eq!(w.path, "src/out.rs");
+    assert_eq!(w.content, "fn ok() {}\n");
+    assert!(!w.append);
+
+    let (ag_edit, _) = Operation::decode_with_stats(
+        "Edit",
+        json!({
+            "TargetFile": "src/lib.rs",
+            "ReplacementChunks": [
+                {
+                    "TargetContent": "old_a",
+                    "ReplacementContent": "new_a",
+                    "AllowMultiple": true,
+                    "StartLine": 1,
+                    "EndLine": 10
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let Operation::Edit(e) = ag_edit else {
+        panic!("expected Edit");
+    };
+    assert_eq!(e.path.as_deref(), Some("src/lib.rs"));
+    let chunks = e.edits.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].old_string.as_deref(), Some("old_a"));
+    assert_eq!(chunks[0].new_string, "new_a");
+    assert!(chunks[0].replace_all);
+    assert_eq!(chunks[0].start_line.unwrap().get(), 1);
+    assert_eq!(chunks[0].end_line.unwrap().get(), 10);
+
+    // `target_file` (`oneharness` json tag) + `AllowMultiple` conflict with `replace_all`
+    assert!(
+        Operation::decode(
+            "Edit",
+            json!({
+                "target_file": "a.rs",
+                "target": "x",
+                "replacement": "y",
+                "replace_all": false,
+                "AllowMultiple": true
+            })
+        )
+        .is_err()
+    );
+
+    // Antigravity Glob/Grep/Shell/Proc aliases
+    let Operation::Glob(ag_glob) = Operation::decode(
+        "Glob",
+        json!({ "Pattern": "**/*.rs", "SearchDirectory": "crates/reach-core" }),
+    )
+    .unwrap() else {
+        panic!("expected Glob");
+    };
+    assert_eq!(ag_glob.pattern, "**/*.rs");
+    assert_eq!(ag_glob.path.as_deref(), Some("crates/reach-core"));
+
+    let Operation::Shell(ag_sh) = Operation::decode(
+        "Shell",
+        json!({ "CommandLine": "cargo --version", "Cwd": "crates" }),
+    )
+    .unwrap() else {
+        panic!("expected Shell");
+    };
+    assert_eq!(ag_sh.command.as_deref(), Some("cargo --version"));
+    assert_eq!(ag_sh.cwd, Some(std::path::PathBuf::from("crates")));
+
+    // 2. Codex 0.180.0 `write_stdin` / `proc_*` (`session_id`, `chars`, `yield_time_ms`)
+    let (cx_send, cx_stats) = Operation::decode_with_stats(
+        "ProcSend",
+        json!({
+            "session_id": "p_abcdef",
+            "chars": "pytest -q\n",
+            "yield_time_ms": 2500
+        }),
+    )
+    .unwrap();
+    let Operation::ProcSend(ps) = cx_send else {
+        panic!("expected ProcSend");
+    };
+    assert_eq!(ps.id, "p_abcdef");
+    assert_eq!(ps.text.as_deref(), Some("pytest -q\n"));
+    assert_eq!(ps.wait_ms.unwrap().get(), 2500);
+    assert_eq!(cx_stats.alias_rewrites, 3);
+
+    let Operation::ProcRead(pr) = Operation::decode(
+        "ProcRead",
+        json!({ "CommandId": "p_abcdef", "yield_time_ms": 5000 }),
+    )
+    .unwrap() else {
+        panic!("expected ProcRead");
+    };
+    assert_eq!(pr.id, "p_abcdef");
+    assert_eq!(pr.wait_ms.unwrap().get(), 5000);
+
+    // 3. Claude Code 2.1.358: `Read.offset: 0` clamp, `Shell.timeout` ms + `<100` guard, `Grep` flags
+    let (cc_read, cc_r_stats) = Operation::decode_with_stats(
+        "Read",
+        json!({ "file_path": "a.rs", "offset": 0, "end_line": 15 }),
+    )
+    .unwrap();
+    let Operation::Read(cc_r) = cc_read else {
+        panic!("expected Read");
+    };
+    assert_eq!(cc_r.offset.unwrap().get(), 1);
+    assert_eq!(cc_r.limit.unwrap().get(), 15);
+    assert_eq!(cc_r_stats.bound_clamps, 1);
+    // `start_line: 0` remains strictly invalid (1-indexed)
+    assert!(Operation::decode("Read", json!({ "path": "a.rs", "start_line": 0 })).is_err());
+    assert!(Operation::decode("Read", json!({ "path": "a.rs", "offset": -1 })).is_err());
+
+    // Claude Code `Bash.timeout` in ms (`120000`) succeeds; unitless `< 100` fails closed; explicit `timeout_ms: 10` works
+    let Operation::Shell(cc_sh) =
+        Operation::decode("Shell", json!({ "command": "echo ok", "timeout": 120_000 })).unwrap()
+    else {
+        panic!("expected Shell");
+    };
+    assert_eq!(cc_sh.timeout_ms.unwrap().get(), 120_000);
+
+    let Operation::Shell(short_ms) =
+        Operation::decode("Shell", json!({ "command": "echo ok", "timeout_ms": 10 })).unwrap()
+    else {
+        panic!("expected Shell");
+    };
+    assert_eq!(short_ms.timeout_ms.unwrap().get(), 10);
+
+    assert!(Operation::decode("Shell", json!({ "command": "echo ok", "timeout": 30 })).is_err());
+    assert!(
+        Operation::decode(
+            "Shell",
+            json!({ "command": "echo ok", "timeout": 5000, "timeout_ms": 5000 })
+        )
+        .is_err()
+    );
+
+    // Claude Code `Grep`: `head_limit`, `output_mode`, `-i`, `-C`, `-n`
+    let (cc_grep, cc_g_stats) = Operation::decode_with_stats(
+        "Grep",
+        json!({
+            "pattern": "CodingAgentKind",
+            "path": "crates",
+            "head_limit": 50,
+            "output_mode": "files_with_matches",
+            "-i": true,
+            "-C": 3,
+            "-n": true
+        }),
+    )
+    .unwrap();
+    let Operation::Grep(gr) = cc_grep else {
+        panic!("expected Grep");
+    };
+    assert_eq!(gr.limit.unwrap().get(), 50);
+    assert!(gr.files_only);
+    assert!(gr.case_insensitive);
+    assert_eq!(gr.context.unwrap().get(), 3);
+    assert_eq!(cc_g_stats.alias_rewrites, 5);
+    assert!(cc_g_stats.rewritten_keys.contains(&"-i".to_owned()));
+    assert!(cc_g_stats.rewritten_keys.contains(&"-C".to_owned()));
+    assert!(cc_g_stats.rewritten_keys.contains(&"-n".to_owned()));
+
+    let Operation::Grep(gr_unlim) = Operation::decode(
+        "Grep",
+        json!({ "pattern": "fn ", "head_limit": 0, "output_mode": "content" }),
+    )
+    .unwrap() else {
+        panic!("expected Grep");
+    };
+    assert_eq!(gr_unlim.limit.unwrap().get(), 1000);
+    assert!(!gr_unlim.files_only);
+
+    assert!(
+        Operation::decode("Grep", json!({ "pattern": "fn ", "output_mode": "count" })).is_err()
+    );
+    assert!(
+        Operation::decode(
+            "Grep",
+            json!({ "pattern": "fn ", "limit": 10, "head_limit": 20 })
+        )
+        .is_err()
+    );
+    assert!(
+        Operation::decode(
+            "Grep",
+            json!({ "pattern": "fn ", "files_only": true, "output_mode": "content" })
+        )
+        .is_err()
+    );
+}

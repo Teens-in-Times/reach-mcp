@@ -672,3 +672,141 @@ async fn stage_tracker_parallel_fast_ops_never_clobber_long_shell() {
         "expected final cell completion output: {wait_result_json}"
     );
 }
+
+#[tokio::test]
+async fn outer_and_js_bridge_gcd_aliases_workdir_session_id_and_positional_dedup() {
+    let fx = m0_fixture();
+    let sub = fx._root.path().join("nested");
+    std::fs::create_dir_all(&sub).expect("create nested dir");
+    std::fs::write(sub.join("sample.txt"), "line_one\nline_two\nline_three\n")
+        .expect("write sample.txt");
+
+    // 1. Outer `Exec` `workdir` + V8 `cd(...)` with inner `workdir`, positional+alias dedup,
+    //    `StartLine` raw_text stripping, and Claude Code `grep` short flags (`-i`, `-C`, `-n`).
+    let (_, _, exec_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("codex-mcp-client/0.180.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "workdir": fx._root.path().to_string_lossy(),
+                    "code": r#"
+                        cd(".");
+                        const r1 = await tools.read("sample.txt", { file_path: "sample.txt", StartLine: 2, EndLine: 3, workdir: "nested" });
+                        const g1 = await tools.grep({ pattern: "LINE_TWO", SearchPath: "nested", head_limit: 5, output_mode: "content", "-i": true, "-C": 1, "-n": true });
+                        let conflictCaught = false;
+                        try {
+                            await tools.read("sample.txt", { file_path: "different.txt", workdir: "nested" });
+                        } catch (_) {
+                            conflictCaught = true;
+                        }
+                        return { raw: r1.raw_text, hits: g1.matches.length, conflictCaught };
+                    "#
+                }
+            }
+        }),
+    )
+    .await;
+    let exec_val: Value = serde_json::from_str(&exec_raw).expect("parse Exec JSON");
+    assert_ne!(exec_val["result"]["isError"], true, "{exec_raw}");
+    let out_txt = result_text(&exec_val);
+    assert!(
+        out_txt.contains("line_two") && out_txt.contains("line_three"),
+        "{out_txt}"
+    );
+    assert!(
+        !out_txt.contains("2: line_two"),
+        "StartLine hint must strip 2: prefix: {out_txt}"
+    );
+    assert!(
+        out_txt.contains("\"conflictCaught\":true")
+            || out_txt.contains("\"conflictCaught\": true")
+            || out_txt.contains("conflictCaught: true"),
+        "{out_txt}"
+    );
+
+    // 2. Conflicting outer `cwd` + `workdir` and `cell_id` + `session_id` fail closed.
+    let (_, _, dup_cwd_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("codex-mcp-client/0.180.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "cwd": fx._root.path().to_string_lossy(),
+                    "workdir": fx._root.path().to_string_lossy(),
+                    "code": "return 1;"
+                }
+            }
+        }),
+    )
+    .await;
+    let dup_cwd_val: Value = serde_json::from_str(&dup_cwd_raw).expect("parse dup cwd");
+    assert_eq!(dup_cwd_val["result"]["isError"], true, "{dup_cwd_raw}");
+
+    let (_, _, dup_wait_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("codex-mcp-client/0.180.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "Wait",
+                "arguments": {
+                    "cell_id": "c_123456",
+                    "session_id": "c_123456"
+                }
+            }
+        }),
+    )
+    .await;
+    let dup_wait_val: Value = serde_json::from_str(&dup_wait_raw).expect("parse dup wait");
+    assert_eq!(dup_wait_val["result"]["isError"], true, "{dup_wait_raw}");
+
+    // 3. Outer `Wait` with `session_id` decodes cleanly and records `session_id` alias rewrite.
+    let _ = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("codex-mcp-client/0.180.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "Wait",
+                "arguments": {
+                    "session_id": "c_deadbeef"
+                }
+            }
+        }),
+    )
+    .await;
+
+    fx.hand.audit.flush();
+    let snap = fx.hand.audit.telemetry().snapshot();
+    let codex_stats = snap
+        .by_agent
+        .get(&CodingAgentKind::Codex)
+        .expect("Codex telemetry bucket");
+    assert!(codex_stats.stats.alias_rewrites >= 5, "{snap:?}");
+    let alias_fields: Vec<&str> = snap
+        .top_alias_rewrites
+        .iter()
+        .map(|e| e.field.as_str())
+        .collect();
+    assert!(
+        alias_fields.contains(&"workdir") || alias_fields.contains(&"session_id"),
+        "expected workdir/session_id in top_alias_rewrites: {alias_fields:?}"
+    );
+}

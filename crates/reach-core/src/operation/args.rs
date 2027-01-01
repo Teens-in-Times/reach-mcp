@@ -339,7 +339,7 @@ args!(Empty {});
 
 args!(CancelArgs {
     /// Cell (`c_*`) or proc (`p_*`) ID.
-    #[serde(alias = "cell_id", alias = "proc_id")]
+    #[serde(alias = "cell_id", alias = "proc_id", alias = "session_id")]
     pub id: String,
 });
 

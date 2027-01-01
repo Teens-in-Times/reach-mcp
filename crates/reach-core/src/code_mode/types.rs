@@ -171,7 +171,7 @@ pub struct ExecArgs {
     #[serde(default)]
     pub inputs: InputsArg,
     /// Default existing dir.
-    #[serde(default)]
+    #[serde(default, alias = "workdir")]
     pub cwd: Option<PathBuf>,
     /// Yield ms (<=300000).
     #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
@@ -185,7 +185,7 @@ pub struct ExecArgs {
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
     /// `c_*`/`p_*` ID (omit to list).
-    #[serde(default, alias = "cell_id", alias = "proc_id")]
+    #[serde(default, alias = "cell_id", alias = "proc_id", alias = "session_id")]
     pub id: Option<String>,
     /// Wait ms (<=300000).
     #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]

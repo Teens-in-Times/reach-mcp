@@ -427,7 +427,7 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
             .execute_for(
                 &full,
                 "Sh",
-                json!({ "cmd": "echo alias_shell_ok", "timeout": 10 }),
+                json!({ "cmd": "echo alias_shell_ok", "timeout": 10_000 }),
             )
             .await
             .unwrap(),
@@ -513,15 +513,44 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
         );
     }
 
-    // 3. Shell `timeout > 300` red-line error vs `wait_seconds: 999` clamp to 300.
+    // 3. Shell `timeout` millisecond semantics + `< 100 ms` unit-disambiguation guard & upper-bound checks.
+    let ambig_timeout_err = h
+        .call_err(&full, "Sh", json!({ "cmd": "echo hi", "timeout": 10 }))
+        .await;
+    assert_eq!(ambig_timeout_err.code, Code::InvalidArguments);
+    assert!(
+        ambig_timeout_err.message.contains("timeout_ms")
+            && ambig_timeout_err.message.contains("timeout_s"),
+        "{}",
+        ambig_timeout_err.message
+    );
+
     let timeout_err = h
-        .call_err(&full, "Sh", json!({ "cmd": "echo hi", "timeout": 90000 }))
+        .call_err(
+            &full,
+            "Sh",
+            json!({ "cmd": "echo hi", "timeout": 90_000_000 }),
+        )
         .await;
     assert_eq!(timeout_err.code, Code::InvalidArguments);
     assert!(
-        timeout_err.message.contains("86400") || timeout_err.message.contains("timeout"),
+        timeout_err.message.contains("86400000") || timeout_err.message.contains("timeout"),
         "{}",
         timeout_err.message
+    );
+
+    let timeout_s_err = h
+        .call_err(
+            &full,
+            "Sh",
+            json!({ "cmd": "echo hi", "timeout_s": 90_000 }),
+        )
+        .await;
+    assert_eq!(timeout_s_err.code, Code::InvalidArguments);
+    assert!(
+        timeout_s_err.message.contains("86400"),
+        "{}",
+        timeout_s_err.message
     );
 
     let decoded_sh = crate::operation::Operation::decode(

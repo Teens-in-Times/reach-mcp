@@ -173,9 +173,15 @@
             copy[k] = payload[k];
           }
           const existingCwd = copy.cwd;
-          if (existingCwd === undefined || existingCwd === null) {
+          const existingWorkdir = copy.workdir;
+          const hasCwd = existingCwd !== undefined && existingCwd !== null;
+          const hasWorkdir = existingWorkdir !== undefined && existingWorkdir !== null;
+          if (!hasCwd && !hasWorkdir) {
             copy.cwd = cellCwd;
-          } else if (typeof existingCwd === "string") {
+          } else if (!hasCwd && hasWorkdir && typeof existingWorkdir === "string") {
+            const trimmed = apply(strTrim, existingWorkdir, []);
+            copy.workdir = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+          } else if (hasCwd && !hasWorkdir && typeof existingCwd === "string") {
             const trimmed = apply(strTrim, existingCwd, []);
             copy.cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
           }
@@ -185,12 +191,20 @@
 
       const wasRawRead =
         targetName === "read" && payload !== null && typeof payload === "object" && own(payload, "raw") === true;
+      const rawReadOff =
+        payload !== null && typeof payload === "object"
+          ? own(payload, "offset") !== undefined
+            ? own(payload, "offset")
+            : own(payload, "start_line") !== undefined
+              ? own(payload, "start_line")
+              : own(payload, "StartLine")
+          : undefined;
       const requestedReadOffset =
         targetName === "read" &&
         payload !== null &&
         typeof payload === "object" &&
         !own(payload, "tail")
-          ? own(payload, "offset")
+          ? rawReadOff
           : undefined;
       const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [

@@ -17,10 +17,34 @@
           `tools.${toolName}() options argument must be a plain object`,
         );
       }
+      const basePath = typeof own(base, "path") === "string" ? own(base, "path") : undefined;
+      const baseCmd = typeof own(base, "command") === "string" ? own(base, "command") : undefined;
       const optKeys = objectKeys(optsArg);
       for (let i = 0; i < optKeys.length; i++) {
         const k = own(optKeys, i);
-        merged[k] = own(optsArg, k);
+        const v = own(optsArg, k);
+        if (
+          basePath !== undefined &&
+          v === basePath &&
+          (k === "file_path" ||
+            k === "filePath" ||
+            k === "file" ||
+            k === "File" ||
+            k === "target_file" ||
+            k === "TargetFile" ||
+            k === "absolute_path" ||
+            k === "AbsolutePath")
+        ) {
+          continue;
+        }
+        if (
+          baseCmd !== undefined &&
+          v === baseCmd &&
+          (k === "cmd" || k === "command_line" || k === "CommandLine")
+        ) {
+          continue;
+        }
+        merged[k] = v;
       }
     }
     const baseKeys = objectKeys(base);

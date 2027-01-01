@@ -15,6 +15,7 @@ pub(crate) const KNOWN_HARNESS_PROBE_FIELDS: &[&str] = &[
     "explanation",
     "dangerouslyDisableSandbox",
     "sandbox_permissions",
+    "bypass_sandbox",
     "show_line_numbers",
     "view_range",
     "insert_line",
@@ -28,6 +29,19 @@ pub(crate) const KNOWN_HARNESS_PROBE_FIELDS: &[&str] = &[
     "output_mode",
     "multiline",
     "type",
+    "terminate",
+    "tty",
+    "login",
+    "justification",
+    "prefix_rule",
+    "wait_ms_before_async",
+    "instruction",
+    "pages",
+    "match_per_line",
+    "is_regex",
+    "excludes",
+    "extensions",
+    "max_depth",
 ];
 
 /// Case-insensitive sensitive substrings unconditionally blocked at Tier-2.
@@ -189,10 +203,15 @@ fn eq_ascii_alnum_ignore_case(a: &str, b: &str) -> bool {
     }
 }
 
+fn is_safe_grep_short_flag(raw: &str) -> bool {
+    matches!(raw, "-i" | "-C" | "-n" | "-A" | "-B")
+}
+
 pub(crate) fn is_safe_alias_bucket_key(raw: &str) -> bool {
-    is_valid_ident_shape(raw)
-        && !is_all_caps_env_like(raw)
-        && !contains_sensitive_substring(&raw.to_ascii_lowercase())
+    is_safe_grep_short_flag(raw)
+        || (is_valid_ident_shape(raw)
+            && !is_all_caps_env_like(raw)
+            && !contains_sensitive_substring(&raw.to_ascii_lowercase()))
 }
 
 fn levenshtein_ascii_lower(a_lower: &str, b: &str) -> usize {
@@ -224,6 +243,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "path",
             "file_path",
             "file",
+            "target_file",
+            "absolute_path",
             "offset",
             "start_line",
             "limit",
@@ -242,6 +263,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "since_sha256",
             "raw",
             "encoding",
+            "byte_offset",
+            "content_offset",
             "cwd",
             "workdir",
         ],
@@ -252,6 +275,9 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "dir",
             "directory",
             "root",
+            "search_directory",
+            "search_path",
+            "directory_path",
             "limit",
             "include_ignored",
             "include_hidden",
@@ -266,9 +292,14 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "dir",
             "directory",
             "root",
+            "search_path",
+            "search_directory",
+            "directory_path",
             "glob",
             "type",
             "limit",
+            "head_limit",
+            "output_mode",
             "fixed_strings",
             "case_insensitive",
             "ignore_case",
@@ -283,6 +314,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
         "Shell" | "shell" | "Sh" | "sh" => &[
             "command",
             "cmd",
+            "command_line",
             "argv",
             "shell",
             "cwd",
@@ -301,6 +333,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "pty",
             "command",
             "cmd",
+            "command_line",
             "program",
             "args",
             "argv",
@@ -315,7 +348,13 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
         "ProcRead" | "proc_read" => &[
             "id",
             "proc_id",
+            "terminal_id",
+            "session_id",
+            "command_id",
+            "task_id",
             "wait_ms",
+            "yield_time_ms",
+            "timeout_ms",
             "view",
             "cursor",
             "since_screen",
@@ -331,7 +370,14 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
         "ProcSend" | "proc_send" => &[
             "id",
             "proc_id",
+            "terminal_id",
+            "session_id",
+            "command_id",
+            "task_id",
             "text",
+            "input",
+            "content",
+            "chars",
             "paste",
             "key",
             "ctrl",
@@ -340,6 +386,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "close",
             "resize",
             "wait_ms",
+            "yield_time_ms",
+            "timeout_ms",
             "view",
             "encoding",
             "input_id",
@@ -350,7 +398,11 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "path",
             "file_path",
             "file",
+            "target_file",
+            "absolute_path",
             "content",
+            "text",
+            "code_content",
             "append",
             "overwrite",
             "expected_sha256",
@@ -364,20 +416,26 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "path",
             "file_path",
             "file",
+            "target_file",
+            "absolute_path",
             "old_string",
             "old_text",
             "old",
             "target",
             "search",
+            "target_content",
             "new_string",
             "new_text",
             "new",
             "replacement",
             "replace",
+            "replacement_content",
             "start_line",
             "end_line",
             "replace_all",
+            "allow_multiple",
             "edits",
+            "replacement_chunks",
             "files",
             "expected_sha256",
             "sha256",
@@ -390,6 +448,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "path",
             "file_path",
             "file",
+            "target_file",
+            "absolute_path",
             "expected_sha256",
             "sha256",
             "empty_dir",
@@ -414,6 +474,8 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "path",
             "file_path",
             "file",
+            "target_file",
+            "absolute_path",
             "ticket",
             "ttl_secs",
             "cwd",
@@ -434,6 +496,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "id",
             "cell_id",
             "proc_id",
+            "session_id",
             "wait_ms",
             "yield_time_ms",
             "timeout_ms",
@@ -442,7 +505,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "include_closed",
             "wait_for",
         ],
-        "Cancel" => &["id", "cell_id", "proc_id"],
+        "Cancel" => &["id", "cell_id", "proc_id", "session_id"],
         _ => &[],
     }
 }
@@ -459,6 +522,9 @@ pub(crate) fn classify_unknown_field_key(
     bad: &str,
     serde_candidates: &[&str],
 ) -> Option<String> {
+    if is_safe_grep_short_flag(bad) {
+        return Some(bad.to_owned());
+    }
     if !is_valid_ident_shape(bad) || is_all_caps_env_like(bad) {
         return None;
     }
