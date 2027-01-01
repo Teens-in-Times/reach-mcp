@@ -257,7 +257,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
     };
     let (id, token) = store.issue(&params.principal, &params.label, scopes, Some(ttl_secs))?;
     store.set_default_cwd(&id, parsed_default_cwd.clone())?;
-    let cred = store.credentials.get_mut(&id).expect("issued credential");
+    let cred = store
+        .credentials
+        .get_mut(&id)
+        .context("Issued credential missing from store")?;
     cred.path_mode = Some(resolved_path_mode);
     cred.roots = final_roots;
     cred.denied_paths = final_denied;
@@ -484,7 +487,7 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
         store
             .credentials
             .get_mut(&params.id)
-            .expect("credential")
+            .context("Credential not found")?
             .max_output_tokens = new_max_tokens;
     }
     let cred = store
@@ -545,5 +548,118 @@ mod tests {
             .expect_err("out-of-range ttl_hours must fail");
             assert!(err.to_string().contains("Invalid --ttl-hours"));
         }
+    }
+
+    #[test]
+    fn token_issue_and_roots_update_persist_credentials_and_reject_missing_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = reach_core::ReachHome::new(dir.path().to_path_buf());
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("mkdir ws");
+        let mut cfg = Config::for_home(&home, workspace.clone());
+        cfg.listen = "127.0.0.1:0".parse().expect("addr");
+        cfg.admin_listen = None;
+        let token_out = dir.path().join("issued.token");
+
+        let mut store = Store::default();
+        token_issue(
+            &cfg,
+            &mut store,
+            IssueParams {
+                principal: "bob".into(),
+                label: "ci-worker".into(),
+                preset: None,
+                scopes: Some(vec!["read".into()]),
+                ttl: None,
+                ttl_hours: 24,
+                ttl_seconds: None,
+                token_file: Some(token_out.clone()),
+                path_mode: Some("allow".into()),
+                roots: vec![workspace.clone()],
+                denied_paths: Vec::new(),
+                mode: Some("remote".into()),
+                surface: Some("unified".into()),
+                default_cwd: None,
+                max_output_tokens: Some("4096".into()),
+            },
+        )
+        .expect("token_issue succeeds");
+
+        assert_eq!(store.credentials.len(), 1);
+        let id = store.credentials.keys().next().expect("cred id").clone();
+        assert_eq!(store.credentials[&id].max_output_tokens, Some(4096));
+        let written_secret = std::fs::read_to_string(&token_out).expect("read token_file");
+        assert!(
+            !written_secret.trim().is_empty(),
+            "token_file must contain the issued secret"
+        );
+
+        token_roots(
+            &cfg,
+            &mut store,
+            RootsParams {
+                id: id.clone(),
+                path_mode: None,
+                roots: Vec::new(),
+                add: Vec::new(),
+                remove: Vec::new(),
+                denied_paths: Vec::new(),
+                mode: Some("code".into()),
+                surface: None,
+                default_cwd: None,
+                max_output_tokens: Some("8192".into()),
+            },
+        )
+        .expect("token_roots update succeeds");
+
+        let reloaded = Store::load(&cfg.auth_file).expect("reload store");
+        assert_eq!(reloaded.credentials[&id].max_output_tokens, Some(8192));
+        assert_eq!(
+            reloaded.credentials[&id].mode,
+            Some(reach_core::PromptMode::Code)
+        );
+
+        let missing_err = token_roots(
+            &cfg,
+            &mut store,
+            RootsParams {
+                id: "cred_nonexistent".into(),
+                path_mode: None,
+                roots: Vec::new(),
+                add: Vec::new(),
+                remove: Vec::new(),
+                denied_paths: Vec::new(),
+                mode: None,
+                surface: None,
+                default_cwd: None,
+                max_output_tokens: Some("2048".into()),
+            },
+        )
+        .expect_err("missing credential must fail");
+        assert!(missing_err.to_string().contains("Credential not found"));
+
+        token_revoke(&cfg, &mut store, id.clone()).expect("revoke credential");
+        let revoked_err = token_roots(
+            &cfg,
+            &mut store,
+            RootsParams {
+                id: id.clone(),
+                path_mode: None,
+                roots: Vec::new(),
+                add: Vec::new(),
+                remove: Vec::new(),
+                denied_paths: Vec::new(),
+                mode: None,
+                surface: None,
+                default_cwd: None,
+                max_output_tokens: Some("2048".into()),
+            },
+        )
+        .expect_err("revoked credential must fail");
+        assert!(
+            revoked_err
+                .to_string()
+                .contains("Credential not found or already revoked")
+        );
     }
 }

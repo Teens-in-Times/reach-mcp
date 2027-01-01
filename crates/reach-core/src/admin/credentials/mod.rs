@@ -197,7 +197,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                 let cred = store
                     .credentials
                     .get_mut(&id)
-                    .expect("issued credential");
+                    .ok_or_else(|| internal("Issued credential missing from store"))?;
                 cred.path_mode = Some(path_mode);
                 cred.roots = roots;
                 cred.denied_paths = denied_paths;
@@ -280,7 +280,10 @@ pub(super) async fn rotate(
                 let (new, token) = store
                     .issue(&old.principal, &old.label, old.scopes, ttl)
                     .map_err(internal)?;
-                let new_cred = store.credentials.get_mut(&new).expect("new credential");
+                let new_cred = store
+                    .credentials
+                    .get_mut(&new)
+                    .ok_or_else(|| internal("Rotated credential missing from store"))?;
                 new_cred.path_mode = Some(old_path_mode);
                 new_cred.roots = old.roots;
                 new_cred.denied_paths = old.denied_paths;
@@ -301,7 +304,12 @@ pub(super) async fn rotate(
                 store
                     .credentials
                     .get_mut(&target_id)
-                    .expect("old credential")
+                    .ok_or_else(|| {
+                        fail(
+                            StatusCode::NOT_FOUND,
+                            "Credential not found or already revoked",
+                        )
+                    })?
                     .revoked = true;
                 Ok((new, token, policy))
             })

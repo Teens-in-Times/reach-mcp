@@ -830,6 +830,70 @@ async fn admin_auth_filters_non_hex_cookies_before_cap_and_rejects_bad_session_f
     assert_eq!(s, 401);
 }
 
+#[tokio::test]
+async fn credential_issue_rotate_preserves_policy_and_rejects_stale_or_missing_id() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+
+    let (status, issued, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({
+            "label": "rotatable-worker",
+            "principal": "worker-1",
+            "scopes": ["read"],
+            "ttl_hours": 12,
+            "mode": "remote",
+            "surface": "unified",
+            "max_output_tokens": 4096
+        })),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        Some(&origin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "issue failed: {issued}");
+    let old_id = issued["id"].as_str().expect("issued id").to_owned();
+    assert_eq!(issued["max_output_tokens"], 4096);
+    assert_eq!(issued["mode"], "remote");
+    assert_eq!(issued["surface"], "unified");
+
+    let (rot_status, rotated, _) = request(
+        &f,
+        &format!("/api/credentials/{old_id}/rotate"),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        Some(&origin),
+    )
+    .await;
+    assert_eq!(rot_status, StatusCode::OK, "rotate failed: {rotated}");
+    let new_id = rotated["id"].as_str().expect("rotated id");
+    assert_ne!(new_id, old_id);
+    assert_eq!(rotated["max_output_tokens"], 4096);
+    assert_eq!(rotated["mode"], "remote");
+    assert_eq!(rotated["surface"], "unified");
+
+    // Rotating the now-revoked old credential or a nonexistent ID returns 404 cleanly.
+    for bad_id in [old_id.as_str(), "cred_does_not_exist"] {
+        let (bad_status, bad_body, _) = request(
+            &f,
+            &format!("/api/credentials/{bad_id}/rotate"),
+            Some(json!({})),
+            Some(&cookie),
+            Some(&session),
+            Some(&csrf),
+            Some(&origin),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::NOT_FOUND, "bad_id={bad_id}");
+        assert_eq!(bad_body["error"], "Credential not found or already revoked");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn admin_prepare_creates_tickets_file_with_0o600_permissions() {

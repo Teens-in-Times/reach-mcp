@@ -12,11 +12,10 @@ const PROD_LINE_BUDGET: usize = 1600;
 const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
-/// Monotonic ratchet ceiling for legacy `.expect(` calls in non-test production Rust code.
-/// New production code must propagate errors via `Result` rather than introducing `.expect(`.
-/// If legacy `.expect(` sites are refactored away, lower this ceiling; never increase it.
+/// Zero-tolerance ceiling for `.expect(` calls in non-test production Rust code across the workspace.
+/// Production code must propagate errors via `Result` rather than introducing `.expect(`; never increase this ceiling.
 const PROD_EXPECT_RATCHET: &[(&str, usize)] = &[
-    ("crates/reach-core/src", 29),
+    ("crates/reach-core/src", 0),
     ("crates/reach-connect/src", 0),
 ];
 

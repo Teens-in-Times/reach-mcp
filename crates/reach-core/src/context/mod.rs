@@ -40,32 +40,30 @@ pub struct ErrorSnippet {
     pub snippet: String,
 }
 
-static PATTERNS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
-    [
-        // Python tracebacks: File "path/to/file.py", line 42
-        Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).expect("python error regex"),
-        // Node.js / ESM file:// URLs: `at file:///abs/path/file.mjs:12:5` or `at fn (file:///C:/path/file.mjs:12:5)`
-        Regex::new(r#"(?m)(?:^|[\s(>\["'])(file://(?:localhost)?/(?:[A-Za-z]:)?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
-            .expect("file url error regex"),
-        // MSVC / MSBuild / TypeScript (`tsc`): path/to/file.ts(42,10) or file.cpp(42)
-        Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
-            .expect("msvc error regex"),
-        // Rust / Go / TS (`tsc --pretty`) / JS / pytest / gcc / clang / ESLint: `--> path:42:10` or `path:42`
-        Regex::new(r#"(?m)(?:^|[\s(>\["']|-->\s*)((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
-            .expect("colon error regex"),
-        // MSVC / MSBuild / TS absolute paths with single-space segments
-        Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
-            .expect("msvc abs spaced error regex"),
-        // MSVC / MSBuild / TS relative paths with single-space segments (anchored)
-        Regex::new(r#"(?m)(?:^[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
-            .expect("msvc rel spaced error regex"),
-        // Colon absolute paths with single-space segments
-        Regex::new(r#"(?m)(?:^|[\s(>\["']|-->[ \t]*)((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
-            .expect("colon abs spaced error regex"),
-        // Colon relative paths with single-space segments (anchored, including Node.js `at <path>:line:col`)
-        Regex::new(r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*|\bat[ \t]+)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
-            .expect("colon rel spaced error regex"),
-    ]
+const PATTERN_SOURCES: &[&str] = &[
+    // Python tracebacks: File "path/to/file.py", line 42
+    r#"File "([^"\r\n]+)", line (\d+)"#,
+    // Node.js / ESM file:// URLs: `at file:///abs/path/file.mjs:12:5` or `at fn (file:///C:/path/file.mjs:12:5)`
+    r#"(?m)(?:^|[\s(>\["'])(file://(?:localhost)?/(?:[A-Za-z]:)?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#,
+    // MSVC / MSBuild / TypeScript (`tsc`): path/to/file.ts(42,10) or file.cpp(42)
+    r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
+    // Rust / Go / TS (`tsc --pretty`) / JS / pytest / gcc / clang / ESLint: `--> path:42:10` or `path:42`
+    r#"(?m)(?:^|[\s(>\["']|-->\s*)((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#,
+    // MSVC / MSBuild / TS absolute paths with single-space segments
+    r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
+    // MSVC / MSBuild / TS relative paths with single-space segments (anchored)
+    r#"(?m)(?:^[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
+    // Colon absolute paths with single-space segments
+    r#"(?m)(?:^|[\s(>\["']|-->[ \t]*)((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#,
+    // Colon relative paths with single-space segments (anchored, including Node.js `at <path>:line:col`)
+    r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*|\bat[ \t]+)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#,
+];
+
+static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    PATTERN_SOURCES
+        .iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect()
 });
 
 const POSIX_TOOLS: &[&str] = &[
@@ -73,26 +71,24 @@ const POSIX_TOOLS: &[&str] = &[
     "uniq", "xargs", "tr", "tee", "diff", "patch", "which",
 ];
 
-static ENV_ASSIGN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^[A-Za-z_][A-Za-z0-9_]*="#).expect("env assign regex"));
+static ENV_ASSIGN_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"^[A-Za-z_][A-Za-z0-9_]*="#).ok());
 
-static PS_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)the term '([^'\r\n]+)' is not recognized"#).expect("ps term regex")
-});
+static PS_TERM_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)the term '([^'\r\n]+)' is not recognized"#).ok());
 
-static CMD_NOT_RECOGNIZED_RE: LazyLock<Regex> = LazyLock::new(|| {
+static CMD_NOT_RECOGNIZED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?i)['"]([^'"\r\n]+)['"] is not recognized as an internal or external command"#)
-        .expect("cmd not recognized regex")
+        .ok()
 });
 
-static POSIX_CMD_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?im)(?:^|:\s*)([A-Za-z0-9_./\\-]+):\s*command not found\b"#)
-        .expect("posix command not found regex")
+static POSIX_CMD_NOT_FOUND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?im)(?:^|:\s*)([A-Za-z0-9_./\\-]+):\s*command not found\b"#).ok()
 });
 
-static POSIX_BARE_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+static POSIX_BARE_NOT_FOUND_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?im)^(?:(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]*[/\\])?(?:sh|dash|ash|zsh|bash)(?:\.exe)?:(?:[^\r\n:]*:)*\s*([A-Za-z0-9_./\\-]+):\s*not found\b"#)
-        .expect("posix bare not found regex")
+        .ok()
 });
 
 fn percent_decode_path(s: &str) -> String {
@@ -197,11 +193,14 @@ pub fn diagnose_shell_error(
     if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd))
         && (ps_not_found || (is_ps_shell && stderr_lower.contains("is not recognized")))
     {
-        let term_is_env_assign = PS_TERM_RE
-            .captures_iter(stderr)
-            .filter_map(|c| c.get(1))
-            .any(|m| ENV_ASSIGN_RE.is_match(m.as_str().trim()));
-        let cmd_starts_env_assign = command.is_some_and(|c| ENV_ASSIGN_RE.is_match(c.trim_start()));
+        let is_env_assign = |s: &str| ENV_ASSIGN_RE.as_ref().is_some_and(|re| re.is_match(s));
+        let term_is_env_assign = PS_TERM_RE.as_ref().is_some_and(|ps_re| {
+            ps_re
+                .captures_iter(stderr)
+                .filter_map(|c| c.get(1))
+                .any(|m| is_env_assign(m.as_str().trim()))
+        });
+        let cmd_starts_env_assign = command.is_some_and(|c| is_env_assign(c.trim_start()));
         if term_is_env_assign || cmd_starts_env_assign {
             return Some(
                 "PowerShell does not support POSIX 'VAR=val cmd' syntax; pass env: { ... } or set shell: \"bash\"."
@@ -231,8 +230,10 @@ pub fn diagnose_shell_error(
         || stderr.contains("CommandNotFoundException")
         || stderr_lower.contains("not found");
     if has_not_found_marker {
-        let find_in_regex = |re: &Regex| {
-            re.captures_iter(stderr)
+        let find_in_regex = |re_opt: &Option<Regex>| {
+            re_opt
+                .as_ref()?
+                .captures_iter(stderr)
                 .filter_map(|c| c.get(1))
                 .find_map(|m| find_posix_tool(m.as_str()))
         };
