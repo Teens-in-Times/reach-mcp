@@ -1,4 +1,4 @@
-# Reach (`v0.4.11`) Architecture
+# Reach (`v0.4.12`) Architecture
 
 Reach is a standalone, AI-native Rust MCP execution plane split into two strictly
 decoupled workspace crates (Layout A) with zero mutual dependencies, zero
