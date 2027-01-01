@@ -7,11 +7,11 @@
 //!   `<node>.<epoch>.<exp_hex>.<mac16>`.
 //! - `Explore` / `Exec` / `Wait` / `Cancel` verify the `lease` (or fall back to `default_peer`
 //!   in `auto_default` mode), strip `lease` from arguments, enforce `NodePolicy` (`paused` /
-//!   `read_only`), maintain per-`(peer, broker_token)` upstream MCP `Mcp-Session-Id` state,
-//!   forward standard JSON-RPC to the target host's `/mcp`, and prefix text output with
-//!   `[node=<name>]`.
+//!   `read_only`), maintain per-`(peer, broker_token, client_profile, routes)` upstream MCP
+//!   `Mcp-Session-Id` state, forward standard JSON-RPC to the target host's `/mcp`, and prefix
+//!   text output with `[node=<name>]`.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -20,25 +20,24 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     fleet_schema::{FleetMode, FleetSurface, fleet_instructions, fleet_tools_list},
+    fleet_upstream::{
+        extract_rpc_object, read_bounded_request_body, send_upstream_mcp_json,
+        write_http_json_with_extra_header,
+    },
     gateway::{GatewayPeerTable, PreparedPeer, validate_peer_name},
     gateway_auth::{BrokerToken, NodePolicy},
     gateway_http::{
-        LOCAL_WRITE_TIMEOUT, RequestBodyFraming, UPSTREAM_WRITE_TIMEOUT, find_header_end,
-        write_http_json_response, write_http_unauthorized_json_response,
+        LOCAL_WRITE_TIMEOUT, RequestBodyFraming, write_http_json_response,
+        write_http_unauthorized_json_response,
     },
-    gateway_routes::{RouteDialOutcome, dial_peer_routes},
 };
 use crate::{
     crypto::{ct_eq, hex_decode_fixed, hex_encode, hmac_sha256_sign, random_bytes, sha256},
-    forward::MeteredStream,
     fs_util::{read_regular_file_bounded, write_file_atomic},
     status::ConnectStatus,
     sync_util::lock_or_recover,
@@ -49,13 +48,12 @@ pub const MIN_FLEET_LEASE_TTL_SECS: u64 = 60;
 pub const MAX_FLEET_LEASE_TTL_SECS: u64 = 86_400;
 
 const LEASE_DOMAIN: &[u8] = b"reach-fleet-lease-v1";
-const MAX_FLEET_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const SELECT_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_CACHE_IDLE_TTL: Duration = Duration::from_secs(1_800);
 const ENV_CACHE_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_SESSION_CACHE_ENTRIES: usize = 64;
+const MAX_CLIENT_SESSIONS: usize = 64;
 
 /// Runtime configuration for `/fleet/mcp` on a gateway listener.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,14 +228,32 @@ impl FleetLeaseSigner {
     }
 }
 
-const MAX_SESSION_CACHE_ENTRIES: usize = 64;
-
 #[derive(Clone, Debug)]
 struct CachedUpstreamSession {
     session_id: String,
     env_summary: Option<String>,
     env_fetched_at: Instant,
     last_used: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct FleetClientContext {
+    client_info: Option<Value>,
+    user_agent: Option<String>,
+    last_used: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedCallerProfile {
+    client_info: Value,
+    user_agent: Option<String>,
+    cache_tag: String,
+}
+
+#[derive(Default)]
+struct ClientProfileRegistry {
+    by_session: HashMap<String, FleetClientContext>,
+    by_ua: HashMap<String, FleetClientContext>,
 }
 
 type SessionCacheKey = (String, [u8; 32], String, String);
@@ -248,13 +264,13 @@ type SessionCacheMap = HashMap<SessionCacheKey, CachedUpstreamSession>;
 pub(super) struct FleetRuntime {
     pub(super) config: FleetConfig,
     pub(super) signer: FleetLeaseSigner,
-    /// Keyed by `(peer_lower, broker_token_sha256, client_name_lower, routes_sig)` so policy/token
-    /// changes, client host-profile switches, or peer route re-pointing never reuse a stale or
-    /// differently-privileged upstream MCP session.
+    /// Keyed by `(peer_lower, broker_token_sha256, caller_cache_tag, routes_sig)` so policy/token
+    /// changes, per-session/per-UA client profiles, or peer route re-pointing never reuse a stale
+    /// or differently-clamped upstream MCP session.
     sessions: Arc<Mutex<SessionCacheMap>>,
-    /// Most recent `clientInfo` observed from `/fleet/mcp` `initialize`, forwarded upstream so
-    /// target `reach-core` hosts apply accurate host-adaptive output token profiles.
-    client_info: Arc<Mutex<Option<Value>>>,
+    /// Per-`Mcp-Session-Id` (and per-`User-Agent` stateless fallback) `clientInfo` table so
+    /// concurrent clients (e.g. Claude Code + Antigravity) never overwrite each other's caps.
+    clients: Arc<Mutex<ClientProfileRegistry>>,
 }
 
 impl FleetRuntime {
@@ -272,25 +288,125 @@ impl FleetRuntime {
         let sessions = prev
             .map(|p| Arc::clone(&p.sessions))
             .unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new())));
-        let client_info = prev
-            .map(|p| Arc::clone(&p.client_info))
-            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        let clients = prev
+            .map(|p| Arc::clone(&p.clients))
+            .unwrap_or_else(|| Arc::new(Mutex::new(ClientProfileRegistry::default())));
         Ok(Self {
             config,
             signer,
             sessions,
-            client_info,
+            clients,
         })
     }
 
-    fn current_client_name_lower(&self) -> String {
-        lock_or_recover(&self.client_info)
-            .as_ref()
-            .and_then(|v| v.get("name"))
+    fn register_client_initialize(
+        &self,
+        client_info: Option<Value>,
+        user_agent: Option<&str>,
+    ) -> Option<String> {
+        let sid = random_bytes::<16>()
+            .ok()
+            .map(|b| format!("fs_{}", hex_encode(&b)));
+        let now = Instant::now();
+        let rec = FleetClientContext {
+            client_info: client_info.filter(Value::is_object),
+            user_agent: user_agent.map(str::to_owned),
+            last_used: now,
+        };
+        let mut reg = lock_or_recover(&self.clients);
+        reg.by_session
+            .retain(|_, v| now.duration_since(v.last_used) <= SESSION_CACHE_IDLE_TTL);
+        reg.by_ua
+            .retain(|_, v| now.duration_since(v.last_used) <= SESSION_CACHE_IDLE_TTL);
+
+        if let Some(ref s) = sid {
+            if reg.by_session.len() >= MAX_CLIENT_SESSIONS
+                && !reg.by_session.contains_key(s)
+                && let Some(oldest) = reg
+                    .by_session
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                reg.by_session.remove(&oldest);
+            }
+            reg.by_session.insert(s.clone(), rec.clone());
+        }
+
+        if let Some(ua_key) = cacheable_agent_user_agent_key(user_agent) {
+            if reg.by_ua.len() >= MAX_CLIENT_SESSIONS
+                && !reg.by_ua.contains_key(&ua_key)
+                && let Some(oldest) = reg
+                    .by_ua
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                reg.by_ua.remove(&oldest);
+            }
+            reg.by_ua.insert(ua_key, rec);
+        }
+        sid
+    }
+
+    fn resolve_caller_profile(
+        &self,
+        mcp_session_id: Option<&str>,
+        req_user_agent: Option<&str>,
+    ) -> ResolvedCallerProfile {
+        let now = Instant::now();
+        let mut reg = lock_or_recover(&self.clients);
+        let matched = mcp_session_id
+            .and_then(|sid| {
+                let entry = reg.by_session.get_mut(sid)?;
+                if now.duration_since(entry.last_used) > SESSION_CACHE_IDLE_TTL {
+                    return None;
+                }
+                entry.last_used = now;
+                Some(entry.clone())
+            })
+            .or_else(|| {
+                let ua_key = cacheable_agent_user_agent_key(req_user_agent)?;
+                let entry = reg.by_ua.get_mut(&ua_key)?;
+                if now.duration_since(entry.last_used) > SESSION_CACHE_IDLE_TTL {
+                    return None;
+                }
+                entry.last_used = now;
+                Some(entry.clone())
+            });
+        drop(reg);
+
+        let effective_ua = req_user_agent
+            .map(str::to_owned)
+            .or_else(|| matched.as_ref().and_then(|m| m.user_agent.clone()));
+        let client_info = matched.and_then(|m| m.client_info).unwrap_or_else(|| {
+            json!({
+                "name": "reach-fleet-gateway",
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        });
+        let name_lower = client_info
+            .get("name")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "reach-fleet-gateway".to_owned())
+            .unwrap_or_else(|| "reach-fleet-gateway".to_owned());
+        let title_lower = client_info
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ua_lower = effective_ua
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let cache_tag = format!("{name_lower}|{title_lower}|{ua_lower}");
+
+        ResolvedCallerProfile {
+            client_info,
+            user_agent: effective_ua,
+            cache_tag,
+        }
     }
 
     fn get_cached_session(&self, key: &SessionCacheKey) -> Option<CachedUpstreamSession> {
@@ -329,8 +445,10 @@ pub(super) struct FleetHttpRequest {
     pub(super) method: String,
     pub(super) body_framing: RequestBodyFraming,
     pub(super) auth_header: Option<String>,
-    /// Safe Reach override headers (`X-Reach-{Mode,Surface,Cwd,Max-Output-Tokens}`) forwarded
-    /// upstream on `tools/call`.
+    pub(super) mcp_session_id: Option<String>,
+    pub(super) user_agent: Option<String>,
+    /// Safe Reach override headers (`X-Reach-{Mode,Cwd,Max-Output-Tokens,Call-Limit-Ms}`)
+    /// forwarded upstream on `tools/call`.
     pub(super) forward_headers: Vec<(String, String)>,
 }
 
@@ -383,6 +501,9 @@ pub(super) async fn handle_fleet_request(
     }
 
     if req.method == "DELETE" {
+        if let Some(sid) = req.mcp_session_id.as_deref() {
+            lock_or_recover(&fleet.clients).by_session.remove(sid);
+        }
         write_http_json_response(&mut local, "200 OK", r#"{"ok":true}"#, false).await?;
         return Ok(());
     }
@@ -447,11 +568,13 @@ pub(super) async fn handle_fleet_request(
     }
     let req_id = id.unwrap_or(Value::Null);
 
+    let mut issued_session_id: Option<String> = None;
     let response_json = match method {
         "initialize" => {
-            if let Some(ci) = params.get("clientInfo").filter(|v| v.is_object()) {
-                *lock_or_recover(&fleet.client_info) = Some(ci.clone());
-            }
+            issued_session_id = fleet.register_client_initialize(
+                params.get("clientInfo").cloned(),
+                req.user_agent.as_deref(),
+            );
             let proto = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -482,11 +605,14 @@ pub(super) async fn handle_fleet_request(
             }
         }),
         "tools/call" => {
+            let caller = fleet
+                .resolve_caller_profile(req.mcp_session_id.as_deref(), req.user_agent.as_deref());
             handle_fleet_tool_call(
                 req_id,
                 params,
                 &table,
                 &fleet,
+                &caller,
                 &req.forward_headers,
                 status.as_ref(),
                 &stop,
@@ -496,15 +622,74 @@ pub(super) async fn handle_fleet_request(
         other => jsonrpc_error(req_id, -32601, format!("Method not found: {other}")),
     };
 
-    write_http_json_response(&mut local, "200 OK", &response_json.to_string(), false).await?;
+    let extra_hdr = issued_session_id
+        .as_deref()
+        .map(|sid| ("Mcp-Session-Id", sid));
+    write_http_json_with_extra_header(&mut local, "200 OK", extra_hdr, &response_json.to_string())
+        .await?;
     Ok(())
 }
 
+fn cacheable_agent_user_agent_key(raw_ua: Option<&str>) -> Option<String> {
+    let lower = raw_ua?.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let bare_prod = lower.split(['/', ' ']).next().unwrap_or("");
+    if matches!(
+        bare_prod,
+        "reqwest"
+            | "node"
+            | "undici"
+            | "curl"
+            | "python-httpx"
+            | "python-requests"
+            | "python-urllib"
+            | "go-http-client"
+            | "axios"
+            | "okhttp"
+            | "mozilla"
+    ) {
+        return None;
+    }
+    Some(lower)
+}
+
+fn is_valid_cell_cancel_id(raw: &str) -> bool {
+    raw.trim()
+        .strip_prefix("c_")
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_read_only_allowed_cancel_target(args: &Map<String, Value>) -> bool {
+    let mut saw_cell_id = false;
+    for (k, v) in args {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "id" | "cell_id" => {
+                let Some(s) = v.as_str() else {
+                    return false;
+                };
+                if !is_valid_cell_cancel_id(s) {
+                    return false;
+                }
+                saw_cell_id = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_cell_id
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_fleet_tool_call(
     req_id: Value,
     params: Value,
     table: &GatewayPeerTable,
     fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
     forward_headers: &[(String, String)],
     status: Option<&ConnectStatus>,
     stop: &CancellationToken,
@@ -519,7 +704,7 @@ async fn handle_fleet_tool_call(
         .unwrap_or_default();
 
     if tool_name == "SelectNode" {
-        return handle_select_node(req_id, &raw_args, table, fleet, status, stop).await;
+        return handle_select_node(req_id, &raw_args, table, fleet, caller, status, stop).await;
     }
 
     let allowed_tool = match fleet.config.surface {
@@ -619,6 +804,19 @@ async fn handle_fleet_tool_call(
     // - On Split surface, deny `Exec` directly at the gateway (caller uses `Explore`).
     // - On Unified surface, rewrite `Exec` -> `Explore` with `X-Reach-Surface: split` so upstream
     //   `reach-core` enforces a read-only sandbox even if `read_only_token_file` is mis-scoped.
+    // - On `Cancel`, allow cancelling read-only `c_*` cells while blocking `p_*` process kills.
+    if target_peer.policy == NodePolicy::ReadOnly
+        && tool_name == "Cancel"
+        && !is_read_only_allowed_cancel_target(&clean_args)
+    {
+        return tool_call_error(
+            req_id,
+            format!(
+                "Node '{}' has policy 'read_only': Cancel is restricted to read-only cells (c_*); closing processes (p_*) is denied.",
+                target_peer.name
+            ),
+        );
+    }
     let (upstream_tool_name, forced_surface) = if target_peer.policy == NodePolicy::ReadOnly
         && tool_name == "Exec"
     {
@@ -656,6 +854,7 @@ async fn handle_fleet_tool_call(
         forced_surface,
         Value::Object(clean_args),
         fleet,
+        caller,
         forward_headers,
         status,
         stop,
@@ -684,6 +883,7 @@ async fn handle_select_node(
     args: &Map<String, Value>,
     table: &GatewayPeerTable,
     fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
     status: Option<&ConnectStatus>,
     stop: &CancellationToken,
 ) -> Value {
@@ -728,7 +928,7 @@ async fn handle_select_node(
 
     // Best-effort fast probe of target host metadata (cached 5m) so the caller learns OS/shell/cwd.
     let env_summary = if let Some(tok) = peer.broker_token.as_ref() {
-        probe_peer_env_cached(&peer, tok, fleet, status, stop).await
+        probe_peer_env_cached(&peer, tok, fleet, caller, status, stop).await
     } else {
         None
     };
@@ -812,12 +1012,12 @@ fn peer_routes_signature(peer: &PreparedPeer) -> String {
 fn token_cache_key(
     peer: &PreparedPeer,
     token: &BrokerToken,
-    fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
 ) -> SessionCacheKey {
     (
         peer.name.to_ascii_lowercase(),
         sha256(token.header_line().as_bytes()),
-        fleet.current_client_name_lower(),
+        caller.cache_tag.clone(),
         peer_routes_signature(peer),
     )
 }
@@ -826,10 +1026,11 @@ async fn probe_peer_env_cached(
     peer: &PreparedPeer,
     broker_token: &BrokerToken,
     fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
     status: Option<&ConnectStatus>,
     stop: &CancellationToken,
 ) -> Option<String> {
-    let key = token_cache_key(peer, broker_token, fleet);
+    let key = token_cache_key(peer, broker_token, caller);
     if let Some(cached) = fleet.get_cached_session(&key)
         && cached.env_fetched_at.elapsed() <= ENV_CACHE_TTL
         && cached.env_summary.is_some()
@@ -838,7 +1039,7 @@ async fn probe_peer_env_cached(
     }
     match tokio::time::timeout(
         SELECT_NODE_PROBE_TIMEOUT,
-        establish_upstream_session(peer, broker_token, fleet, status, stop),
+        establish_upstream_session(peer, broker_token, fleet, caller, status, stop),
     )
     .await
     {
@@ -851,17 +1052,10 @@ async fn establish_upstream_session(
     peer: &PreparedPeer,
     broker_token: &BrokerToken,
     fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
     status: Option<&ConnectStatus>,
     stop: &CancellationToken,
 ) -> Result<CachedUpstreamSession> {
-    let client_info = lock_or_recover(&fleet.client_info)
-        .clone()
-        .unwrap_or_else(|| {
-            json!({
-                "name": "reach-fleet-gateway",
-                "version": env!("CARGO_PKG_VERSION"),
-            })
-        });
     let init_payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -869,13 +1063,21 @@ async fn establish_upstream_session(
         "params": {
             "protocolVersion": DEFAULT_MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": client_info,
+            "clientInfo": caller.client_info,
         }
     });
-    let init_resp =
-        send_upstream_mcp_json(peer, broker_token, None, &[], &init_payload, status, stop)
-            .await
-            .context("upstream MCP initialize failed")?;
+    let init_resp = send_upstream_mcp_json(
+        peer,
+        broker_token,
+        None,
+        caller.user_agent.as_deref(),
+        &[],
+        &init_payload,
+        status,
+        stop,
+    )
+    .await
+    .context("upstream MCP initialize failed")?;
 
     ensure!(
         (200..300).contains(&init_resp.status_code),
@@ -901,6 +1103,7 @@ async fn establish_upstream_session(
             peer,
             broker_token,
             Some(&session_id),
+            caller.user_agent.as_deref(),
             &[],
             &notif,
             status,
@@ -916,7 +1119,7 @@ async fn establish_upstream_session(
         env_fetched_at: now,
         last_used: now,
     };
-    fleet.put_cached_session(token_cache_key(peer, broker_token, fleet), cached.clone());
+    fleet.put_cached_session(token_cache_key(peer, broker_token, caller), cached.clone());
     Ok(cached)
 }
 
@@ -942,14 +1145,15 @@ async fn forward_mcp_tool_call(
     effective_surface: FleetSurface,
     arguments: Value,
     fleet: &FleetRuntime,
+    caller: &ResolvedCallerProfile,
     forward_headers: &[(String, String)],
     status: Option<&ConnectStatus>,
     stop: &CancellationToken,
 ) -> Result<Value> {
-    let cache_key = token_cache_key(peer, broker_token, fleet);
+    let cache_key = token_cache_key(peer, broker_token, caller);
     let mut session = match fleet.get_cached_session(&cache_key) {
         Some(s) => s,
-        None => establish_upstream_session(peer, broker_token, fleet, status, stop).await?,
+        None => establish_upstream_session(peer, broker_token, fleet, caller, status, stop).await?,
     };
 
     let call_payload = json!({
@@ -978,6 +1182,7 @@ async fn forward_mcp_tool_call(
         peer,
         broker_token,
         sid_opt,
+        caller.user_agent.as_deref(),
         &effective_headers,
         &call_payload,
         status,
@@ -985,15 +1190,23 @@ async fn forward_mcp_tool_call(
     )
     .await?;
 
-    // If upstream restarted and evicted our cached Mcp-Session-Id, re-initialize and retry once.
-    if (resp.status_code == 400 || resp.status_code == 404) && !session.session_id.is_empty() {
+    // If upstream restarted and evicted our cached Mcp-Session-Id (HTTP 404 per MCP Streamable
+    // HTTP, or HTTP 400 explicitly citing an invalid/expired session), re-initialize and retry once.
+    let session_evicted = resp.status_code == 404
+        || (resp.status_code == 400
+            && String::from_utf8_lossy(&resp.body)
+                .to_ascii_lowercase()
+                .contains("session"));
+    if session_evicted && !session.session_id.is_empty() {
         fleet.invalidate_session(&cache_key);
-        session = establish_upstream_session(peer, broker_token, fleet, status, stop).await?;
+        session =
+            establish_upstream_session(peer, broker_token, fleet, caller, status, stop).await?;
         let retry_sid = (!session.session_id.is_empty()).then_some(session.session_id.as_str());
         resp = send_upstream_mcp_json(
             peer,
             broker_token,
             retry_sid,
+            caller.user_agent.as_deref(),
             &effective_headers,
             &call_payload,
             status,
@@ -1012,231 +1225,6 @@ async fn forward_mcp_tool_call(
         obj.insert("id".to_owned(), req_id.clone());
     }
     Ok(rpc_val)
-}
-
-struct UpstreamHttpResponse {
-    status_code: u16,
-    content_type: String,
-    session_id: Option<String>,
-    body: Vec<u8>,
-}
-
-async fn send_upstream_mcp_json(
-    peer: &PreparedPeer,
-    broker_token: &BrokerToken,
-    session_id: Option<&str>,
-    forward_headers: &[(String, String)],
-    payload: &Value,
-    status: Option<&ConnectStatus>,
-    stop: &CancellationToken,
-) -> Result<UpstreamHttpResponse> {
-    let body_bytes = serde_json::to_vec(payload)?;
-    let mut head = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n{}",
-        body_bytes.len(),
-        broker_token.header_line()
-    );
-    if let Some(sid) = session_id {
-        head.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
-    }
-    for (k, v) in forward_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("\r\n");
-
-    let _stream_guard = status.map(ConnectStatus::enter_stream);
-    let upstream = match dial_peer_routes(&peer.name, &peer.routes, stop).await {
-        RouteDialOutcome::Connected(dialed) => dialed.stream,
-        RouteDialOutcome::Cancelled => bail!("gateway shutting down"),
-        RouteDialOutcome::Failed { err, .. } => return Err(err),
-    };
-
-    if let Some(st) = status {
-        let metrics = st.metrics();
-        let mut metered = MeteredStream::new(
-            upstream,
-            Arc::clone(&metrics.bytes_rx),
-            Arc::clone(&metrics.bytes_tx),
-        );
-        execute_upstream_http_io(&mut metered, head.as_bytes(), &body_bytes, stop).await
-    } else {
-        let mut stream = upstream;
-        execute_upstream_http_io(&mut stream, head.as_bytes(), &body_bytes, stop).await
-    }
-}
-
-async fn execute_upstream_http_io<S>(
-    stream: &mut S,
-    head: &[u8],
-    body: &[u8],
-    stop: &CancellationToken,
-) -> Result<UpstreamHttpResponse>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, stream.write_all(head))
-        .await
-        .context("timed out writing upstream MCP request head")??;
-    tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, stream.write_all(body))
-        .await
-        .context("timed out writing upstream MCP request body")??;
-    tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, stream.flush())
-        .await
-        .context("timed out flushing upstream MCP request")??;
-
-    // Read full response head + body (up to MAX_UPSTREAM_RESPONSE_BYTES; no short first-byte
-    // timeout because MCP tool calls may run for minutes).
-    let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 8192];
-    let head_end;
-    loop {
-        if let Some(end) = find_header_end(&raw) {
-            head_end = end;
-            break;
-        }
-        ensure!(
-            raw.len() < 64 * 1024,
-            "upstream HTTP response head too large"
-        );
-        let n = tokio::select! {
-            _ = stop.cancelled() => bail!("gateway shutting down"),
-            r = stream.read(&mut chunk) => r.context("failed reading upstream MCP response head")?,
-        };
-        ensure!(
-            n > 0,
-            "upstream closed connection before sending HTTP headers"
-        );
-        raw.extend_from_slice(&chunk[..n]);
-    }
-
-    let head_str = std::str::from_utf8(&raw[..head_end - 4])
-        .context("upstream HTTP response head is not UTF-8")?;
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| anyhow!("malformed upstream HTTP status line"))?;
-
-    let mut content_type = String::new();
-    let mut session_id = None;
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let v = val.trim();
-            if name.eq_ignore_ascii_case("content-type") {
-                content_type = v.to_ascii_lowercase();
-            } else if name.eq_ignore_ascii_case("mcp-session-id")
-                && !v.is_empty()
-                && v.len() <= 256
-                && v.bytes().all(|b| b > 0x20 && b < 0x7f)
-            {
-                session_id = Some(v.to_owned());
-            } else if name.eq_ignore_ascii_case("content-length") {
-                let cl = v
-                    .parse::<usize>()
-                    .context("malformed upstream Content-Length header")?;
-                if let Some(prev) = content_length {
-                    ensure!(
-                        prev == cl,
-                        "conflicting duplicate upstream Content-Length headers"
-                    );
-                }
-                content_length = Some(cl);
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let mut tail = raw.split_off(head_end);
-    let body_out = if is_chunked {
-        read_chunked_body(stream, tail, MAX_UPSTREAM_RESPONSE_BYTES, stop).await?
-    } else if let Some(cl) = content_length {
-        ensure!(
-            cl <= MAX_UPSTREAM_RESPONSE_BYTES,
-            "upstream MCP response exceeds 16 MiB cap"
-        );
-        while tail.len() < cl {
-            let n = tokio::select! {
-                _ = stop.cancelled() => bail!("gateway shutting down"),
-                r = stream.read(&mut chunk) => r.context("failed reading upstream MCP body")?,
-            };
-            ensure!(
-                n > 0,
-                "upstream closed connection before sending full Content-Length body"
-            );
-            tail.extend_from_slice(&chunk[..n]);
-        }
-        tail.truncate(cl);
-        tail
-    } else if matches!(status_code, 202 | 204 | 304) {
-        Vec::new()
-    } else {
-        ensure!(
-            tail.len() <= MAX_UPSTREAM_RESPONSE_BYTES,
-            "upstream MCP response exceeds 16 MiB cap"
-        );
-        loop {
-            let n = tokio::select! {
-                _ = stop.cancelled() => bail!("gateway shutting down"),
-                r = stream.read(&mut chunk) => r.context("failed reading upstream MCP body")?,
-            };
-            if n == 0 {
-                break;
-            }
-            ensure!(
-                tail.len().saturating_add(n) <= MAX_UPSTREAM_RESPONSE_BYTES,
-                "upstream MCP response exceeds 16 MiB cap"
-            );
-            tail.extend_from_slice(&chunk[..n]);
-        }
-        tail
-    };
-
-    Ok(UpstreamHttpResponse {
-        status_code,
-        content_type,
-        session_id,
-        body: body_out,
-    })
-}
-
-fn extract_rpc_object(resp: &UpstreamHttpResponse, expected_id: Option<&Value>) -> Result<Value> {
-    if resp.content_type.contains("text/event-stream") {
-        let text =
-            std::str::from_utf8(&resp.body).context("upstream SSE response is not valid UTF-8")?;
-        let mut last_rpc: Option<Value> = None;
-        let mut cur_data = String::new();
-        for raw_line in text.lines().chain(std::iter::once("")) {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                let payload = cur_data.trim();
-                if !payload.is_empty()
-                    && let Ok(val) = serde_json::from_str::<Value>(payload)
-                    && (val.get("result").is_some() || val.get("error").is_some())
-                {
-                    if expected_id.is_some_and(|eid| val.get("id") == Some(eid)) {
-                        return Ok(val);
-                    }
-                    last_rpc = Some(val);
-                }
-                cur_data.clear();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                if !cur_data.is_empty() {
-                    cur_data.push('\n');
-                }
-                cur_data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        last_rpc.ok_or_else(|| anyhow!("upstream SSE stream contained no JSON-RPC response event"))
-    } else {
-        serde_json::from_slice(&resp.body).context("upstream MCP response is not valid JSON")
-    }
 }
 
 /// Prefix the first text content block of an MCP `tools/call` result with `[node=<name>]\n`.
@@ -1268,147 +1256,6 @@ pub fn prefix_tool_result_with_node(rpc_response: &mut Value, node_name: &str) {
             }
             return;
         }
-    }
-}
-
-async fn read_bounded_request_body(
-    local: &mut TcpStream,
-    framing: RequestBodyFraming,
-    mut buf: Vec<u8>,
-    stop: &CancellationToken,
-) -> std::result::Result<Option<Vec<u8>>, String> {
-    match framing {
-        RequestBodyFraming::None => {
-            if !buf.is_empty() {
-                return Err("HTTP pipelining or unexpected request body rejected".to_owned());
-            }
-            Ok(Some(Vec::new()))
-        }
-        RequestBodyFraming::WebSocketUpgrade => {
-            Err("WebSocket Upgrade is not supported on /fleet/mcp".to_owned())
-        }
-        RequestBodyFraming::ContentLength(cl) => {
-            let Ok(target_len) = usize::try_from(cl) else {
-                return Err("Content-Length overflow".to_owned());
-            };
-            if target_len > MAX_FLEET_REQUEST_BODY_BYTES {
-                return Err(format!(
-                    "request body ({target_len} B) exceeds {MAX_FLEET_REQUEST_BODY_BYTES} B limit"
-                ));
-            }
-            if buf.len() > target_len {
-                return Err("HTTP pipelining past Content-Length rejected".to_owned());
-            }
-            let deadline = tokio::time::Instant::now() + REQUEST_BODY_READ_TIMEOUT;
-            let mut tmp = [0u8; 8192];
-            while buf.len() < target_len {
-                let want = (target_len - buf.len()).min(tmp.len());
-                let n = tokio::select! {
-                    _ = stop.cancelled() => return Ok(None),
-                    res = tokio::time::timeout_at(deadline, local.read(&mut tmp[..want])) => match res {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => return Err(format!("request body read error: {e}")),
-                        Err(_) => return Err("timed out reading request body".to_owned()),
-                    }
-                };
-                if n == 0 {
-                    return Err("truncated HTTP request body".to_owned());
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            Ok(Some(buf))
-        }
-        RequestBodyFraming::Chunked => {
-            match tokio::time::timeout(
-                REQUEST_BODY_READ_TIMEOUT,
-                read_chunked_body(local, buf, MAX_FLEET_REQUEST_BODY_BYTES, stop),
-            )
-            .await
-            {
-                Ok(Ok(out)) => Ok(Some(out)),
-                Ok(Err(e)) => Err(format!("chunked request body error: {e}")),
-                Err(_) => Err("timed out reading chunked request body".to_owned()),
-            }
-        }
-    }
-}
-
-async fn read_chunked_body<S>(
-    stream: &mut S,
-    mut buf: Vec<u8>,
-    max_bytes: usize,
-    stop: &CancellationToken,
-) -> Result<Vec<u8>>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut out = Vec::new();
-    let mut tmp = [0u8; 8192];
-
-    loop {
-        // Read until chunk-size line CRLF.
-        let crlf = loop {
-            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-                break pos;
-            }
-            ensure!(buf.len() < 4096, "chunk size line too long");
-            let n = tokio::select! {
-                _ = stop.cancelled() => bail!("cancelled"),
-                r = stream.read(&mut tmp) => r?,
-            };
-            ensure!(n > 0, "unexpected EOF in chunk size line");
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let size_line = std::str::from_utf8(&buf[..crlf])
-            .context("non-UTF-8 chunk size line")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let chunk_size = usize::from_str_radix(size_line, 16).context("invalid hex chunk size")?;
-        buf.drain(..crlf + 2);
-
-        if chunk_size == 0 {
-            // Drain optional trailers ending in CRLF.
-            loop {
-                if buf.starts_with(b"\r\n") {
-                    break;
-                }
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-                ensure!(buf.len() < 16 * 1024, "chunked trailer too large");
-                let n = tokio::select! {
-                    _ = stop.cancelled() => bail!("cancelled"),
-                    r = stream.read(&mut tmp) => r?,
-                };
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            return Ok(out);
-        }
-
-        ensure!(
-            out.len().saturating_add(chunk_size) <= max_bytes,
-            "chunked body exceeds {max_bytes} B limit"
-        );
-        let need = chunk_size + 2;
-        while buf.len() < need {
-            let n = tokio::select! {
-                _ = stop.cancelled() => bail!("cancelled"),
-                r = stream.read(&mut tmp) => r?,
-            };
-            ensure!(n > 0, "unexpected EOF inside chunk payload");
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        ensure!(
-            &buf[chunk_size..chunk_size + 2] == b"\r\n",
-            "missing CRLF after chunk payload"
-        );
-        out.extend_from_slice(&buf[..chunk_size]);
-        buf.drain(..need);
     }
 }
 
@@ -1462,18 +1309,14 @@ mod tests {
         assert_eq!(verified.epoch, 7);
         assert_eq!(verified.exp_unix, exp);
 
-        // Expired lease rejected
         assert!(signer.verify_at(&tok, exp + 1).is_err());
 
-        // Tampered node rejected
         let tampered_node = tok.replacen("prod.tokyo-1", "prod.tokyo-2", 1);
         assert!(signer.verify_at(&tampered_node, 1_700_000_100).is_err());
 
-        // Tampered epoch rejected
         let tampered_epoch = tok.replacen(".7.", ".8.", 1);
         assert!(signer.verify_at(&tampered_epoch, 1_700_000_100).is_err());
 
-        // Wrong key rejected
         let other = FleetLeaseSigner::from_raw_key([0x99; 32]);
         assert!(other.verify_at(&tok, 1_700_000_100).is_err());
     }
@@ -1509,7 +1352,6 @@ mod tests {
             resp["result"]["content"][0]["text"],
             "[node=desktop]\nhello world"
         );
-        // Idempotent: second call does not double-prefix.
         prefix_tool_result_with_node(&mut resp, "desktop");
         assert_eq!(
             resp["result"]["content"][0]["text"],
@@ -1518,15 +1360,68 @@ mod tests {
     }
 
     #[test]
-    fn extract_rpc_object_parses_sse_event_stream() {
-        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n";
-        let resp = UpstreamHttpResponse {
-            status_code: 200,
-            content_type: "text/event-stream".to_owned(),
-            session_id: Some("sess-1".to_owned()),
-            body: sse.to_vec(),
-        };
-        let v = extract_rpc_object(&resp, Some(&json!(7))).unwrap();
-        assert_eq!(v["result"]["content"][0]["text"], "ok");
+    fn multi_client_sessions_and_user_agents_never_clobber_each_other() {
+        let rt = FleetRuntime::new(FleetConfig::default(), None).unwrap();
+        let sid_claude = rt
+            .register_client_initialize(
+                Some(json!({ "name": "claude-code", "version": "1.0" })),
+                Some("claude-code/1.0"),
+            )
+            .unwrap();
+        let sid_agy = rt
+            .register_client_initialize(
+                Some(json!({ "name": "antigravity", "version": "1.0" })),
+                Some("antigravity/1.0"),
+            )
+            .unwrap();
+        assert_ne!(sid_claude, sid_agy);
+
+        // Stateful Mcp-Session-Id lookups stay completely isolated even after Antigravity initialized second.
+        let p_claude = rt.resolve_caller_profile(Some(&sid_claude), None);
+        let p_agy = rt.resolve_caller_profile(Some(&sid_agy), None);
+        assert_eq!(p_claude.client_info["name"], "claude-code");
+        assert_eq!(p_agy.client_info["name"], "antigravity");
+        assert_ne!(p_claude.cache_tag, p_agy.cache_tag);
+
+        // Stateless HTTP callers without Mcp-Session-Id isolate cleanly by User-Agent.
+        let ua_claude = rt.resolve_caller_profile(None, Some("claude-code/1.0"));
+        let ua_codex = rt.resolve_caller_profile(None, Some("codex/0.9"));
+        assert_eq!(ua_claude.client_info["name"], "claude-code");
+        assert_eq!(ua_codex.user_agent.as_deref(), Some("codex/0.9"));
+        assert_ne!(ua_claude.cache_tag, ua_codex.cache_tag);
+
+        // Empty or generic HTTP library UAs never cross-contaminate stateless callers.
+        let _ = rt.register_client_initialize(
+            Some(json!({ "name": "antigravity", "version": "1.0" })),
+            Some("reqwest/0.12"),
+        );
+        let generic_caller = rt.resolve_caller_profile(None, Some("reqwest/0.12"));
+        assert_eq!(generic_caller.client_info["name"], "reach-fleet-gateway");
+        let empty_ua_caller = rt.resolve_caller_profile(None, None);
+        assert_eq!(empty_ua_caller.client_info["name"], "reach-fleet-gateway");
+    }
+
+    #[test]
+    fn read_only_cancel_allows_cells_and_denies_processes() {
+        let cell_ok = json!({ "id": "c_1a2b3c" }).as_object().cloned().unwrap();
+        let cell_alias_ok = json!({ "cell_id": "c_abcdef01" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let proc_bad = json!({ "id": "p_1a2b3c" }).as_object().cloned().unwrap();
+        let proc_alias_bad = json!({ "proc_id": "p_1a2b3c" })
+            .as_object()
+            .cloned()
+            .unwrap();
+        let uuid_bad = json!({ "id": "550e8400-e29b-41d4-a716-446655440000" })
+            .as_object()
+            .cloned()
+            .unwrap();
+
+        assert!(is_read_only_allowed_cancel_target(&cell_ok));
+        assert!(is_read_only_allowed_cancel_target(&cell_alias_ok));
+        assert!(!is_read_only_allowed_cancel_target(&proc_bad));
+        assert!(!is_read_only_allowed_cancel_target(&proc_alias_bad));
+        assert!(!is_read_only_allowed_cancel_target(&uuid_bad));
     }
 }

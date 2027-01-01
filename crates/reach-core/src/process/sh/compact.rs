@@ -136,7 +136,8 @@ fn is_exact_read_cmd_tokens<'a>(first_raw: &str, mut rest: impl Iterator<Item = 
     match first.as_str() {
         "cat" | "diff" | "rg" | "grep" | "egrep" | "fgrep" | "ls" | "head" | "tail" | "nl"
         | "type" | "findstr" | "get-content" | "gc" | "select-string" | "sls" | "get-childitem"
-        | "gci" | "dir" | "more" => true,
+        | "gci" | "dir" | "more" | "jq" | "yq" | "awk" | "gawk" | "sed" | "cut" | "sort"
+        | "uniq" | "wc" | "tr" => true,
         "git" => {
             while let Some(t) = rest.next() {
                 if matches!(
@@ -147,10 +148,21 @@ fn is_exact_read_cmd_tokens<'a>(first_raw: &str, mut rest: impl Iterator<Item = 
                     continue;
                 }
                 if !t.starts_with('-') {
-                    return matches!(
-                        t.to_ascii_lowercase().as_str(),
-                        "diff" | "show" | "grep" | "blame"
-                    );
+                    return match t.to_ascii_lowercase().as_str() {
+                        "diff" | "show" | "grep" | "blame" | "log" | "ls-files" | "rev-list"
+                        | "rev-parse" | "branch" | "tag" | "worktree" | "shortlog" | "reflog" => {
+                            true
+                        }
+                        "status" => rest.any(|arg| {
+                            arg == "--porcelain"
+                                || arg.starts_with("--porcelain=")
+                                || arg == "--short"
+                                || (arg.starts_with('-')
+                                    && !arg.starts_with("--")
+                                    && arg.bytes().skip(1).any(|b| b == b's'))
+                        }),
+                        _ => false,
+                    };
                 }
             }
             false
@@ -840,6 +852,10 @@ mod tests {
         assert!(is_exact_read_command("git -C repo diff --stat"));
         assert!(is_exact_read_command("git grep needle"));
         assert!(is_exact_read_command("git blame src/lib.rs"));
+        assert!(is_exact_read_command("git log --oneline -n 50"));
+        assert!(is_exact_read_command("git status --porcelain"));
+        assert!(is_exact_read_command("git status -sb"));
+        assert!(is_exact_read_command("jq -c .items[] data.json"));
         assert!(is_exact_read_command("Get-Content src/lib.rs"));
         assert!(is_exact_read_command("Select-String -Pattern foo src/"));
         assert!(is_exact_read_command("type README.md"));

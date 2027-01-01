@@ -22,7 +22,8 @@ pub(crate) use super::shell_helpers::clean_piped_output;
 use super::shell_helpers::{
     SH_INLINE_STREAM_LIMIT, SH_JSON_COMPACT_EXEMPT_LIMIT, SH_JSON_INLINE_LIMIT,
     SH_QUIET_TAIL_LINES, combine_spill_streams, head_tail_truncate, is_port_in_use_error,
-    is_valid_json_stdout, last_n_lines, strip_powershell_posix_env_prefix, tail_utf8,
+    is_valid_json_stdout, is_valid_ndjson_stdout, last_n_lines, strip_powershell_posix_env_prefix,
+    tail_utf8,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,12 +251,7 @@ impl Context<'_> {
             } else {
                 raw_stdout.clone()
             };
-            if let Some(key) = self
-                .hand
-                .code_mode
-                .spill_text(&self.principal.credential_id, &raw_spill)
-            {
-                self.hand.audit.telemetry().record_spill_to_store();
+            if let Some(key) = self.spill_shell_stream(&raw_spill) {
                 spill_key = Some(key);
             } else {
                 truncated = true;
@@ -263,18 +259,23 @@ impl Context<'_> {
             stdout = last_n_lines(&stdout, SH_QUIET_TAIL_LINES);
             quiet_applied = true;
         }
-        // Preserve valid JSON stdout untouched (e.g. `gh --json`, `cargo metadata`) so
-        // `r.json()` / `JSON.parse()` never break under default `"auto"` compaction — even when
-        // stdout exceeds the 512 KiB inline passthrough cap and spills cleanly to `_out_N`.
+        // Preserve valid JSON and NDJSON stdout untouched (e.g. `gh --json`, `cargo metadata`,
+        // `cargo test --message-format=json`, `jq -c`) so `r.json()` / `JSON.parse()` line loops
+        // never break under default `"auto"` compaction.
         let stdout_is_valid_json = !quiet_applied
             && stdout.len() <= SH_JSON_COMPACT_EXEMPT_LIMIT
             && is_valid_json_stdout(&stdout);
+        let stdout_is_exempt_ndjson = !quiet_applied
+            && !stdout_is_valid_json
+            && compact_mode == ShellCompactMode::DefaultAuto
+            && stdout.len() <= SH_JSON_COMPACT_EXEMPT_LIMIT
+            && is_valid_ndjson_stdout(&stdout);
         if !quiet_applied
             && let Some(min_bytes) = compact_mode.min_bytes()
             && !outcome.timed_out
             && !outcome.cancelled
         {
-            let comp_out = (!stdout_is_valid_json).then(|| {
+            let comp_out = (!stdout_is_valid_json && !stdout_is_exempt_ndjson).then(|| {
                 crate::process::compact_shell_stream_for_hint(
                     command_hint,
                     &stdout,
@@ -301,12 +302,7 @@ impl Context<'_> {
                 } else {
                     raw_stdout.clone()
                 };
-                if let Some(key) = self
-                    .hand
-                    .code_mode
-                    .spill_text(&self.principal.credential_id, &raw_spill)
-                {
-                    self.hand.audit.telemetry().record_spill_to_store();
+                if let Some(key) = self.spill_shell_stream(&raw_spill) {
                     spill_key = Some(key);
                 } else {
                     truncated = true;
@@ -356,12 +352,7 @@ impl Context<'_> {
             } else {
                 combine_spill_streams(&raw_stdout, &raw_stderr)
             };
-            if let Some(key) = self
-                .hand
-                .code_mode
-                .spill_text(&self.principal.credential_id, &raw_spill)
-            {
-                self.hand.audit.telemetry().record_spill_to_store();
+            if let Some(key) = self.spill_shell_stream(&raw_spill) {
                 spill_key = Some(key);
             }
         }
@@ -388,6 +379,20 @@ impl Context<'_> {
             spill_key,
             truncated,
         }
+    }
+
+    fn spill_shell_stream(&self, raw: &str) -> Option<String> {
+        let scrubbed = if self.hand.config.advanced.redact_secrets {
+            crate::util::redact::redact_secrets(raw)
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        let key = self
+            .hand
+            .code_mode
+            .spill_text(&self.principal.credential_id, &scrubbed)?;
+        self.hand.audit.telemetry().record_spill_to_store();
+        Some(key)
     }
 
     fn check_port_in_use_hint(&self, streams: &FormattedStreams) -> Option<String> {

@@ -191,11 +191,7 @@
                 : typeof globalThis.load === "function"
                   ? globalThis.load
                   : null;
-            if (
-              own(this, "truncated") === true &&
-              typeof own(this, "spill_key") === "string" &&
-              loadFn !== null
-            ) {
+            if (typeof own(this, "spill_key") === "string" && loadFn !== null) {
               const spilled = loadFn(own(this, "spill_key"));
               if (typeof spilled === "string") {
                 const firstSep = apply(strIndexOf, spilled, ["\n--- stderr ---\n"]);
@@ -214,6 +210,30 @@
             return jsonParse(typeof rawSo === "string" ? rawSo : "");
           },
           writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (!apply(hasOwn, res, ["raw_stdout"])) {
+        defineProperty(res, "raw_stdout", {
+          get() {
+            const loadFn =
+              nativeLoad !== null
+                ? nativeLoad
+                : typeof globalThis.load === "function"
+                  ? globalThis.load
+                  : null;
+            const sk = own(this, "spill_key");
+            if (typeof sk === "string" && sk.length > 0 && loadFn !== null) {
+              const spilled = loadFn(sk);
+              if (typeof spilled === "string") {
+                const sep = apply(strLastIndexOf, spilled, ["\n--- stderr ---\n"]);
+                return sep >= 0 ? apply(strSlice, spilled, [0, sep]) : spilled;
+              }
+            }
+            const rawSo = own(this, "stdout");
+            return typeof rawSo === "string" ? rawSo : "";
+          },
           enumerable: false,
           configurable: true,
         });

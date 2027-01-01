@@ -15,6 +15,44 @@ pub(super) fn is_valid_json_stdout(s: &str) -> bool {
     looks_json && serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok()
 }
 
+/// Returns true when `s` is multi-line NDJSON / JSON Lines (`>= 2` non-empty lines, each
+/// wrapped in `{...}`, with bounded head/tail `serde_json` verification).
+pub(super) fn is_valid_ndjson_stdout(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') || !trimmed.contains('\n') {
+        return false;
+    }
+    let mut non_empty = 0usize;
+    let mut tail_ring = [""; 4];
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('{') || !line.ends_with('}') {
+            return false;
+        }
+        if non_empty < 4 && serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+            return false;
+        }
+        tail_ring[non_empty % 4] = line;
+        non_empty += 1;
+    }
+    if non_empty < 2 {
+        return false;
+    }
+    if non_empty > 4 {
+        let check_count = (non_empty - 4).min(4);
+        for i in 0..check_count {
+            let line = tail_ring[(non_empty - 1 - i) % 4];
+            if serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Detect port-already-in-use errors (`EADDRINUSE` / WSAEADDRINUSE) in shell output.
 pub(super) fn is_port_in_use_error(stdout: &str, stderr: &str) -> bool {
     let has_os_error = |lower: &str, code: &str| {

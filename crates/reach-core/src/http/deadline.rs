@@ -44,6 +44,24 @@ impl HostDeadlinePolicy {
         Self::parse_limit_ms(raw.as_deref())
     }
 
+    /// Universal opt-in host call deadline (`REACH_HOST_CALL_LIMIT_MS`) for non-Antigravity
+    /// MCP gateways with short RPC timeouts (e.g. 25s–30s proxy deadlines).
+    pub(crate) fn from_generic_env() -> Option<Self> {
+        let raw = std::env::var("REACH_HOST_CALL_LIMIT_MS").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let v = trimmed.parse::<u64>().ok()?;
+        if v <= HOST_DEADLINE_RESERVE_MS {
+            return None;
+        }
+        Some(Self {
+            limit_ms: v,
+            reserve_ms: HOST_DEADLINE_RESERVE_MS,
+        })
+    }
+
     pub(crate) fn effective_max_wait_ms(self, elapsed: Duration) -> u64 {
         let ceiling = self.limit_ms.saturating_sub(self.reserve_ms);
         ceiling.saturating_sub(elapsed.as_millis() as u64)

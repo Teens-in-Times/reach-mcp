@@ -647,4 +647,41 @@ async fn v32_round1_audit_regressions() {
     assert_eq!(bjv["big_len"], 8500, "{bjv}");
     assert_eq!(bjv["comp_stderr_present"], true, "{bjv}");
     assert_eq!(bjv["spill_pure_stdout"], true, "{bjv}");
+
+    // 7. NDJSON >=2 KiB is exempt from DefaultAuto compaction (preserving line-by-line JSON.parse),
+    //    and `res.raw_stdout` recovers lossless stdout on compacted build output.
+    let ndjson_cmd = if cfg!(windows) {
+        r#"1..60 | ForEach-Object { Write-Output ('{"seq":' + $_ + ',"kind":"event","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}') }"#
+    } else {
+        r#"for i in $(seq 1 60); do printf '{"seq":%d,"kind":"event","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}\n' "$i"; done"#
+    };
+    let ndjson_js = serde_json::to_string(ndjson_cmd).unwrap();
+    let ndjson_and_raw = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(r#"
+                const nd = await tools.shell({ndjson_js});
+                const rows = nd.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+                const comp = await tools.shell({verbose_js});
+                text(JSON.stringify({{
+                    nd_len_gt_2k: nd.stdout.length > 2048,
+                    nd_rows: rows.length,
+                    nd_not_compacted: !nd.stdout.includes('[compacted;'),
+                    comp_has_tag: comp.stdout.includes('[compacted;'),
+                    raw_has_no_tag: !comp.raw_stdout.includes('[compacted;'),
+                    raw_longer: comp.raw_stdout.length > comp.stdout.length * 2
+                }}));
+            "#)
+        }),
+    )
+    .await;
+    let nrv = cell_json(&ndjson_and_raw);
+    assert_eq!(nrv["nd_len_gt_2k"], true, "{nrv}");
+    assert_eq!(nrv["nd_rows"], 60, "{nrv}");
+    assert_eq!(nrv["nd_not_compacted"], true, "{nrv}");
+    assert_eq!(nrv["comp_has_tag"], true, "{nrv}");
+    assert_eq!(nrv["raw_has_no_tag"], true, "{nrv}");
+    assert_eq!(nrv["raw_longer"], true, "{nrv}");
 }

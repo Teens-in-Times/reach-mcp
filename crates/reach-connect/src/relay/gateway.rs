@@ -853,21 +853,44 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
             RequestBodyFraming::None
         };
         let mut forward_headers = Vec::new();
+        let mut mcp_session_id: Option<String> = None;
+        let mut user_agent: Option<String> = None;
         for (lower, line) in &raw_headers {
             // `/fleet/mcp` owns its outer tool surface (`fleet.surface`), so strip client
             // `X-Reach-Surface` overrides to prevent desyncing Split/Unified enforcement.
             if matches!(
                 lower.as_str(),
-                "x-reach-mode" | "x-reach-cwd" | "x-reach-max-output-tokens"
+                "x-reach-mode"
+                    | "x-reach-cwd"
+                    | "x-reach-max-output-tokens"
+                    | "x-reach-call-limit-ms"
             ) && let Some((name, val)) = line.split_once(':')
             {
                 forward_headers.push((name.trim().to_owned(), val.trim().to_owned()));
+            } else if lower == "mcp-session-id"
+                && mcp_session_id.is_none()
+                && let Some((_, val)) = line.split_once(':')
+            {
+                let v = val.trim();
+                if !v.is_empty() && v.len() <= 256 && v.bytes().all(|b| b > 0x20 && b < 0x7f) {
+                    mcp_session_id = Some(v.to_owned());
+                }
+            } else if lower == "user-agent"
+                && user_agent.is_none()
+                && let Some((_, val)) = line.split_once(':')
+            {
+                let v = val.trim();
+                if !v.is_empty() && v.len() <= 512 && v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+                    user_agent = Some(v.to_owned());
+                }
             }
         }
         return ParsedGatewayRequest::Fleet(FleetHttpRequest {
             method: method.to_owned(),
             body_framing,
             auth_header,
+            mcp_session_id,
+            user_agent,
             forward_headers,
         });
     }

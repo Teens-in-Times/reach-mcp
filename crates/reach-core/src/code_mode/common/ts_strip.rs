@@ -52,6 +52,21 @@ fn collect_ts_strip_ranges(
                 return;
             }
         }
+        // `export interface ...`, `export type ...`, `export declare ...`, `export function f(): T;`
+        "export_statement" => {
+            if let Some(decl) = node.child_by_field_name("declaration")
+                && matches!(
+                    decl.kind(),
+                    "interface_declaration"
+                        | "type_alias_declaration"
+                        | "ambient_declaration"
+                        | "function_signature"
+                )
+            {
+                out.push((node.start_byte(), node.end_byte()));
+                return;
+            }
+        }
         // `import type { ... } from ...` has no runtime semantics in sandbox.
         "import_statement" => {
             if let Some(first_child) = node.child(1)
@@ -292,6 +307,8 @@ function f(x: string): string;
 function f(x: any) { return x; }
 function g(this: { v: number }, n: number): number { return this.v + n; }
 abstract class Base { abstract ping(): void; declare tag: string; }
+export interface ExportedRow { id: number }
+export type ExportedId = string;
 const cast = <number>f('1');
 ";
         let s = strip_typescript_annotations(adv).expect("should strip advanced TS constructs");
@@ -300,6 +317,7 @@ const cast = <number>f('1');
         assert!(!s.contains("declare"), "{s}");
         assert!(!s.contains("this:"), "{s}");
         assert!(!s.contains("<number>"), "{s}");
+        assert!(!s.contains("export"), "{s}");
         assert!(s.contains("function g(") && !s.contains("(this"), "{s}");
     }
 }

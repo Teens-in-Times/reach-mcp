@@ -13,6 +13,11 @@ pub(super) struct RequestDefaultCwd(pub(super) Option<std::path::PathBuf>);
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RequestMaxOutputTokens(pub(super) Option<usize>);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RequestCallLimitMs(
+    pub(super) Option<Option<super::deadline::HostDeadlinePolicy>>,
+);
+
 /// Extract a single named query parameter with strict fail-closed key matching:
 /// percent-decodes every query key (rejecting malformed `%` escapes with `key_err`) and compares
 /// case-insensitively (`%6dode=`, `Mode=`, `MODE=` all match `"mode"` and trigger duplicate or
@@ -239,6 +244,55 @@ pub(super) fn extract_request_max_output_tokens(
     if let Some(v) = extract_single_query_param(uri, "max_output_tokens", DUP_ERR, KEY_ERR)? {
         let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
         return parse_request_max_output_tokens(&decoded, QUERY_ERR);
+    }
+    Ok(None)
+}
+
+fn parse_request_call_limit_ms(
+    raw: &str,
+    err_msg: &'static str,
+) -> std::result::Result<Option<Option<super::deadline::HostDeadlinePolicy>>, &'static str> {
+    const MAX_CALL_LIMIT_MS: u64 = 3_600_000;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_msg);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        return Ok(Some(None));
+    }
+    let val = trimmed.parse::<u64>().map_err(|_| err_msg)?;
+    if val <= super::deadline::HOST_DEADLINE_RESERVE_MS || val > MAX_CALL_LIMIT_MS {
+        return Err(err_msg);
+    }
+    Ok(Some(Some(super::deadline::HostDeadlinePolicy {
+        limit_ms: val,
+        reserve_ms: super::deadline::HOST_DEADLINE_RESERVE_MS,
+    })))
+}
+
+pub(super) fn extract_request_call_limit_ms(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<Option<super::deadline::HostDeadlinePolicy>>, &'static str> {
+    const HEADER_ERR: &str = "Invalid X-Reach-Call-Limit-Ms header; expected 'auto', 'off', or an integer 5001..=3600000";
+    const QUERY_ERR: &str = "Invalid call_limit_ms query parameter; expected 'auto', 'off', or an integer 5001..=3600000";
+    const DUP_ERR: &str = "Duplicate call_limit_ms query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
+
+    let mut header_values = headers.get_all("x-reach-call-limit-ms").iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Call-Limit-Ms header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        return parse_request_call_limit_ms(s, HEADER_ERR);
+    }
+    if let Some(v) = extract_single_query_param(uri, "call_limit_ms", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_call_limit_ms(&decoded, QUERY_ERR);
     }
     Ok(None)
 }
@@ -569,5 +623,21 @@ mod tests {
 
         let u_bad_pct: axum::http::Uri = "/mcp?%ZZ=1".parse().unwrap();
         assert!(extract_request_max_output_tokens(&headers, &u_bad_pct).is_err());
+
+        let u_lim: axum::http::Uri = "/mcp?call_limit_ms=25000".parse().unwrap();
+        assert_eq!(
+            super::extract_request_call_limit_ms(&headers, &u_lim)
+                .unwrap()
+                .flatten()
+                .map(|p| p.limit_ms),
+            Some(25_000)
+        );
+        let u_lim_off: axum::http::Uri = "/mcp?call_limit_ms=off".parse().unwrap();
+        assert_eq!(
+            super::extract_request_call_limit_ms(&headers, &u_lim_off),
+            Ok(Some(None))
+        );
+        let u_lim_bad: axum::http::Uri = "/mcp?call_limit_ms=3000".parse().unwrap();
+        assert!(super::extract_request_call_limit_ms(&headers, &u_lim_bad).is_err());
     }
 }

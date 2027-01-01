@@ -3,7 +3,8 @@
 //! Invariants:
 //! - Outer schemas are strictly static across turns and across node additions/removals (`node` is
 //!   always a plain `string`, never a dynamic enum) to preserve client prompt prefix caches.
-//! - Flat 0-`$defs` / 0-`$ref` / 0-nullable JSON Schemas with `_meta["anthropic/alwaysLoad"] = true`.
+//! - Flat 0-`$defs` / 0-`$ref` / 0-nullable JSON Schemas with `_meta["anthropic/alwaysLoad"] = true`,
+//!   exposing OpenAI/Gemini-strict `[{ key, value }]` for `inputs` (matching `reach-core` `InputsArg`).
 //! - Dedicated outer prompt budget ceilings: `Unified <= 7,800 B`, `Split <= 8,800 B`.
 
 use serde::{Deserialize, Serialize};
@@ -105,12 +106,20 @@ fn code_exec_schema(mode: FleetMode) -> Value {
             "lease": lease_prop_schema(mode),
             "code": {
                 "type": "string",
-                "description": "Async JS snippet using tools.* (read/glob/grep/edit/write/delete/shell/proc_*/recover/info/transfer), store/load, and top-level await/return."
+                "description": "Async JS snippet using tools.* (read/glob/grep/edit/write/delete/shell/proc_*/recover/info/transfer), cd(dir), store/load, and top-level await/return."
             },
             "inputs": {
-                "type": "object",
-                "additionalProperties": { "type": "string" },
-                "description": "Optional string inputs exposed as global INPUTS."
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "key": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["key", "value"],
+                    "additionalProperties": false
+                },
+                "description": "Optional frozen INPUTS ([{key,value}] or {k:v})."
             },
             "cwd": {
                 "type": "string",
@@ -123,7 +132,7 @@ fn code_exec_schema(mode: FleetMode) -> Value {
             },
             "max_output_tokens": {
                 "type": "integer",
-                "minimum": 256,
+                "minimum": 0,
                 "description": "Optional output token cap override."
             }
         },
@@ -160,7 +169,7 @@ fn wait_schema(mode: FleetMode) -> Value {
             },
             "max_output_tokens": {
                 "type": "integer",
-                "minimum": 256,
+                "minimum": 0,
                 "description": "Optional output token cap override."
             }
         },
@@ -283,6 +292,15 @@ mod tests {
                 assert_flat_schema(t);
                 assert_eq!(t["_meta"]["anthropic/alwaysLoad"], json!(true));
             }
+            // Verify strict-schema array `inputs` and 0-minimum `max_output_tokens` parity with reach-core.
+            let exec_props = &unified_tools[1]["inputSchema"]["properties"];
+            assert_eq!(exec_props["inputs"]["type"], json!("array"));
+            assert_eq!(
+                exec_props["inputs"]["items"]["required"],
+                json!(["key", "value"])
+            );
+            assert_eq!(exec_props["max_output_tokens"]["minimum"], json!(0));
+
             let unified_json = serde_json::to_string(&unified_tools).unwrap();
             for removed in ["apply_patch", "/git/", "rename"] {
                 assert!(

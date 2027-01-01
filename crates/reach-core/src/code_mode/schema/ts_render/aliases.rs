@@ -230,7 +230,7 @@ impl AliasNeeds {
             out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];seam_preview?:string;error?:Err};\n");
         }
         if self.shell_res && !skip.shell_res {
-            out.push_str("type ShellRes={exit_code?:number;ok?:boolean;json?:()=>any;stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");
+            out.push_str("type ShellRes={exit_code?:number;ok?:boolean;json?:()=>any;stdout?:string;raw_stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
             out.push_str("type MutRes={status:string;id?:string;sha256?:string;outcome?:string;success?:boolean;ok?:boolean;not_found?:boolean;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");

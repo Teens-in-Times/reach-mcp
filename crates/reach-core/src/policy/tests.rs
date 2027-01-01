@@ -1230,14 +1230,21 @@ fn protect_sensitive_reads_enforces_env_allowlist_ssh_pub_and_git_config_token_c
         "clean .git/config must be allowed"
     );
 
-    // Walk policy (`has_denied_descendant` + `allows_walk`) must block sensitive files too (prevents grep/glob bypass).
+    // Walk policy (`has_denied_descendant` + `allows_walk`) operates on canonicalized walk entries
+    // (critical on Windows CI where `%TEMP%` may contain 8.3 short names like `RUNNER~1`).
     let ws_canon = std::fs::canonicalize(&ws).unwrap();
+    let env_real_canon = std::fs::canonicalize(&env_real).unwrap();
+    let pem_file_canon = std::fs::canonicalize(&pem_file).unwrap();
+    let key_priv_canon = std::fs::canonicalize(&key_priv).unwrap();
+    let env_example_canon = std::fs::canonicalize(&env_example).unwrap();
+    let key_pub_canon = std::fs::canonicalize(&key_pub).unwrap();
     assert!(pol.has_denied_descendant(&ws_canon));
-    assert!(!pol.allows_walk(&env_real));
-    assert!(!pol.allows_walk(&pem_file));
-    assert!(!pol.allows_walk(&key_priv));
-    assert!(pol.allows_walk(&env_example));
-    assert!(pol.allows_walk(&key_pub));
+    assert!(pol.allows_walk(&ws_canon));
+    assert!(!pol.allows_walk(&env_real_canon));
+    assert!(!pol.allows_walk(&pem_file_canon));
+    assert!(!pol.allows_walk(&key_priv_canon));
+    assert!(pol.allows_walk(&env_example_canon));
+    assert!(pol.allows_walk(&key_pub_canon));
 
     // Any `.ssh/id_*` private key (e.g. hardware-backed `id_ed25519_sk`) is blocked, while `.pub` is allowed.
     let key_sk = ssh_dir.join("id_ed25519_sk");

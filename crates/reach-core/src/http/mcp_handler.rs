@@ -1,8 +1,8 @@
 use super::client_profiles::{ClientProfile, ClientProfileStore};
 use super::deadline::HostDeadlinePolicy;
 use super::overrides::{
-    CodingAgentKind, RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode,
-    RequestToolSurface, detect_agent_profile,
+    CodingAgentKind, RequestCallLimitMs, RequestDefaultCwd, RequestMaxOutputTokens,
+    RequestPromptMode, RequestToolSurface, detect_agent_profile,
 };
 use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
@@ -42,6 +42,15 @@ impl McpServer {
             });
         }
         let ua_agent = detect_agent_profile("", None, ua);
+        // When a stateless HTTP call carries an explicit coding-agent User-Agent (e.g. Claude Code
+        // or Antigravity sharing one credential), honor the live request's UA profile directly
+        // without clobbering or being clobbered by another client's persisted initialize profile.
+        if ua_agent.kind != CodingAgentKind::Generic {
+            let _ = self.client_profiles.get_and_touch(&p.credential_id);
+            p.client_default_max_output_tokens = ua_agent.default_max_output_tokens;
+            p.client_max_output_tokens_cap = ua_agent.per_call_cap_tokens;
+            return ua_agent.is_antigravity;
+        }
         if let Some(profile) = self.client_profiles.get_and_touch(&p.credential_id) {
             let cached_is_specific = profile.client_kind != Some(CodingAgentKind::Generic)
                 || profile.max_output_tokens.is_some()
@@ -49,14 +58,10 @@ impl McpServer {
             if cached_is_specific {
                 p.client_default_max_output_tokens = profile.max_output_tokens;
                 p.client_max_output_tokens_cap = profile.max_output_tokens_cap;
-                return profile.is_antigravity || ua_agent.is_antigravity;
+                return profile.is_antigravity;
             }
         }
-        if ua_agent.kind != CodingAgentKind::Generic {
-            p.client_default_max_output_tokens = ua_agent.default_max_output_tokens;
-            p.client_max_output_tokens_cap = ua_agent.per_call_cap_tokens;
-        }
-        ua_agent.is_antigravity
+        false
     }
 }
 
@@ -253,7 +258,14 @@ impl ServerHandler for McpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let mut p = principal(&ctx)?;
         let is_antigravity = self.hydrate_client_profile(&mut p, &ctx);
-        let host_deadline = if is_antigravity {
+        let explicit_call_limit = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|pt| pt.extensions.get::<RequestCallLimitMs>())
+            .and_then(|r| r.0);
+        let host_deadline = if let Some(explicit_policy) = explicit_call_limit {
+            explicit_policy
+        } else if is_antigravity {
             #[cfg(test)]
             {
                 ctx.extensions
@@ -267,7 +279,7 @@ impl ServerHandler for McpServer {
                 HostDeadlinePolicy::from_env()
             }
         } else {
-            None
+            HostDeadlinePolicy::from_generic_env()
         };
         let started = Instant::now();
         let name = request.name.to_string();

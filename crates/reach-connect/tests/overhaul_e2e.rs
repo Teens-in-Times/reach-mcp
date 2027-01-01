@@ -1934,6 +1934,28 @@ async fn e2e_fleet_mcp_select_node_lease_stripping_policy_and_epoch_revocation()
     assert!(explore_text.contains("desk-ro-secret"), "{explore_text}");
     assert!(!explore_text.contains("desk-full-secret"), "{explore_text}");
 
+    // ReadOnly Cancel denies p_* process kills while permitting c_* cell cancellation!
+    let (_, cancel_proc_ro) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"Cancel","arguments":{"lease":lease,"id":"p_1a2b3c"}}}),
+    )
+    .await;
+    assert_eq!(
+        cancel_proc_ro["result"]["isError"], true,
+        "{cancel_proc_ro}"
+    );
+    let (_, cancel_cell_ro) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"Cancel","arguments":{"lease":lease,"id":"c_1a2b3c"}}}),
+    )
+    .await;
+    assert_eq!(
+        cancel_cell_ro["result"]["isError"], false,
+        "{cancel_cell_ro}"
+    );
+
     // 7. Bumping lease_epoch immediately revokes existing leases!
     gw_table
         .replace_config(&make_cfg(NodePolicy::Full, 1))

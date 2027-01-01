@@ -4,6 +4,7 @@
 pub mod epoch_store;
 pub mod fleet;
 pub mod fleet_schema;
+mod fleet_upstream;
 pub mod gateway;
 pub mod gateway_auth;
 mod gateway_http;

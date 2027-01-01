@@ -47,6 +47,21 @@ fn decode_value<T: serde::de::DeserializeOwned>(
     Ok((decoded, stats))
 }
 
+fn unknown_or_removed_op_error(name: &str) -> Failure {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "git" => Failure::invalid(
+            "Unknown operation `git` (removed in v0.4.12); run git via `tools.shell(\"git ...\")` instead",
+        ),
+        "apply_patch" | "applypatch" | "patch" => Failure::invalid(
+            "Unknown operation `apply_patch` (removed in v0.4.12); use `tools.edit({ path, old_string, new_string })` or `edits: [...]` instead",
+        ),
+        "rename" | "mv" | "move" => Failure::invalid(
+            "Unknown operation `rename` (removed in v0.4.12); move/rename files via `tools.shell` or `tools.write` + `tools.delete` instead",
+        ),
+        _ => Failure::invalid("Unknown operation"),
+    }
+}
+
 fn decode_json_str<T: serde::de::DeserializeOwned>(
     kind: OperationKind,
     args: &str,
@@ -64,7 +79,7 @@ impl Operation {
 
     pub fn decode_with_stats(name: &str, args: Value) -> Result<(Self, NormalizeStats)> {
         let Some(kind) = OperationKind::from_name(name) else {
-            return Err(Failure::invalid("Unknown operation"));
+            return Err(unknown_or_removed_op_error(name));
         };
         Self::decode_kind_with_stats(kind, args)
     }
@@ -102,7 +117,7 @@ impl Operation {
 
     pub fn decode_str_with_stats(name: &str, args: &str) -> Result<(Self, NormalizeStats)> {
         let Some(kind) = OperationKind::from_name(name) else {
-            return Err(Failure::invalid("Unknown operation"));
+            return Err(unknown_or_removed_op_error(name));
         };
         macro_rules! dec {
             ($variant:ident) => {{

@@ -200,15 +200,18 @@ fn has_sensitive_git_config_tokens(path: &Path) -> bool {
     if meta.len() > MAX_GIT_CONFIG_SCAN {
         return true;
     }
-    let Ok(f) = std::fs::File::open(path) else {
-        return false;
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        // Fail closed when an existing .git/config cannot be opened (e.g. sharing/ACL lock).
+        Err(_) => return true,
     };
     let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_GIT_CONFIG_SCAN as usize));
     if f.take(MAX_GIT_CONFIG_SCAN + 1)
         .read_to_end(&mut buf)
         .is_err()
     {
-        return false;
+        return true;
     }
     if (buf.len() as u64) > MAX_GIT_CONFIG_SCAN {
         return true;

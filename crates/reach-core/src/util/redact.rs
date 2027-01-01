@@ -58,7 +58,7 @@ static PATTERNS: LazyLock<Option<RedactionPatterns>> = LazyLock::new(|| {
             r#"(?i)(["']?(?:x-(?:antigravity|codeium)-csrf-token|authorization|x-api-key)["']?\s*[:=]\s*)("(?:\\.|[^"\\\n]){4,}"|'(?:\\.|[^'\\\n]){4,}'|(?:[A-Za-z][A-Za-z0-9_-]{1,20}[ \t]+)?[^\s,;'"}\]]{4,})"#,
         )?,
         kv_assign_secret: compile_static(
-            r#"(?i)(["']?\b([A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|CSRF[_-]?TOKEN)[A-Za-z0-9_-]*)\b["']?\s*[:=]\s*)("(?:\\.|[^"\\\n]){4,}"|'(?:\\.|[^'\\\n]){4,}'|[^\s'"`;,}{)\]]{6,})"#,
+            r##"(?i)(["']?\b([A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|CSRF[_-]?TOKEN)[A-Za-z0-9_-]*)\b["']?\s*[:=]\s*)((?:b|r#*)?"(?:\\.|[^"\\\n]){4,}"#*|(?:b)?'(?:\\.|[^'\\\n]){4,}'|[^\s'"`;,}{)\]]{6,})"##,
         )?,
         high_entropy_candidate: compile_static(r#"(^|[\s'"`=:,({\[])([A-Za-z0-9+/=_-]{32,})"#)?,
     })
@@ -101,46 +101,121 @@ fn is_uuid(s: &str) -> bool {
             .all(|(i, &ch)| matches!(i, 8 | 13 | 18 | 23) || ch.is_ascii_hexdigit())
 }
 
+fn is_quoted_literal(val: &str) -> bool {
+    let t = val.trim();
+    t.starts_with('"')
+        || t.starts_with('\'')
+        || t.starts_with("b\"")
+        || t.starts_with("b'")
+        || (t.starts_with('r') && t[1..].trim_start_matches('#').starts_with('"'))
+}
+
 fn strip_matching_quotes(val: &str) -> &str {
-    if val.len() >= 2
-        && ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
+    let t = val.trim();
+    if let Some(rest) = t.strip_prefix("b\"").and_then(|s| s.strip_suffix('"')) {
+        return rest;
+    }
+    if let Some(rest) = t.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after = &rest[hashes..];
+        if after.starts_with('"')
+            && after.len() >= 2 + hashes
+            && after[after.len() - hashes..].bytes().all(|b| b == b'#')
+            && after.as_bytes()[after.len() - hashes - 1] == b'"'
+        {
+            return &after[1..after.len() - hashes - 1];
+        }
+    }
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {
-        &val[1..val.len() - 1]
+        &t[1..t.len() - 1]
     } else {
-        val
+        t
     }
 }
 
 fn redacted_preserving_quotes(val: &str) -> &'static str {
-    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+    let t = val.trim();
+    if (t.starts_with('"') && t.ends_with('"'))
+        || t.starts_with("b\"")
+        || (t.starts_with('r') && t[1..].trim_start_matches('#').starts_with('"'))
+    {
         "\"[REDACTED]\""
-    } else if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+    } else if t.starts_with('\'') && t.ends_with('\'') {
         "'[REDACTED]'"
     } else {
         "[REDACTED]"
     }
 }
 
-fn is_non_secret_auth_token(cred: &str) -> bool {
+fn is_non_secret_auth_token(scheme: &str, cred: &str) -> bool {
     if cred.to_ascii_uppercase().starts_with("HTTP/") {
         return true;
+    }
+    // Never exempt Bearer/ApiKey credentials via short-word or snake_case identifier heuristics.
+    if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("apikey") {
+        return false;
     }
     if cred.len() < 16 && cred.bytes().all(|b| b.is_ascii_alphabetic()) {
         return true;
     }
-    // Preserve plain snake_case config/code identifiers like `auth_token_file` (all lowercase + `_`, no digits, <24 chars).
-    cred.len() < 24
-        && cred.contains('_')
+    // Preserve prose/doc references like `Token auth_token_file` (strict metadata suffix only).
+    cred.len() < 32
         && cred.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && (cred.ends_with("_file")
+            || cred.ends_with("_path")
+            || cred.ends_with("_dir")
+            || cred.ends_with("_header")
+            || cred.ends_with("_env"))
+}
+
+fn is_dotted_code_member_expr(s: &str) -> bool {
+    if !s.contains('.') {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in s.split('.') {
+        let seg = seg.trim_end_matches('?');
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn is_code_call_expr(bare: &str) -> bool {
+    let Some(paren_idx) = bare.find('(') else {
+        return false;
+    };
+    if paren_idx == 0 {
+        return false;
+    }
+    let callee = &bare[..paren_idx];
+    callee
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && callee
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'?'))
 }
 
 fn is_non_secret_code_value(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+    if is_quoted_literal(raw) {
         return false;
     }
+    let trimmed = raw.trim();
     let bare = trimmed.trim_end_matches([',', ';', ')', '>', '}']);
+    if (bare.starts_with('&') && bare.len() > 1 && bare.as_bytes()[1].is_ascii_alphabetic())
+        || is_code_call_expr(bare)
+        || bare.contains("::")
+        || bare.contains("->")
+        || is_dotted_code_member_expr(bare)
+    {
+        return true;
+    }
     matches!(
         bare,
         "String"
@@ -169,22 +244,42 @@ fn is_non_secret_code_value(raw: &str) -> bool {
         || bare.starts_with("Vec<")
         || bare.starts_with("Arc<")
         || bare.starts_with("Result<")
+        || bare.starts_with("Cow<")
 }
 
-fn is_non_secret_key_name(key: &str) -> bool {
+fn is_non_secret_key_name(key: &str, value_is_quoted: bool) -> bool {
     let lower = key.to_ascii_lowercase();
-    lower.ends_with("_file")
+    let always_safe_meta = lower.ends_with("_file")
         || lower.ends_with("_path")
         || lower.ends_with("_dir")
         || lower.ends_with("_ttl")
         || lower.ends_with("_ttl_secs")
         || lower.ends_with("_count")
         || lower.ends_with("_limit")
-        || lower.ends_with("_tokens")
+        || lower.ends_with("_cap")
         || lower.ends_with("_mode")
         || lower.ends_with("_enabled")
-        || lower.ends_with("tokens")
-        || lower == "redact_secrets"
+        || lower == "max_output_tokens"
+        || lower.ends_with("_max_output_tokens")
+        || lower == "redact_secrets";
+    if always_safe_meta {
+        return true;
+    }
+    if value_is_quoted {
+        return false;
+    }
+    lower.ends_with("_header")
+        || lower.ends_with("_headers")
+        || lower.ends_with("_domain")
+        || lower.ends_with("_regex")
+        || lower.ends_with("_pattern")
+        || lower.ends_with("_rule")
+        || lower.ends_with("_kind")
+        || lower.ends_with("_type")
+        || lower.ends_with("_status")
+        || lower.ends_with("_error")
+        || lower.ends_with("_err")
+        || lower.ends_with("_msg")
 }
 
 fn is_likely_high_entropy_secret(token: &str, prefix_ctx: &str) -> bool {
@@ -300,7 +395,7 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     if let Some(next) = replace_if_changed(&cur, &pats.auth_header, |caps| {
         let scheme = caps.get(1).map_or("", |m| m.as_str());
         let cred = caps.get(2).map_or("", |m| m.as_str());
-        if cred.starts_with("[REDACTED") || is_non_secret_auth_token(cred) {
+        if cred.starts_with("[REDACTED") || is_non_secret_auth_token(scheme, cred) {
             None
         } else {
             Some(format!("{scheme} [REDACTED]"))
@@ -333,8 +428,9 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
         let key_name = caps.get(2).map_or("", |m| m.as_str());
         let val = caps.get(3).map_or("", |m| m.as_str());
         let inner = strip_matching_quotes(val);
+        let quoted = is_quoted_literal(val);
         if inner.starts_with("[REDACTED")
-            || is_non_secret_key_name(key_name)
+            || is_non_secret_key_name(key_name, quoted)
             || is_non_secret_code_value(val)
         {
             None
@@ -422,7 +518,9 @@ mod tests {
             "sha256=4f7b94d58e12ab34cd56ef78901234567890abcdef1234567890abcdef123456 ",
             "id=550e8400-e29b-41d4-a716-446655440000 ",
             "Basic HTTP/1.1 Token auth_token_file ",
-            "pub auth_token_file: Option<PathBuf>, password: String,"
+            "pub auth_token_file: Option<PathBuf>, password: String, ",
+            "let token = text.trim(); let auth_token = req.auth_header.as_deref(); ",
+            "let cap = principal.client_max_output_tokens_cap; const LEASE_TOKEN_DOMAIN: &[u8] = b\"reach-fleet-lease-v1\";"
         );
         let out = redact_secrets(safe);
         assert!(
@@ -443,6 +541,31 @@ mod tests {
         assert!(!scrubbed.contains("CorrectHorse99!"), "{scrubbed}");
         assert!(!scrubbed.contains("tok_live_987654"), "{scrubbed}");
         assert!(!scrubbed.contains("secret_token_12345678"), "{scrubbed}");
+
+        let tricky = concat!(
+            "Authorization: Bearer my_super_secret_key\n",
+            "const API_KEY = b\"my_real_byte_secret\";\n",
+            "const SECRET = r#\"hunter2_raw_prod\"#;\n",
+            "api_key=v1.a9f3e2c1b4d5 auth_token=sess.abc123def password=(paren_secret_99)\n",
+            "auth_tokens=\"tok_alpha_1,tok_beta_2\" api_key_prefix=\"tok_live_secret\" db_password_field=\"CorrectHorse99!\"\n"
+        );
+        let scrubbed_tricky = redact_secrets(tricky);
+        for leaked in [
+            "my_super_secret_key",
+            "my_real_byte_secret",
+            "hunter2_raw_prod",
+            "v1.a9f3e2c1b4d5",
+            "sess.abc123def",
+            "paren_secret_99",
+            "tok_alpha_1",
+            "tok_live_secret",
+            "CorrectHorse99!",
+        ] {
+            assert!(
+                !scrubbed_tricky.contains(leaked),
+                "leaked {leaked:?} in: {scrubbed_tricky}"
+            );
+        }
         assert!(
             scrubbed.contains(r#""api_key": "[REDACTED]""#),
             "{scrubbed}"

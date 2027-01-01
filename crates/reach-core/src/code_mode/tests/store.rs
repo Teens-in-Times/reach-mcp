@@ -949,6 +949,34 @@ async fn acm_distillation_jq_slice_ts_strip_secret_redaction_and_cell_telemetry(
     assert!(rred.contains("[REDACTED:GITHUB_TOKEN]"), "{rred}");
     assert!(rred.contains("[REDACTED:SK_KEY]"), "{rred}");
 
+    // Shell `_out_N` spill also scrubs secrets before persisting when `redact_secrets = true`.
+    let sh_spill_code = if cfg!(windows) {
+        r#"const r = await tools.shell({ command: '1..10 | ForEach-Object { Write-Output ("tok=ghp_" + "1234567890abcdef1234567890abcdef1234") }', quiet: true }); const raw = r.raw_stdout; return { ok: r.ok, spill: r.spill_key, hasLeak: raw.includes("ghp_" + "1234567890"), hasTag: raw.includes("[REDACTED:" + "GITHUB_TOKEN]") };"#
+    } else {
+        r#"const r = await tools.shell({ command: 'for i in 1 2 3 4 5 6 7 8 9 10; do echo tok=ghp_1234567890abcdef1234567890abcdef1234; done', quiet: true }); const raw = r.raw_stdout; return { ok: r.ok, spill: r.spill_key, hasLeak: raw.includes("ghp_" + "1234567890"), hasTag: raw.includes("[REDACTED:" + "GITHUB_TOKEN]") };"#
+    };
+    let out_sh_red = redacting_hand
+        .code_mode
+        .execute(
+            redacting_hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: sh_spill_code.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_sh_red.status, CellStatus::Completed, "{out_sh_red:?}");
+    let (sh_red_txt, _) = out_sh_red.render();
+    assert!(
+        sh_red_txt.contains(r#""ok":true"#)
+            && sh_red_txt.contains(r#""hasLeak":false"#)
+            && sh_red_txt.contains(r#""hasTag":true"#),
+        "shell _out_N spill must be scrubbed in CellStore before load(): {sh_red_txt}"
+    );
+
     // 5. `protect_sensitive_reads` blocks `tools.grep` from leaking `.env` and `secrets.json` while allowing `.env.example`.
     let ws = &env.hand.config.default_cwd;
     std::fs::write(ws.join(".env"), "TOP_SECRET_GREP_CANARY=hunter2\n").unwrap();

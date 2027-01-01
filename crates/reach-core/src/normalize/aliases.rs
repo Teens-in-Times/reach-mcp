@@ -141,7 +141,11 @@ fn normalize_grep_type(
     let Some(raw) = map.get("type") else {
         return Ok(());
     };
-    if map.contains_key("glob") {
+    if raw.is_null() {
+        map.remove("type");
+        return Ok(());
+    }
+    if map.get("glob").is_some_and(|v| !v.is_null()) {
         return Err(Failure::invalid(
             "Conflicting arguments: both `glob` and `type` were provided",
         ));
@@ -187,11 +191,14 @@ pub(super) fn normalize_aliases(
             if let Some(n) = map.get("tail").and_then(|v| v.as_u64())
                 && n >= 1
             {
-                if map.contains_key("limit") || map.contains_key("end_line") {
+                if map.get("limit").is_some_and(|v| !v.is_null())
+                    || map.get("end_line").is_some_and(|v| !v.is_null())
+                {
                     return Err(Failure::invalid(
                         "Conflicting arguments: provide either numeric `tail` or `limit`/`end_line` (or an alias), not both",
                     ));
                 }
+                map.remove("end_line");
                 map.insert("tail".to_owned(), Value::Bool(true));
                 map.insert("limit".to_owned(), Value::Number(n.into()));
             }
@@ -543,7 +550,11 @@ fn normalize_end_line(
     let Some(end_val) = map.get("end_line") else {
         return Ok(());
     };
-    if map.contains_key("limit") {
+    if end_val.is_null() {
+        map.remove("end_line");
+        return Ok(());
+    }
+    if map.get("limit").is_some_and(|v| !v.is_null()) {
         return Err(Failure::invalid(
             "Conflicting arguments: provide either limit or end_line, not both",
         ));
