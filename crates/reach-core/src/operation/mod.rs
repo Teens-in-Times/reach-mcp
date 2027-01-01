@@ -321,10 +321,10 @@ pub fn outer_typed_tool<T: JsonSchema>(
 
 macro_rules! operations {
     (direct {$( $(#[$meta:meta])* $name:ident($args:ty) => $js_name:literal, $scope:literal, $read_only:literal, $description:literal; )+}
-     mutations {$( $mutation:ident($margs:ty) => $mjs_name:literal, $mdescription:literal $(,path=$field:ident)?; )+})=>{
+     mutations {$( $(#[$mmeta:meta])* $mutation:ident($margs:ty) => $mjs_name:literal, $mdescription:literal $(,path=$field:ident)?; )+})=>{
         #[derive(Debug,Clone,Serialize)]
         #[serde(tag="operation",content="arguments")]pub enum Operation {$($name($args),)+$($mutation($margs)),+}
-        #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq,Hash)]pub enum OperationKind {$($(#[$meta])* $name,)+$($mutation),+}
+        #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq,Hash)]pub enum OperationKind {$($(#[$meta])* $name,)+$($(#[$mmeta])* $mutation),+}
         pub use OperationKind as Kind;
         impl OperationKind {
             pub const ALL: &'static [OperationKind] = &[$(Self::$name,)+$(Self::$mutation),+];
@@ -395,6 +395,7 @@ macro_rules! operations {
 
 operations! {
     direct {
+        #[serde(alias = "Git")]
         Read(ReadArgs) => "read", "read", true, "Read one UTF-8 file (supports path:start-end, #Symbol, diff:true, outline:true on file or dir), image, or directory listing.";
         Glob(GlobArgs) => "glob", "read", true, "Find sorted workspace-relative paths respecting ignore files.";
         Grep(GrepArgs) => "grep", "read", true, "Search UTF-8 files by regex or literal with optional context and enclosing symbols.";
@@ -409,6 +410,7 @@ operations! {
     }
     mutations {
         Write(WriteArgs) => "write", "Create, overwrite, or append a UTF-8 file (auto-creates parents; existing files require prior read or expected_sha256).", path=path;
+        #[serde(alias = "ApplyPatch", alias = "Rename")]
         Edit(EditArgs) => "edit", "Edit one file (old_string, line range, symbol, or edits[]) or 1..25 files atomically via files[] with OCC and brace-language dedent fallback.";
         Delete(DeleteArgs) => "delete", "Delete one file (UTF-8 or binary, journaled) or one empty subdirectory (empty_dir:true).", path=path;
     }

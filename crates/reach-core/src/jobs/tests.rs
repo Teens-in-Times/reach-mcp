@@ -612,3 +612,37 @@ async fn report_cancellable_exits_promptly_when_request_ct_cancelled() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(rep.phase, Phase::Running));
 }
+
+#[test]
+fn open_recovers_persisted_legacy_apply_patch_rename_and_git_task_records() {
+    let d = tempfile::tempdir().unwrap();
+    let tasks_dir = d.path().join("tasks");
+    std::fs::create_dir_all(&tasks_dir).unwrap();
+
+    for (idx, legacy_tool) in ["ApplyPatch", "Rename", "Git", "Sh"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = Uuid::from_u128(0x9000 + idx as u128);
+        let rec_json = serde_json::json!({
+            "version": 3,
+            "owner": "alice",
+            "task_id": id,
+            "tool": legacy_tool,
+            "cwd": d.path(),
+            "status": "expired",
+            "submitted_ms": 1_700_000_000_000u64,
+            "finished_ms": 1_700_000_000_100u64,
+            "fingerprint": format!("fp-{legacy_tool}"),
+            "caller_id": false
+        });
+        std::fs::write(
+            tasks_dir.join(format!("{id}.json")),
+            serde_json::to_vec(&rec_json).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let jobs = Jobs::open(d.path()).expect("legacy task records must recover cleanly on upgrade");
+    jobs.cleanup_sync().unwrap();
+}
