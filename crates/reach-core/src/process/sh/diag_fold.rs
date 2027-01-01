@@ -120,6 +120,15 @@ pub(super) fn fold_rustc_lines<'a>(lines: &[&'a str]) -> (String, bool) {
             continue;
         }
 
+        // 1b. Once inside an `ActiveKind::Exempt` block (custom build script output, linker dump,
+        // or `---- test stdout ----`), keep unnumbered lines (even `error: ...` printed by user
+        // scripts/tests) inside `Exempt` until a summary marker or numbered `error[E...]` arrives.
+        if cur_kind == Some(ActiveKind::Exempt) && !clean.starts_with("error[") {
+            cur_lines.push(raw_line);
+            i += 1;
+            continue;
+        }
+
         // 2. Check global exempt fatal starts (custom build script failure, linker errors, panics, test failure listings).
         if is_rustc_exempt_fatal_start(clean) {
             finish_block(
@@ -302,11 +311,6 @@ pub(super) fn fold_tsc_output<'a>(text: &'a str) -> (String, bool) {
             continue;
         }
 
-        if matches!(cur_role, Some(BlockRole::TrailingSummary)) {
-            cur_lines.push(raw_line);
-            continue;
-        }
-
         if let Some((file_opt, is_err)) = parse_tsc_header(clean) {
             flush_cur(&mut blocks, &mut cur_role, &mut cur_lines);
             cur_role = Some(match (is_err, file_opt) {
@@ -318,7 +322,13 @@ pub(super) fn fold_tsc_output<'a>(text: &'a str) -> (String, bool) {
             continue;
         }
 
-        if cur_role.is_some()
+        if matches!(cur_role, Some(BlockRole::TrailingSummary)) {
+            if trimmed.is_empty() || clean.starts_with(' ') || clean.starts_with('\t') {
+                cur_lines.push(raw_line);
+                continue;
+            }
+            flush_cur(&mut blocks, &mut cur_role, &mut cur_lines);
+        } else if cur_role.is_some()
             && (trimmed.is_empty()
                 || clean.starts_with(' ')
                 || clean.starts_with('\t')
@@ -544,7 +554,8 @@ fn is_rustc_indented_or_subdiag_continuation(clean: &str) -> bool {
     t.starts_with("--> ")
         || t.starts_with("::: ")
         || t.starts_with('|')
-        || clean == "..."
+        || t == "..."
+        || t.starts_with("... ")
         || starts_with_gutter_number_pipe(clean)
 }
 
@@ -600,20 +611,23 @@ fn contains_linker_or_panic_marker(clean: &str) -> bool {
     if has_msvc_lnk_code(clean) {
         return true;
     }
-    let lower = clean.to_ascii_lowercase();
-    lower.contains("undefined reference")
-        || lower.contains("unresolved external symbol")
-        || lower.contains("duplicate symbol")
-        || lower.starts_with("ld:")
-        || lower.contains(" ld: ")
-        || lower.contains("/ld:")
-        || lower.contains("\\ld.exe:")
-        || lower.contains("lld-link:")
-        || lower.contains("rust-lld:")
-        || lower.contains("collect2: error:")
-        || lower.contains("link : fatal error")
-        || lower.contains("panicked at ")
-        || (lower.starts_with("thread '") && lower.contains("panicked"))
+    let hb = clean.as_bytes();
+    use super::compact::contains_ascii_ci;
+    contains_ascii_ci(hb, b"undefined reference")
+        || contains_ascii_ci(hb, b"unresolved external symbol")
+        || contains_ascii_ci(hb, b"duplicate symbol")
+        || (hb.len() >= 3 && hb[..3].eq_ignore_ascii_case(b"ld:"))
+        || contains_ascii_ci(hb, b" ld: ")
+        || contains_ascii_ci(hb, b"/ld:")
+        || contains_ascii_ci(hb, b"\\ld.exe:")
+        || contains_ascii_ci(hb, b"lld-link:")
+        || contains_ascii_ci(hb, b"rust-lld:")
+        || contains_ascii_ci(hb, b"collect2: error:")
+        || contains_ascii_ci(hb, b"link : fatal error")
+        || contains_ascii_ci(hb, b"panicked at ")
+        || (hb.len() >= 8
+            && hb[..8].eq_ignore_ascii_case(b"thread '")
+            && contains_ascii_ci(hb, b"panicked"))
 }
 
 fn has_msvc_lnk_code(s: &str) -> bool {
@@ -684,7 +698,7 @@ fn parse_tsc_header(clean: &str) -> Option<(Option<&str>, bool)> {
 
 fn has_ts_code_colon(rest: &str) -> bool {
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    (4..=5).contains(&digits) && rest.as_bytes().get(digits) == Some(&b':')
+    (3..=5).contains(&digits) && rest.as_bytes().get(digits) == Some(&b':')
 }
 
 fn is_tsc_pretty_gutter_line(clean: &str) -> bool {
@@ -821,5 +835,46 @@ mod tests {
         assert!(folded_go.contains(
             "[compact: omitted 2 cascading error(s) in pkg/handler.go; full output in raw_stdout / load(\"_out_N\")]\nFAIL\texample.com/app"
         ));
+    }
+
+    #[test]
+    fn compound_tsc_resets_trailing_summary_and_exempt_build_script_keeps_inner_error_lines() {
+        let mut compound_tsc = String::new();
+        for i in 1..=4 {
+            compound_tsc.push_str(&format!("pkgA/a.ts({i},1): error TS2322: bad A #{i}\n"));
+        }
+        compound_tsc.push_str("Found 4 errors in the same file, starting at: pkgA/a.ts:1\n");
+        for i in 1..=4 {
+            compound_tsc.push_str(&format!("pkgB/b.ts({i},1): error TS999: bad B #{i}\n"));
+        }
+        compound_tsc.push_str("Found 4 errors in the same file, starting at: pkgB/b.ts:1\n");
+        let (folded_tsc, did_tsc) = fold_tsc_output(&compound_tsc);
+        assert!(did_tsc);
+        assert!(folded_tsc.contains("bad B #3"), "{folded_tsc}");
+        assert!(!folded_tsc.contains("bad B #4"), "{folded_tsc}");
+        assert!(folded_tsc.contains("omitted 1 cascading error(s) in pkgA/a.ts"));
+        assert!(folded_tsc.contains("omitted 1 cascading error(s) in pkgB/b.ts"));
+
+        // Custom build script failure printing `error: missing libssl` must stay 100% exempt.
+        let mut build_lines: Vec<String> = Vec::new();
+        for idx in 1..=4 {
+            build_lines.push(format!("error[E0425]: cannot find `sym_{idx}`"));
+            build_lines.push(format!("  --> src/lib.rs:{idx}:5"));
+            build_lines.push("   |".into());
+            build_lines.push(format!("{idx} |     sym_{idx}"));
+            build_lines.push(String::new());
+        }
+        build_lines
+            .push("error: failed to run custom build command for `openssl-sys v0.9.100`".into());
+        build_lines.push("--- stderr".into());
+        build_lines.push("error: pkg-config could not find libssl".into());
+        build_lines.push("warning: build failed, waiting for other jobs to finish...".into());
+        let refs: Vec<&str> = build_lines.iter().map(String::as_str).collect();
+        let (folded_rs, did_rs) = fold_rustc_lines(&refs);
+        assert!(did_rs);
+        assert!(
+            folded_rs.contains("error: pkg-config could not find libssl"),
+            "{folded_rs}"
+        );
     }
 }

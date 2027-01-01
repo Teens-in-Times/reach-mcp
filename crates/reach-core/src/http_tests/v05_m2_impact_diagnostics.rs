@@ -69,9 +69,24 @@ async fn http_write_only_edit_never_leaks_impact_hint_and_policy_blocks_side_cha
     std::fs::write(denied_dir.join("secret_callers.rs"), &denied_body).unwrap();
     std::fs::write(protected_dir.join("vault_callers.rs"), &denied_body).unwrap();
 
+    // Pre-warm the shared `Hand` WorkspaceCache (`TreeRecord` + `ContentShard`s) as `admin` (`f.a`)
+    // so `denied_secret/secret_callers.rs` IS resident in memory before `write_only` & `scoped` edit!
+    let warm_resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"
+                const g = await tools.grep({ pattern: "verify_session_lease", fixed_strings: true });
+                text(JSON.stringify({ count: g.matches.length }));
+            "#
+        }),
+    )
+    .await;
+    assert_ne!(warm_resp["result"]["isError"], true, "{warm_resp}");
+
     // 1. Write-only (`!can_read`) credential modifies `verify_session_lease` signature over HTTP:
     // MUST succeed while returning zero `impact_hint`, zero `seam_preview`, zero `caller.rs` mention!
-    let v2 = "pub fn verify_session_lease(token: &str, strict: bool) -> bool {\n    strict && !token.is_empty()\n}\n";
     let wo_resp = tool(
         &f,
         &f.read,
@@ -102,10 +117,9 @@ async fn http_write_only_edit_never_leaks_impact_hint_and_policy_blocks_side_cha
     );
 
     // 2. Scoped (`can_read = true`, `denied_paths = [denied_dir]`, `protected_paths = [protected_dir]`)
-    // credential edits `verify_session_lease` signature again:
+    // credential edits `verify_session_lease` signature again (with shared cache already warm!):
     // MUST surface `src/caller.rs:2` (`callers(1)`) in both wire JSON and V8 Lean `[impact] ...`
     // while completely ignoring the 30 callsites in `denied_dir` + `protected_dir`!
-    let _ = v2;
     let scoped_resp = tool(
         &f,
         &f.b,
@@ -135,8 +149,7 @@ async fn http_write_only_edit_never_leaks_impact_hint_and_policy_blocks_side_cha
     assert!(!scoped_resp.to_string().contains("secret_callers"));
     assert!(!scoped_resp.to_string().contains("vault_callers"));
 
-    // Also verify V8 Lean formatter renders `[impact] ...` when returning `tools.edit(...)` directly,
-    // and batch `edit({ files })` self-excludes co-edited `src/caller.rs`!
+    // Also verify V8 Lean formatter renders `[impact] ...` when returning `tools.edit(...)` directly!
     let lean_resp = tool(
         &f,
         &f.b,
@@ -206,9 +219,10 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
     let wt_git = main_git.join("worktrees").join("wt1");
     let refs_heads = main_git.join("refs").join("heads");
     let app_dir = root.join("app");
+    let app_src = app_dir.join("src");
     std::fs::create_dir_all(&wt_git).unwrap();
     std::fs::create_dir_all(&refs_heads).unwrap();
-    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&app_src).unwrap();
 
     std::fs::write(
         app_dir.join(".git"),
@@ -228,20 +242,84 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
     )
     .unwrap();
 
-    // Write a tiny script file read by our test command so the command string itself stays identical across runs!
-    let fixture_out = app_dir.join("test_output.txt");
+    // Part A: Cascading `rustc` atomic diagnostic block folding + live `spill_key` rewrite + auto-OCC!
     std::fs::write(
-        &fixture_out,
-        "\x1b[31mtest auth::expired ... FAILED\x1b[0m\ntest auth::revoked ... FAILED\ntest result: \x1b[31mFAILED\x1b[0m. 10 passed; 2 failed; 0 ignored\n",
+        app_src.join("broken.rs"),
+        "pub fn broken() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n}\n",
+    )
+    .unwrap();
+    let mut rustc_log = String::new();
+    for i in 1..=25 {
+        rustc_log.push_str(&format!("   Compiling dep_crate_{i} v0.1.0\n"));
+    }
+    for idx in 1..=5 {
+        rustc_log.push_str(&format!("error[E0308]: mismatched types #{idx}\n"));
+        rustc_log.push_str(&format!("  --> src/broken.rs:{idx}:5\n"));
+        rustc_log.push_str("   |\n");
+        rustc_log.push_str(&format!("{idx} |     let x: u32 = \"bad_{idx}\";\n"));
+        rustc_log.push_str("   |                  ^^^^^ expected `u32`, found `&str`\n");
+        rustc_log.push_str(&format!("help: convert #{idx} to u32\n"));
+        rustc_log.push_str(&format!("   = note: detail note #{idx} padding to exceed stream compaction min threshold cleanly\n\n"));
+    }
+    rustc_log.push_str("error: aborting due to 5 previous errors\n");
+    rustc_log.push_str("error: could not compile `app` (lib) due to 5 previous errors\n");
+    std::fs::write(app_dir.join("rustc_diag.log"), &rustc_log).unwrap();
+    std::fs::write(
+        app_dir.join("emit_diag.mjs"),
+        "import fs from 'node:fs'; process.stderr.write(fs.readFileSync('rustc_diag.log', 'utf8')); process.exit(101);\n",
     )
     .unwrap();
 
-    let test_cmd = if cfg!(windows) {
-        "Get-Content -Raw test_output.txt; exit (Get-Content -Raw exit_code.txt)"
-    } else {
-        "cat test_output.txt; exit $(cat exit_code.txt)"
-    };
-    std::fs::write(app_dir.join("exit_code.txt"), "101").unwrap();
+    let diag_resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "cwd": app_dir,
+            "code": r#"
+                const r = await tools.shell("node emit_diag.mjs");
+                text(JSON.stringify({
+                    stderr: r.stderr,
+                    spill_key: r.spill_key || null,
+                    ctx_len: (r.error_context || []).length
+                }));
+            "#
+        }),
+    )
+    .await;
+    assert_ne!(diag_resp["result"]["isError"], true, "{diag_resp}");
+    let dj = cell_json(&diag_resp);
+    let stderr_txt = dj["stderr"].as_str().expect("compacted stderr");
+    let sk = dj["spill_key"].as_str().expect("spill_key allocated");
+    assert!(stderr_txt.contains("mismatched types #3"), "{stderr_txt}");
+    assert!(stderr_txt.contains("detail note #3"), "{stderr_txt}");
+    assert!(!stderr_txt.contains("mismatched types #4"), "{stderr_txt}");
+    assert!(!stderr_txt.contains("detail note #4"), "{stderr_txt}");
+    assert!(
+        stderr_txt.contains(&format!(
+            "[compact: omitted 2 cascading error(s) in src/broken.rs; full output in load(\"{sk}\")]"
+        )),
+        "omission notice must rewrite _out_N to live spill_key {sk}:\n{stderr_txt}"
+    );
+    assert!(stderr_txt.contains("error: aborting due to 5 previous errors"));
+    assert!(
+        dj["ctx_len"].as_u64().unwrap_or(0) >= 1,
+        "auto-OCC error_context must still extract src/broken.rs"
+    );
+
+    // Part B: Real `node --test suite.mjs` Worktree-aware Test Delta evolution!
+    let suite_mjs = app_dir.join("suite.mjs");
+    std::fs::write(
+        &suite_mjs,
+        concat!(
+            "import test from 'node:test';\n",
+            "import assert from 'node:assert/strict';\n",
+            "test('passes_health', () => assert.equal(1, 1));\n",
+            "test('auth_expired', () => assert.equal(1, 2));\n",
+            "test('auth_revoked', () => assert.equal(2, 3));\n",
+        ),
+    )
+    .unwrap();
 
     // Run 1: 2 failures -> establishes baseline (`hint` has no `test delta:`).
     let r1 = tool(
@@ -250,16 +328,13 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         "Exec",
         json!({
             "cwd": app_dir,
-            "code": format!(
-                r#"const r = await tools.shell({}); text(JSON.stringify({{ exit: r.exit_code, hint: r.hint || null }}));"#,
-                serde_json::to_string(test_cmd).unwrap()
-            )
+            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;
     assert_ne!(r1["result"]["isError"], true, "{r1}");
     let j1 = cell_json(&r1);
-    assert_eq!(j1["exit"], 101);
+    assert_ne!(j1["exit"], 0);
     assert!(
         j1["hint"]
             .as_str()
@@ -267,32 +342,105 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         "{j1}"
     );
 
-    // Run 2: all 2 failures fixed -> `exit_code == 0` -> MUST emit `test delta: 2 failed -> 0 failed (all fixed, 12 passed)`!
+    // Run 2: fix `auth_revoked`, `auth_expired` still failing -> `2 failed -> 1 failed (1 fixed; remaining: auth_expired)`!
     std::fs::write(
-        &fixture_out,
-        "test result: ok. 12 passed; 0 failed; 0 ignored\n",
+        &suite_mjs,
+        concat!(
+            "import test from 'node:test';\n",
+            "import assert from 'node:assert/strict';\n",
+            "test('passes_health', () => assert.equal(1, 1));\n",
+            "test('auth_expired', () => assert.equal(1, 2));\n",
+            "test('auth_revoked', () => assert.equal(3, 3));\n",
+        ),
     )
     .unwrap();
-    std::fs::write(app_dir.join("exit_code.txt"), "0").unwrap();
     let r2 = tool(
         &f,
         &f.a,
         "Exec",
         json!({
             "cwd": app_dir,
-            "code": format!(
-                r#"const r = await tools.shell({}); text(JSON.stringify({{ exit: r.exit_code, hint: r.hint || null }}));"#,
-                serde_json::to_string(test_cmd).unwrap()
-            )
+            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;
     assert_ne!(r2["result"]["isError"], true, "{r2}");
     let j2 = cell_json(&r2);
-    assert_eq!(j2["exit"], 0);
-    let h2 = j2["hint"].as_str().expect("hint present on all-fixed run");
+    let h2 = j2["hint"].as_str().expect("delta hint on partial fix");
     assert!(
-        h2.contains("test delta: 2 failed -> 0 failed (all fixed, 12 passed)"),
-        "unexpected hint: {h2}"
+        h2.contains("test delta: 2 failed -> 1 failed (1 fixed; remaining: auth_expired)"),
+        "unexpected partial-fix hint: {h2}"
+    );
+
+    // Run 3: fix remaining failure -> `exit_code == 0` -> `test delta: 1 failed -> 0 failed (all fixed, 3 passed)`!
+    std::fs::write(
+        &suite_mjs,
+        concat!(
+            "import test from 'node:test';\n",
+            "import assert from 'node:assert/strict';\n",
+            "test('passes_health', () => assert.equal(1, 1));\n",
+            "test('auth_expired', () => assert.equal(2, 2));\n",
+            "test('auth_revoked', () => assert.equal(3, 3));\n",
+        ),
+    )
+    .unwrap();
+    let r3 = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "cwd": app_dir,
+            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+        }),
+    )
+    .await;
+    assert_ne!(r3["result"]["isError"], true, "{r3}");
+    let j3 = cell_json(&r3);
+    assert_eq!(j3["exit"], 0);
+    let h3 = j3["hint"].as_str().expect("hint present on all-fixed run");
+    assert!(
+        h3.contains("test delta: 1 failed -> 0 failed (all fixed, 3 passed)"),
+        "unexpected all-fixed hint: {h3}"
+    );
+
+    // Run 4: re-introduce failure, then switch worktree HEAD branch -> stale baseline invalidated!
+    std::fs::write(
+        &suite_mjs,
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('auth_expired', () => assert.equal(1, 2));\n",
+    )
+    .unwrap();
+    let _ = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "cwd": app_dir,
+            "code": r#"return await tools.shell("node --test suite.mjs");"#
+        }),
+    )
+    .await;
+    std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/other_branch\n").unwrap();
+    std::fs::write(
+        &suite_mjs,
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('auth_expired', () => assert.equal(1, 1));\n",
+    )
+    .unwrap();
+    let r4 = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "cwd": app_dir,
+            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+        }),
+    )
+    .await;
+    let j4 = cell_json(&r4);
+    assert_eq!(j4["exit"], 0);
+    assert!(
+        j4["hint"]
+            .as_str()
+            .is_none_or(|h| !h.contains("test delta:")),
+        "worktree branch switch must invalidate baseline over HTTP: {j4}"
     );
 }

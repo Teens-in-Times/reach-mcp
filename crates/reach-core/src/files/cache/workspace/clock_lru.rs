@@ -77,6 +77,7 @@ pub struct FileContentEntry {
     pub is_binary: bool,
     pub ref_count: AtomicU8,
     pub text: Arc<str>,
+    pub orig_path: Option<Arc<Path>>,
     pub cached_at_ns: u128,
 }
 
@@ -352,6 +353,7 @@ pub(crate) struct UpsertSpec<'a> {
     pub content_epoch: u64,
     pub is_binary: bool,
     pub text: Option<Arc<str>>,
+    pub orig_path: Option<&'a Path>,
 }
 
 impl ContentLru {
@@ -523,6 +525,9 @@ impl ContentLru {
                 entry.content_epoch = spec.content_epoch;
                 entry.is_binary = spec.is_binary;
                 entry.text = payload;
+                if let Some(p) = spec.orig_path {
+                    entry.orig_path = Some(Arc::from(p));
+                }
                 entry.cached_at_ns = now_ns;
                 touch_entry(entry);
                 let new_body = entry.body_bytes();
@@ -563,6 +568,7 @@ impl ContentLru {
             is_binary: spec.is_binary,
             ref_count: AtomicU8::new(0),
             text: payload,
+            orig_path: spec.orig_path.map(Arc::from),
             cached_at_ns: now_ns,
         };
         self.add_entry_accounting(&entry);
@@ -886,15 +892,40 @@ impl ContentShard {
         (!entry.is_binary).then(|| Arc::clone(&entry.text))
     }
 
-    /// Snapshot `(key, text)` Arc pairs currently resident in this shard under a brief read lock.
-    pub(crate) fn snapshot_text_entries(&self) -> Vec<(Arc<str>, Arc<str>)> {
-        let guard = rwlock_read_or_recover(&self.lru);
-        guard
-            .map
-            .iter()
-            .filter(|(_, e)| !e.is_binary)
-            .map(|(k, e)| (Arc::clone(k), Arc::clone(&e.text)))
-            .collect()
+    /// Deadline-bounded iteration over non-binary UTF-8 entries in this shard.
+    /// Snapshots `(orig_path, key, text)` `Arc` handles under a brief read lock (checking `deadline`
+    /// every 32 entries so oversized caches abort promptly) and invokes `visit` after unlocking.
+    pub(crate) fn for_each_text_until(
+        &self,
+        deadline: std::time::Instant,
+        visit: &mut impl FnMut(Option<&Path>, &str, &Arc<str>) -> bool,
+    ) -> bool {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        type CachedTextSnapshot = (Option<Arc<Path>>, Arc<str>, Arc<str>);
+        let batch: Vec<CachedTextSnapshot> = {
+            let guard = rwlock_read_or_recover(&self.lru);
+            let mut out = Vec::with_capacity(guard.map.len().saturating_sub(guard.binary_count));
+            for (idx, (k, e)) in guard.map.iter().enumerate() {
+                if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                if !e.is_binary {
+                    out.push((e.orig_path.clone(), Arc::clone(k), Arc::clone(&e.text)));
+                }
+            }
+            out
+        };
+        for (idx, (orig, k, text)) in batch.iter().enumerate() {
+            if (idx & 31) == 0 && std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if !visit(orig.as_deref(), k, text) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) fn shard_metrics(&self) -> (usize, usize, usize, usize, u64, u64) {
@@ -964,6 +995,7 @@ mod tests {
                     content_epoch: 1,
                     is_binary: false,
                     text: Some(arc_ascii(b'x', 1024)),
+                    orig_path: None,
                 }
             ));
             for _ in 0..touches {
@@ -1027,6 +1059,7 @@ mod tests {
                 content_epoch: 1,
                 is_binary: false,
                 text: Some(arc_ascii(b'a', 600)),
+                orig_path: None,
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
@@ -1046,6 +1079,7 @@ mod tests {
                 content_epoch: 1,
                 is_binary: true,
                 text: None,
+                orig_path: None,
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
@@ -1071,6 +1105,7 @@ mod tests {
                 content_epoch: 1,
                 is_binary: false,
                 text: Some(arc_ascii(b'z', 400)),
+                orig_path: None,
             },
         );
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
@@ -1089,6 +1124,7 @@ mod tests {
                 content_epoch: 1,
                 is_binary: true,
                 text: None,
+                orig_path: None,
             },
         );
         assert_eq!(shard.tracked_file_id_count(), 2);
@@ -1123,6 +1159,7 @@ mod tests {
                 content_epoch: 0,
                 is_binary: false,
                 text: Some(Arc::from("hello_v1")),
+                orig_path: None,
             },
         );
 
@@ -1184,6 +1221,7 @@ mod tests {
                 content_epoch: 0,
                 is_binary: false,
                 text: Some(Arc::from("hello_v1")),
+                orig_path: None,
             },
         );
         assert!(
@@ -1214,6 +1252,7 @@ mod tests {
                 content_epoch: 0,
                 is_binary: true,
                 text: None,
+                orig_path: None,
             },
         );
         assert!(matches!(
@@ -1247,6 +1286,7 @@ mod tests {
                     content_epoch: 1,
                     is_binary: false,
                     text: Some(Arc::from("data")),
+                    orig_path: None,
                 },
             );
             shard.invalidate_key("/ws/churn.rs");
@@ -1275,6 +1315,7 @@ mod tests {
                 content_epoch: 0,
                 is_binary: false,
                 text: Some(Arc::from("test")),
+                orig_path: None,
             },
         );
         assert!(shard.get_watched("/ws/unwatched.rs", 0, 0).is_none());
@@ -1348,6 +1389,7 @@ mod tests {
                 content_epoch: 0,
                 is_binary: true,
                 text: None,
+                orig_path: None,
             },
         );
         assert!(matches!(

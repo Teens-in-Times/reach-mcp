@@ -329,7 +329,7 @@ fn normalize_cmd_name(tok: &str) -> String {
 }
 
 #[inline]
-fn contains_ascii_ci(hb: &[u8], nb_lower: &[u8]) -> bool {
+pub(super) fn contains_ascii_ci(hb: &[u8], nb_lower: &[u8]) -> bool {
     let Some(&b0) = nb_lower.first() else {
         return true;
     };
@@ -550,45 +550,148 @@ fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile 
     }
 }
 
-fn has_command_token(cmd_lower: &str, target: &str) -> bool {
-    cmd_lower
-        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
-        .filter(|s| !s.is_empty())
-        .map(normalize_cmd_name)
-        .any(|tok| tok == target)
+fn any_command_stage(cmd: &str, mut pred: impl FnMut(&str, &[&str]) -> bool) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut stage_start = 0usize;
+    let mut i = 0usize;
+
+    let mut check_slice = |raw_stage: &str| -> bool {
+        let trimmed = raw_stage.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let raw_toks: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < raw_toks.len() {
+            let tok = raw_toks[idx];
+            if is_env_assignment(tok) || tok.starts_with("$env:") || matches!(tok, "&" | ".") {
+                idx += 1;
+                continue;
+            }
+            let exe = normalize_cmd_name(tok);
+            if matches!(
+                exe.as_str(),
+                "env"
+                    | "nohup"
+                    | "time"
+                    | "nice"
+                    | "timeout"
+                    | "sudo"
+                    | "npx"
+                    | "pnpx"
+                    | "bunx"
+                    | "uvx"
+            ) {
+                idx += 1;
+                while idx < raw_toks.len() && raw_toks[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(exe.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+                && let Some(&sub) = raw_toks.get(idx + 1)
+                && matches!(sub, "exec" | "dlx" | "x" | "run")
+                && let Some(&inner) = raw_toks.get(idx + 2)
+                && !inner.starts_with('-')
+            {
+                let inner_exe = normalize_cmd_name(inner);
+                if pred(&inner_exe, &raw_toks[idx + 3..]) {
+                    return true;
+                }
+            }
+            return pred(&exe, &raw_toks[idx + 1..]);
+        }
+        false
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'|' => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    if bytes.get(i + 1) == Some(&b'|') {
+                        i += 1;
+                    }
+                    stage_start = i + 1;
+                }
+                b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    i += 1;
+                    stage_start = i + 1;
+                }
+                b';' | b'\n' => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    stage_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    check_slice(&cmd[stage_start..])
+}
+
+fn has_stage_exe(command_hint: &str, targets: &[&str]) -> bool {
+    any_command_stage(command_hint, |exe, _args| targets.contains(&exe))
 }
 
 fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
-    let cmd = command_hint.to_ascii_lowercase();
-    if has_command_token(&cmd, "cargo")
-        || has_command_token(&cmd, "rustc")
+    if has_stage_exe(command_hint, &["cargo", "rustc"])
         || text.contains("   Compiling ")
         || text.contains("test result: ")
         || super::diag_fold::looks_like_rustc_diagnostics(text)
     {
         return OutputProfile::Cargo;
     }
-    if has_command_token(&cmd, "tsc")
-        || has_command_token(&cmd, "vue-tsc")
+    if has_stage_exe(command_hint, &["tsc", "vue-tsc"])
         || super::diag_fold::looks_like_tsc_diagnostics(text)
     {
         return OutputProfile::Tsc;
     }
-    if has_command_token(&cmd, "go") || super::diag_fold::looks_like_go_diagnostics(text) {
+    if has_stage_exe(command_hint, &["go"]) || super::diag_fold::looks_like_go_diagnostics(text) {
         return OutputProfile::Go;
     }
-    if cmd.contains("pytest") || text.contains("==== test session starts ====") {
+    if any_command_stage(command_hint, |exe, args| {
+        matches!(exe, "pytest" | "py.test")
+            || ((exe.starts_with("python") || exe == "uv")
+                && args.iter().any(|a| normalize_cmd_name(a) == "pytest"))
+    }) || text.contains("==== test session starts ====")
+    {
         return OutputProfile::Pytest;
     }
-    if cmd.contains("vitest")
-        || cmd.contains("jest")
-        || cmd.contains("npm test")
-        || cmd.contains("node --test")
-        || text.contains("TAP version ")
+    if any_command_stage(command_hint, |exe, args| {
+        matches!(exe, "vitest" | "jest")
+            || (exe == "node" && args.contains(&"--test"))
+            || (matches!(exe, "npm" | "pnpm" | "yarn" | "bun")
+                && args.first().copied() == Some("test"))
+    }) || text.contains("TAP version ")
     {
         return OutputProfile::NodeTest;
     }
-    if cmd.starts_with("git ") || cmd.contains(" git ") {
+    if has_stage_exe(command_hint, &["git"]) {
         return OutputProfile::Git;
     }
     OutputProfile::Generic
@@ -962,6 +1065,15 @@ mod tests {
         assert!(is_exact_read_command("type README.md"));
         assert!(is_exact_read_command("findstr /n foo bar.txt"));
         assert!(!is_exact_read_command("echo \"a | cat b\""));
+        assert_eq!(
+            detect_profile("echo go", "hello world\n"),
+            OutputProfile::Generic
+        );
+        assert_eq!(
+            detect_profile("cd /srv/cargo && pytest -q", "1 passed in 0.1s\n"),
+            OutputProfile::Pytest
+        );
+        assert_eq!(detect_profile("npx tsc --noEmit", ""), OutputProfile::Tsc);
         assert!(!is_exact_read_command("git status"));
 
         // Structured argv preserves pipe characters inside regex args and spaces inside exe paths.

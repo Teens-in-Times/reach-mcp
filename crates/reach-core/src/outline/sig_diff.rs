@@ -98,7 +98,7 @@ mod imp {
         },
     };
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{BTreeMap, BTreeSet, HashMap},
         path::Path,
         time::Instant,
     };
@@ -112,7 +112,7 @@ mod imp {
     struct ExtractCtx<'a> {
         src: &'a [u8],
         lang: Lang,
-        ts_named_exports: HashSet<String>,
+        ts_named_exports: BTreeMap<String, BTreeSet<String>>,
         buckets: HashMap<(String, &'static str), SymbolBucket>,
         next_order: usize,
         count: usize,
@@ -124,7 +124,7 @@ mod imp {
             Self {
                 src,
                 lang,
-                ts_named_exports: HashSet::new(),
+                ts_named_exports: BTreeMap::new(),
                 buckets: HashMap::new(),
                 next_order: 0,
                 count: 0,
@@ -204,13 +204,16 @@ mod imp {
         let Ok(after_tree) = parse_tree_with_deadline(&ts_lang, after, deadline) else {
             return Vec::new();
         };
-        if after_tree.root_node().has_error() {
+        if after_tree.root_node().has_error() || Instant::now() >= deadline {
             return Vec::new();
         }
 
         let Some(mut before_map) = extract_symbols(&before_tree, before.as_bytes(), lang) else {
             return Vec::new();
         };
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
         let Some(mut after_map) = extract_symbols(&after_tree, after.as_bytes(), lang) else {
             return Vec::new();
         };
@@ -317,7 +320,7 @@ mod imp {
     fn collect_ts_named_exports(
         root: tree_sitter::Node<'_>,
         src: &[u8],
-        out: &mut HashSet<String>,
+        out: &mut BTreeMap<String, BTreeSet<String>>,
     ) {
         let mut cursor = root.walk();
         for child in root.named_children(&mut cursor) {
@@ -327,6 +330,25 @@ mod imp {
             // Ignore re-exports from other modules (`export { x } from "./other"`).
             if child.child_by_field_name("source").is_some() {
                 continue;
+            }
+            // Capture standalone `export default localIdent;` statements.
+            if child.child_by_field_name("declaration").is_none()
+                && let Some(val) = child.child_by_field_name("value")
+                && matches!(val.kind(), "identifier" | "type_identifier")
+            {
+                let raw = node_text(child, src);
+                let is_default = raw
+                    .trim_start()
+                    .strip_prefix("export")
+                    .is_some_and(|r| r.trim_start().starts_with("default"));
+                if is_default {
+                    let local_str = node_text(val, src).trim();
+                    if !local_str.is_empty() {
+                        out.entry(local_str.to_owned())
+                            .or_default()
+                            .insert("default".to_owned());
+                    }
+                }
             }
             let mut inner = child.walk();
             for sub in child.named_children(&mut inner) {
@@ -342,11 +364,12 @@ mod imp {
                                     .child_by_field_name("alias")
                                     .map(|a| node_text(a, src).trim())
                                     .unwrap_or("");
-                                if alias_part.is_empty() || alias_part == local_str {
-                                    out.insert(local_str.to_owned());
+                                let tag = if alias_part.is_empty() || alias_part == local_str {
+                                    "self".to_owned()
                                 } else {
-                                    out.insert(format!("{local_str}=>{alias_part}"));
-                                }
+                                    format!("as:{alias_part}")
+                                };
+                                out.entry(local_str.to_owned()).or_default().insert(tag);
                             }
                         }
                     }
@@ -356,19 +379,21 @@ mod imp {
     }
 
     fn ts_export_tag_for(name: &str, inline_export: Option<&str>, ctx: &ExtractCtx<'_>) -> String {
+        let mut tags: BTreeSet<&str> = BTreeSet::new();
         if let Some(tag) = inline_export {
-            return tag.to_owned();
+            tags.insert(tag);
         }
-        if ctx.ts_named_exports.contains(name) {
-            return "export".to_owned();
-        }
-        let prefix = format!("{name}=>");
-        for item in &ctx.ts_named_exports {
-            if item.starts_with(&prefix) {
-                return format!("export({item})");
+        if let Some(extra) = ctx.ts_named_exports.get(name) {
+            for t in extra {
+                tags.insert(t.as_str());
             }
         }
-        String::new()
+        if tags.is_empty() {
+            String::new()
+        } else {
+            let joined: Vec<&str> = tags.into_iter().collect();
+            format!("export[{}]", joined.join("|"))
+        }
     }
 
     fn walk_children(
@@ -462,9 +487,7 @@ mod imp {
             }
             "macro_definition" => {
                 let name = child_name(node, ctx.src);
-                let end = node
-                    .child_by_field_name("body")
-                    .map_or(node.end_byte(), |b| b.start_byte());
+                let end = rust_macro_header_end(node);
                 let sig = normalize_span_without_comments_or_attrs(
                     ctx.src,
                     node,
@@ -513,24 +536,76 @@ mod imp {
                     body.start_byte(),
                     true,
                 );
-                let next_parent = format_qualified(parent, "::", short_target);
+                let next_parent = format_qualified(parent, "::", &short_target);
                 walk_children(body, Some(&next_parent), Some(&header), depth + 1, ctx);
             }
             _ => {}
         }
     }
 
-    fn rust_unqualified_impl_target<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
+    fn rust_macro_header_end(node: tree_sitter::Node<'_>) -> usize {
+        if let Some(body) = node.child_by_field_name("body") {
+            return body.start_byte();
+        }
+        let mut cursor = node.walk();
+        for ch in node.children(&mut cursor) {
+            if matches!(ch.kind(), "macro_rule" | "token_tree" | "{" | "(" | "[") {
+                return ch.start_byte();
+            }
+        }
+        node.end_byte()
+    }
+
+    /// Extract the unqualified target type label of a Rust `impl` block directly via AST nodes,
+    /// handling `&'a mut Bar<T>`, `crate::path::Bar<T>`, and `<T as Trait>::Item` cleanly.
+    fn rust_unqualified_impl_target(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
         let Some(ty_node) = node.child_by_field_name("type") else {
-            return "";
+            return String::new();
         };
-        let raw = node_text(ty_node, src).trim();
-        let before_generics = raw.split('<').next().unwrap_or(raw).trim();
-        let stripped = before_generics
-            .trim_start_matches('&')
-            .trim_start_matches("mut ")
-            .trim();
-        stripped.rsplit("::").next().unwrap_or(stripped).trim()
+        unwrap_rust_type_head(ty_node, src, 0)
+    }
+
+    fn unwrap_rust_type_head(node: tree_sitter::Node<'_>, src: &[u8], depth: usize) -> String {
+        if depth > 16 {
+            return normalize_span_without_comments_or_attrs(
+                src,
+                node,
+                node.start_byte(),
+                node.end_byte(),
+                true,
+            );
+        }
+        match node.kind() {
+            "type_identifier" | "primitive_type" | "identifier" => {
+                node_text(node, src).trim().to_owned()
+            }
+            "generic_type" | "reference_type" | "pointer_type" => node
+                .child_by_field_name("type")
+                .map(|inner| unwrap_rust_type_head(inner, src, depth + 1))
+                .unwrap_or_default(),
+            "scoped_type_identifier" => node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).trim().to_owned())
+                .unwrap_or_default(),
+            "qualified_type" => {
+                // e.g. `<T as Iterator>::Item` -> preserve normalized `<T as Iterator>::Item` so
+                // methods inside the impl block are tracked accurately instead of dropped.
+                normalize_span_without_comments_or_attrs(
+                    src,
+                    node,
+                    node.start_byte(),
+                    node.end_byte(),
+                    true,
+                )
+            }
+            _ => normalize_span_without_comments_or_attrs(
+                src,
+                node,
+                node.start_byte(),
+                node.end_byte(),
+                true,
+            ),
+        }
     }
 
     fn normalize_rust_fn_sig(
@@ -739,6 +814,8 @@ mod imp {
             "staticmethod"
                 | "classmethod"
                 | "property"
+                | "cached_property"
+                | "functools.cached_property"
                 | "abstractmethod"
                 | "abc.abstractmethod"
                 | "overload"
@@ -846,6 +923,10 @@ mod imp {
             }
             "method_definition" | "method_signature" | "abstract_method_signature" => {
                 let name = child_name(node, ctx.src);
+                // ECMAScript `#private` methods cannot be invoked outside their declaring class.
+                if name.starts_with('#') {
+                    return;
+                }
                 let end = node
                     .child_by_field_name("body")
                     .map_or(node.end_byte(), |b| b.start_byte());
@@ -993,8 +1074,9 @@ mod imp {
         collapse_signature_tokens(&raw)
     }
 
-    /// Collapse arbitrary whitespace and normalize punctuation spacing + trailing commas so
-    /// formatter reflows (`cargo fmt`, `prettier`, `ruff format`) never trigger false diffs.
+    /// Collapse arbitrary whitespace and normalize punctuation/generic spacing + trailing commas so
+    /// formatter reflows (`cargo fmt`, `prettier`, `ruff format`) and inline comments inside
+    /// generics (`fn f<T /* doc */>(x: Option< Vec<u8> >)`) never trigger false diffs.
     fn collapse_signature_tokens(s: &str) -> String {
         let mut compact = String::with_capacity(s.len());
         let mut pending_space = false;
@@ -1005,11 +1087,13 @@ mod imp {
                 }
                 continue;
             }
-            let tight_punct = matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | ':');
             if pending_space {
                 let prev = compact.chars().next_back().unwrap_or(' ');
-                let prev_tight = matches!(prev, '(' | '[' | ',');
-                if !tight_punct && !prev_tight {
+                let tight_before = matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | ':')
+                    || (ch == '>' && !matches!(prev, '-' | '='))
+                    || (ch == '<' && (prev.is_alphanumeric() || matches!(prev, '_' | ':' | '>')));
+                let tight_after = matches!(prev, '(' | '[' | ',' | '<');
+                if !tight_before && !tight_after {
                     compact.push(' ');
                 }
                 pending_space = false;
@@ -1239,6 +1323,86 @@ pub fn four_symbol() {}
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].name, "one_symbol");
         assert_eq!(diff[0].change, SymbolChangeKind::Removed);
+    }
+
+    #[test]
+    fn wave1_regressions_ts_multi_export_rust_ref_impl_macro_and_py_cached_property() {
+        // 1. TS multiple export aliases + `export default ident` + `#private` skip.
+        let ts_before = r#"
+function coreHandler(req: Request): Response { return new Response(); }
+export { coreHandler as handleA };
+export { coreHandler as handleB };
+export default coreHandler;
+export class Vault {
+    #rotateKey(seed: string): void {}
+}
+"#;
+        let ts_after = r#"
+function coreHandler(req: Request): Response { return new Response("ok"); }
+export { coreHandler as handleA };
+export { coreHandler as handleB };
+export class Vault {
+    #rotateKey(seed: string, force: boolean): void {}
+}
+"#;
+        let ts_diff = detect_changed_signatures(Path::new("src/mod.ts"), ts_before, ts_after);
+        assert_eq!(ts_diff.len(), 1, "{ts_diff:?}");
+        assert_eq!(ts_diff[0].name, "coreHandler");
+
+        // 2. Rust generic spacing (`Vec< u8 >` vs `Vec<u8>`) & macro body edit -> 0 false positives;
+        //    `impl<'a> &'a Widget` method signature change -> tracked; `<T as Assoc>::Item` skipped.
+        let rs_before = r#"
+pub struct Widget;
+impl<'a> &'a Widget {
+    pub fn render_badge(&self, data: Vec< u8 >) -> usize { data.len() }
+}
+macro_rules! make_tag {
+    ($x:expr) => { format!("v1:{}", $x) };
+}
+"#;
+        let rs_body_only = r#"
+pub struct Widget;
+impl<'a> &'a Widget {
+    pub fn render_badge(&self, data: Vec<u8>) -> usize { data.len() + 1 }
+}
+macro_rules! make_tag {
+    ($x:expr) => { format!("v2:{}", $x) };
+}
+"#;
+        assert!(
+            detect_changed_signatures(Path::new("src/widget.rs"), rs_before, rs_body_only)
+                .is_empty()
+        );
+
+        let rs_sig_changed = r#"
+pub struct Widget;
+impl<'a> &'a Widget {
+    pub fn render_badge(&self, data: Vec<u8>, compact: bool) -> usize { let _ = compact; data.len() }
+}
+"#;
+        let rs_diff =
+            detect_changed_signatures(Path::new("src/widget.rs"), rs_before, rs_sig_changed);
+        let rs_names: Vec<&str> = rs_diff.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(rs_names, vec!["render_badge", "make_tag"]);
+
+        // 3. Python `@functools.cached_property` return annotation change.
+        let py_before = r#"
+import functools
+class ConfigLoader:
+    @functools.cached_property
+    def parsed_schema(self) -> dict:
+        return {}
+"#;
+        let py_after = r#"
+import functools
+class ConfigLoader:
+    @functools.cached_property
+    def parsed_schema(self) -> list:
+        return []
+"#;
+        let py_diff = detect_changed_signatures(Path::new("loader.py"), py_before, py_after);
+        assert_eq!(py_diff.len(), 1);
+        assert_eq!(py_diff[0].name, "parsed_schema");
     }
 }
 

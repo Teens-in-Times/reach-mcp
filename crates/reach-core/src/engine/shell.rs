@@ -23,7 +23,7 @@ use super::shell_helpers::{
     SH_INLINE_STREAM_LIMIT, SH_JSON_COMPACT_EXEMPT_LIMIT, SH_JSON_INLINE_LIMIT,
     SH_QUIET_TAIL_LINES, combine_spill_streams, head_tail_truncate, is_port_in_use_error,
     is_valid_json_stdout, is_valid_ndjson_stdout, last_n_lines, strip_powershell_posix_env_prefix,
-    tail_utf8,
+    tail_utf8, tail_utf8_slice,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,10 +249,14 @@ impl Context<'_> {
     ) -> FormattedStreams {
         let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
         let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
-        let raw_stdout_tail =
-            last_n_lines(&raw_stdout, super::test_delta::MAX_TEST_DELTA_TAIL_LINES);
-        let raw_stderr_tail =
-            last_n_lines(&raw_stderr, super::test_delta::MAX_TEST_DELTA_TAIL_LINES);
+        let raw_stdout_tail = last_n_lines(
+            tail_utf8_slice(&raw_stdout, super::test_delta::MAX_TEST_DELTA_TAIL_BYTES),
+            super::test_delta::MAX_TEST_DELTA_TAIL_LINES,
+        );
+        let raw_stderr_tail = last_n_lines(
+            tail_utf8_slice(&raw_stderr, super::test_delta::MAX_TEST_DELTA_TAIL_BYTES),
+            super::test_delta::MAX_TEST_DELTA_TAIL_LINES,
+        );
 
         let mut stdout = if raw_ansi {
             raw_stdout.clone()
@@ -345,6 +349,7 @@ impl Context<'_> {
                     && co.compacted
                 {
                     stdout = co.text;
+                    rewrite_diag_fold_spill_placeholder(&mut stdout, spill_key.as_deref(), false);
                     if let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stdout.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
@@ -354,7 +359,8 @@ impl Context<'_> {
                 }
                 if comp_err.compacted {
                     stderr = comp_err.text;
-                    if !out_compacted && let Some(ref key) = spill_key {
+                    rewrite_diag_fold_spill_placeholder(&mut stderr, spill_key.as_deref(), true);
+                    if let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stderr.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
                             stderr.push_str(&hint_line);
@@ -591,6 +597,26 @@ fn spawn_cancel_watcher(
         handle: watcher,
     };
     (cancel_ct, guard)
+}
+
+fn rewrite_diag_fold_spill_placeholder(
+    stream: &mut String,
+    spill_key: Option<&str>,
+    is_stderr: bool,
+) {
+    if !stream.contains("load(\"_out_N\")") {
+        return;
+    }
+    *stream = match (spill_key, is_stderr) {
+        (Some(key), true) => {
+            stream.replace("raw_stdout / load(\"_out_N\")", &format!("load(\"{key}\")"))
+        }
+        (Some(key), false) => stream.replace("load(\"_out_N\")", &format!("load(\"{key}\")")),
+        (None, _) => stream.replace(
+            "; full output in raw_stdout / load(\"_out_N\")",
+            "; full output truncated",
+        ),
+    };
 }
 
 fn apply_inline_stream_limit(

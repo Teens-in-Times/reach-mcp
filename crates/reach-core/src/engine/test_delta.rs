@@ -2,12 +2,13 @@
 //!
 //! - **Zero global statics**: Owned per `Hand` instance (`32`-slot LRU + `30`-minute TTL), keyed
 //!   by `(principal.id, canon_cwd, normalized_cmd)`.
-//! - **Zero subprocess Git HEAD fingerprint (`< 0.2 ms`)**: Probes up to `16` ancestor directories
-//!   for `.git` directory or worktree/submodule `.git` file (`gitdir:` + optional `commondir`) with
-//!   strict anti-traversal, anti-symlink, and anti-UNC/device guards.
-//! - **ANSI-stripped tail parsing (`<= 64` lines)**: Extracts deterministic pass/fail counts and
-//!   up to `16` failing test names across `cargo test` / `nextest`, `pytest`, `node --test`,
-//!   `vitest`, and `jest`, emitting a single-line `<= 160 B` delta hint when failures evolve.
+//! - **Zero subprocess Git HEAD fingerprint (`< 0.2 ms`)**: Probes `cwd` plus up to `16` ancestor
+//!   directories for `.git` directory or worktree/submodule `.git` file (`gitdir:` + optional
+//!   `commondir`) with strict anti-traversal, anti-symlink/reparse-point, and anti-UNC/device guards.
+//! - **Command-gated ANSI-stripped tail parsing (`<= 64` lines, `<= 32 KiB`)**: Extracts
+//!   deterministic pass/fail counts and up to `16` failing test names across `cargo test` /
+//!   `nextest`, `pytest`, `node --test`, `vitest`, and `jest`, emitting a single-line `<= 160 B`
+//!   delta hint when failures evolve.
 
 use crate::{
     changes::{self, normalize_target_key},
@@ -27,6 +28,7 @@ use std::{
 pub(crate) const MAX_TEST_DELTA_SLOTS: usize = 32;
 pub(crate) const TEST_DELTA_TTL: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_TEST_DELTA_TAIL_LINES: usize = 64;
+pub(crate) const MAX_TEST_DELTA_TAIL_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_FAILED_NAMES: usize = 16;
 pub(crate) const MAX_TEST_DELTA_HINT_BYTES: usize = 160;
 const MAX_ANCESTOR_LEVELS: usize = 16;
@@ -34,6 +36,8 @@ const MAX_CMD_KEY_BYTES: usize = 512;
 const MAX_DOT_GIT_FILE_BYTES: u64 = 4_096;
 const MAX_GIT_PTR_READ_BYTES: u64 = 1_024;
 const MAX_GIT_REF_READ_BYTES: u64 = 256;
+const MAX_OSC_LOOKAHEAD_BYTES: usize = 512;
+const MAX_CSI_PARAM_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeadFingerprint {
@@ -41,7 +45,7 @@ pub(crate) enum HeadFingerprint {
     NoGit,
     /// Verified 64-bit hash over `HEAD` + loose ref OID (or `packed-refs` `(len, mtime_ns)`).
     Repo(u64),
-    /// `.git` exists but is unreadable, symlinked, or rejected by traversal/UNC guards (never matches).
+    /// `.git` exists but is unreadable, symlinked/reparse-pointed, or rejected by traversal/UNC guards.
     Invalid,
 }
 
@@ -176,20 +180,32 @@ impl TestDeltaStore {
 
 #[cfg(test)]
 fn take_tail_lines_str(s: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
+    let slice = if s.len() <= MAX_TEST_DELTA_TAIL_BYTES {
+        s
+    } else {
+        let mut st = s.len() - MAX_TEST_DELTA_TAIL_BYTES;
+        while st < s.len() && !s.is_char_boundary(st) {
+            st += 1;
+        }
+        &s[st..]
+    };
+    let lines: Vec<&str> = slice.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
 }
 
-/// Normalize command string/argv and parse the `<= 64`-line tail of stdout/stderr.
-/// Returns `None` without touching disk if the command output is not a recognized test run
-/// or if `failed == 0` on a non-zero exit (e.g. build error after partial test binary pass).
+/// Normalize command string/argv, verify the command invokes a recognized test runner, and parse
+/// the `<= 64`-line tail of stdout/stderr. Returns `None` without touching disk if the command
+/// is not a test runner, has unrecognized output, or reports `0 failed` on a non-zero exit.
 pub(crate) fn parse_test_run_tail(
     hint: ShellCommandHint<'_>,
     exit_code: Option<i32>,
     stdout_tail: &str,
     stderr_tail: &str,
 ) -> Option<(String, ParsedTestRun)> {
+    if !is_recognized_test_command(hint) {
+        return None;
+    }
     let norm_cmd = normalize_command_key(hint)?;
     if stdout_tail.is_empty() && stderr_tail.is_empty() {
         return None;
@@ -214,6 +230,164 @@ pub(crate) fn parse_test_run_tail(
     Some((norm_cmd, parsed))
 }
 
+fn is_recognized_test_command(hint: ShellCommandHint<'_>) -> bool {
+    match hint {
+        ShellCommandHint::Argv(argv) => {
+            let toks: Vec<&str> = argv.iter().map(String::as_str).collect();
+            stage_tokens_invoke_test_runner(&toks)
+        }
+        ShellCommandHint::Shell(cmd) => {
+            let bytes = cmd.as_bytes();
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut stage_start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_single {
+                    if b == b'\'' {
+                        in_single = false;
+                    }
+                } else if in_double {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_double = false;
+                    }
+                } else {
+                    match b {
+                        b'\'' => in_single = true,
+                        b'"' => in_double = true,
+                        b'|' => {
+                            let toks: Vec<&str> = cmd[stage_start..i].split_whitespace().collect();
+                            if stage_tokens_invoke_test_runner(&toks) {
+                                return true;
+                            }
+                            if bytes.get(i + 1) == Some(&b'|') {
+                                i += 1;
+                            }
+                            stage_start = i + 1;
+                        }
+                        b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                            let toks: Vec<&str> = cmd[stage_start..i].split_whitespace().collect();
+                            if stage_tokens_invoke_test_runner(&toks) {
+                                return true;
+                            }
+                            i += 1;
+                            stage_start = i + 1;
+                        }
+                        b';' | b'\n' => {
+                            let toks: Vec<&str> = cmd[stage_start..i].split_whitespace().collect();
+                            if stage_tokens_invoke_test_runner(&toks) {
+                                return true;
+                            }
+                            stage_start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            let toks: Vec<&str> = cmd[stage_start..].split_whitespace().collect();
+            stage_tokens_invoke_test_runner(&toks)
+        }
+    }
+}
+
+fn is_shell_env_assign(tok: &str) -> bool {
+    if tok.starts_with("$env:") {
+        return true;
+    }
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && k.bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn normalize_exe_stem(tok: &str) -> String {
+    let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_owned()
+}
+
+fn stage_tokens_invoke_test_runner(raw_toks: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while idx < raw_toks.len() {
+        let tok = raw_toks[idx];
+        if is_shell_env_assign(tok) || matches!(tok, "&" | ".") {
+            idx += 1;
+            continue;
+        }
+        let exe = normalize_exe_stem(tok);
+        if matches!(
+            exe.as_str(),
+            "env"
+                | "nohup"
+                | "time"
+                | "nice"
+                | "timeout"
+                | "sudo"
+                | "npx"
+                | "pnpx"
+                | "bunx"
+                | "uvx"
+        ) {
+            idx += 1;
+            while idx < raw_toks.len() && raw_toks[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        let args = &raw_toks[idx + 1..];
+        if matches!(exe.as_str(), "poetry" | "pipenv" | "uv")
+            && args.first().copied() == Some("run")
+        {
+            return stage_tokens_invoke_test_runner(&args[1..]);
+        }
+        return match exe.as_str() {
+            "pytest" | "py.test" | "vitest" | "jest" | "cargo-nextest" => true,
+            "cargo" => args.iter().any(|a| {
+                let s = a.trim_matches(|c| matches!(c, '"' | '\''));
+                matches!(s, "test" | "t" | "nextest")
+            }),
+            "node" => args
+                .iter()
+                .any(|a| matches!(*a, "--test" | "test") || a.starts_with("--test=")),
+            "npm" | "pnpm" | "yarn" | "bun" | "deno" => args.iter().any(|a| {
+                let s = normalize_exe_stem(a);
+                matches!(
+                    s.as_str(),
+                    "test" | "t" | "vitest" | "jest" | "pytest" | "unit"
+                )
+            }),
+            s if s.starts_with("python") || s == "py" => args.iter().any(|a| {
+                let stem = normalize_exe_stem(a);
+                matches!(stem.as_str(), "pytest" | "py.test" | "unittest")
+                    || a.contains("pytest")
+                    || a.contains("unittest")
+            }),
+            other => {
+                other.ends_with("_test")
+                    || other.ends_with("-test")
+                    || other.ends_with(".test")
+                    || args.contains(&"--test")
+            }
+        };
+    }
+    false
+}
+
 fn normalize_command_key(hint: ShellCommandHint<'_>) -> Option<String> {
     let raw = match hint {
         ShellCommandHint::Shell(s) => Cow::Borrowed(s),
@@ -233,57 +407,101 @@ fn normalize_command_key(hint: ShellCommandHint<'_>) -> Option<String> {
 }
 
 fn collect_clean_tail_lines(tail: &str) -> Vec<String> {
-    let raw: Vec<&str> = tail.lines().collect();
+    let raw: Vec<&str> = tail.split('\n').collect();
     let start = raw.len().saturating_sub(MAX_TEST_DELTA_TAIL_LINES);
-    raw[start..]
-        .iter()
-        .map(|l| strip_ansi_csi(l).into_owned())
-        .collect()
+    let mut out = Vec::with_capacity(raw.len() - start);
+    for raw_line in &raw[start..] {
+        let stripped = strip_ansi_csi(raw_line);
+        // Normalize `\r` progress-bar overwrites (`"Running...\rtest result: ok...\r"` -> final non-empty frame).
+        let final_frame = if stripped.contains('\r') {
+            stripped
+                .rsplit('\r')
+                .find(|seg| !seg.trim().is_empty())
+                .unwrap_or("")
+        } else {
+            stripped.as_ref()
+        };
+        out.push(final_frame.to_owned());
+    }
+    out
 }
 
-/// Strip ANSI CSI (`\x1b[[0-9;?]*[A-Za-z]`), OSC, and 2-byte escape sequences without regex.
+/// Strip well-formed ANSI CSI (`\x1b[[0-9:;<=>?]*[ -/]*[@-~]`), bounded OSC (`\x1b]...(\x07|\x1b\\)`
+/// up to 512 bytes), and 2-byte escape sequences without regex. Malformed CSI or unclosed OSC
+/// sequences preserve subsequent printable text rather than swallowing the rest of the line.
+/// Preserves `\r` and `\t` so caller can resolve `\r` carriage-return progress overwrites.
 pub(crate) fn strip_ansi_csi(input: &str) -> Cow<'_, str> {
-    if !input.as_bytes().contains(&0x1b) {
+    let bytes = input.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&b| b == 0x1b || (b < 0x20 && b != b'\t' && b != b'\r'))
+    {
         return Cow::Borrowed(input);
     }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            if !ch.is_control() || ch == '\t' {
-                out.push(ch);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != 0x1b {
+            if b >= 0x20 || b == b'\t' || b == b'\r' {
+                out.push(b);
             }
+            i += 1;
             continue;
         }
-        match chars.peek().copied() {
-            Some('[') => {
-                let _ = chars.next();
-                for c in chars.by_ref() {
-                    let b = c as u32;
-                    if (0x40..=0x7E).contains(&b) {
-                        break;
-                    }
+        match bytes.get(i + 1).copied() {
+            Some(b'[') => {
+                let mut j = i + 2;
+                let param_limit = (j + MAX_CSI_PARAM_BYTES).min(bytes.len());
+                while j < param_limit && (0x30..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                while j < param_limit && (0x21..=0x2F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if let Some(&final_b) = bytes.get(j)
+                    && (0x40..=0x7E).contains(&final_b)
+                {
+                    i = j + 1;
+                } else {
+                    // Malformed CSI (e.g. `\x1b[10 passed`): skip `\x1b[` only and keep `"10 passed"`.
+                    i += 2;
                 }
             }
-            Some(']') => {
-                let _ = chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
+            Some(b']') => {
+                let mut j = i + 2;
+                let osc_limit = (j + MAX_OSC_LOOKAHEAD_BYTES).min(bytes.len());
+                let mut closed_at: Option<usize> = None;
+                while j < osc_limit {
+                    if bytes[j] == 0x07 {
+                        closed_at = Some(j + 1);
                         break;
                     }
-                    if c == '\x1b' && chars.peek().copied() == Some('\\') {
-                        let _ = chars.next();
+                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                        closed_at = Some(j + 2);
                         break;
                     }
+                    j += 1;
+                }
+                if let Some(next_i) = closed_at {
+                    i = next_i;
+                } else {
+                    // Unclosed/oversized OSC: drop only `\x1b]` so trailing summary text survives.
+                    i += 2;
                 }
             }
-            Some(c) if (0x40..=0x5F).contains(&(c as u32)) => {
-                let _ = chars.next();
+            Some(c) if (0x40..=0x5F).contains(&c) => {
+                i += 2;
             }
-            _ => {}
+            _ => {
+                i += 1;
+            }
         }
     }
-    Cow::Owned(out)
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned()),
+    )
 }
 
 fn push_unique_failed(names: &mut Vec<String>, raw_name: &str) {
@@ -395,8 +613,11 @@ fn try_parse_pytest(out_lines: &[String], err_lines: &[String]) -> Option<Parsed
     for lines in [out_lines, err_lines] {
         for line in lines {
             let t = line.trim();
-            // `FAILED tests/test_auth.py::test_expired - AssertionError...`
-            if let Some(rest) = t.strip_prefix("FAILED ") {
+            // `FAILED tests/test_auth.py::test_expired - AssertionError...` or `ERROR tests/...`
+            if let Some(rest) = t
+                .strip_prefix("FAILED ")
+                .or_else(|| t.strip_prefix("ERROR "))
+            {
                 let name = rest
                     .split(" - ")
                     .next()
@@ -409,9 +630,12 @@ fn try_parse_pytest(out_lines: &[String], err_lines: &[String]) -> Option<Parsed
                 }
                 continue;
             }
-            // `tests/test_auth.py::test_expired FAILED [ 50%]`
+            // `tests/test_auth.py::test_expired FAILED [ 50%]` or `... ERROR [ 50%]`
             if (t.contains("::") || t.contains(".py"))
-                && (t.ends_with(" FAILED") || t.contains(" FAILED ["))
+                && (t.ends_with(" FAILED")
+                    || t.contains(" FAILED [")
+                    || t.ends_with(" ERROR")
+                    || t.contains(" ERROR ["))
                 && let Some(first_tok) = t.split_whitespace().next()
             {
                 push_unique_failed(&mut failed_names, first_tok);
@@ -443,10 +667,9 @@ fn is_pytest_summary_banner(trimmed: &str) -> bool {
         return false;
     };
     let time_tok = rhs.split_whitespace().next().unwrap_or("");
-    let looks_secs = time_tok.ends_with('s')
-        && time_tok[..time_tok.len() - 1]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.');
+    let looks_secs = time_tok
+        .strip_suffix('s')
+        .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
     if !looks_secs {
         return false;
     }
@@ -672,18 +895,17 @@ fn extract_passed_failed_counts(s: &str) -> Option<(u32, u32)> {
 fn strip_trailing_duration_parens(s: &str) -> &str {
     let trimmed = s.trim();
     if let Some(without_close) = trimmed.strip_suffix(')')
-        && let Some(open_idx) = without_close.rfind(" (")
+        && let Some((before_paren, inside_raw)) = without_close.rsplit_once(" (")
     {
-        let inside = without_close[open_idx + 2..].trim();
-        let is_dur = (inside.ends_with("ms") || inside.ends_with('s'))
-            && inside
-                .trim_end_matches("ms")
-                .trim_end_matches('s')
-                .trim()
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.');
-        if is_dur {
-            return trimmed[..open_idx].trim();
+        let inside = inside_raw.trim();
+        let num_part = inside
+            .strip_suffix("ms")
+            .or_else(|| inside.strip_suffix('s'))
+            .map(str::trim);
+        if num_part
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        {
+            return before_paren.trim();
         }
     }
     trimmed
@@ -763,10 +985,11 @@ fn build_capped_paren_list(
         return out;
     }
 
+    let eff_total = total_failed.max(names.len());
     let mut shown = 0usize;
     for (idx, name) in names.iter().enumerate() {
         let sep = if idx == 0 { "" } else { ", " };
-        let remaining_after = total_failed.max(names.len()).saturating_sub(idx + 1);
+        let remaining_after = eff_total.saturating_sub(idx + 1);
         let reserve = if remaining_after > 0 {
             format!(", +{remaining_after} more)").len()
         } else {
@@ -778,8 +1001,8 @@ fn build_capped_paren_list(
             shown += 1;
         } else if idx == 0 {
             // Fit a truncated prefix of the first test name within 160 B.
-            let suffix = if total_failed > 1 {
-                format!("..., +{} more)", total_failed - 1)
+            let suffix = if eff_total > 1 {
+                format!("..., +{} more)", eff_total - 1)
             } else {
                 "...)".to_owned()
             };
@@ -790,7 +1013,7 @@ fn build_capped_paren_list(
             }
             out.push_str(&name[..end]);
             out.push_str(&suffix);
-            shown = total_failed.max(names.len());
+            shown = eff_total;
             break;
         } else {
             break;
@@ -798,7 +1021,7 @@ fn build_capped_paren_list(
     }
 
     if !out.ends_with(')') {
-        let omitted = total_failed.max(names.len()).saturating_sub(shown);
+        let omitted = eff_total.saturating_sub(shown);
         if omitted > 0 {
             let tail = format!(", +{omitted} more)");
             if out.len() + tail.len() <= MAX_TEST_DELTA_HINT_BYTES {
@@ -826,14 +1049,30 @@ fn cap_hint_160(s: &mut String) {
     s.push_str("...)");
 }
 
+#[inline]
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-subprocess Git HEAD fingerprint (`< 0.2 ms`), compatible with standard `.git` directories,
 /// `git worktree` `.git` files (`gitdir:` + `commondir`), and submodules.
 pub(crate) fn probe_git_head_fingerprint(start_dir: &Path) -> HeadFingerprint {
     let mut cur = start_dir;
-    for _ in 0..MAX_ANCESTOR_LEVELS {
+    for _ in 0..=MAX_ANCESTOR_LEVELS {
         let dot_git = cur.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 return HeadFingerprint::Invalid;
             }
             if meta.is_dir() {
@@ -872,9 +1111,12 @@ fn parse_dot_git_file(worktree_root: &Path, dot_git_file: &Path) -> Option<PathB
         .lines()
         .next()?;
     let trimmed = first_line.trim();
-    let rest = if let Some(r) = trimmed.strip_prefix("gitdir:") {
-        r.trim()
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("gitdir:") {
+    // Byte-level case-insensitive prefix check avoids UTF-8 non-char-boundary string slicing!
+    let tb = trimmed.as_bytes();
+    let rest = if tb
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"gitdir:"))
+    {
         trimmed[7..].trim()
     } else {
         return None;
@@ -889,7 +1131,7 @@ fn resolve_commondir(git_dir: &Path) -> Option<PathBuf> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git_dir.to_path_buf()),
         Err(_) => None,
         Ok(meta) => {
-            if meta.file_type().is_symlink()
+            if is_symlink_or_reparse(&meta)
                 || !meta.is_file()
                 || meta.len() > MAX_GIT_PTR_READ_BYTES
             {
@@ -903,9 +1145,15 @@ fn resolve_commondir(git_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+#[inline]
+fn is_slash_byte(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
 /// Resolve a `gitdir:` or `commondir` path while strictly blocking NUL/control bytes,
-/// remote UNC network paths (`\\server\share`, `//server/share`, `\\?\UNC\...`), and Win32 device
-/// namespaces (`\\.\...`) so crafted `.git` files can never trigger SMB NTLM connections or hangs.
+/// remote UNC network paths (`\\server\share`, `//server/share`, `\/server/share`, `\\?\UNC\...`),
+/// Win32 NT/device namespaces (`\\.\...`, `\\?\GLOBALROOT\...`, `\\?\Volume{...}`, `\\?\pipe\...`),
+/// and Windows drive-relative paths (`G:relative`).
 fn resolve_safe_local_git_path(base_dir: &Path, raw_target: &str) -> Option<PathBuf> {
     if raw_target.is_empty()
         || raw_target.len() > 1024
@@ -913,38 +1161,53 @@ fn resolve_safe_local_git_path(base_dir: &Path, raw_target: &str) -> Option<Path
     {
         return None;
     }
-    if raw_target.starts_with(r"\\.\") || raw_target.starts_with("//./") {
-        return None;
-    }
-    if let Some(rest) = raw_target
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw_target.strip_prefix("//?/"))
-    {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc\\")
-            || rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc/")
+
+    let tb = raw_target.as_bytes();
+    let effective_target = if tb.len() >= 2 && is_slash_byte(tb[0]) && is_slash_byte(tb[1]) {
+        // Strictly permit ONLY verbatim local drive paths `\\?\<Drive>:\...` (or `//?/<Drive>:/...`);
+        // reject all UNC, device, pipe, volume, and GLOBALROOT namespaces!
+        if tb.len() >= 7
+            && tb[2] == b'?'
+            && is_slash_byte(tb[3])
+            && tb[4].is_ascii_alphabetic()
+            && tb[5] == b':'
+            && is_slash_byte(tb[6])
+        {
+            &raw_target[4..]
+        } else {
+            return None;
+        }
+    } else {
+        // Reject Windows drive-relative paths like `G:sub\dir` (letter + `:` without root slash).
+        if tb.len() >= 2
+            && tb[0].is_ascii_alphabetic()
+            && tb[1] == b':'
+            && !tb.get(2).is_some_and(|&b| is_slash_byte(b))
         {
             return None;
         }
-    } else if raw_target.starts_with(r"\\") || raw_target.starts_with("//") {
-        return None;
-    }
+        raw_target
+    };
 
-    let p = Path::new(raw_target);
+    let p = Path::new(effective_target);
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
         base_dir.join(p)
     };
-    let cleaned = lexically_clean_bounded(&joined)?;
-    Some(cleaned)
+    lexically_clean_bounded(&joined)
 }
 
 fn lexically_clean_bounded(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
+    let mut has_prefix = false;
     let mut has_root = false;
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::Prefix(p) => {
+                has_prefix = true;
+                out.push(p.as_os_str());
+            }
             Component::RootDir => {
                 out.push(comp.as_os_str());
                 has_root = true;
@@ -955,19 +1218,27 @@ fn lexically_clean_bounded(path: &Path) -> Option<PathBuf> {
                     return None;
                 }
             }
-            Component::Normal(seg) => out.push(seg),
+            Component::Normal(seg) => {
+                if has_prefix && !has_root {
+                    return None;
+                }
+                out.push(seg);
+            }
         }
+    }
+    if has_prefix && !has_root {
+        return None;
     }
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
 fn is_non_symlink_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    fs::symlink_metadata(path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
 }
 
 fn read_tiny_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
     let f = changes::open_regular_read(path, true).ok()?;
@@ -1037,7 +1308,7 @@ fn fingerprint_from_git_dirs(git_dir: &Path, common_dir: &Path) -> HeadFingerpri
 
 fn hash_packed_refs_meta(packed_path: &Path, h: &mut FnvHasher) {
     if let Ok(meta) = fs::symlink_metadata(packed_path)
-        && !meta.file_type().is_symlink()
+        && !is_symlink_or_reparse(&meta)
         && meta.is_file()
     {
         h.write(&meta.len().to_le_bytes());
@@ -1077,275 +1348,5 @@ impl FnvHasher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn worktree_gitdir_commondir_head_fingerprint_invalidates_on_branch_or_commit_and_blocks_traversal()
-     {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-
-        // Simulate main `.git` + linked worktree `.git` file with `gitdir:` and `commondir`.
-        let main_git = root.join("main_repo").join(".git");
-        let wt_git = main_git.join("worktrees").join("wt_m2");
-        let refs_heads = main_git.join("refs").join("heads");
-        let wt_checkout = root.join("wt_m2").join("crates").join("sub");
-        fs::create_dir_all(&wt_git).unwrap();
-        fs::create_dir_all(&refs_heads).unwrap();
-        fs::create_dir_all(&wt_checkout).unwrap();
-
-        fs::write(
-            root.join("wt_m2").join(".git"),
-            format!("gitdir: {}\n", wt_git.display()),
-        )
-        .unwrap();
-        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat_a\n").unwrap();
-        fs::write(
-            refs_heads.join("feat_a"),
-            "1111111111111111111111111111111111111111\n",
-        )
-        .unwrap();
-        fs::write(
-            refs_heads.join("feat_b"),
-            "2222222222222222222222222222222222222222\n",
-        )
-        .unwrap();
-
-        let store = TestDeltaStore::new();
-        let t0 = Instant::now();
-        let run1 = "\x1b[31mtest auth::token_expired ... FAILED\x1b[0m\ntest auth::bad_sig ... FAILED\ntest result: \x1b[31mFAILED\x1b[0m. 10 passed; 2 failed; 0 ignored\n";
-        assert!(
-            store
-                .observe_and_diff_at(
-                    "alice",
-                    &wt_checkout,
-                    ShellCommandHint::Shell("cargo  test"),
-                    Some(101),
-                    run1,
-                    "",
-                    t0,
-                )
-                .is_none(),
-            "first run establishes baseline without delta hint"
-        );
-
-        // Run 2 on same commit fixes 1 of 2 failures -> emits delta!
-        let run2 = "test auth::token_expired ... FAILED\ntest result: FAILED. 11 passed; 1 failed; 0 ignored\n";
-        let hint2 = store
-            .observe_and_diff_at(
-                "alice",
-                &wt_checkout,
-                ShellCommandHint::Shell("cargo test"),
-                Some(101),
-                run2,
-                "",
-                t0 + Duration::from_secs(5),
-            )
-            .expect("delta hint after fixing 1 failure");
-        assert_eq!(
-            hint2,
-            "test delta: 2 failed -> 1 failed (1 fixed; remaining: auth::token_expired)"
-        );
-
-        // Principal isolation: `bob` does not see `alice`'s baseline!
-        assert!(
-            store
-                .observe_and_diff_at(
-                    "bob",
-                    &wt_checkout,
-                    ShellCommandHint::Shell("cargo test"),
-                    Some(0),
-                    "test result: ok. 12 passed; 0 failed; 0 ignored\n",
-                    "",
-                    t0 + Duration::from_secs(6),
-                )
-                .is_none()
-        );
-
-        // Run 3 for `alice`: all fixed!
-        let hint3 = store
-            .observe_and_diff_at(
-                "alice",
-                &wt_checkout,
-                ShellCommandHint::Shell("cargo test"),
-                Some(0),
-                "test result: ok. 12 passed; 0 failed; 0 ignored\n",
-                "",
-                t0 + Duration::from_secs(8),
-            )
-            .expect("all fixed hint");
-        assert_eq!(
-            hint3,
-            "test delta: 1 failed -> 0 failed (all fixed, 12 passed)"
-        );
-
-        // Seed a failing baseline, then switch worktree branch (`feat_a` -> `feat_b`) -> auto-invalidates!
-        let _ = store.observe_and_diff_at(
-            "alice",
-            &wt_checkout,
-            ShellCommandHint::Shell("cargo test"),
-            Some(101),
-            run2,
-            "",
-            t0 + Duration::from_secs(10),
-        );
-        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat_b\n").unwrap();
-        assert!(
-            store
-                .observe_and_diff_at(
-                    "alice",
-                    &wt_checkout,
-                    ShellCommandHint::Shell("cargo test"),
-                    Some(0),
-                    "test result: ok. 12 passed; 0 failed; 0 ignored\n",
-                    "",
-                    t0 + Duration::from_secs(12),
-                )
-                .is_none(),
-            "branch switch in worktree must invalidate stale test delta baseline"
-        );
-
-        // Malicious `HEAD` traversal & UNC `gitdir:` must return `HeadFingerprint::Invalid`.
-        fs::write(
-            wt_git.join("HEAD"),
-            "ref: refs/heads/../../../../etc/passwd\n",
-        )
-        .unwrap();
-        assert_eq!(
-            probe_git_head_fingerprint(&wt_checkout),
-            HeadFingerprint::Invalid
-        );
-        fs::write(
-            root.join("wt_m2").join(".git"),
-            "gitdir: \\\\evil.example.com\\share\\git\n",
-        )
-        .unwrap();
-        assert_eq!(
-            probe_git_head_fingerprint(&wt_checkout),
-            HeadFingerprint::Invalid
-        );
-    }
-
-    #[test]
-    fn parses_pytest_node_vitest_jest_enforces_32_lru_30m_ttl_and_160b_budget() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = fs::canonicalize(tmp.path()).unwrap();
-        let store = TestDeltaStore::new();
-        let t0 = Instant::now();
-
-        // 1. Pytest with ANSI + long CJK test names to verify <= 160 B UTF-8 truncation!
-        let mut pytest_fail = String::new();
-        for i in 0..10 {
-            pytest_fail.push_str(&format!(
-                "\x1b[31mFAILED\x1b[0m tests/test_模块_{i}.py::test_非常长的鉴权边界条件验证用例_{i} - AssertionError\n"
-            ));
-        }
-        pytest_fail.push_str("\x1b[31m=== 10 failed, 42 passed in 0.85s ===\x1b[0m\n");
-        assert!(
-            store
-                .observe_and_diff_at(
-                    "u1",
-                    &dir,
-                    ShellCommandHint::Shell("pytest"),
-                    Some(1),
-                    &pytest_fail,
-                    "",
-                    t0,
-                )
-                .is_none()
-        );
-        let mut pytest_fail2 = String::new();
-        for i in 0..8 {
-            pytest_fail2.push_str(&format!(
-                "FAILED tests/test_模块_{i}.py::test_非常长的鉴权边界条件验证用例_{i} - AssertionError\n"
-            ));
-        }
-        pytest_fail2.push_str("=== 8 failed, 44 passed in 0.72s ===\n");
-        let py_hint = store
-            .observe_and_diff_at(
-                "u1",
-                &dir,
-                ShellCommandHint::Shell("pytest"),
-                Some(1),
-                &pytest_fail2,
-                "",
-                t0 + Duration::from_secs(10),
-            )
-            .expect("pytest delta hint");
-        assert!(
-            py_hint.len() <= MAX_TEST_DELTA_HINT_BYTES,
-            "len {} > 160: {py_hint}",
-            py_hint.len()
-        );
-        assert!(py_hint.starts_with("test delta: 10 failed -> 8 failed (2 fixed; remaining: "));
-        assert!(py_hint.ends_with(')'));
-
-        // 30-minute TTL expiry resets baseline.
-        assert!(
-            store
-                .observe_and_diff_at(
-                    "u1",
-                    &dir,
-                    ShellCommandHint::Shell("pytest"),
-                    Some(0),
-                    "=== 52 passed in 0.50s ===\n",
-                    "",
-                    t0 + TEST_DELTA_TTL + Duration::from_secs(20),
-                )
-                .is_none(),
-            "expired 30m TTL entry must not emit stale delta"
-        );
-
-        // 2. Node `--test`, Vitest, and Jest (stderr) parsers.
-        let (_, node_parsed) = parse_test_run_tail(
-            ShellCommandHint::Shell("node --test"),
-            Some(1),
-            "✖ token signature mismatch (2.41ms)\nℹ tests 5\nℹ pass 4\nℹ fail 1\n",
-            "",
-        )
-        .expect("node --test");
-        assert_eq!((node_parsed.passed, node_parsed.failed), (4, 1));
-        assert_eq!(node_parsed.failed_names, vec!["token signature mismatch"]);
-
-        let (_, vitest_parsed) = parse_test_run_tail(
-            ShellCommandHint::Shell("vitest run"),
-            Some(1),
-            " FAIL  src/router.test.ts > Router > rejects bad origin\n Tests  1 failed | 9 passed (10)\n",
-            "",
-        )
-        .expect("vitest");
-        assert_eq!((vitest_parsed.passed, vitest_parsed.failed), (9, 1));
-        assert_eq!(vitest_parsed.failed_names, vec!["rejects bad origin"]);
-
-        let (_, jest_parsed) = parse_test_run_tail(
-            ShellCommandHint::Shell("npx jest"),
-            Some(1),
-            "",
-            "  ● Auth › blocks revoked session\nTests:       1 failed, 7 passed, 8 total\n",
-        )
-        .expect("jest stderr");
-        assert_eq!((jest_parsed.passed, jest_parsed.failed), (7, 1));
-        assert_eq!(
-            jest_parsed.failed_names,
-            vec!["Auth › blocks revoked session"]
-        );
-
-        // 3. 32-slot LRU eviction cap.
-        let t_base = Instant::now();
-        for idx in 0..35 {
-            let cmd = format!("cargo test --test suite_{idx}");
-            let _ = store.observe_and_diff_at(
-                "u1",
-                &dir,
-                ShellCommandHint::Shell(&cmd),
-                Some(101),
-                "test c1 ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n",
-                "",
-                t_base + Duration::from_millis(idx),
-            );
-        }
-        assert_eq!(lock_or_recover(&store.lru).len(), MAX_TEST_DELTA_SLOTS);
-    }
-}
+#[path = "test_delta_tests.rs"]
+mod tests;

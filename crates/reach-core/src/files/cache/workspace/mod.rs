@@ -642,6 +642,7 @@ impl WorkspaceCache {
                     content_epoch: c_epoch,
                     is_binary,
                     text,
+                    orig_path: Some(path),
                 },
             ) && let Some((wid_chk, (pre_reset, pre_mut))) = pre_dw
                 && trust
@@ -872,17 +873,20 @@ impl WorkspaceCache {
             .map(|rec| Arc::clone(&rec.entries))
     }
 
-    /// Iterate cached non-binary UTF-8 text entries across all 16 shards (releasing each shard
-    /// read lock before invoking `visit`). Stops early when `visit` returns `false`.
-    pub(crate) fn for_each_cached_text(&self, mut visit: impl FnMut(&str, &Arc<str>) -> bool) {
+    /// Iterate cached non-binary UTF-8 text entries across all 16 shards within `deadline`
+    /// (releasing each shard read lock before invoking `visit`). Stops early when `deadline`
+    /// expires or `visit` returns `false`.
+    pub(crate) fn for_each_cached_text_until(
+        &self,
+        deadline: std::time::Instant,
+        mut visit: impl FnMut(Option<&Path>, &str, &Arc<str>) -> bool,
+    ) {
         if !self.is_enabled() {
             return;
         }
         for shard in self.inner.shards.iter() {
-            for (k, text) in shard.snapshot_text_entries() {
-                if !visit(&k, &text) {
-                    return;
-                }
+            if !shard.for_each_text_until(deadline, &mut visit) {
+                return;
             }
         }
     }
