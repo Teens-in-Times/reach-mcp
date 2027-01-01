@@ -88,6 +88,7 @@ pub(in crate::engine) fn scrub_write_only_receipt(
         f.line_delta = None;
         f.edit_spans = None;
         f.seam_preview = None;
+        f.impact_hint = None;
         // Unconditionally zero line counts for `!can_read` callers across all mutations
         // (both preview and committed Edit/Write/Delete/Recover) so line deltas
         // never leak original file line counts or occurrence counts.
@@ -131,6 +132,7 @@ pub(in crate::engine) fn delete_noop_receipt(
             line_delta: None,
             edit_spans: None,
             seam_preview: None,
+            impact_hint: None,
         }],
         error: None,
         cwd,
@@ -192,6 +194,9 @@ mod tests {
                     delta: 0,
                 }]),
                 seam_preview: Some("1: secret".into()),
+                impact_hint: Some(
+                    "impact: fn secret_fn sig changed; callers(1): src/a.rs:3".into(),
+                ),
             }],
             error: None,
             cwd: None,
@@ -209,6 +214,7 @@ mod tests {
         assert!(f.total_lines.is_none());
         assert!(f.line_delta.is_none());
         assert!(f.seam_preview.is_none());
+        assert!(f.impact_hint.is_none());
     }
 
     #[test]

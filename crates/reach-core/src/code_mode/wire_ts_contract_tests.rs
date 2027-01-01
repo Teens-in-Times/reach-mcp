@@ -204,6 +204,7 @@ fn sample_file_receipt() -> FileReceipt {
             delta: 0,
         }]),
         seam_preview: Some("1: new".into()),
+        impact_hint: Some("impact: fn foo sig changed; callers(1): src/main.rs:4".into()),
     }
 }
 

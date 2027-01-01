@@ -215,6 +215,28 @@ impl ShardedSnapshotStore {
         }
     }
 
+    /// Collect `(path, digest_hex, snapshot, has_stamp)` tuples currently resident for `owner`.
+    pub(super) fn collect_owner_snapshots(
+        &self,
+        owner: &str,
+    ) -> Vec<(PathBuf, String, Arc<CachedSnapshot>, bool)> {
+        let mut out = Vec::new();
+        for shard_lock in &self.shards {
+            let shard = lock_reset_on_poison(shard_lock);
+            for (k, entry) in shard.entries.items.iter().rev() {
+                if k.owner == owner {
+                    out.push((
+                        k.path.clone(),
+                        k.sha256.to_hex_string(),
+                        Arc::clone(&entry.snap),
+                        entry.stamp.is_some(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// Collect all canonical paths currently resident in any shard for `owner`.
     pub(super) fn collect_live_paths(&self, owner: &str) -> HashSet<PathBuf> {
         let mut live = HashSet::new();

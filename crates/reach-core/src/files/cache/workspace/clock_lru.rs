@@ -879,6 +879,24 @@ impl ContentShard {
         self.sync_tracked_count(&guard);
     }
 
+    /// Zero-syscall peek of cached non-binary UTF-8 text by normalized key.
+    pub(crate) fn peek_text_by_key(&self, key: &str) -> Option<Arc<str>> {
+        let guard = rwlock_read_or_recover(&self.lru);
+        let entry = guard.map.get(key)?;
+        (!entry.is_binary).then(|| Arc::clone(&entry.text))
+    }
+
+    /// Snapshot `(key, text)` Arc pairs currently resident in this shard under a brief read lock.
+    pub(crate) fn snapshot_text_entries(&self) -> Vec<(Arc<str>, Arc<str>)> {
+        let guard = rwlock_read_or_recover(&self.lru);
+        guard
+            .map
+            .iter()
+            .filter(|(_, e)| !e.is_binary)
+            .map(|(k, e)| (Arc::clone(k), Arc::clone(&e.text)))
+            .collect()
+    }
+
     pub(crate) fn shard_metrics(&self) -> (usize, usize, usize, usize, u64, u64) {
         let guard = rwlock_read_or_recover(&self.lru);
         (

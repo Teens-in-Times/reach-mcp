@@ -16,6 +16,8 @@ pub struct CompactOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputProfile {
     Cargo,
+    Tsc,
+    Go,
     NodeTest,
     Pytest,
     Git,
@@ -107,15 +109,23 @@ pub fn compact_shell_stream_for_hint(
 
     let preserve_warnings = is_linter_hint(hint);
     let profile = detect_profile_hint(hint, text);
-    let candidate = match profile {
+    let (candidate, did_diag_fold) = match profile {
         OutputProfile::Cargo => compact_cargo(text, exit_code),
-        OutputProfile::NodeTest => compact_node_test(text, exit_code),
-        OutputProfile::Pytest => compact_pytest(text, exit_code),
-        OutputProfile::Git => compact_git(text, preserve_warnings),
-        OutputProfile::Generic => compact_generic(text, preserve_warnings),
+        OutputProfile::Tsc => {
+            if exit_code.is_some_and(|c| c != 0) {
+                super::diag_fold::fold_tsc_output(text)
+            } else {
+                (compact_generic(text, preserve_warnings), false)
+            }
+        }
+        OutputProfile::Go => compact_go(text, exit_code, preserve_warnings),
+        OutputProfile::NodeTest => (compact_node_test(text, exit_code), false),
+        OutputProfile::Pytest => (compact_pytest(text, exit_code), false),
+        OutputProfile::Git => (compact_git(text, preserve_warnings), false),
+        OutputProfile::Generic => (compact_generic(text, preserve_warnings), false),
     };
 
-    if candidate.len() + 64 < orig_len {
+    if did_diag_fold || candidate.len() + 64 < orig_len {
         let saved = orig_len.saturating_sub(candidate.len());
         CompactOutcome {
             text: candidate,
@@ -503,8 +513,24 @@ fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile 
                 .first()
                 .map(|s| normalize_cmd_name(s))
                 .unwrap_or_default();
-            if exe == "cargo" || text.contains("   Compiling ") || text.contains("test result: ") {
+            if matches!(exe.as_str(), "cargo" | "rustc")
+                || text.contains("   Compiling ")
+                || text.contains("test result: ")
+                || super::diag_fold::looks_like_rustc_diagnostics(text)
+            {
                 return OutputProfile::Cargo;
+            }
+            if matches!(exe.as_str(), "tsc" | "vue-tsc")
+                || (matches!(exe.as_str(), "npx" | "pnpm" | "yarn" | "bun")
+                    && argv[1..]
+                        .iter()
+                        .any(|a| matches!(normalize_cmd_name(a).as_str(), "tsc" | "vue-tsc")))
+                || super::diag_fold::looks_like_tsc_diagnostics(text)
+            {
+                return OutputProfile::Tsc;
+            }
+            if exe == "go" || super::diag_fold::looks_like_go_diagnostics(text) {
+                return OutputProfile::Go;
             }
             if exe == "pytest" || text.contains("==== test session starts ====") {
                 return OutputProfile::Pytest;
@@ -524,14 +550,32 @@ fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile 
     }
 }
 
+fn has_command_token(cmd_lower: &str, target: &str) -> bool {
+    cmd_lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+        .filter(|s| !s.is_empty())
+        .map(normalize_cmd_name)
+        .any(|tok| tok == target)
+}
+
 fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
     let cmd = command_hint.to_ascii_lowercase();
-    if cmd.contains("cargo ")
-        || cmd.starts_with("cargo")
+    if has_command_token(&cmd, "cargo")
+        || has_command_token(&cmd, "rustc")
         || text.contains("   Compiling ")
         || text.contains("test result: ")
+        || super::diag_fold::looks_like_rustc_diagnostics(text)
     {
         return OutputProfile::Cargo;
+    }
+    if has_command_token(&cmd, "tsc")
+        || has_command_token(&cmd, "vue-tsc")
+        || super::diag_fold::looks_like_tsc_diagnostics(text)
+    {
+        return OutputProfile::Tsc;
+    }
+    if has_command_token(&cmd, "go") || super::diag_fold::looks_like_go_diagnostics(text) {
+        return OutputProfile::Go;
     }
     if cmd.contains("pytest") || text.contains("==== test session starts ====") {
         return OutputProfile::Pytest;
@@ -550,7 +594,7 @@ fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
     OutputProfile::Generic
 }
 
-fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
+fn compact_cargo(text: &str, exit_code: Option<i32>) -> (String, bool) {
     let mut kept: Vec<&str> = Vec::new();
     let mut compiled = 0usize;
     let mut passed_tests = 0usize;
@@ -586,7 +630,7 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
 
     // Never silently drop linker/build-script errors when cargo failed without a standard error line.
     if exit_code != Some(0) && !seen_first_error && kept.is_empty() {
-        return text.to_owned();
+        return (text.to_owned(), false);
     }
 
     let mut headers = Vec::with_capacity(2);
@@ -598,7 +642,64 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
             "[cargo: {passed_tests} passing test lines omitted]"
         ));
     }
-    join_headers_and_kept(&headers, &kept)
+
+    if exit_code.is_some_and(|c| c != 0) {
+        let (folded_body, did_fold) = super::diag_fold::fold_rustc_lines(&kept);
+        if did_fold {
+            if headers.is_empty() {
+                return (folded_body, true);
+            }
+            let mut out = headers.join("\n");
+            if !folded_body.is_empty() {
+                out.push('\n');
+                out.push_str(&folded_body);
+            }
+            return (out, true);
+        }
+    }
+    (join_headers_and_kept(&headers, &kept), false)
+}
+
+fn compact_go(text: &str, exit_code: Option<i32>, preserve_warnings: bool) -> (String, bool) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut passed_pkgs = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !is_real_error_line(trimmed)
+            && ((trimmed.starts_with("ok  \t") || trimmed.starts_with("ok \t"))
+                || (exit_code == Some(0) && trimmed.starts_with("?   \t")))
+        {
+            passed_pkgs += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    if exit_code != Some(0) && kept.is_empty() {
+        return (text.to_owned(), false);
+    }
+    let mut headers = Vec::with_capacity(1);
+    if passed_pkgs > 0 {
+        headers.push(format!("[go: {passed_pkgs} passing package lines omitted]"));
+    }
+    if exit_code.is_some_and(|c| c != 0) {
+        let (folded_body, did_fold) = super::diag_fold::fold_go_lines(&kept);
+        if did_fold {
+            if headers.is_empty() {
+                return (folded_body, true);
+            }
+            let mut out = headers.join("\n");
+            if !folded_body.is_empty() {
+                out.push('\n');
+                out.push_str(&folded_body);
+            }
+            return (out, true);
+        }
+    }
+    if passed_pkgs > 0 {
+        (join_headers_and_kept(&headers, &kept), false)
+    } else {
+        (compact_generic(text, preserve_warnings), false)
+    }
 }
 
 fn compact_node_test(text: &str, exit_code: Option<i32>) -> String {

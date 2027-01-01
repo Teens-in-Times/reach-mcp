@@ -98,6 +98,30 @@ impl SnapshotCache {
             .clear_prev(owner, &normalize_cache_path(canon_path));
     }
 
+    /// Zero-syscall snapshot of current owned in-memory files (matching latest recorded digest or fresh stamp).
+    pub(crate) fn collect_current_owner_snapshots(
+        &self,
+        owner: &str,
+    ) -> Vec<(PathBuf, Arc<CachedSnapshot>)> {
+        let raw = self.entries.collect_owner_snapshots(owner);
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut out = Vec::new();
+        for (path, sha_hex, snap, has_stamp) in raw {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let is_latest = has_stamp
+                || self
+                    .latest
+                    .get_latest(owner, &path)
+                    .is_some_and(|lat| lat == sha_hex);
+            if is_latest {
+                out.push((path, snap));
+            }
+        }
+        out
+    }
+
     pub fn invalidate_owner_path(&self, owner: &str, canon_path: &Path) {
         self.check_test_poison();
         let key_path = normalize_cache_path(&canonicalize_best_effort(canon_path));

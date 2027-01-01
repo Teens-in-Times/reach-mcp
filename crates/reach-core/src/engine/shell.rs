@@ -74,6 +74,8 @@ impl Drop for WatcherGuard {
 struct FormattedStreams {
     stdout: String,
     stderr: String,
+    raw_stdout_tail: String,
+    raw_stderr_tail: String,
     stdout_tail: Option<String>,
     stderr_tail: Option<String>,
     spill_key: Option<String>,
@@ -113,7 +115,7 @@ impl Context<'_> {
             prepared.compact_mode,
             compact_hint,
         );
-        let (hint, error_context) = self
+        let (mut hint, error_context) = self
             .collect_failure_diagnostics(
                 &outcome,
                 prepared.effective_shell,
@@ -122,6 +124,33 @@ impl Context<'_> {
                 &streams,
             )
             .await;
+        if !outcome.cancelled
+            && !outcome.timed_out
+            && let Some((norm_cmd, parsed_run)) = super::test_delta::parse_test_run_tail(
+                compact_hint,
+                outcome.exit_code,
+                &streams.raw_stdout_tail,
+                &streams.raw_stderr_tail,
+            )
+        {
+            let store = Arc::clone(&self.hand.test_deltas);
+            let owner_id = self.principal.id.clone();
+            let cwd_c = prepared.cwd.clone();
+            if let Ok(Some(delta_line)) = blocking(move || {
+                Ok(store.record_parsed_run(&owner_id, &cwd_c, norm_cmd, parsed_run))
+            })
+            .await
+            {
+                let had_hint = hint.is_some();
+                hint = Some(match hint {
+                    Some(existing) => format!("{existing}\n{delta_line}"),
+                    None => delta_line,
+                });
+                if !had_hint {
+                    self.hand.audit.telemetry().record_shell_hint();
+                }
+            }
+        }
         let error = map_outcome_error(
             outcome.timed_out,
             outcome.cancelled,
@@ -220,6 +249,10 @@ impl Context<'_> {
     ) -> FormattedStreams {
         let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
         let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
+        let raw_stdout_tail =
+            last_n_lines(&raw_stdout, super::test_delta::MAX_TEST_DELTA_TAIL_LINES);
+        let raw_stderr_tail =
+            last_n_lines(&raw_stderr, super::test_delta::MAX_TEST_DELTA_TAIL_LINES);
 
         let mut stdout = if raw_ansi {
             raw_stdout.clone()
@@ -384,6 +417,8 @@ impl Context<'_> {
         FormattedStreams {
             stdout,
             stderr,
+            raw_stdout_tail,
+            raw_stderr_tail,
             stdout_tail,
             stderr_tail,
             spill_key,

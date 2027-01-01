@@ -76,6 +76,8 @@ pub struct WireFileReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seam_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
 
@@ -100,6 +102,7 @@ impl WireFileReceipt {
             } else {
                 None
             },
+            impact_hint: f.impact_hint.clone(),
             error: f.error.clone(),
         }
     }
