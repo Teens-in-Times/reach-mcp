@@ -159,15 +159,16 @@ pub(super) fn reject_windows_device_namespace(path: &Path) -> Result<()> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn normalize_windows_path_key(raw: &str) -> String {
     let lowered = if raw.is_ascii() {
-        let mut out = Vec::with_capacity(raw.len());
+        let mut out = String::with_capacity(raw.len());
         for &b in raw.as_bytes() {
-            out.push(if b == b'/' {
+            let mapped = if b == b'/' {
                 b'\\'
             } else {
                 b.to_ascii_lowercase()
-            });
+            };
+            out.push(mapped as char);
         }
-        String::from_utf8(out).expect("ascii")
+        out
     } else {
         let mut out = String::with_capacity(raw.len());
         for ch in raw.chars() {

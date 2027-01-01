@@ -2,7 +2,7 @@ use super::{
     Change, FileReceipt, Outcome, Receipt, io::*, locked::Locked, normalize_target_key, validate,
 };
 use crate::{
-    error::{Failure, Result},
+    error::{Code, Failure, Result},
     types::Durability,
 };
 #[cfg(not(windows))]
@@ -50,9 +50,9 @@ fn try_atomic_single_update(
                 // Clean up sibling temp and fall back to verified in-place exclusive store.
                 drop(guard);
                 let reopened = Locked::open(change)?;
-                *locked = Some(reopened);
+                let slot = locked.insert(reopened);
                 *mutated = true;
-                locked.as_mut().expect("reopened").store(after, strict)?;
+                slot.store(after, strict)?;
                 Ok(false)
             }
         }
@@ -121,9 +121,9 @@ fn try_atomic_single_create(
         Err(e) if is_hard_link_unsupported(&e) => {
             drop(guard);
             let reopened = Locked::open(change)?;
-            *locked = Some(reopened);
+            let slot = locked.insert(reopened);
             *mutated = true;
-            locked.as_mut().expect("reopened").store(after, strict)?;
+            slot.store(after, strict)?;
             if strict {
                 sync_parent_dir(&change.path)?;
             }
@@ -432,28 +432,38 @@ pub(super) fn execute_inner(
     let mut lock_order: Vec<usize> = (0..changes.len()).collect();
     lock_order.sort_by_key(|&i| normalize_target_key(&changes[i].path));
     let mut locked_slots: Vec<Option<Locked>> = (0..changes.len()).map(|_| None).collect();
+    let discard_created_slots = |slots: &mut [Option<Locked>], files: &mut [FileReceipt]| {
+        for (j, slot) in slots.iter_mut().enumerate() {
+            if let Some(f) = slot.as_mut()
+                && f.created
+                && let Err(re) = f.discard_created(strict)
+            {
+                record_rollback_outcome(&mut files[j], Err(re));
+            }
+        }
+    };
     for &i in &lock_order {
         match Locked::open(&changes[i]) {
             Ok(f) => locked_slots[i] = Some(f),
             Err(e) => {
                 record_failure(&mut receipt, i, e);
                 receipt.files[i].outcome = Outcome::Failed;
-                for (j, slot) in locked_slots.iter_mut().enumerate() {
-                    if let Some(f) = slot.as_mut()
-                        && f.created
-                        && let Err(re) = f.discard_created(strict)
-                    {
-                        record_rollback_outcome(&mut receipt.files[j], Err(re));
-                    }
-                }
+                discard_created_slots(&mut locked_slots, &mut receipt.files);
                 return Ok(receipt);
             }
         }
     }
-    let mut locked: Vec<Locked> = locked_slots
-        .into_iter()
-        .map(|slot| slot.expect("every change locked"))
-        .collect();
+    // Invariant: `lock_order` is a permutation of `0..changes.len()`, so every slot is `Some`.
+    // Clean up any created reservation files defensively if that invariant is ever broken.
+    if locked_slots.iter().any(Option::is_none) {
+        discard_created_slots(&mut locked_slots, &mut receipt.files);
+        return Err(Failure::new(
+            Code::Internal,
+            "Missing file lock slot during batch commit",
+            "Retry the file mutation.",
+        ));
+    }
+    let mut locked: Vec<Locked> = locked_slots.into_iter().flatten().collect();
     // Execute creates/modifies BEFORE deletes while preserving `receipt.files[i]` indexing.
     let mut order: Vec<usize> = (0..changes.len()).collect();
     order.sort_by_key(|&i| changes[i].after.is_none());

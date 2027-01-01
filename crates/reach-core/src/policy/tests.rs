@@ -1265,3 +1265,31 @@ fn protect_sensitive_reads_enforces_env_allowlist_ssh_pub_and_git_config_token_c
         Code::PermissionDenied
     );
 }
+
+#[test]
+fn normalize_windows_path_key_handles_ascii_unicode_and_verbatim_prefixes() {
+    use super::windows::normalize_windows_path_key;
+
+    assert_eq!(
+        normalize_windows_path_key(r"C:/Users/Alice/Repo\SRC/Main.RS"),
+        r"c:\users\alice\repo\src\main.rs"
+    );
+    assert_eq!(
+        normalize_windows_path_key(r"\\?\D:/Temp/Build\Out.BIN"),
+        r"d:\temp\build\out.bin"
+    );
+    assert_eq!(
+        normalize_windows_path_key(r"\\?\UNC\FileServer/Share\SubDir"),
+        r"\\fileserver\share\subdir"
+    );
+    assert_eq!(
+        normalize_windows_path_key("C:/用户/Αλφα/Проект/File.TXT"),
+        r"c:\用户\αλφα\проект\file.txt"
+    );
+    assert_eq!(
+        normalize_windows_path_key("//?/uNc/FileServer/Share/ trailing/"),
+        r"\\fileserver\share\ trailing\"
+    );
+    assert_eq!(normalize_windows_path_key(""), "");
+    assert_eq!(normalize_windows_path_key("C:/İ/ß"), "c:\\i\u{307}\\ß");
+}

@@ -37,7 +37,8 @@ pub(crate) const ALLOWED_AUDIO_MIMES: &[&str] = &[
 ];
 
 pub(crate) fn empty_raw_object() -> Box<RawValue> {
-    RawValue::from_string("{}".to_string()).expect("empty object json")
+    // `"{}"` is statically valid JSON; `unwrap_or_default` avoids `.expect(` without `unsafe`.
+    RawValue::from_string("{}".to_string()).unwrap_or_default()
 }
 
 pub(crate) fn contains_reserved_serde_key(json: &str) -> bool {
@@ -329,7 +330,7 @@ impl UnhandledRejections {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_reserved_serde_key;
+    use super::{contains_reserved_serde_key, empty_raw_object};
 
     #[test]
     fn contains_reserved_serde_key_blocks_whitespace_and_unicode_escapes() {
@@ -361,5 +362,14 @@ mod tests {
                 "unexpected reserved key detection for `{allowed}`"
             );
         }
+    }
+
+    #[test]
+    fn empty_raw_object_produces_valid_empty_json_map() {
+        let raw = empty_raw_object();
+        assert_eq!(raw.get(), "{}");
+        let parsed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(raw.get()).expect("valid json object");
+        assert!(parsed.is_empty());
     }
 }

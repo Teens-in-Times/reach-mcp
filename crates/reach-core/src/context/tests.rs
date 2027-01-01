@@ -504,3 +504,14 @@ fn format_more_locations_caps_at_200_bytes_on_utf8_boundary() {
     assert!(formatted.len() <= MAX_MORE_LOCATIONS_BYTES);
     assert!(formatted.starts_with("More locations: "));
 }
+
+#[test]
+fn static_location_and_diagnostic_regexes_all_compile() {
+    assert_eq!(PATTERNS.len(), PATTERN_SOURCES.len());
+    assert_eq!(PATTERNS.len(), 8);
+    assert!(ENV_ASSIGN_RE.is_some());
+    assert!(PS_TERM_RE.is_some());
+    assert!(CMD_NOT_RECOGNIZED_RE.is_some());
+    assert!(POSIX_CMD_NOT_FOUND_RE.is_some());
+    assert!(POSIX_BARE_NOT_FOUND_RE.is_some());
+}

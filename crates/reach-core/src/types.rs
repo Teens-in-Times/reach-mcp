@@ -2,7 +2,6 @@
 use crate::util::{hash, is_zero};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::json;
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
@@ -93,9 +92,14 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
         true
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json!({"type":"integer","minimum":MIN,"maximum":MAX})
-            .try_into()
-            .expect("static integer json schema")
+        let mut map = serde_json::Map::with_capacity(3);
+        map.insert(
+            "type".to_owned(),
+            serde_json::Value::String("integer".to_owned()),
+        );
+        map.insert("minimum".to_owned(), serde_json::Value::Number(MIN.into()));
+        map.insert("maximum".to_owned(), serde_json::Value::Number(MAX.into()));
+        Schema::from(map)
     }
 }
 pub type WaitMs = Number<0, 300_000>;
@@ -493,4 +497,26 @@ pub struct ProcSendArgs {
     /// Stop waiting early when matched: `"@exit"` (process exit), `"port:<N>"` (local TCP port ready), `"/regex/ims"` (<=4096B), or literal substring (<=256B).
     #[serde(default)]
     pub wait_for: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_json_schema_and_bounds_round_trip() {
+        assert!(Limit::inline_schema());
+        let schema_val = schemars::schema_for!(Limit).to_value();
+        let obj = schema_val.as_object().expect("object schema");
+        assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("integer"));
+        assert_eq!(obj.get("minimum").and_then(|v| v.as_u64()), Some(4));
+        assert_eq!(obj.get("maximum").and_then(|v| v.as_u64()), Some(12000));
+
+        let min_ok: Limit = serde_json::from_str("4").expect("min bound");
+        let max_ok: Limit = serde_json::from_str("12000").expect("max bound");
+        assert_eq!(min_ok.get(), 4);
+        assert_eq!(max_ok.get(), 12000);
+        assert!(serde_json::from_str::<Limit>("3").is_err());
+        assert!(serde_json::from_str::<Limit>("12001").is_err());
+    }
 }

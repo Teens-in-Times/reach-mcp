@@ -484,3 +484,45 @@ fn multi_file_failed_delete_preserves_failed_outcome_on_rollback() {
     );
     assert_eq!(fs::read(&a).unwrap(), b"orig_a");
 }
+
+#[test]
+fn multi_file_reverse_sorted_batch_locks_all_slots_and_commits() {
+    let d = tempfile::tempdir().unwrap();
+    let z_del = d.path().join("z_remove.txt");
+    let a_upd = d.path().join("a_update.txt");
+    let m_new = d.path().join("m_create.txt");
+    fs::write(&z_del, b"bye").unwrap();
+    fs::write(&a_upd, b"old").unwrap();
+
+    let changes = vec![
+        Change {
+            path: z_del.clone(),
+            before: Some(b"bye".to_vec()),
+            after: None,
+            matched_by: None,
+        },
+        Change {
+            path: a_upd.clone(),
+            before: Some(b"old".to_vec()),
+            after: Some(b"updated".to_vec()),
+            matched_by: None,
+        },
+        Change {
+            path: m_new.clone(),
+            before: None,
+            after: Some(b"created".to_vec()),
+            matched_by: None,
+        },
+    ];
+
+    let receipt = execute(&changes, false).unwrap();
+    assert!(receipt.success);
+    assert_eq!(receipt.files.len(), 3);
+    assert!(
+        receipt.files.iter().all(|f| f.outcome == Outcome::Applied),
+        "expected every batch entry to be Applied"
+    );
+    assert!(!z_del.exists());
+    assert_eq!(fs::read(&a_upd).unwrap(), b"updated");
+    assert_eq!(fs::read(&m_new).unwrap(), b"created");
+}

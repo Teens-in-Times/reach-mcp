@@ -4,7 +4,7 @@ pub use args::*;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
@@ -281,22 +281,34 @@ fn build_tool<T: JsonSchema>(
     open_world: bool,
     outer: bool,
 ) -> rmcp::model::Tool {
-    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("generated schema");
+    let mut schema = schemars::schema_for!(T).to_value();
     clean_schema_with_mode(&mut schema, outer);
-    let mut obj = json!({
-        "name": name,
-        "description": description,
-        "inputSchema": schema,
-        "annotations": {
-            "readOnlyHint": read_only,
-            "destructiveHint": !read_only,
-            "openWorldHint": open_world
+    let schema_map = match schema {
+        Value::Object(map) => map,
+        Value::Bool(false) => {
+            let mut deny = serde_json::Map::with_capacity(1);
+            deny.insert("not".to_owned(), Value::Object(serde_json::Map::new()));
+            deny
         }
-    });
-    if outer && let Some(map) = obj.as_object_mut() {
-        map.insert("_meta".to_string(), json!({ "anthropic/alwaysLoad": true }));
+        _ => serde_json::Map::new(),
+    };
+    let annotations = rmcp::model::ToolAnnotations::new()
+        .read_only(read_only)
+        .destructive(!read_only)
+        .open_world(open_world);
+    let mut tool = rmcp::model::Tool::new(
+        name.to_owned(),
+        description.to_owned(),
+        std::sync::Arc::new(schema_map),
+    )
+    .with_annotations(annotations);
+    if outer {
+        let mut meta = rmcp::model::MetaObject::new();
+        meta.0
+            .insert("anthropic/alwaysLoad".to_string(), Value::Bool(true));
+        tool = tool.with_meta(meta);
     }
-    serde_json::from_value(obj).expect("generated tool")
+    tool
 }
 
 pub fn typed_tool<T: JsonSchema>(

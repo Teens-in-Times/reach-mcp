@@ -296,7 +296,9 @@ pub(crate) fn run_warm_isolate(
         iso.set_promise_reject_callback(promise_reject_callback);
     }
     let clean = {
-        let iso = guarded.isolate.as_mut().expect("isolate");
+        let Some(iso) = guarded.isolate.as_mut() else {
+            return Err("V8 isolate missing from guard".to_owned());
+        };
         v8::scope!(let scope, iso);
         let promise_rejection_id_key = {
             let key = v8::Private::new(scope, None);
