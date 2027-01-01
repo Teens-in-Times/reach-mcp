@@ -713,6 +713,7 @@ impl GatewayPeerConfig {
             name: self.name.clone(),
             description: self.description.clone(),
             policy: self.policy,
+            lease_epoch: self.lease_epoch,
             token_file: self.token_file.clone(),
             read_only_token_file: self.read_only_token_file.clone(),
             routes,
@@ -783,6 +784,32 @@ impl GatewayEndpointConfig {
                 peer.name
             );
         }
+        if let Some(fleet) = &self.fleet {
+            ensure!(
+                (crate::relay::fleet::MIN_FLEET_LEASE_TTL_SECS
+                    ..=crate::relay::fleet::MAX_FLEET_LEASE_TTL_SECS)
+                    .contains(&fleet.lease_ttl_secs),
+                "endpoint '{}': fleet.lease_ttl_secs ({}) must be between {} and {}",
+                self.name,
+                fleet.lease_ttl_secs,
+                crate::relay::fleet::MIN_FLEET_LEASE_TTL_SECS,
+                crate::relay::fleet::MAX_FLEET_LEASE_TTL_SECS
+            );
+            if let Some(kp) = &fleet.lease_key_file {
+                ensure!(
+                    !kp.as_os_str().is_empty(),
+                    "endpoint '{}': fleet.lease_key_file path must not be empty",
+                    self.name
+                );
+            }
+            if fleet.enabled {
+                ensure!(
+                    gateway_auth_enabled,
+                    "endpoint '{}': fleet.enabled requires gateway `auth_token_file` (Token Broker)",
+                    self.name
+                );
+            }
+        }
         if let Some(def) = &self.default_peer {
             validate_peer_name(def)
                 .with_context(|| format!("endpoint '{}': invalid default_peer", self.name))?;
@@ -796,15 +823,33 @@ impl GatewayEndpointConfig {
     }
 
     pub fn to_gateway_config(&self) -> Result<GatewayConfig> {
+        self.to_gateway_config_with_fleet_key(None)
+    }
+
+    pub fn to_gateway_config_with_fleet_key(
+        &self,
+        default_fleet_key_file: Option<std::path::PathBuf>,
+    ) -> Result<GatewayConfig> {
         let peers = self
             .peers
             .iter()
             .map(|p| p.to_gateway_peer(&self.name))
             .collect::<Result<Vec<_>>>()?;
+        let fleet = self
+            .fleet
+            .as_ref()
+            .map(|f| crate::relay::fleet::FleetConfig {
+                enabled: f.enabled,
+                mode: f.mode,
+                surface: f.surface,
+                lease_ttl_secs: f.lease_ttl_secs,
+                lease_key_file: f.lease_key_file.clone().or(default_fleet_key_file),
+            });
         Ok(GatewayConfig {
             listen: self.listen,
             default_peer: self.default_peer.clone(),
             auth_token_file: self.auth_token_file.clone(),
+            fleet,
             peers,
         })
     }

@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::process::Command;
 
 fn sample_wav_bytes() -> Vec<u8> {
     // Minimal 44-byte valid PCM WAV header + 8 bytes of silence.
@@ -85,7 +84,7 @@ async fn v32_native_mcp_audio_and_blob_and_base64_chunk_and_ticket() {
     assert_eq!(res_block["resource"]["mimeType"], "video/mp4");
     assert!(res_block["resource"]["blob"].as_str().unwrap().len() >= 16);
 
-    // 3. Chunked base64 read + download_ticket option on read()
+    // 3. Chunked base64 read + cold `transfer("download_ticket", ...)` for media files
     let chunk_resp = tool(
         &f,
         &f.a,
@@ -93,14 +92,15 @@ async fn v32_native_mcp_audio_and_blob_and_base64_chunk_and_ticket() {
         json!({
             "code": r#"
                 const c = await tools.read("clip.mp4", { encoding: "base64", byte_offset: 0, max_bytes: 16 });
-                const m = await tools.read("clip.mp4", { download_ticket: true });
+                const m = await tools.read("clip.mp4");
+                const t = await tools.transfer("download_ticket", "clip.mp4");
                 text(JSON.stringify({
                     chunk_bytes: c.bytes,
                     chunk_total: c.total_bytes,
                     chunk_eof: c.eof,
                     has_b64: typeof c.data_base64 === "string" && c.data_base64.length > 0,
                     meta_kind: m.kind,
-                    ticket_path: m.download_path
+                    ticket_path: t.download_path
                 }));
             "#
         }),
@@ -369,63 +369,13 @@ async fn v32_http_files_and_transfer_ticket_range_put_and_security() {
 async fn v32_git_ast_grep_and_shell_compact_e2e() {
     let f = fixture(240);
 
-    // Initialize a real temporary git repo inside workspace root.
-    let run_git = |args: &[&str]| {
-        let status = Command::new("git")
-            .current_dir(f.root.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-            .status()
-            .expect("git installed");
-        assert!(status.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-b", "main"]);
-    fs::write(
-        f.root.path().join("lib.rs"),
-        "// alpha comment\nfn alpha_fn() -> i32 {\n    42\n}\n",
-    )
-    .unwrap();
-    run_git(&["add", "lib.rs"]);
-    run_git(&["commit", "-m", "initial commit"]);
     fs::write(
         f.root.path().join("lib.rs"),
         "// alpha comment\nfn alpha_fn() -> i32 {\n    43\n}\n",
     )
     .unwrap();
 
-    // 1. Cold `git`: status, diff, log, blame (contiguous folding)
-    let git_resp = tool(
-        &f,
-        &f.a,
-        "Exec",
-        json!({
-            "code": r#"
-                const st = await tools.git({ op: "status" });
-                const df = await tools.git({ op: "diff", path: "lib.rs" });
-                const lg = await tools.git({ op: "log", limit: 5 });
-                const bl = await tools.git({ op: "blame", path: "lib.rs" });
-                text(JSON.stringify({
-                    branch: st.branch,
-                    clean: st.clean,
-                    diff_has_43: df.diff.includes("+    43"),
-                    log_len: lg.commits.length,
-                    blame_spans: bl.spans.length
-                }));
-            "#
-        }),
-    )
-    .await;
-    let gv = cell_json(&git_resp);
-    assert_eq!(gv["branch"], "main");
-    assert_eq!(gv["clean"], false);
-    assert_eq!(gv["diff_has_43"], true);
-    assert_eq!(gv["log_len"], 1);
-    assert!(gv["blame_spans"].as_u64().unwrap() >= 1, "{gv}");
-
-    // 2. AST `grep({ kind: ["function"] })` filters out comments when `ast` feature is enabled,
+    // 1. AST `grep({ kind: ["definition"] })` filters out comments when `ast` feature is enabled,
     //    or returns a clear InvalidArguments error when `ast` is disabled.
     let grep_resp = tool(
         &f,
@@ -610,50 +560,91 @@ async fn v32_round1_audit_regressions() {
     assert_eq!(sev["err_has_load"], true, "{sev}");
     assert!(sev["err_len"].as_u64().unwrap() < 400, "{sev}");
 
-    // 5. git blame [A, B, A] preserves author/date on non-adjacent repeated commit A.
-    let repo = f.root.path().join("blame_aba");
-    fs::create_dir_all(&repo).unwrap();
-    let run_git = |args: &[&str], author: &str, email: &str| {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", author)
-            .env("GIT_AUTHOR_EMAIL", email)
-            .env("GIT_COMMITTER_NAME", author)
-            .env("GIT_COMMITTER_EMAIL", email)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    // 5. Default shell compact ("auto" at >=2 KiB) auto-compacts verbose build output,
+    //    exempts valid JSON stdout, and honors explicit `compact: "off"`.
+    let verbose_cmd = if cfg!(windows) {
+        r#"1..90 | ForEach-Object { Write-Output "   Compiling crate_verbose_$_ v0.1.0 (G:\workspace\crates\crate_verbose_$_)" }; Write-Output "    Finished dev profile""#
+    } else {
+        r#"for i in $(seq 1 90); do echo "   Compiling crate_verbose_$i v0.1.0 (/workspace/crates/crate_verbose_$i)"; done; echo "    Finished dev profile""#
     };
-    run_git(&["init", "-b", "main"], "Alice", "alice@example.com");
-    fs::write(repo.join("aba.txt"), "line1_a\nline2_a\nline3_a\n").unwrap();
-    run_git(&["add", "aba.txt"], "Alice", "alice@example.com");
-    run_git(&["commit", "-m", "commit A"], "Alice", "alice@example.com");
-    fs::write(repo.join("aba.txt"), "line1_a\nline2_b\nline3_a\n").unwrap();
-    run_git(&["add", "aba.txt"], "Bob", "bob@example.com");
-    run_git(&["commit", "-m", "commit B"], "Bob", "bob@example.com");
-
-    let blame_resp = tool(
+    let json_cmd = if cfg!(windows) {
+        r#"Write-Output ('{"items":[' + ((1..90 | ForEach-Object { '{"k":"v","n":' + $_ + ',"pad":"xxxxxxxxxxxxxxxxxxxx"}' }) -join ',') + ']}')"#
+    } else {
+        r#"printf '{"items":['; for i in $(seq 1 90); do [ "$i" -gt 1 ] && printf ','; printf '{"k":"v","n":%d,"pad":"xxxxxxxxxxxxxxxxxxxx"}' "$i"; done; printf ']}\n'"#
+    };
+    let verbose_js = serde_json::to_string(verbose_cmd).unwrap();
+    let json_js = serde_json::to_string(json_cmd).unwrap();
+    let default_comp = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": r#"
-                const r = await tools.git({ op: "blame", cwd: "blame_aba", path: "aba.txt" });
-                text(JSON.stringify(r.spans));
-            "#
+            "code": format!(r#"
+                const autoRes = await tools.shell({verbose_js});
+                const offRes = await tools.shell({{ command: {verbose_js}, compact: "off" }});
+                const boolOffRes = await tools.shell({{ command: {verbose_js}, compact: false }});
+                const jsonRes = await tools.shell({json_js});
+                text(JSON.stringify({{
+                    auto_compacted: autoRes.stdout.includes('[compacted; full output: load("_out_'),
+                    auto_shorter: autoRes.stdout.length < offRes.stdout.length / 2,
+                    off_not_compacted: !offRes.stdout.includes('[compacted;'),
+                    bool_off_not_compacted: !boolOffRes.stdout.includes('[compacted;'),
+                    json_len_gt_2k: jsonRes.stdout.length > 2048,
+                    json_parsed_len: jsonRes.json().items.length,
+                    json_not_compacted: !jsonRes.stdout.includes('[compacted;')
+                }}));
+            "#)
         }),
     )
     .await;
-    let spans = cell_json(&blame_resp);
-    let arr = spans.as_array().unwrap();
-    assert_eq!(arr.len(), 3, "{spans}");
-    assert_eq!(arr[0]["author"], "Alice", "{spans}");
-    assert_eq!(arr[1]["author"], "Bob", "{spans}");
-    assert_eq!(arr[2]["author"], "Alice", "{spans}");
-    assert_eq!(arr[0]["hash"], arr[2]["hash"], "{spans}");
+    let dcv = cell_json(&default_comp);
+    assert_eq!(dcv["auto_compacted"], true, "{dcv}");
+    assert_eq!(dcv["auto_shorter"], true, "{dcv}");
+    assert_eq!(dcv["off_not_compacted"], true, "{dcv}");
+    assert_eq!(dcv["bool_off_not_compacted"], true, "{dcv}");
+    assert_eq!(dcv["json_len_gt_2k"], true, "{dcv}");
+    assert_eq!(dcv["json_parsed_len"], 90, "{dcv}");
+    assert_eq!(dcv["json_not_compacted"], true, "{dcv}");
+
+    // 6. >512 KiB pretty-printed valid JSON stdout skips compaction, spills pure stdout, and
+    //    `r.json()` recovers cleanly; stdout-only compaction with short stderr preserves pure-stdout spill.
+    let big_pretty_json_cmd = if cfg!(windows) {
+        r#"$row = "  {`"ok`":true,`"pad`":`"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`"}"; Write-Output "["; 1..8500 | ForEach-Object { if ($_ -lt 8500) { Write-Output ($row + ",") } else { Write-Output $row } }; Write-Output "]""#
+    } else {
+        r#"printf '[\n'; for i in $(seq 1 8500); do if [ "$i" -lt 8500 ]; then printf '  {"ok":true,"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},\n'; else printf '  {"ok":true,"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}\n'; fi; done; printf ']\n'"#
+    };
+    let stdout_comp_with_err_cmd = if cfg!(windows) {
+        r#"1..90 | ForEach-Object { Write-Output "   Compiling crate_pure_$_ v0.1.0 (G:\workspace\crates\crate_pure_$_)" }; Write-Output "    Finished dev profile"; [Console]::Error.WriteLine("minor stderr note")"#
+    } else {
+        r#"for i in $(seq 1 90); do echo "   Compiling crate_pure_$i v0.1.0 (/workspace/crates/crate_pure_$i)"; done; echo "    Finished dev profile"; echo "minor stderr note" >&2"#
+    };
+    let big_pretty_js = serde_json::to_string(big_pretty_json_cmd).unwrap();
+    let pure_spill_js = serde_json::to_string(stdout_comp_with_err_cmd).unwrap();
+    let big_json_and_pure = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(r#"
+                const bigJson = await tools.shell({big_pretty_js});
+                const parsedBig = bigJson.json();
+                const compWithErr = await tools.shell({pure_spill_js});
+                const spilled = load(compWithErr.spill_key);
+                text(JSON.stringify({{
+                    big_truncated: bigJson.truncated,
+                    big_not_compacted: !bigJson.stdout.includes('[compacted;'),
+                    big_len: parsedBig.length,
+                    comp_stderr_present: compWithErr.stderr.includes('minor stderr note'),
+                    spill_pure_stdout: typeof spilled === 'string' && !spilled.includes('\n--- stderr ---\n')
+                }}));
+            "#)
+        }),
+    )
+    .await;
+    let bjv = cell_json(&big_json_and_pure);
+    assert_eq!(bjv["big_truncated"], true, "{bjv}");
+    assert_eq!(bjv["big_not_compacted"], true, "{bjv}");
+    assert_eq!(bjv["big_len"], 8500, "{bjv}");
+    assert_eq!(bjv["comp_stderr_present"], true, "{bjv}");
+    assert_eq!(bjv["spill_pure_stdout"], true, "{bjv}");
 }

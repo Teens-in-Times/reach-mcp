@@ -10,6 +10,7 @@ use crate::{
         finished::FinishedCellRegistry,
         output::OutputBuffer,
         store::StoreRegistry,
+        telemetry::{CellTelemetryStore, InnerToolCallStat},
         types::{
             ActorRequest, CellHandle, CellStatus, CellSummary, CodeModeHost,
             MAX_INFLIGHT_TOOLS_PER_CELL, PendingObserver, TaskTracker, TerminalState,
@@ -101,6 +102,8 @@ pub(super) struct CellActorArgs {
     pub(super) started_at: tokio::time::Instant,
     pub(super) stores: Arc<RwLock<StoreRegistry>>,
     pub(super) global_tool_slots: Arc<Semaphore>,
+    pub(super) redact_secrets: bool,
+    pub(super) telemetry: Arc<CellTelemetryStore>,
 }
 
 struct CellActor {
@@ -121,6 +124,11 @@ struct CellActor {
     started_at: tokio::time::Instant,
     stores: Arc<RwLock<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
+    redact_secrets: bool,
+    telemetry: Arc<CellTelemetryStore>,
+    recorded_calls: Arc<Mutex<Vec<InnerToolCallStat>>>,
+    returned_bytes_total: usize,
+    spilled_any: bool,
     active_tasks: Arc<Mutex<TaskTracker>>,
     tools_cancelled: Arc<AtomicBool>,
     guard: ActorDropGuard,
@@ -181,6 +189,11 @@ impl CellActor {
             started_at: args.started_at,
             stores: args.stores,
             global_tool_slots: args.global_tool_slots,
+            redact_secrets: args.redact_secrets,
+            telemetry: args.telemetry,
+            recorded_calls: Arc::new(Mutex::new(Vec::new())),
+            returned_bytes_total: 0,
+            spilled_any: false,
             active_tasks,
             tools_cancelled,
             guard,

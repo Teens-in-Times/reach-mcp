@@ -31,6 +31,8 @@ export function serializeConfigForm(values) {
       max_memory_mb: maxMemRaw ? Number(maxMemRaw) : null,
       durability: values.durability || "balanced",
       protect_sensitive_paths: Boolean(values.protect_sensitive_paths),
+      protect_sensitive_reads: Boolean(values.protect_sensitive_reads),
+      redact_secrets: Boolean(values.redact_secrets),
     },
   };
   if (hostLabel) cfg.host_label = hostLabel;
@@ -73,6 +75,8 @@ function buildConfigCard(actions) {
   const maxMemEl = el("input", { id: "cfg-max-memory", type: "number", value: adv.max_memory_mb != null ? String(adv.max_memory_mb) : "", placeholder: t("留空不限制") });
   const durEl = buildSelect("cfg-durability", ["balanced", "strict"], adv.durability || "balanced");
   const sensEl = el("input", { id: "cfg-protect-sensitive", type: "checkbox", checked: adv.protect_sensitive_paths !== false });
+  const sensReadEl = el("input", { id: "cfg-protect-sensitive-reads", type: "checkbox", checked: Boolean(adv.protect_sensitive_reads) });
+  const redactEl = el("input", { id: "cfg-redact-secrets", type: "checkbox", checked: Boolean(adv.redact_secrets) });
 
   const statusWrap = el("div", { id: "cfg-save-status", class: "pill-list" });
   if (store.restartPending && store.restartChangedFields.length > 0) {
@@ -111,6 +115,8 @@ function buildConfigCard(actions) {
           max_memory_mb: maxMemEl.value,
           durability: durEl.value,
           protect_sensitive_paths: sensEl.checked,
+          protect_sensitive_reads: sensReadEl.checked,
+          redact_secrets: redactEl.checked,
         });
         try {
           const res = await actions.onSaveConfig?.(payload);
@@ -166,6 +172,8 @@ function buildConfigCard(actions) {
         el("div", "field", el("label", { for: "cfg-max-memory" }, t("单进程内存上限 MB (max_memory_mb)")), maxMemEl),
         el("div", "field", el("label", { for: "cfg-durability" }, t("持久化级别 (durability)")), durEl),
         el("div", "field full", el("label", "checkbox-row", sensEl, el("span", {}, t("启用敏感路径保护 (protect_sensitive_paths)")))),
+        el("div", "field full", el("label", "checkbox-row", sensReadEl, el("span", {}, t("启用敏感凭证读取拦截 (protect_sensitive_reads)")))),
+        el("div", "field full", el("label", "checkbox-row", redactEl, el("span", {}, t("启用输出流凭据自动脱敏 (redact_secrets)")))),
       ),
     ),
     el(

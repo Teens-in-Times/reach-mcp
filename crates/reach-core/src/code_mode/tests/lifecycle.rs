@@ -401,6 +401,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
         }
@@ -950,6 +951,7 @@ fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
                 approx_bytes: 16,
                 finished_at: now,
                 audit: None,
+                pending_telemetry: None,
             },
             ttl,
         );
@@ -980,6 +982,7 @@ fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
                     approx_bytes: 16,
                     finished_at: now,
                     audit: None,
+                    pending_telemetry: None,
                 },
                 ttl,
             );

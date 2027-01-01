@@ -84,7 +84,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "tail",
         "depth",
         "outline",
-        "match",
+        "pattern",
         "symbol",
         "diff",
         "since_sha256",
@@ -100,7 +100,8 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "replace_all",
         "empty_dir",
         "stdin",
-        "timeout_s",
+        "timeout_ms",
+        "compact",
         "quiet",
         "raw_ansi",
         "shell",
@@ -134,6 +135,8 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
 pub(in crate::code_mode::schema) struct AliasNeeds {
     err: bool,
     shell_kind: bool,
+    cmd: bool,
+    proc_wait: bool,
     read_opts: bool,
     file_entry: bool,
     file_edit: bool,
@@ -154,7 +157,9 @@ impl AliasNeeds {
                 .filter(|s| !s.cold)
                 .any(|s| s.ts_signature.contains(needle))
         };
-        let shell_kind = has_sig("ShellKind");
+        let cmd = has_sig("Cmd");
+        let shell_kind = cmd || has_sig("ShellKind");
+        let proc_wait = has_sig("ProcWait");
         let read_opts = has_sig("ReadOpts");
         let file_entry = has_sig("FileEntry");
         let file_edit = has_sig("FileEdit");
@@ -175,6 +180,8 @@ impl AliasNeeds {
         Self {
             err,
             shell_kind,
+            cmd,
+            proc_wait,
             read_opts,
             file_entry,
             file_edit,
@@ -200,14 +207,20 @@ impl AliasNeeds {
         if self.shell_kind && !skip.shell_kind {
             out.push_str("type ShellKind=\"auto\"|\"pwsh\"|\"powershell\"|\"cmd\"|\"bash\";\n");
         }
+        if self.cmd && !skip.cmd {
+            out.push_str("type Cmd={command?:string;argv?:string[];shell?:ShellKind;env?:Record<string,string>};\n");
+        }
+        if self.proc_wait && !skip.proc_wait {
+            out.push_str("type ProcWait={id:string;wait_ms?:number;wait_for?:string;view?:\"screen\"|\"stream\"|\"both\"};\n");
+        }
         if self.read_opts && !skip.read_opts {
-            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;match?:string;symbol?:string;raw?:boolean};\n");
+            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;pattern?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;ok?:boolean;next_offset?:number;eof?:boolean;next_symbols?:string[];unchanged?:boolean;diff?:string;language?:string;symbols?:any[];files?:any[];entries?:any[];mime_type?:string;data?:string;truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;raw_text?:string;ok?:boolean;json?:()=>any;next_offset?:number;eof?:boolean;next_symbols?:string[];unchanged?:boolean;diff?:string;language?:string;symbols?:any[];files?:any[];entries?:any[];mime_type?:string;data?:string;truncated?:boolean;error?:Err};\n");
         }
         if self.file_edit && !skip.file_edit {
-            out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
+            out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;new_string:string;replace_all?:boolean};\n");
             out.push_str("type FileEdit=Partial<EditOp>&{path:string;edits?:EditOp[];expected_sha256?:string};\n");
         }
         if self.err_ctx && !skip.err_ctx {
@@ -227,7 +240,7 @@ impl AliasNeeds {
             out.push_str("type ProcStream={text?:string;next_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
         if self.proc_read && !skip.proc_read {
-            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;ok?:boolean;screen?:ProcScreen;stream?:ProcStream;wait_for_matched?:boolean;error?:Err};\n");
+            out.push_str("type ProcReadRes={id:string;pty?:boolean;state?:string;exit_code?:number;ok?:boolean;screen?:ProcScreen;stream?:ProcStream;wait_for_matched?:boolean;error?:Err};\n");
         }
         if self.proc_rec && !skip.proc_rec {
             out.push_str("type ProcRec=ProcReadRes&{cwd:string;program:string;pid?:number;rows?:number;cols?:number};\n");

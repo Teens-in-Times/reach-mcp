@@ -1,4 +1,3 @@
-  const strCharCodeAt = NativeString.prototype.charCodeAt;
   const strFromCharCode = NativeString.fromCharCode;
   const MAX_B64_BYTES = 16 * 1024 * 1024;
   const MAX_B64_CHARS = 22_369_624; // ceil(16 MiB * 4 / 3)

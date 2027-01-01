@@ -7,6 +7,7 @@
 //! (zero secrets or raw tokens) ensures both the `2,200`-token Antigravity cap and the `175s`
 //! non-destructive host-deadline yield clamp survive server restarts.
 
+use super::overrides::{AgentTruncProfile, CodingAgentKind};
 use crate::auth::create_owner_only_temp_file;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,14 +22,58 @@ const PROFILE_FILE_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ClientProfile {
+    #[serde(default)]
+    pub(super) client_kind: Option<CodingAgentKind>,
     pub(super) max_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub(super) max_output_tokens_cap: Option<usize>,
     pub(super) is_antigravity: bool,
+}
+
+impl ClientProfile {
+    pub(super) fn from_agent(agent: AgentTruncProfile) -> Self {
+        Self {
+            client_kind: Some(agent.kind),
+            max_output_tokens: agent.default_max_output_tokens,
+            max_output_tokens_cap: agent.per_call_cap_tokens,
+            is_antigravity: agent.is_antigravity,
+        }
+    }
+
+    /// Upgrade legacy v1 persisted entries that lacked `client_kind` / `max_output_tokens_cap`.
+    fn upgraded(mut self) -> Self {
+        if self.client_kind.is_none() && self.max_output_tokens_cap.is_none() {
+            match (self.max_output_tokens, self.is_antigravity) {
+                (Some(6_000), _) => {
+                    let p = AgentTruncProfile::for_kind(CodingAgentKind::ClaudeCode);
+                    self.client_kind = Some(p.kind);
+                    self.max_output_tokens_cap = p.per_call_cap_tokens;
+                }
+                (_, true) => {
+                    let p = AgentTruncProfile::for_kind(CodingAgentKind::Antigravity);
+                    self.client_kind = Some(p.kind);
+                    self.max_output_tokens_cap = p.per_call_cap_tokens;
+                }
+                (Some(2_200), false) => {
+                    let p = AgentTruncProfile::for_kind(CodingAgentKind::Codex);
+                    self.client_kind = Some(p.kind);
+                    self.max_output_tokens_cap = p.per_call_cap_tokens;
+                }
+                _ => {}
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedProfileEntry {
     credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_kind: Option<CodingAgentKind>,
     max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_tokens_cap: Option<usize>,
     is_antigravity: bool,
 }
 
@@ -76,9 +121,12 @@ impl BoundedClientProfiles {
                     profiles.cache.insert(
                         entry.credential_id,
                         ClientProfile {
+                            client_kind: entry.client_kind,
                             max_output_tokens: entry.max_output_tokens,
+                            max_output_tokens_cap: entry.max_output_tokens_cap,
                             is_antigravity: entry.is_antigravity,
-                        },
+                        }
+                        .upgraded(),
                     );
                 }
             }
@@ -104,7 +152,9 @@ impl BoundedClientProfiles {
             .iter()
             .map(|(credential_id, profile)| PersistedProfileEntry {
                 credential_id: credential_id.clone(),
+                client_kind: profile.client_kind,
                 max_output_tokens: profile.max_output_tokens,
+                max_output_tokens_cap: profile.max_output_tokens_cap,
                 is_antigravity: profile.is_antigravity,
             })
             .collect();
@@ -193,14 +243,10 @@ mod tests {
     #[test]
     fn bounded_client_profiles_evicts_only_lru_and_preserves_touched_entries() {
         let mut lru = BoundedClientProfiles::with_capacity(3);
-        let agy = ClientProfile {
-            max_output_tokens: Some(2_200),
-            is_antigravity: true,
-        };
-        let other = ClientProfile {
-            max_output_tokens: None,
-            is_antigravity: false,
-        };
+        let agy =
+            ClientProfile::from_agent(AgentTruncProfile::for_kind(CodingAgentKind::Antigravity));
+        let other =
+            ClientProfile::from_agent(AgentTruncProfile::for_kind(CodingAgentKind::Generic));
         assert!(lru.upsert("cred-agy".into(), agy));
         assert!(!lru.upsert("cred-agy".into(), agy));
         assert!(lru.upsert("cred-1".into(), other));
@@ -221,14 +267,10 @@ mod tests {
     async fn client_profile_store_persists_and_reloads_lru_order_and_handles_corrupt_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state").join("client-profiles.json");
-        let agy = ClientProfile {
-            max_output_tokens: Some(2_200),
-            is_antigravity: true,
-        };
-        let claude = ClientProfile {
-            max_output_tokens: Some(6_000),
-            is_antigravity: false,
-        };
+        let agy =
+            ClientProfile::from_agent(AgentTruncProfile::for_kind(CodingAgentKind::Antigravity));
+        let claude =
+            ClientProfile::from_agent(AgentTruncProfile::for_kind(CodingAgentKind::ClaudeCode));
 
         let store = ClientProfileStore::open(path.clone());
         store.upsert_and_persist("cred-agy".into(), agy).await;
@@ -239,6 +281,32 @@ mod tests {
         let reloaded = ClientProfileStore::open(path.clone());
         assert_eq!(reloaded.get_and_touch("cred-agy"), Some(agy));
         assert_eq!(reloaded.get_and_touch("cred-claude"), Some(claude));
+
+        // Legacy v1 file (without client_kind / max_output_tokens_cap) upgrades cleanly on open,
+        // including Claude-in-Antigravity `(6000, is_antigravity: true)` and Codex `(2200, false)`.
+        fs::write(
+            &path,
+            br#"{"version":1,"entries":[{"credential_id":"legacy-agy","max_output_tokens":2200,"is_antigravity":true},{"credential_id":"legacy-claude","max_output_tokens":6000,"is_antigravity":false},{"credential_id":"legacy-claude-agy","max_output_tokens":6000,"is_antigravity":true},{"credential_id":"legacy-codex","max_output_tokens":2200,"is_antigravity":false}]}"#,
+        )
+        .expect("legacy write");
+        let upgraded = ClientProfileStore::open(path.clone());
+        assert_eq!(upgraded.get_and_touch("legacy-agy"), Some(agy));
+        assert_eq!(upgraded.get_and_touch("legacy-claude"), Some(claude));
+        assert_eq!(
+            upgraded.get_and_touch("legacy-claude-agy"),
+            Some(ClientProfile {
+                client_kind: Some(CodingAgentKind::ClaudeCode),
+                max_output_tokens: Some(6_000),
+                max_output_tokens_cap: Some(10_000),
+                is_antigravity: true,
+            })
+        );
+        assert_eq!(
+            upgraded.get_and_touch("legacy-codex"),
+            Some(ClientProfile::from_agent(AgentTruncProfile::for_kind(
+                CodingAgentKind::Codex
+            )))
+        );
 
         // Corrupt file degrades gracefully to an empty cache.
         fs::write(&path, b"{not-valid-json").expect("corrupt write");
@@ -252,10 +320,7 @@ mod tests {
         for i in 0..(MAX_CLIENT_PROFILES + 10) {
             lru.upsert(
                 format!("c-{i}"),
-                ClientProfile {
-                    max_output_tokens: None,
-                    is_antigravity: false,
-                },
+                ClientProfile::from_agent(AgentTruncProfile::for_kind(CodingAgentKind::Generic)),
             );
         }
         assert_eq!(lru.get_and_touch("c-0"), None);

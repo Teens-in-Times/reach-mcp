@@ -452,7 +452,6 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
       edit_not_found_count: 1,
       media_audio_emits: 7,
       transfer_downloads: 11,
-      git_calls: 13,
       shell_compact_bytes_saved: 4096,
       proc_cursor_gap_events: 5,
       progress_notifications_sent: 17,
@@ -487,7 +486,6 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
   // Verify ALL 7 previously missing v3.2/v3.3 telemetry fields are rendered!
   assert.ok(settingsText.includes("音频输出 7"), "media_audio_emits missing");
   assert.ok(settingsText.includes("流式下载 11"), "transfer_downloads missing");
-  assert.ok(settingsText.includes("Git 只读调用 13"), "git_calls missing");
   assert.ok(settingsText.includes("4.0 KiB"), "shell_compact_bytes_saved missing");
   assert.ok(settingsText.includes("Proc 游标缺口 5"), "proc_cursor_gap_events missing");
   assert.ok(settingsText.includes("进度通知 17"), "progress_notifications_sent missing");
@@ -1504,5 +1502,158 @@ test("R2 hardening: authEpoch blocks stale mutating callbacks after logout, sett
   assert.equal(rewritten["x-content-type-options"], "nosniff");
   assert.ok(rewritten["content-security-policy"].includes("default-src 'self'"));
   assert.ok(Boolean(actions));
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("Gateway v2 governance UI, Fleet modal preservation, Runtime cell telemetry, and ACM security flags", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { setLocale } = await importWebModule("i18n.js");
+  const { store, clearClientSession } = await importWebModule("state.js");
+  const {
+    openEndpointModal,
+    setGatewayDefaultPeer,
+    setGatewayPeerPolicy,
+    bumpGatewayPeerLeaseEpoch,
+  } = await importWebModule("connect_editor.js");
+  const { renderConnectTab } = await importWebModule("tab_connect.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
+  const { serializeConfigForm, renderSettingsTab } = await importWebModule("tab_settings.js");
+
+  setLocale("zh");
+
+  // 1. Governance mutation helpers are pure and immutable
+  const baseCfg = {
+    target: "127.0.0.1:42373",
+    endpoints: [
+      {
+        kind: "gateway",
+        name: "gateway",
+        listen: "127.0.0.1:42400",
+        default_peer: "desktop",
+        auth_token_file: "keys/gw.tok",
+        fleet: { enabled: true, mode: "auto_default", surface: "split", lease_ttl_secs: 3600, lease_key_file: "keys/custom-fleet.key" },
+        peers: [
+          { name: "desktop", policy: "full", lease_epoch: 1, read_only_token_file: "keys/ro.tok" },
+          { name: "laptop", policy: "full", lease_epoch: 0 },
+        ],
+      },
+    ],
+  };
+  const nextDef = setGatewayDefaultPeer(baseCfg, 0, "laptop");
+  assert.equal(nextDef.endpoints[0].default_peer, "laptop");
+  assert.equal(baseCfg.endpoints[0].default_peer, "desktop");
+
+  const nextPol = setGatewayPeerPolicy(baseCfg, 0, "desktop", "read_only");
+  assert.equal(nextPol.endpoints[0].peers[0].policy, "read_only");
+
+  const nextRev = bumpGatewayPeerLeaseEpoch(baseCfg, 0, "desktop");
+  assert.equal(nextRev.endpoints[0].peers[0].lease_epoch, 2);
+
+  // 2. Gateway endpoint modal preserves & edits fleet settings across kind switching
+  let savedGw = null;
+  openEndpointModal(0, baseCfg.endpoints[0], (_idx, ep) => { savedGw = ep; });
+  byId.get("endpoint-field-fleet-mode").change("strict");
+  byId.get("endpoint-field-fleet-surface").change("unified");
+  byId.get("endpoint-field-fleet-ttl").input("1800");
+  await byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal(savedGw.fleet.enabled, true);
+  assert.equal(savedGw.fleet.mode, "strict");
+  assert.equal(savedGw.fleet.surface, "unified");
+  assert.equal(savedGw.fleet.lease_ttl_secs, 1800);
+  assert.equal(savedGw.fleet.lease_key_file, "keys/custom-fleet.key");
+
+  // 3. Connect tab renders Gateway Governance card with live RTT/circuit state & Fleet/Pinned templates
+  store.state = { listen: "127.0.0.1:42373", connect_binary_available: true, clients: [] };
+  store.connectData = { binary_available: true, config_exists: true, config: baseCfg };
+  store.gatewayStatus = {
+    gateways: [
+      {
+        name: "gateway",
+        listen: "127.0.0.1:42400",
+        reachable: true,
+        status: {
+          fleet_enabled: true,
+          peers: [
+            {
+              name: "desktop",
+              policy: "full",
+              lease_epoch: 1,
+              routes: [
+                { label: "lan", healthy: true, circuit_state: "closed", last_rtt_ms: 4, cooldown_secs: 0 },
+                { label: "relay", healthy: false, circuit_state: "half_open", last_rtt_ms: 88, cooldown_secs: 5 },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+  renderConnectTab({});
+  const connectText = collectText(byId.get("panel-connect"));
+  assert.ok(connectText.includes("Gateway 节点治理与客户端模板"));
+  assert.ok(connectText.includes("lan: closed 4ms"));
+  assert.ok(connectText.includes("relay: half_open 88ms (5s)"));
+  assert.ok(connectText.includes("/fleet/mcp"));
+
+  // 4. Runtime tab renders Cell Telemetry & Token Savings card
+  store.runtimeCells = {
+    summary: {
+      total_cells: 3,
+      successful_cells: 3,
+      failed_cells: 0,
+      total_inner_tool_calls: 11,
+      total_raw_intermediate_bytes: 40000,
+      total_returned_bytes: 4000,
+      total_estimated_tokens_saved: 9000,
+      total_turns_collapsed: 8,
+    },
+    cells: [
+      {
+        cell_id: "c_abcdef",
+        principal: "alice",
+        ok: true,
+        spilled: false,
+        duration_ms: 42,
+        tool_call_count: 4,
+        raw_intermediate_bytes: 16000,
+        returned_bytes: 800,
+        estimated_tokens_saved: 3800,
+        calls: [{ tool: "read", ok: true, duration_ms: 10, raw_bytes: 8000 }],
+      },
+    ],
+  };
+  renderRuntimeTab({});
+  const runtimeText = collectText(byId.get("panel-runtime"));
+  assert.ok(runtimeText.includes("Code Mode Cell 压缩与省 Token 遥测"));
+  assert.ok(runtimeText.includes("c_abcdef"));
+  assert.ok(runtimeText.includes("~3800 tok"));
+  assert.ok(runtimeText.includes("已折叠 8 轮往返"));
+
+  // 5. Settings form serializes protect_sensitive_reads & redact_secrets
+  const ser = serializeConfigForm({
+    listen: "127.0.0.1:42373",
+    default_cwd: "/work",
+    protect_sensitive_paths: true,
+    protect_sensitive_reads: true,
+    redact_secrets: true,
+  });
+  assert.equal(ser.advanced.protect_sensitive_reads, true);
+  assert.equal(ser.advanced.redact_secrets, true);
+
+  store.configData = {
+    home_dir: "/home/u/.config/reach",
+    detected_shells: ["bash"],
+    config: { listen: "127.0.0.1:42373", default_cwd: "/work", advanced: { protect_sensitive_reads: true, redact_secrets: true } },
+  };
+  renderSettingsTab({}, { force: true });
+  assert.equal(byId.get("cfg-protect-sensitive-reads").checked, true);
+  assert.equal(byId.get("cfg-redact-secrets").checked, true);
+
+  clearClientSession();
+  assert.equal(store.gatewayStatus, null);
+  assert.equal(store.runtimeCells, null);
   assert.deepEqual(htmlSinks, []);
 });

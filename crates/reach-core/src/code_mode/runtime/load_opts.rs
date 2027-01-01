@@ -53,19 +53,29 @@ fn validate_known_opt_keys<'s>(
             "section"
                 | "query"
                 | "grep"
+                | "pattern"
+                | "jq"
+                | "jq_path"
+                | "jqPath"
+                | "path"
                 | "fixed_strings"
                 | "fixedStrings"
+                | "literal"
                 | "case_insensitive"
                 | "caseInsensitive"
+                | "ignore_case"
+                | "ignoreCase"
                 | "context"
                 | "offset"
+                | "start_line"
+                | "startLine"
                 | "limit"
                 | "tail"
         ) {
             throw_type_error(
                 scope,
                 &format!(
-                    "load() unknown option `{key}`; expected {{ section, query, grep, fixed_strings, case_insensitive, context, offset, limit, tail }}"
+                    "load() unknown option `{key}`; expected {{ section, query, grep, jq, fixed_strings, case_insensitive, context, offset, limit, tail }}"
                 ),
             );
             return Err(());
@@ -114,41 +124,34 @@ fn parse_opt_string<'s>(
     Ok(Some(s.to_rust_string_lossy(scope)))
 }
 
-fn parse_opt_bool_aliased<'s>(
+fn parse_opt_bool_aliases<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<'s, v8::Object>,
-    primary: &str,
-    camel_alias: &str,
+    canonical: &str,
+    names: &[&str],
 ) -> Result<bool, ()> {
-    let p_val = get_prop(scope, obj, primary)?;
-    let a_val = get_prop(scope, obj, camel_alias)?;
-    let parse_one = |scope: &mut v8::PinScope<'s, '_>,
-                     label: &str,
-                     v: v8::Local<'s, v8::Value>|
-     -> Result<bool, ()> {
+    let mut resolved: Option<(bool, &str)> = None;
+    for &name in names {
+        let Some(v) = get_prop(scope, obj, name)? else {
+            continue;
+        };
         if !v.is_boolean() {
-            throw_type_error(scope, &format!("load() option `{label}` must be a boolean"));
+            throw_type_error(scope, &format!("load() option `{name}` must be a boolean"));
             return Err(());
         }
-        Ok(v.boolean_value(scope))
-    };
-    match (p_val, a_val) {
-        (Some(pv), Some(av)) => {
-            let pb = parse_one(scope, primary, pv)?;
-            let ab = parse_one(scope, camel_alias, av)?;
-            if pb != ab {
-                throw_type_error(
-                    scope,
-                    &format!("load() conflicting `{primary}` and `{camel_alias}` values"),
-                );
-                return Err(());
-            }
-            Ok(pb)
+        let b = v.boolean_value(scope);
+        if let Some((prev, prev_name)) = resolved
+            && prev != b
+        {
+            throw_type_error(
+                scope,
+                &format!("load() conflicting `{prev_name}` and `{name}` values for `{canonical}`"),
+            );
+            return Err(());
         }
-        (Some(pv), None) => parse_one(scope, primary, pv),
-        (None, Some(av)) => parse_one(scope, camel_alias, av),
-        (None, None) => Ok(false),
+        resolved = Some((b, name));
     }
+    Ok(resolved.is_some_and(|(b, _)| b))
 }
 
 fn parse_opt_nonneg_int<'s>(
@@ -244,7 +247,44 @@ pub(super) fn parse_load_opts<'s>(
     validate_known_opt_keys(scope, obj)?;
     let section = parse_opt_string(scope, obj, "section")?;
     let query = parse_opt_string(scope, obj, "query")?;
-    let grep = parse_opt_string(scope, obj, "grep")?;
+    let mut grep = parse_opt_string(scope, obj, "grep")?;
+    if let Some(pat) = parse_opt_string(scope, obj, "pattern")? {
+        if let Some(prev) = grep.as_deref()
+            && prev != pat
+        {
+            throw_type_error(scope, "load() conflicting `grep` and `pattern` values");
+            return Err(());
+        }
+        grep = Some(pat);
+    }
+    let mut jq: Option<String> = None;
+    for alias in ["jq", "jq_path", "jqPath", "path"] {
+        if let Some(val) = parse_opt_string(scope, obj, alias)? {
+            if let Some(prev) = jq.as_deref()
+                && prev != val
+            {
+                throw_type_error(
+                    scope,
+                    &format!("load() conflicting `jq` alias `{alias}` value"),
+                );
+                return Err(());
+            }
+            jq = Some(val);
+        }
+    }
+    if let Some(ref expr) = jq
+        && expr.trim().is_empty()
+    {
+        throw_type_error(scope, "load() option `jq` must be a non-empty string");
+        return Err(());
+    }
+    if jq.is_some() && (query.is_some() || grep.is_some()) {
+        throw_type_error(
+            scope,
+            "load() option `jq` cannot be combined with `query` or `grep`",
+        );
+        return Err(());
+    }
     if query.is_some() && grep.is_some() {
         throw_type_error(
             scope,
@@ -258,7 +298,12 @@ pub(super) fn parse_load_opts<'s>(
         throw_type_error(scope, "load() option `query` must be a non-empty string");
         return Err(());
     }
-    let fixed_strings = parse_opt_bool_aliased(scope, obj, "fixed_strings", "fixedStrings")?;
+    let fixed_strings = parse_opt_bool_aliases(
+        scope,
+        obj,
+        "fixed_strings",
+        &["fixed_strings", "fixedStrings", "literal"],
+    )?;
     if query.is_some() && fixed_strings {
         throw_type_error(
             scope,
@@ -266,10 +311,40 @@ pub(super) fn parse_load_opts<'s>(
         );
         return Err(());
     }
-    let case_insensitive =
-        parse_opt_bool_aliased(scope, obj, "case_insensitive", "caseInsensitive")?;
+    let case_insensitive = parse_opt_bool_aliases(
+        scope,
+        obj,
+        "case_insensitive",
+        &[
+            "case_insensitive",
+            "caseInsensitive",
+            "ignore_case",
+            "ignoreCase",
+        ],
+    )?;
     let context = parse_opt_nonneg_int(scope, obj, "context", 0)?.unwrap_or(0);
-    let explicit_offset = parse_opt_nonneg_int(scope, obj, "offset", 1)?;
+    if jq.is_some() && (fixed_strings || case_insensitive || context > 0) {
+        throw_type_error(
+            scope,
+            "load() options `fixed_strings`, `case_insensitive`, and `context` do not apply to `jq`",
+        );
+        return Err(());
+    }
+    let mut explicit_offset: Option<usize> = None;
+    for alias in ["offset", "start_line", "startLine"] {
+        if let Some(val) = parse_opt_nonneg_int(scope, obj, alias, 1)? {
+            if let Some(prev) = explicit_offset
+                && prev != val
+            {
+                throw_type_error(
+                    scope,
+                    &format!("load() conflicting `offset` alias `{alias}` value"),
+                );
+                return Err(());
+            }
+            explicit_offset = Some(val);
+        }
+    }
     let limit = parse_opt_nonneg_int(scope, obj, "limit", 0)?;
     let tail = parse_opt_tail(scope, obj)?;
     if query.is_some() && tail.is_some() {
@@ -290,6 +365,7 @@ pub(super) fn parse_load_opts<'s>(
         section,
         query,
         grep,
+        jq,
         fixed_strings,
         case_insensitive,
         context,

@@ -553,30 +553,34 @@ async fn bug15_write_only_credential_leaks_zero_line_counts_snippets_or_sha256_o
     assert!(!conflict_txt.contains("current v="));
     assert!(!conflict_txt.contains("lines"));
 
-    // 4. Write-only `ApplyPatch` (`tools.apply_patch`) commits cleanly and zeros `added_lines`/`removed_lines`.
-    let patch_file = ws.join("patch_target.txt");
+    // 4. Write-only multi-file `Edit({ files: [...] })` commits cleanly and zeros `added_lines`/`removed_lines`.
+    let edit_file_a = ws.join("multi_edit_a.txt");
     std::fs::write(
-        &patch_file,
+        &edit_file_a,
         "SECRET_PATCH_HDR_7711\nOLD_PATCH_LINE\nSECRET_PATCH_FTR_6622\n",
     )
-    .expect("seed patch_target");
-    let patch_sha = format!(
+    .expect("seed multi_edit_a");
+    let edit_sha = format!(
         "{:x}",
         <sha2::Sha256 as sha2::Digest>::digest(
             b"SECRET_PATCH_HDR_7711\nOLD_PATCH_LINE\nSECRET_PATCH_FTR_6622\n"
         )
     );
-    let patch_prefix = &patch_sha[..12];
-    let patch_resp = mcp_call_tool(
+    let edit_prefix = &edit_sha[..12];
+    let edit_resp = mcp_call_tool(
         &h.app,
         &h.wo_token,
         "Exec",
         json!({
             "code": format!(
                 r#"
-                const r = await tools.apply_patch({{
-                    patch: "*** Begin Patch\n*** Update File: patch_target.txt\n@@\n-OLD_PATCH_LINE\n+NEW_PATCH_LINE_1\n+NEW_PATCH_LINE_2\n*** End Patch",
-                    expected_sha256: {{ "patch_target.txt": {patch_prefix:?} }}
+                const r = await tools.edit({{
+                    files: [{{
+                        path: "multi_edit_a.txt",
+                        old_string: "OLD_PATCH_LINE",
+                        new_string: "NEW_PATCH_LINE_1\nNEW_PATCH_LINE_2",
+                        expected_sha256: {edit_prefix:?}
+                    }}]
                 }});
                 text(JSON.stringify(r));
                 "#
@@ -584,23 +588,23 @@ async fn bug15_write_only_credential_leaks_zero_line_counts_snippets_or_sha256_o
         }),
     )
     .await;
-    let patch_txt = extract_tool_text(&patch_resp);
-    let patch_json = extract_cell_json(&patch_resp);
-    let pf = &patch_json["files"][0];
+    let edit_txt = extract_tool_text(&edit_resp);
+    let edit_json = extract_cell_json(&edit_resp);
+    let pf = &edit_json["files"][0];
     assert_eq!(
         pf.get("added_lines").and_then(Value::as_u64).unwrap_or(0),
         0,
-        "{patch_json}"
+        "{edit_json}"
     );
     assert_eq!(
         pf.get("removed_lines").and_then(Value::as_u64).unwrap_or(0),
         0,
-        "{patch_json}"
+        "{edit_json}"
     );
-    assert!(pf["sha256"].is_null(), "{patch_json}");
-    assert!(pf["before_sha256"].is_null(), "{patch_json}");
-    assert!(!patch_txt.contains("SECRET_PATCH_HDR_7711"));
-    assert!(!patch_txt.contains(patch_prefix));
+    assert!(pf["sha256"].is_null(), "{edit_json}");
+    assert!(pf["before_sha256"].is_null(), "{edit_json}");
+    assert!(!edit_txt.contains("SECRET_PATCH_HDR_7711"));
+    assert!(!edit_txt.contains(edit_prefix));
 
     // 5. Write-only `Delete({ if_exists: true })` returns identical existence-neutral receipts
     // for an existing target vs. a missing target (`not_found == false`, zeroed line counts).

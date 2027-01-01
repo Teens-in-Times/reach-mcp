@@ -90,12 +90,9 @@ impl Operation {
             OperationKind::Recover => dec!(Recover),
             OperationKind::Info => dec!(Info),
             OperationKind::Transfer => dec!(Transfer),
-            OperationKind::Git => dec!(Git),
             OperationKind::Write => dec!(Write),
             OperationKind::Edit => dec!(Edit),
             OperationKind::Delete => dec!(Delete),
-            OperationKind::Rename => dec!(Rename),
-            OperationKind::ApplyPatch => dec!(ApplyPatch),
         }
     }
 
@@ -124,12 +121,9 @@ impl Operation {
             OperationKind::Recover => dec!(Recover),
             OperationKind::Info => dec!(Info),
             OperationKind::Transfer => dec!(Transfer),
-            OperationKind::Git => dec!(Git),
             OperationKind::Write => dec!(Write),
             OperationKind::Edit => dec!(Edit),
             OperationKind::Delete => dec!(Delete),
-            OperationKind::Rename => dec!(Rename),
-            OperationKind::ApplyPatch => dec!(ApplyPatch),
         }
     }
 }

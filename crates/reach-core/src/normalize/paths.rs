@@ -8,7 +8,6 @@ pub(super) fn clean_paths(kind: OperationKind, map: &mut Map<String, Value>) {
         | OperationKind::Glob
         | OperationKind::Grep
         | OperationKind::Transfer
-        | OperationKind::Git
         | OperationKind::Write
         | OperationKind::Delete => {
             clean_path_field(map, "path");
@@ -25,15 +24,7 @@ pub(super) fn clean_paths(kind: OperationKind, map: &mut Map<String, Value>) {
                 }
             }
         }
-        OperationKind::Rename => {
-            clean_path_field(map, "from");
-            clean_path_field(map, "to");
-            clean_path_field(map, "cwd");
-        }
-        OperationKind::ApplyPatch
-        | OperationKind::Shell
-        | OperationKind::ProcOpen
-        | OperationKind::Recover => {
+        OperationKind::Shell | OperationKind::ProcOpen | OperationKind::Recover => {
             clean_path_field(map, "cwd");
         }
         OperationKind::ProcRead | OperationKind::ProcSend | OperationKind::Info => {}

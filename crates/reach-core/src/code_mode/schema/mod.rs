@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fmt::Write;
 use std::path::Path;
 
-pub const DEFAULT_YIELD_TIME_MS: u64 = 15_000;
+pub const DEFAULT_YIELD_TIME_MS: u64 = 60_000;
 pub const MAX_YIELD_TIME_MS: u64 = 300_000;
 pub use crate::types::{DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS};
 
@@ -67,6 +67,38 @@ pub fn parse_exec_source(
     )
 }
 
+/// Strip an accidental outer Markdown code fence (e.g. ```` ```js\n...\n``` ````) so a
+/// model that wraps `code` in fenced markdown doesn't waste a turn on `SyntaxError`.
+fn strip_outer_markdown_fence(src: &str) -> &str {
+    let trimmed = src.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return src;
+    };
+    let Some(nl) = after_open.find('\n') else {
+        return src;
+    };
+    let lang = after_open[..nl].trim();
+    // Only strip recognized JS/TS or bare fences so legitimate template literals starting with
+    // backticks are never touched.
+    if !lang.is_empty()
+        && !matches!(
+            lang.to_ascii_lowercase().as_str(),
+            "js" | "javascript" | "ts" | "typescript" | "mjs" | "cjs" | "jsx" | "tsx"
+        )
+    {
+        return src;
+    }
+    let body = &after_open[nl + 1..];
+    let body_trimmed = body.trim_end();
+    if let Some(before_close) = body_trimmed.strip_suffix("```") {
+        let inner = before_close.trim_end_matches([' ', '\t']);
+        if inner.is_empty() || inner.ends_with('\n') || inner.ends_with('\r') {
+            return inner;
+        }
+    }
+    src
+}
+
 pub fn parse_exec_source_with_default(
     input: &str,
     explicit_yield_ms: Option<u64>,
@@ -74,6 +106,7 @@ pub fn parse_exec_source_with_default(
     default_max_tokens: usize,
 ) -> Result<ParsedSource, String> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let input = strip_outer_markdown_fence(input);
     if input.trim().is_empty() {
         return Err("code must be non-empty JavaScript source.".to_string());
     }
@@ -99,11 +132,9 @@ fn is_cold_op(op_name: &str) -> bool {
 fn cold_summary(op_name: &str) -> Option<&'static str> {
     let kind = OperationKind::from_name(op_name)?;
     match kind {
-        OperationKind::ApplyPatch => Some("apply_patch"),
         OperationKind::Recover => Some("recover"),
         OperationKind::Info => Some("info"),
         OperationKind::Transfer => Some("transfer"),
-        OperationKind::Git => Some("git"),
         _ => None,
     }
 }
@@ -121,14 +152,8 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         OperationKind::Shell => "ShellRes",
         OperationKind::ProcOpen => "ProcRec",
         OperationKind::ProcRead => "ProcReadRes",
-        OperationKind::ProcSend => {
-            "{id:string;ok?:boolean;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;wait_for_matched?:boolean;error?:Err}"
-        }
-        OperationKind::Write
-        | OperationKind::Edit
-        | OperationKind::ApplyPatch
-        | OperationKind::Delete
-        | OperationKind::Rename => "MutRes",
+        OperationKind::ProcSend => "ProcReadRes&{delivery?:string}",
+        OperationKind::Write | OperationKind::Edit | OperationKind::Delete => "MutRes",
         OperationKind::Recover => {
             "MutRes|{source_task_id:string;files:{path:string;before:object;proposed:object;current:object;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:object}"
         }
@@ -137,9 +162,6 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         }
         OperationKind::Transfer => {
             "{action:string;ticket?:string;download_path?:string;url_path?:string;expires_in_s?:number;mime_type?:string;bytes?:number;revoked?:boolean}"
-        }
-        OperationKind::Git => {
-            "{action:string;repo:string;branch?:string;clean?:boolean;staged?:{status:string;path:string}[]|boolean;unstaged?:{status:string;path:string}[];untracked?:string[];unmerged?:{status:string;path:string}[];unified?:number;diff?:string;commits?:{hash:string;author:string;date:string;subject:string}[];spans?:{start_line:number;end_line:number;hash:string;author:string;date:string}[];truncated?:boolean}"
         }
     }
 }
@@ -202,7 +224,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB->load(\"_out_N\",{query,section,grep})); proc_open: pty:false CLI, pty:true TUI; proc_send(wait_ms, wait_for?) (Wait/Cancel c_*/p_*).\n";
+const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], verbose>=2KiB auto-compacts w/ raw in load(\"_out_N\"); compact:false disables); proc_open(pty?:true for TUI, default piped); proc_send(wait_ms, wait_for?) (Wait/Cancel c_*/p_*).\n";
 const MUTATION_TIP: &str = "- Mutate: auto-OCC after read/grep; write auto-mkdir; edit path|files[]; chain edit+shell in 1 cell; multiline: inputs->INPUTS[k].\n";
 
 pub fn render_tool_description(
@@ -221,9 +243,7 @@ fn capability_tips(specs: &[ToolSpecEntry], allow_rw: bool) -> (String, bool) {
         .iter()
         .any(|s| s.js_name == OperationKind::Shell.js_name());
     let has_mut = specs.iter().any(|s| {
-        s.js_name == OperationKind::Write.js_name()
-            || s.js_name == OperationKind::Edit.js_name()
-            || s.js_name == OperationKind::ApplyPatch.js_name()
+        s.js_name == OperationKind::Write.js_name() || s.js_name == OperationKind::Edit.js_name()
     });
     let mut tips = String::new();
     if has_shell {
@@ -238,18 +258,13 @@ fn capability_tips(specs: &[ToolSpecEntry], allow_rw: bool) -> (String, bool) {
 fn render_tools_ts_tail(
     out: &mut String,
     specs: &[ToolSpecEntry],
-    has_mut: bool,
+    _has_mut: bool,
     declare_inputs: bool,
     already_emitted: Option<&AliasNeeds>,
 ) {
     let needs = AliasNeeds::for_specs(specs);
     needs.emit_into(out, already_emitted);
-    let hoist_comment = if has_mut {
-        "// All: cwd?; mut: preview?, operation_id?.\n"
-    } else {
-        "// All: cwd?.\n"
-    };
-    out.push_str(hoist_comment);
+    out.push_str("// All: cwd?.\n");
     if declare_inputs {
         out.push_str("declare const INPUTS:Readonly<Record<string,string>>;\n");
     }
@@ -329,7 +344,7 @@ pub fn render_tool_description_with_env_and_mode(
             parts.push("read: path:L1-L2,L3-L4/-N, #Sym, outline, diff:true, .raw_text/.json()");
         }
         if has_grep {
-            parts.push("grep(context): snippet+auto-OCC");
+            parts.push("grep: auto-snippet(<=25)+OCC");
         }
         let _ = writeln!(read_tips, "- {}.", parts.join("; "));
     }
@@ -341,7 +356,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/import; process.env/exit unavailable). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{query?,section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/import; process.env/exit unavailable). tools.* return typed objects—return them directly or as {{k:res}} (avoid unpacking .text/.matches) for auto-AST/compact/media rendering (or text()/image()/console.log). cd(dir) temporarily redirects cwd mid-chain for subsequent tools.* in this cell (cd() returns current cwd); store/load(k,{{jq?,query?,section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,
@@ -367,7 +382,7 @@ pub fn render_exec_incremental_description(
         .join(", ");
     let (rw_tips, has_mut) = capability_tips(rw_only_specs, true);
     let mut out = format!(
-        "Write/exec (shell={resolved_shell}); shares helpers/INPUTS/store & Explore ({ro_names}).\n\
+        "Write/exec (shell={resolved_shell}); shares helpers/cd(dir)/INPUTS/store & Explore ({ro_names}).\n\
 {rw_tips}```ts\n"
     );
     let ro_needs = AliasNeeds::for_specs(ro_specs);

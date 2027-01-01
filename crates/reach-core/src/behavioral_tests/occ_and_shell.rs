@@ -91,31 +91,14 @@ async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
     );
     assert_eq!(w_rep["status"], "completed", "{w_rep}");
 
-    let ren = reply_json(
-        &h.hand
-            .execute_for(
-                &alice,
-                "Rename",
-                json!({ "from": "doc.txt", "to": "doc2.txt" }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(ren["status"], "completed", "{ren}");
-    assert!(h.root.join("doc2.txt").exists());
-
-    h.hand
-        .execute_for(&alice, "Read", json!({ "path": "doc2.txt" }))
-        .await
-        .unwrap();
     let del = reply_json(
         &h.hand
-            .execute_for(&alice, "Delete", json!({ "path": "doc2.txt" }))
+            .execute_for(&alice, "Delete", json!({ "path": "doc.txt" }))
             .await
             .unwrap(),
     );
     assert_eq!(del["status"], "completed", "{del}");
-    assert!(!h.root.join("doc2.txt").exists());
+    assert!(!h.root.join("doc.txt").exists());
 
     // 4. External modification after Read triggers Conflict (with conflict diff on Edit) across Edit/Write/Delete/Rename.
     let raced = h.root.join("raced.txt");
@@ -157,15 +140,6 @@ async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
         .call_err(&alice, "Delete", json!({ "path": "raced.txt" }))
         .await;
     assert_eq!(del_conflict.code, Code::Conflict, "{del_conflict:?}");
-
-    let ren_conflict = h
-        .call_err(
-            &alice,
-            "Rename",
-            json!({ "from": "raced.txt", "to": "raced_moved.txt" }),
-        )
-        .await;
-    assert_eq!(ren_conflict.code, Code::Conflict, "{ren_conflict:?}");
 }
 
 #[tokio::test]
@@ -468,7 +442,7 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
     assert_eq!(replace_res["status"], "failed", "{replace_res}");
     assert_eq!(replace_res["error"]["code"], "conflict", "{replace_res}");
 
-    // (g) Single-file Edit / Delete hoist outcome:"applied"; multi-file Rename / ApplyPatch omit top-level outcome.
+    // (g) Single-file Edit / Delete hoist outcome:"applied"; multi-file Edit omits top-level outcome.
     let edited = reply_json(
         &h.hand
             .execute_for(
@@ -481,45 +455,39 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
     );
     assert_eq!(edited["outcome"], "applied", "{edited}");
 
-    let renamed = reply_json(
-        &h.hand
-            .execute_for(
-                &full,
-                "Rename",
-                json!({ "from": "log.txt", "to": "log2.txt" }),
-            )
-            .await
-            .unwrap(),
-    );
-    // Rename touches 2 FileReceipt entries (destination + source), so top-level outcome is omitted.
-    assert!(renamed.get("outcome").is_none(), "{renamed}");
-
     let deleted = reply_json(
         &h.hand
-            .execute_for(&full, "Delete", json!({ "path": "log2.txt" }))
+            .execute_for(&full, "Delete", json!({ "path": "log.txt" }))
             .await
             .unwrap(),
     );
     assert_eq!(deleted["outcome"], "applied", "{deleted}");
 
-    let patched = reply_json(
+    std::fs::write(h.root.join("p1.txt"), "one\n").unwrap();
+    std::fs::write(h.root.join("p2.txt"), "two\n").unwrap();
+    let p1_sha = crate::files::hash(b"one\n");
+    let p2_sha = crate::files::hash(b"two\n");
+    let multi_edited = reply_json(
         &h.hand
             .execute_for(
                 &full,
-                "ApplyPatch",
+                "Edit",
                 json!({
-                    "patch": "*** Begin Patch\n*** Add File: p1.txt\n+one\n*** Add File: p2.txt\n+two\n*** End Patch\n"
+                    "files": [
+                        { "path": "p1.txt", "old_string": "one", "new_string": "ONE", "expected_sha256": &p1_sha[..16] },
+                        { "path": "p2.txt", "old_string": "two", "new_string": "TWO", "expected_sha256": &p2_sha[..16] }
+                    ]
                 }),
             )
             .await
             .unwrap(),
     );
     assert!(
-        patched.get("outcome").is_none(),
-        "multi-file ApplyPatch must not hoist outcome: {patched}"
+        multi_edited.get("outcome").is_none(),
+        "multi-file Edit must not hoist outcome: {multi_edited}"
     );
-    assert_eq!(patched["files"][0]["outcome"], "applied");
-    assert_eq!(patched["files"][1]["outcome"], "applied");
+    assert_eq!(multi_edited["files"][0]["outcome"], "applied");
+    assert_eq!(multi_edited["files"][1]["outcome"], "applied");
 
     // (h) tools.info() omits terminal_backend.error when healthy.
     let info = reply_json(&h.hand.execute_for(&full, "Info", json!({})).await.unwrap());

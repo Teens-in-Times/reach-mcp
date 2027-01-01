@@ -128,12 +128,13 @@ mod spill_tests {
     use super::*;
 
     #[test]
-    fn spill_ring_is_fifo_4_slots_and_isolated_from_manual_store() {
+    fn spill_ring_is_fifo_and_isolated_from_manual_store() {
         let stores = Arc::new(RwLock::new(StoreRegistry::default()));
         let raw = Arc::new(RawValue::from_string("\"keep\"".into()).unwrap());
         merge_store(&stores, "cred-1", vec![("user_key".into(), Some((raw, 6)))]);
 
-        for i in 1..=5 {
+        let total = MAX_SPILL_SLOTS + 1;
+        for i in 1..=total {
             let k = spill_text(&stores, "cred-1", &format!("payload-{i}")).unwrap();
             assert_eq!(k, format!("_out_{i}"));
         }
@@ -143,7 +144,7 @@ mod spill_tests {
             "manual store must be isolated"
         );
         assert!(!snap.contains_key("_out_1"), "oldest spill must evict FIFO");
-        for i in 2..=5 {
+        for i in 2..=total {
             assert!(snap.contains_key(&format!("_out_{i}")));
         }
     }

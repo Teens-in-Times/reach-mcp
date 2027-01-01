@@ -10,7 +10,10 @@ use reach_connect::{
     daemon::{cmd_reload, is_lock_held},
     dialer::ProxyConfig,
     home::ReachHome,
-    relay::{gateway::validate_peer_name, proto::PeerTicket},
+    relay::{
+        gateway::validate_peer_name,
+        proto::{AnyPeerTicket, PeerShareRoute, PeerTicket, PeerTicketV2},
+    },
 };
 use std::{
     net::SocketAddr,
@@ -32,9 +35,9 @@ pub(crate) fn parse_node_policy(raw: &str) -> std::result::Result<NodePolicy, St
 
 #[derive(Subcommand)]
 pub(crate) enum PeerCommand {
-    /// Import a `reach-peer://v1/...` ticket into a local multi-peer gateway endpoint.
+    /// Import a `reach-peer://v1/...` or multi-route `reach-peer://v2/...` ticket into a local gateway endpoint.
     Add {
-        /// Peer sharing URI (`reach-peer://v1/...`).
+        /// Peer sharing URI (`reach-peer://v1/...` or `reach-peer://v2/...`).
         ticket: String,
         /// Override local peer route name (default: ticket's embedded name).
         #[arg(long)]
@@ -61,6 +64,25 @@ pub(crate) enum PeerCommand {
     /// Remove a peer route from the gateway endpoint in connect.json.
     Remove {
         /// Peer name to remove.
+        name: String,
+        /// Target gateway endpoint name in connect.json (default: "gateway").
+        #[arg(long, default_value = "gateway")]
+        gateway: String,
+    },
+    /// Update governance policy (`full`, `read_only`, `paused`) for a configured gateway peer.
+    Policy {
+        /// Peer name to update.
+        name: String,
+        /// New governance policy (`full`, `read_only`, or `paused`).
+        #[arg(value_parser = parse_node_policy)]
+        policy: NodePolicy,
+        /// Target gateway endpoint name in connect.json (default: "gateway").
+        #[arg(long, default_value = "gateway")]
+        gateway: String,
+    },
+    /// Bump a peer's `lease_epoch` to immediately revoke all active Fleet leases for that node.
+    Revoke {
+        /// Peer name whose Fleet leases should be revoked.
         name: String,
         /// Target gateway endpoint name in connect.json (default: "gateway").
         #[arg(long, default_value = "gateway")]
@@ -188,6 +210,147 @@ pub(crate) fn merge_peer_ticket_into_existing(
     }
 }
 
+fn is_lan_route_label(label: Option<&str>) -> bool {
+    label.is_some_and(|l| {
+        let lower = l.trim().to_ascii_lowercase();
+        lower == "lan" || lower == "local" || lower.starts_with("lan-")
+    })
+}
+
+fn route_from_share(r: &PeerShareRoute, proxy: Option<&str>) -> GatewayRouteConfig {
+    let route_proxy = if is_lan_route_label(r.label.as_deref()) {
+        None
+    } else {
+        proxy.map(str::to_owned)
+    };
+    GatewayRouteConfig::Tls(GatewayTlsRouteConfig {
+        host: r.host.clone(),
+        port: r.port,
+        sni: Some(r.sni.clone()),
+        pinned_spki_sha256: vec![r.pinned_spki_sha256.clone()],
+        label: r.label.clone(),
+        proxy: route_proxy,
+        client_cert: None,
+        client_key: None,
+        connect_timeout_ms: r.connect_timeout_ms,
+    })
+}
+
+pub(crate) fn merge_peer_v2_ticket_into_existing(
+    existing: &mut GatewayPeerConfig,
+    parsed: &PeerTicketV2,
+    proxy: Option<String>,
+    policy: Option<NodePolicy>,
+    token_file: Option<PathBuf>,
+    read_only_token_file: Option<PathBuf>,
+) {
+    if let Some(p) = policy {
+        existing.policy = p;
+    }
+    if let Some(tf) = token_file {
+        existing.token_file = Some(tf);
+    }
+    if let Some(rotf) = read_only_token_file {
+        existing.read_only_token_file = Some(rotf);
+    }
+    if existing.description.is_none() && parsed.description.is_some() {
+        existing.description = parsed.description.clone();
+    }
+
+    // Preserve any existing Local routes plus route-level mTLS/proxy metadata when matching by label/host/sni.
+    let mut local_routes = Vec::new();
+    let mut old_tls_routes = Vec::new();
+    for r in std::mem::take(&mut existing.routes) {
+        match r {
+            GatewayRouteConfig::Local(l) => local_routes.push(GatewayRouteConfig::Local(l)),
+            GatewayRouteConfig::Tls(t) => old_tls_routes.push(t),
+        }
+    }
+    let inherited_proxy = existing.proxy.take();
+    existing.relay_host = None;
+    existing.relay_port = None;
+    existing.sni = None;
+    existing.pinned_spki_sha256.clear();
+
+    let mut used_labels: std::collections::HashSet<String> = local_routes
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            GatewayRouteConfig::Local(l) => l
+                .label
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| format!("local-{}", i + 1)),
+            GatewayRouteConfig::Tls(_) => format!("tls-{}", i + 1),
+        })
+        .collect();
+    let local_count = local_routes.len();
+    let mut next_routes = local_routes;
+    for (idx, r) in parsed.routes.iter().enumerate() {
+        let matched = old_tls_routes.iter().find(|old| {
+            r.label.as_deref().is_some_and(|lbl| {
+                old.label
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case(lbl))
+            }) || (old.host.eq_ignore_ascii_case(&r.host) && old.port == r.port)
+        });
+        let applied_proxy = if is_lan_route_label(r.label.as_deref()) {
+            matched.and_then(|o| o.proxy.clone())
+        } else {
+            proxy
+                .clone()
+                .or_else(|| matched.and_then(|o| o.proxy.clone()))
+                .or_else(|| inherited_proxy.clone())
+        };
+        let default_auto_label = format!("tls-{}", local_count + idx + 1);
+        let desired_label = r.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let label = match desired_label {
+            Some(trimmed) => {
+                if used_labels.insert(trimmed.to_ascii_lowercase()) {
+                    Some(trimmed.to_owned())
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{trimmed}-{n}");
+                        if used_labels.insert(candidate.to_ascii_lowercase()) {
+                            break Some(candidate);
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            None => {
+                if used_labels.insert(default_auto_label) {
+                    None
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("tls-{}-{n}", local_count + idx + 1);
+                        if used_labels.insert(candidate.to_ascii_lowercase()) {
+                            break Some(candidate);
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        };
+        next_routes.push(GatewayRouteConfig::Tls(GatewayTlsRouteConfig {
+            host: r.host.clone(),
+            port: r.port,
+            sni: Some(r.sni.clone()),
+            pinned_spki_sha256: vec![r.pinned_spki_sha256.clone()],
+            label,
+            proxy: applied_proxy,
+            client_cert: matched.and_then(|o| o.client_cert.clone()),
+            client_key: matched.and_then(|o| o.client_key.clone()),
+            connect_timeout_ms: r
+                .connect_timeout_ms
+                .or_else(|| matched.and_then(|o| o.connect_timeout_ms)),
+        }));
+    }
+    existing.routes = next_routes;
+}
+
 fn normalize_cli_path_for_config(
     raw: std::path::PathBuf,
     config_path: &Path,
@@ -237,8 +400,8 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
             read_only_token_file,
             policy,
         } => {
-            let parsed = PeerTicket::decode_uri(&ticket)?;
-            let peer_name = name.unwrap_or_else(|| parsed.name.clone());
+            let parsed = AnyPeerTicket::decode_uri(&ticket)?;
+            let peer_name = name.unwrap_or_else(|| parsed.name().to_owned());
             validate_peer_name(&peer_name)?;
             validate_peer_name(&gateway).context("invalid --gateway endpoint name")?;
             if let Some(p) = &proxy {
@@ -282,17 +445,32 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                     config_path.display()
                 );
             }
-            let build_fresh_peer = || GatewayPeerConfig {
-                name: peer_name.clone(),
-                policy: policy.unwrap_or_default(),
-                token_file: token_file.clone(),
-                read_only_token_file: read_only_token_file.clone(),
-                relay_host: Some(parsed.relay_host.clone()),
-                relay_port: Some(parsed.relay_port),
-                sni: Some(parsed.sni.clone()),
-                pinned_spki_sha256: vec![parsed.pinned_spki_sha256.clone()],
-                proxy: proxy.clone(),
-                ..Default::default()
+            let build_fresh_peer = || match &parsed {
+                AnyPeerTicket::V1(v1) => GatewayPeerConfig {
+                    name: peer_name.clone(),
+                    policy: policy.unwrap_or_default(),
+                    token_file: token_file.clone(),
+                    read_only_token_file: read_only_token_file.clone(),
+                    relay_host: Some(v1.relay_host.clone()),
+                    relay_port: Some(v1.relay_port),
+                    sni: Some(v1.sni.clone()),
+                    pinned_spki_sha256: vec![v1.pinned_spki_sha256.clone()],
+                    proxy: proxy.clone(),
+                    ..Default::default()
+                },
+                AnyPeerTicket::V2(v2) => GatewayPeerConfig {
+                    name: peer_name.clone(),
+                    description: v2.description.clone(),
+                    policy: policy.unwrap_or_default(),
+                    token_file: token_file.clone(),
+                    read_only_token_file: read_only_token_file.clone(),
+                    routes: v2
+                        .routes
+                        .iter()
+                        .map(|r| route_from_share(r, proxy.as_deref()))
+                        .collect(),
+                    ..Default::default()
+                },
             };
             let gw_listen = if let Some(EndpointConfig::Gateway(gw)) = cfg
                 .endpoints
@@ -310,14 +488,24 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                     );
                 }
                 if let Some(existing) = gw.peers.iter_mut().find(|p| p.name == peer_name) {
-                    merge_peer_ticket_into_existing(
-                        existing,
-                        &parsed,
-                        proxy,
-                        policy,
-                        token_file,
-                        read_only_token_file,
-                    );
+                    match &parsed {
+                        AnyPeerTicket::V1(v1) => merge_peer_ticket_into_existing(
+                            existing,
+                            v1,
+                            proxy,
+                            policy,
+                            token_file,
+                            read_only_token_file,
+                        ),
+                        AnyPeerTicket::V2(v2) => merge_peer_v2_ticket_into_existing(
+                            existing,
+                            v2,
+                            proxy,
+                            policy,
+                            token_file,
+                            read_only_token_file,
+                        ),
+                    }
                 } else {
                     gw.peers.push(build_fresh_peer());
                 }
@@ -329,6 +517,7 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                         listen,
                         default_peer: None,
                         auth_token_file: None,
+                        fleet: None,
                         peers: vec![build_fresh_peer()],
                     }));
                 listen
@@ -387,6 +576,74 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
             }
             Ok(())
         }
+        PeerCommand::Policy {
+            name,
+            policy,
+            gateway,
+        } => {
+            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+            let Some(EndpointConfig::Gateway(gw)) = cfg.endpoints.iter_mut().find(|ep| {
+                matches!(ep, EndpointConfig::Gateway(g) if g.name.eq_ignore_ascii_case(&gateway))
+            }) else {
+                bail!(
+                    "gateway endpoint '{gateway}' not found in {}",
+                    config_path.display()
+                );
+            };
+            let gw_name = gw.name.clone();
+            let Some(peer) = gw
+                .peers
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&name))
+            else {
+                bail!("peer '{name}' not found in gateway '{gw_name}'");
+            };
+            let actual_name = peer.name.clone();
+            peer.policy = policy;
+            save_connect_config_atomic(home, config_path, &cfg)?;
+            println!(
+                "Updated peer '{actual_name}' policy to '{}' in gateway '{gw_name}'",
+                policy.as_str()
+            );
+            if is_lock_held(home)
+                && let Err(err) = cmd_reload(home)
+            {
+                eprintln!("note: could not auto-reload running daemon: {err}");
+            }
+            Ok(())
+        }
+        PeerCommand::Revoke { name, gateway } => {
+            let mut cfg = load_raw_connect_config_or_empty(config_path)?;
+            let Some(EndpointConfig::Gateway(gw)) = cfg.endpoints.iter_mut().find(|ep| {
+                matches!(ep, EndpointConfig::Gateway(g) if g.name.eq_ignore_ascii_case(&gateway))
+            }) else {
+                bail!(
+                    "gateway endpoint '{gateway}' not found in {}",
+                    config_path.display()
+                );
+            };
+            let gw_name = gw.name.clone();
+            let Some(peer) = gw
+                .peers
+                .iter_mut()
+                .find(|p| p.name.eq_ignore_ascii_case(&name))
+            else {
+                bail!("peer '{name}' not found in gateway '{gw_name}'");
+            };
+            let actual_name = peer.name.clone();
+            peer.lease_epoch = peer.lease_epoch.saturating_add(1);
+            let next_epoch = peer.lease_epoch;
+            save_connect_config_atomic(home, config_path, &cfg)?;
+            println!(
+                "Revoked Fleet leases for peer '{actual_name}' in gateway '{gw_name}' (lease_epoch={next_epoch})"
+            );
+            if is_lock_held(home)
+                && let Err(err) = cmd_reload(home)
+            {
+                eprintln!("note: could not auto-reload running daemon: {err}");
+            }
+            Ok(())
+        }
         PeerCommand::List => {
             let cfg = ConnectConfig::load(config_path)?;
             let mut found = 0usize;
@@ -398,8 +655,14 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                     } else {
                         ""
                     };
+                    let fleet_tag = match &gw.fleet {
+                        Some(f) if f.enabled => {
+                            format!(" [fleet:{}/{}]", f.mode.as_str(), f.surface.as_str())
+                        }
+                        _ => String::new(),
+                    };
                     println!(
-                        "gateway '{}' (http://{}/status){broker_tag}:",
+                        "gateway '{}' (http://{}/status){broker_tag}{fleet_tag}:",
                         gw.name, gw.listen
                     );
                     if gw.peers.is_empty() {
@@ -411,14 +674,20 @@ pub(crate) fn run_peer(home: &ReachHome, config_path: &Path, action: PeerCommand
                                 .as_deref()
                                 .is_some_and(|def| def.eq_ignore_ascii_case(&p.name));
                             let route_summary = p.routes_summary();
+                            let epoch_tag = if p.lease_epoch > 0 {
+                                format!(" [epoch={}]", p.lease_epoch)
+                            } else {
+                                String::new()
+                            };
                             let tags = format!(
-                                "{}{}",
+                                "{}{}{}",
                                 if is_def { " [default]" } else { "" },
                                 if p.policy.is_full() {
                                     String::new()
                                 } else {
                                     format!(" [{}]", p.policy.as_str())
-                                }
+                                },
+                                epoch_tag,
                             );
                             println!(
                                 "  - {:<16} http://{}/peers/{}/mcp  -> {route_summary}{tags}",
@@ -574,5 +843,129 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_add_v2_policy_and_revoke_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("reach-peer-v2-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = ReachHome::new(dir.clone());
+        let cfg_path = home.connect_config_file();
+        let pin_lan = "11".repeat(32);
+        let pin_wan = "22".repeat(32);
+        let v2_uri = PeerTicketV2 {
+            v: reach_connect::relay::proto::PEER_TICKET_V2_VERSION,
+            name: "workstation".to_owned(),
+            description: Some("Office GPU".to_owned()),
+            routes: vec![
+                PeerShareRoute {
+                    label: Some("lan".to_owned()),
+                    host: "192.168.1.99".to_owned(),
+                    port: 8443,
+                    sni: "ws.reach.internal".to_owned(),
+                    pinned_spki_sha256: pin_lan.clone(),
+                    connect_timeout_ms: Some(1500),
+                },
+                PeerShareRoute {
+                    label: Some("relay".to_owned()),
+                    host: "relay.example.com".to_owned(),
+                    port: 443,
+                    sni: "ws.reach.internal".to_owned(),
+                    pinned_spki_sha256: pin_wan.clone(),
+                    connect_timeout_ms: None,
+                },
+            ],
+        }
+        .encode_uri()
+        .unwrap();
+
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Add {
+                ticket: v2_uri,
+                name: None,
+                gateway: "gateway".to_owned(),
+                listen: "127.0.0.1:42400".parse().unwrap(),
+                proxy: Some("socks5://127.0.0.1:1080".to_owned()),
+                token_file: None,
+                read_only_token_file: None,
+                policy: None,
+            },
+        )
+        .unwrap();
+
+        let loaded = ConnectConfig::load(&cfg_path).unwrap();
+        let EndpointConfig::Gateway(gw) = &loaded.endpoints[0] else {
+            panic!("expected gateway endpoint");
+        };
+        assert_eq!(gw.peers.len(), 1);
+        let p = &gw.peers[0];
+        assert_eq!(p.description.as_deref(), Some("Office GPU"));
+        assert_eq!(p.routes.len(), 2);
+        match (&p.routes[0], &p.routes[1]) {
+            (GatewayRouteConfig::Tls(lan), GatewayRouteConfig::Tls(wan)) => {
+                assert_eq!(lan.proxy, None, "LAN route must bypass WAN proxy");
+                assert_eq!(lan.connect_timeout_ms, Some(1500));
+                assert_eq!(wan.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+            }
+            other => panic!("expected 2 TLS routes, got {other:?}"),
+        }
+
+        // Policy (`paused`) & Revoke commands work without token broker; `read_only` requires token broker.
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Policy {
+                name: "WORKSTATION".to_owned(),
+                policy: NodePolicy::Paused,
+                gateway: "gateway".to_owned(),
+            },
+        )
+        .unwrap();
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Revoke {
+                name: "workstation".to_owned(),
+                gateway: "gateway".to_owned(),
+            },
+        )
+        .unwrap();
+        let loaded2 = ConnectConfig::load(&cfg_path).unwrap();
+        let EndpointConfig::Gateway(gw2) = &loaded2.endpoints[0] else {
+            panic!("expected gateway endpoint");
+        };
+        assert_eq!(gw2.peers[0].policy, NodePolicy::Paused);
+        assert_eq!(gw2.peers[0].lease_epoch, 1);
+
+        // With gateway auth_token_file + peer read_only_token_file configured, `read_only` succeeds.
+        let gw_tok = dir.join("gw.token");
+        let ro_tok = dir.join("ro.token");
+        std::fs::write(&gw_tok, "gw-tok\n").unwrap();
+        std::fs::write(&ro_tok, "ro-tok\n").unwrap();
+        let mut raw_cfg = load_raw_connect_config_or_empty(&cfg_path).unwrap();
+        if let EndpointConfig::Gateway(gw) = &mut raw_cfg.endpoints[0] {
+            gw.auth_token_file = Some(gw_tok);
+            gw.peers[0].read_only_token_file = Some(ro_tok);
+        }
+        save_connect_config_atomic(&home, &cfg_path, &raw_cfg).unwrap();
+        run_peer(
+            &home,
+            &cfg_path,
+            PeerCommand::Policy {
+                name: "workstation".to_owned(),
+                policy: NodePolicy::ReadOnly,
+                gateway: "gateway".to_owned(),
+            },
+        )
+        .unwrap();
+        let loaded3 = ConnectConfig::load(&cfg_path).unwrap();
+        let EndpointConfig::Gateway(gw3) = &loaded3.endpoints[0] else {
+            panic!("expected gateway endpoint");
+        };
+        assert_eq!(gw3.peers[0].policy, NodePolicy::ReadOnly);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

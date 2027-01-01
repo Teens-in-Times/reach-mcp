@@ -242,6 +242,7 @@ fn effective_default_cwd_prefers_config_default_when_permitted_by_roots() {
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     };
 
     let p = make_principal(vec![root_a.clone(), root_b.clone()]);
@@ -338,6 +339,7 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     };
     assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
 
@@ -364,6 +366,7 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     };
     assert!(Policy::with_base(&base, &cfg, &p2).is_err());
     assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
@@ -385,6 +388,7 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     };
     assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
 }
@@ -1155,4 +1159,102 @@ fn policy_root_cache_does_not_stale_cache_missing_denied_later_symlinked_or_reta
     let pol_r2 = Policy::with_base(&base, &cfg, &p_allow).unwrap();
     assert!(pol_r2.check_canonical(&ws_a.join("f.txt")).is_err());
     assert!(pol_r2.check_canonical(&ws_b.join("f.txt")).is_ok());
+}
+
+#[test]
+fn protect_sensitive_reads_enforces_env_allowlist_ssh_pub_and_git_config_token_check() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = d.path().join("ws");
+    let state_dir = d.path().join("state");
+    let git_dir = ws.join(".git");
+    let ssh_dir = ws.join(".ssh");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let auth_file = state_dir.join("credentials.json");
+    crate::auth::Store::default().save(&auth_file).unwrap();
+
+    let env_real = ws.join(".env");
+    let env_prod = ws.join(".env.production");
+    let env_example = ws.join(".env.example");
+    let key_priv = ssh_dir.join("id_ed25519");
+    let key_pub = ssh_dir.join("id_ed25519.pub");
+    let pem_file = ws.join("tls.pem");
+    let git_cfg = git_dir.join("config");
+    std::fs::write(&env_real, b"SECRET=1").unwrap();
+    std::fs::write(&env_prod, b"SECRET=2").unwrap();
+    std::fs::write(&env_example, b"SECRET=placeholder").unwrap();
+    std::fs::write(&key_priv, b"priv").unwrap();
+    std::fs::write(&key_pub, b"ssh-ed25519 AAAA").unwrap();
+    std::fs::write(&pem_file, b"pem").unwrap();
+    std::fs::write(
+        &git_cfg,
+        b"[remote \"origin\"]\nurl = https://github.com/org/repo.git\n",
+    )
+    .unwrap();
+
+    let mut cfg = test_config(&ws, &state_dir, &auth_file);
+    cfg.advanced.protect_sensitive_reads = true;
+    let base = BasePolicy::new(&cfg).unwrap();
+    let mut p = crate::auth::Principal::full("reader");
+    p.path_mode = PathMode::Allow;
+    p.roots = vec![ws.clone()];
+    let pol = Policy::with_base(&base, &cfg, &p).unwrap();
+
+    assert_eq!(
+        pol.check(&env_real).unwrap_err().code,
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        pol.check(&env_prod).unwrap_err().code,
+        Code::PermissionDenied
+    );
+    assert!(
+        pol.check(&env_example).is_ok(),
+        ".env.example must be allowed"
+    );
+    assert_eq!(
+        pol.check(&key_priv).unwrap_err().code,
+        Code::PermissionDenied
+    );
+    assert!(
+        pol.check(&key_pub).is_ok(),
+        "id_ed25519.pub must be allowed"
+    );
+    assert_eq!(
+        pol.check(&pem_file).unwrap_err().code,
+        Code::PermissionDenied
+    );
+    assert!(
+        pol.check(&git_cfg).is_ok(),
+        "clean .git/config must be allowed"
+    );
+
+    // Walk policy (`has_denied_descendant` + `allows_walk`) must block sensitive files too (prevents grep/glob bypass).
+    let ws_canon = std::fs::canonicalize(&ws).unwrap();
+    assert!(pol.has_denied_descendant(&ws_canon));
+    assert!(!pol.allows_walk(&env_real));
+    assert!(!pol.allows_walk(&pem_file));
+    assert!(!pol.allows_walk(&key_priv));
+    assert!(pol.allows_walk(&env_example));
+    assert!(pol.allows_walk(&key_pub));
+
+    // Any `.ssh/id_*` private key (e.g. hardware-backed `id_ed25519_sk`) is blocked, while `.pub` is allowed.
+    let key_sk = ssh_dir.join("id_ed25519_sk");
+    let key_sk_pub = ssh_dir.join("id_ed25519_sk.pub");
+    std::fs::write(&key_sk, b"sk-priv").unwrap();
+    std::fs::write(&key_sk_pub, b"sk-ssh-ed25519 AAAA").unwrap();
+    assert_eq!(pol.check(&key_sk).unwrap_err().code, Code::PermissionDenied);
+    assert!(pol.check(&key_sk_pub).is_ok());
+
+    // Embedding a token (with or without `user:`) into .git/config immediately triggers content-aware denial.
+    std::fs::write(
+        &git_cfg,
+        b"[remote \"origin\"]\nurl = https://my_oauth_token@github.com/org/repo.git\n",
+    )
+    .unwrap();
+    assert_eq!(
+        pol.check(&git_cfg).unwrap_err().code,
+        Code::PermissionDenied
+    );
 }

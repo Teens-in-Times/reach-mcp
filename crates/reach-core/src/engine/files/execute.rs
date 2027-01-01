@@ -33,10 +33,7 @@ fn invalidate_workspace_after_commit(
     changes: &[changes::Change],
     receipt: &changes::Receipt,
 ) {
-    let force_tree = matches!(
-        work,
-        Work::Recover { .. } | Work::Mutation(Mutation::Rename(_))
-    ) || !receipt.success;
+    let force_tree = matches!(work, Work::Recover { .. }) || !receipt.success;
     for change in changes {
         if force_tree {
             ws.invalidate_tree(&change.path);

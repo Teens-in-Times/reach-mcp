@@ -59,6 +59,7 @@ fn make_principal(root: &Path, default_cwd: &Path, id: &str) -> Principal {
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
     }
 }
 
@@ -132,6 +133,7 @@ fn open_worker_hand(dir: &Path) -> (Hand, Principal) {
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
     };

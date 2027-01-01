@@ -1,5 +1,4 @@
 use super::*;
-use std::process::Command;
 
 fn minimal_1x1_png() -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
@@ -120,7 +119,7 @@ async fn v33_module0_transfer_schema_ast_grep_flac_blame_and_image_ticket() {
         Some("audio/flac")
     );
 
-    // 5. read(image, { download_ticket: true }) attaches working /transfer/<ticket> download_path.
+    // 5. transfer("download_ticket", image) issues working /transfer/<ticket>; duplicate read.download_ticket is removed.
     let png = minimal_1x1_png();
     std::fs::write(f.root.path().join("dot.png"), &png).unwrap();
     let img_ticket_res = tool(
@@ -129,8 +128,14 @@ async fn v33_module0_transfer_schema_ast_grep_flac_blame_and_image_ticket() {
         "Exec",
         json!({
             "code": r#"
-                const r = await tools.read("dot.png", { download_ticket: true });
-                text(JSON.stringify({ download_path: r.download_path }));
+                let removedErr = "";
+                try {
+                    await tools.read("dot.png", { download_ticket: true });
+                } catch (e) {
+                    removedErr = String(e.message || e);
+                }
+                const t = await tools.transfer("download_ticket", "dot.png");
+                text(JSON.stringify({ download_path: t.download_path, removed_ok: removedErr.includes("unknown field") }));
             "#
         }),
     )
@@ -139,7 +144,9 @@ async fn v33_module0_transfer_schema_ast_grep_flac_blame_and_image_ticket() {
         img_ticket_res["result"]["isError"], true,
         "{img_ticket_res}"
     );
-    let dl_path = cell_json(&img_ticket_res)["download_path"]
+    let img_ticket_json = cell_json(&img_ticket_res);
+    assert_eq!(img_ticket_json["removed_ok"], true, "{img_ticket_json}");
+    let dl_path = img_ticket_json["download_path"]
         .as_str()
         .expect("image download_path")
         .to_owned();
@@ -162,41 +169,26 @@ async fn v33_module0_transfer_schema_ast_grep_flac_blame_and_image_ticket() {
     assert_eq!(dl_bytes.as_ref(), png.as_slice());
 
     // 6. git blame with end_line without start_line must return InvalidArguments.
-    let run_git = |args: &[&str]| {
-        let status = Command::new("git")
-            .current_dir(f.root.path())
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-            .status()
-            .expect("git installed");
-        assert!(status.success(), "git {args:?} failed");
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["add", "starve.rs"]);
-    run_git(&["commit", "-m", "add starve.rs"]);
-    let blame_res = tool(
+    // Removed tools (`git`, `apply_patch`, `rename`) emit actionable migration hints.
+    let removed_res = tool(
         &f,
         &f.a,
         "Exec",
         json!({
             "code": r#"
-                try {
-                    await tools.git({ op: "blame", path: "starve.rs", end_line: 10 });
-                    return "UNEXPECTED_OK";
-                } catch (e) {
-                    return String(e.message || e);
+                const msgs = {};
+                for (const name of ["git", "apply_patch", "rename"]) {
+                    try { void tools[name]; msgs[name] = "UNEXPECTED_OK"; } catch (e) { msgs[name] = String(e.message || e); }
                 }
+                return JSON.stringify(msgs);
             "#
         }),
     )
     .await;
-    let blame_txt = result_text(&blame_res);
+    let removed_txt = result_text(&removed_res);
     assert!(
-        blame_txt.contains("start_line"),
-        "git blame must reject end_line without start_line: {blame_txt}"
+        removed_txt.contains("tools.shell") && removed_txt.contains("tools.edit"),
+        "removed tools must guide to tools.shell / tools.edit: {removed_txt}"
     );
 }
 
@@ -373,7 +365,7 @@ async fn v33_module_a_and_b_friction_and_security_guardrails() {
         "Cancel must report already_finished: true: {cancel_txt}"
     );
 
-    // 6. proc_read idle_ms + screen: true (and conflict with view: "stream").
+    // 6. proc_read idle_ms + view: "screen" on piped proc (legacy `screen: true` removed).
     let proc_cmd = if cfg!(windows) {
         r#"Write-Output "PROC_HELLO"; Start-Sleep -Seconds 3"#
     } else {
@@ -388,18 +380,18 @@ async fn v33_module_a_and_b_friction_and_security_guardrails() {
             "code": format!(r#"
                 const p = await tools.proc_open({{ command: {proc_cmd_js}, pty: false }});
                 const r1 = await tools.proc_read({{ id: p.id, wait_ms: 4000, wait_for: "PROC_HELLO" }});
-                const r2 = await tools.proc_read({{ id: p.id, screen: true, wait_ms: 0 }});
-                let conflictErr = "";
+                const r2 = await tools.proc_read({{ id: p.id, view: "screen", wait_ms: 0 }});
+                let legacyErr = "";
                 try {{
-                    await tools.proc_read({{ id: p.id, screen: true, view: "stream", wait_ms: 0 }});
+                    await tools.proc_read({{ id: p.id, screen: true, wait_ms: 0 }});
                 }} catch (e) {{
-                    conflictErr = String(e.message || e);
+                    legacyErr = String(e.message || e);
                 }}
                 await tools.proc_send({{ id: p.id, close: true }});
                 text(JSON.stringify({{
                     has_idle_ms: typeof r1.idle_ms === "number",
                     has_screen: !!(r2.screen && Array.isArray(r2.screen.lines)),
-                    conflict_ok: conflictErr.includes("screen: true")
+                    legacy_removed: legacyErr.includes("unknown field")
                 }}));
             "#)
         }),
@@ -409,7 +401,7 @@ async fn v33_module_a_and_b_friction_and_security_guardrails() {
     let pv = cell_json(&proc_res);
     assert_eq!(pv["has_idle_ms"], true, "{pv}");
     assert_eq!(pv["has_screen"], true, "{pv}");
-    assert_eq!(pv["conflict_ok"], true, "{pv}");
+    assert_eq!(pv["legacy_removed"], true, "{pv}");
 
     // 7. Sensitive path protection hook blocks writes & PUT /files to .git/hooks/* and .ssh/id_*.
     std::fs::create_dir_all(f.root.path().join(".git/hooks")).unwrap();

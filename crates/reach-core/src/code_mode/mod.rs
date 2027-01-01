@@ -20,6 +20,7 @@ pub(crate) mod output;
 pub(crate) mod runtime;
 pub mod schema;
 pub(crate) mod store;
+pub mod telemetry;
 mod twin;
 mod types;
 mod v8_init;
@@ -87,6 +88,8 @@ pub struct CodeMode {
     specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
     backend: RuntimeBackend,
     default_max_output_tokens: usize,
+    redact_secrets: bool,
+    telemetry: Arc<telemetry::CellTelemetryStore>,
     #[cfg(test)]
     cell_lifetime_override: Mutex<Option<Duration>>,
     #[cfg(test)]
@@ -125,6 +128,15 @@ impl CodeMode {
         self
     }
 
+    pub fn with_redact_secrets(mut self, enabled: bool) -> Self {
+        self.redact_secrets = enabled;
+        self
+    }
+
+    pub fn telemetry_snapshot(&self, limit: usize) -> telemetry::CellTelemetrySnapshot {
+        self.telemetry.snapshot(limit)
+    }
+
     pub fn evict_idle(&self) {
         self.backend.evict_idle();
         let ttl = self.finished_cell_ttl();
@@ -160,6 +172,8 @@ impl CodeMode {
             specs_cache: Mutex::new(HashMap::new()),
             backend,
             default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            redact_secrets: false,
+            telemetry: Arc::new(telemetry::CellTelemetryStore::default()),
             #[cfg(test)]
             cell_lifetime_override: Mutex::new(None),
             #[cfg(test)]
@@ -367,7 +381,10 @@ impl CodeMode {
         let parsed = schema::parse_exec_source_with_default(
             &args.code,
             args.yield_ms,
-            principal.cap_explicit_max_output_tokens(args.max_output_tokens),
+            principal.cap_explicit_max_output_tokens_with_default(
+                args.max_output_tokens,
+                self.default_max_output_tokens,
+            ),
             effective_default,
         )
         .map_err(Failure::invalid)?;
@@ -578,6 +595,8 @@ impl CodeMode {
             started_at,
             stores: Arc::clone(&self.stores),
             global_tool_slots: Arc::clone(&self.global_tool_slots),
+            redact_secrets: self.redact_secrets,
+            telemetry: Arc::clone(&self.telemetry),
         };
         tokio::spawn(async move {
             let _sleep_guard = sleep_guard;

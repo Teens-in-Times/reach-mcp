@@ -19,7 +19,6 @@ pub(crate) mod normalize;
 pub(crate) mod operation;
 pub mod ops;
 pub(crate) mod outline;
-pub(crate) mod patch;
 pub mod policy;
 pub mod process;
 pub(crate) mod results;

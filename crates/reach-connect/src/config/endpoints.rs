@@ -1,7 +1,14 @@
 //! Endpoint configuration types and optional Two-Tier `advanced` structs for `reach-connect`.
 
 use crate::{
-    relay::{RelayTransport, gateway_auth::NodePolicy, proto::AuthAlgorithm, ws::DEFAULT_WS_PATH},
+    relay::{
+        RelayTransport,
+        fleet::DEFAULT_FLEET_LEASE_TTL_SECS,
+        fleet_schema::{FleetMode, FleetSurface},
+        gateway_auth::NodePolicy,
+        proto::AuthAlgorithm,
+        ws::DEFAULT_WS_PATH,
+    },
     tls::{
         cert::DEFAULT_RELOAD_POLL_SECS,
         listener::{DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS},
@@ -325,6 +332,42 @@ pub enum GatewayRouteConfig {
     Tls(GatewayTlsRouteConfig),
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn default_fleet_lease_ttl_secs() -> u64 {
+    DEFAULT_FLEET_LEASE_TTL_SECS
+}
+
+/// Optional `/fleet/mcp` stateless signed-lease routing configuration on a Gateway endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayFleetConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: FleetMode,
+    #[serde(default)]
+    pub surface: FleetSurface,
+    #[serde(default = "default_fleet_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_key_file: Option<PathBuf>,
+}
+
+impl Default for GatewayFleetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: FleetMode::AutoDefault,
+            surface: FleetSurface::Split,
+            lease_ttl_secs: DEFAULT_FLEET_LEASE_TTL_SECS,
+            lease_key_file: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayPeerConfig {
@@ -333,6 +376,8 @@ pub struct GatewayPeerConfig {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "NodePolicy::is_full")]
     pub policy: NodePolicy,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lease_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +415,8 @@ pub struct GatewayEndpointConfig {
     pub default_peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<GatewayFleetConfig>,
     #[serde(default)]
     pub peers: Vec<GatewayPeerConfig>,
 }

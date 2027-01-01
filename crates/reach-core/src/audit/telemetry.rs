@@ -91,7 +91,6 @@ pub(crate) struct ErgonomicsStats {
     pub edit_not_found_count: u64,
     pub media_audio_emits: u64,
     pub transfer_downloads: u64,
-    pub git_calls: u64,
     pub shell_compact_bytes_saved: u64,
     pub proc_cursor_gap_events: u64,
     pub progress_notifications_sent: u64,
@@ -122,7 +121,6 @@ struct AtomicCounters {
     edit_not_found_count: AtomicU64,
     media_audio_emits: AtomicU64,
     transfer_downloads: AtomicU64,
-    git_calls: AtomicU64,
     shell_compact_bytes_saved: AtomicU64,
     proc_cursor_gap_events: AtomicU64,
     progress_notifications_sent: AtomicU64,
@@ -154,7 +152,6 @@ impl AtomicCounters {
             edit_not_found_count: self.edit_not_found_count.load(Ordering::Relaxed),
             media_audio_emits: self.media_audio_emits.load(Ordering::Relaxed),
             transfer_downloads: self.transfer_downloads.load(Ordering::Relaxed),
-            git_calls: self.git_calls.load(Ordering::Relaxed),
             shell_compact_bytes_saved: self.shell_compact_bytes_saved.load(Ordering::Relaxed),
             proc_cursor_gap_events: self.proc_cursor_gap_events.load(Ordering::Relaxed),
             progress_notifications_sent: self.progress_notifications_sent.load(Ordering::Relaxed),
@@ -184,7 +181,6 @@ impl AtomicCounters {
         self.edit_not_found_count.store(0, Ordering::Relaxed);
         self.media_audio_emits.store(0, Ordering::Relaxed);
         self.transfer_downloads.store(0, Ordering::Relaxed);
-        self.git_calls.store(0, Ordering::Relaxed);
         self.shell_compact_bytes_saved.store(0, Ordering::Relaxed);
         self.proc_cursor_gap_events.store(0, Ordering::Relaxed);
         self.progress_notifications_sent.store(0, Ordering::Relaxed);
@@ -518,10 +514,6 @@ impl Telemetry {
         self.counters
             .transfer_downloads
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_git_call(&self) {
-        self.counters.git_calls.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_shell_compact_bytes_saved(&self, bytes: u64) {

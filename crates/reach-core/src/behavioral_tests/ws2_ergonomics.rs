@@ -69,6 +69,7 @@ async fn persistent_occ_survives_hand_restart_and_detects_external_mutation() {
         max_output_tokens: None,
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
+        client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
     };

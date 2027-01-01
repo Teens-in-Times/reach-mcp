@@ -1,12 +1,23 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 use crate::changes;
 use crate::files::search::{MAX_FILE_HASHES, SearchMatch};
+use crate::util::truncate_chars_cow;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
+
+const PASSIVE_CONTEXT_MAX_MATCHES: usize = 25;
+const PASSIVE_CONTEXT_LINES: usize = 2;
+const MAX_PASSIVE_CONTEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PASSIVE_SNIPPET_BYTES: usize = 4_096;
+
+#[inline]
+fn decimal_width(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
 
 pub(super) fn match_byte_cost(m: &SearchMatch) -> usize {
     let ctx_bytes = m.snippet.as_ref().map_or(0, String::len);
@@ -58,11 +69,14 @@ fn join_relative(base: &Path, rel: &Path) -> PathBuf {
 /// Single-pass post-grep file loader that reads each unique matched file at most once from disk
 /// (`bytes_no_follow_leaf`) and shares the loaded bytes between SHA-256 hashing (`SnapshotCache`
 /// OCC recording) and AST outline extraction (`#[cfg(feature = "ast")]`).
+type DecodedLines = (String, Vec<(usize, usize)>);
+
 struct MatchedFileLoader<'a> {
     cwd: &'a Path,
     root: &'a Path,
     root_is_file: bool,
     cache: HashMap<PathBuf, Option<Vec<u8>>>,
+    decoded_lines: HashMap<PathBuf, Option<DecodedLines>>,
     #[cfg(feature = "ast")]
     outlines: HashMap<PathBuf, Option<crate::outline::ParsedOutline>>,
 }
@@ -74,6 +88,7 @@ impl<'a> MatchedFileLoader<'a> {
             root,
             root_is_file: root.is_file(),
             cache: HashMap::new(),
+            decoded_lines: HashMap::new(),
             #[cfg(feature = "ast")]
             outlines: HashMap::new(),
         }
@@ -106,6 +121,84 @@ impl<'a> MatchedFileLoader<'a> {
         entry.as_deref()
     }
 
+    fn format_passive_snippet(
+        &mut self,
+        disk_path: &Path,
+        line_no: usize,
+        shown_override: Option<&str>,
+    ) -> Option<String> {
+        if !self.decoded_lines.contains_key(disk_path) {
+            let entry = self.load_bytes(disk_path).and_then(|bytes| {
+                if bytes.len() > MAX_PASSIVE_CONTEXT_FILE_BYTES {
+                    return None;
+                }
+                let text = if memchr::memchr(0, bytes).is_none()
+                    && let Ok(s) = std::str::from_utf8(bytes)
+                {
+                    s.strip_prefix('\u{feff}').unwrap_or(s).to_owned()
+                } else {
+                    crate::util::encoding::decode_text_bytes_for_search(bytes)
+                        .ok()?
+                        .text
+                        .into_owned()
+                };
+                let mut spans = Vec::new();
+                let mut start = 0usize;
+                let b = text.as_bytes();
+                for nl in memchr::memchr_iter(b'\n', b) {
+                    let end = if nl > start && b[nl - 1] == b'\r' {
+                        nl - 1
+                    } else {
+                        nl
+                    };
+                    spans.push((start, end));
+                    start = nl + 1;
+                }
+                if start < b.len() {
+                    let end = if b[b.len() - 1] == b'\r' {
+                        b.len() - 1
+                    } else {
+                        b.len()
+                    };
+                    spans.push((start, end));
+                }
+                Some((text, spans))
+            });
+            self.decoded_lines.insert(disk_path.to_path_buf(), entry);
+        }
+        let (text, spans) = self.decoded_lines.get(disk_path).and_then(Option::as_ref)?;
+        if line_no == 0 || line_no > spans.len() {
+            return None;
+        }
+        let target_idx = line_no - 1;
+        let start_idx = target_idx.saturating_sub(PASSIVE_CONTEXT_LINES);
+        let end_idx = (target_idx + PASSIVE_CONTEXT_LINES).min(spans.len() - 1);
+        let width = decimal_width(end_idx + 1);
+        let mut snippet = String::with_capacity(256);
+        for (idx, &(s, e)) in spans[start_idx..=end_idx].iter().enumerate() {
+            let abs_idx = start_idx + idx;
+            let ln = abs_idx + 1;
+            if idx > 0 {
+                snippet.push('\n');
+            }
+            if abs_idx == target_idx {
+                let raw_line = &text[s..e];
+                let shown = shown_override
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| truncate_chars_cow(raw_line, 1500).0);
+                let _ = std::fmt::Write::write_fmt(
+                    &mut snippet,
+                    format_args!(">{ln:>width$}: {shown}"),
+                );
+            } else {
+                let (l, _) = truncate_chars_cow(&text[s..e], 500);
+                let _ =
+                    std::fmt::Write::write_fmt(&mut snippet, format_args!(" {ln:>width$}: {l}"));
+            }
+        }
+        Some(snippet)
+    }
+
     #[cfg(feature = "ast")]
     fn enclosing_symbol(&mut self, disk_path: &Path, line: usize) -> Option<String> {
         use crate::files::search::MAX_SYMBOL_FILE_BYTES;
@@ -115,7 +208,9 @@ impl<'a> MatchedFileLoader<'a> {
                     if bytes.len() > MAX_SYMBOL_FILE_BYTES {
                         return None;
                     }
-                    if let Ok(text) = std::str::from_utf8(bytes) {
+                    if memchr::memchr(0, bytes).is_none()
+                        && let Ok(text) = std::str::from_utf8(bytes)
+                    {
                         crate::outline::extract(disk_path, text).ok()
                     } else {
                         let decoded =
@@ -192,8 +287,34 @@ fn attach_passive_enclosing_symbols(
     }
 }
 
+fn attach_passive_context_snippets(
+    loader: &mut MatchedFileLoader<'_>,
+    kept: &mut [SearchMatch],
+    final_budget: usize,
+) {
+    let used_bytes: usize = kept.iter().map(match_byte_cost).sum();
+    let mut remaining = final_budget.saturating_sub(used_bytes);
+    for m in kept.iter_mut() {
+        if m.snippet.is_some() || remaining < 16 {
+            continue;
+        }
+        let Some(line_no) = m.line else {
+            continue;
+        };
+        let disk_path = loader.disk_path(&m.path);
+        if let Some(snippet) = loader.format_passive_snippet(&disk_path, line_no, m.text.as_deref())
+            && snippet.len() <= MAX_PASSIVE_SNIPPET_BYTES
+            && snippet.len() <= remaining
+        {
+            remaining = remaining.saturating_sub(snippet.len());
+            m.snippet = Some(snippet);
+        }
+    }
+}
+
 /// Sort collected matches deterministically, apply the global cap and byte budget once,
-/// and run single-pass post-processing (optional passive AST symbols + lazy SHA-256 hashes).
+/// and run single-pass post-processing (optional passive AST symbols, passive 2-line context
+/// snippets for focused results, and lazy SHA-256 hashes).
 pub(super) type FinalizedMatches = (
     Vec<SearchMatch>,
     bool,
@@ -201,6 +322,7 @@ pub(super) type FinalizedMatches = (
     Vec<(PathBuf, String)>,
 );
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_matches(
     cwd: &Path,
     root: &Path,
@@ -209,6 +331,7 @@ pub(super) fn finalize_matches(
     final_budget: usize,
     overflow: bool,
     allow_passive_symbols: bool,
+    allow_passive_context: bool,
 ) -> FinalizedMatches {
     // Parallel collection replaces sequential walk order with a deterministic one:
     // sort, then apply the global cap and byte budget exactly once.
@@ -226,8 +349,11 @@ pub(super) fn finalize_matches(
         kept.push(m);
     }
     let mut loader = MatchedFileLoader::new(cwd, root);
-    if allow_passive_symbols && kept.len() <= 20 {
+    if allow_passive_symbols && kept.len() <= 40 {
         attach_passive_enclosing_symbols(&mut loader, &mut kept);
+    }
+    if allow_passive_context && kept.len() <= PASSIVE_CONTEXT_MAX_MATCHES {
+        attach_passive_context_snippets(&mut loader, &mut kept, final_budget);
     }
     let (file_hashes, observed_hashes) = loader.compute_file_hashes(&kept);
     (kept, truncated, file_hashes, observed_hashes)

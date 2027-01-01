@@ -268,7 +268,6 @@ fn wire_file_entry_matches_ts_declaration() {
         original_width: Some(1280),
         original_height: Some(960),
         resized: true,
-        download_path: None,
         data: "base64data".into(),
     });
     let image_val = serde_json::to_value(&image).unwrap();
@@ -658,7 +657,8 @@ fn wire_info_matches_ts_declaration() {
 
 #[test]
 fn wire_proc_send_matches_ts_declaration() {
-    let ts_fields = parse_ts_object_fields(return_ts_type(OperationKind::ProcSend));
+    let ts_block = emitted_alias_block();
+    let ts_fields = resolve_ts_type_fields(&ts_block, return_ts_type(OperationKind::ProcSend));
     let receipt = terminal::SendReceipt {
         id: format!("p_{}", Uuid::nil()),
         delivery: Some(terminal::Delivery::Written),
@@ -712,19 +712,20 @@ fn operation_kind_all_is_exhaustive_and_consistent() {
 fn wire_edit_symbol_and_grep_symbols_match_ts() {
     let ts_block = emitted_alias_block();
     let edit_op_fields = extract_alias_fields(&ts_block, "EditOp");
-    assert_eq!(edit_op_fields.get("symbol"), Some(&true));
+    // `symbol` is demoted to help("edit") / full_ts_signature to keep hot EditOp lean.
+    assert!(!edit_op_fields.contains_key("symbol"));
 
     let specs = build_specs(&Operation::definitions());
-    let file_edit_fields = extract_alias_fields(&ts_block, "FileEdit");
-    assert_eq!(file_edit_fields.get("symbol"), Some(&true));
     let edit_sig = specs
         .iter()
         .find(|s| s.op_name == OperationKind::Edit.as_str())
         .expect("Edit spec missing");
     assert!(
-        edit_sig.ts_signature.contains("FileEdit"),
-        "Edit TS signature missing FileEdit: {}",
-        edit_sig.ts_signature
+        edit_sig.ts_signature.contains("FileEdit")
+            && edit_sig.full_ts_signature.contains("symbol?:string"),
+        "Edit TS signature/full_ts_signature mismatch: hot={} full={}",
+        edit_sig.ts_signature,
+        edit_sig.full_ts_signature
     );
 
     let grep_sig = specs
@@ -732,9 +733,14 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
         .find(|s| s.op_name == OperationKind::Grep.as_str())
         .expect("Grep spec missing");
     assert!(
-        grep_sig.ts_signature.contains("include_symbols?:boolean"),
-        "Grep TS signature missing include_symbols?:boolean: {}",
-        grep_sig.ts_signature
+        !grep_sig.ts_signature.contains("include_symbols?:boolean")
+            && grep_sig.ts_signature.contains("/*more: help()*/")
+            && grep_sig
+                .full_ts_signature
+                .contains("include_symbols?:boolean"),
+        "Grep should demote include_symbols to help() while keeping it in full_ts_signature: hot={} full={}",
+        grep_sig.ts_signature,
+        grep_sig.full_ts_signature
     );
 
     let grep_ret = return_ts_type(OperationKind::Grep);
@@ -772,15 +778,27 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
 
 #[test]
 fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
+    let ts_block = emitted_alias_block();
+    assert!(
+        ts_block.contains(
+            "type Cmd={command?:string;argv?:string[];shell?:ShellKind;env?:Record<string,string>};"
+        ),
+        "Cmd alias must be hoisted for shell & proc_open:\n{ts_block}"
+    );
+    assert!(
+        ts_block.contains(r#"type ProcWait={id:string;wait_ms?:number;wait_for?:string;view?:"screen"|"stream"|"both"};"#),
+        "ProcWait alias must be hoisted for proc_read & proc_send:\n{ts_block}"
+    );
+
     let specs = build_specs(&Operation::definitions());
     let proc_read = specs
         .iter()
         .find(|s| s.op_name == "ProcRead")
         .expect("ProcRead spec");
     assert!(
-        proc_read.ts_signature.contains("wait_for?:string")
+        proc_read.ts_signature.contains("ProcWait")
             && proc_read.ts_signature.contains("/*more: help()*/"),
-        "proc_read hot sig must expose wait_for and /*more: help()*/: {}",
+        "proc_read hot sig must use ProcWait and /*more: help()*/: {}",
         proc_read.ts_signature
     );
     for cold_param in [
@@ -808,14 +826,21 @@ fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
         .find(|s| s.op_name == "ProcSend")
         .expect("ProcSend spec");
     assert!(
-        proc_send.ts_signature.contains("wait_for?:string")
-            && !proc_send.ts_signature.contains("encoding?"),
-        "proc_send hot sig must hoist wait_for and demote encoding: {}",
+        proc_send.ts_signature.contains("ProcWait")
+            && proc_send
+                .ts_signature
+                .contains("Promise<ProcReadRes&{delivery?:string}>")
+            && !proc_send.ts_signature.contains("encoding?")
+            && !proc_send.ts_signature.contains("ctrl?:")
+            && !proc_send.ts_signature.contains("resize?:"),
+        "proc_send hot sig must use ProcWait + ProcReadRes and demote cold flags: {}",
         proc_send.ts_signature
     );
     assert!(
-        proc_send.full_ts_signature.contains("encoding?"),
-        "proc_send full_ts_signature must keep encoding: {}",
+        proc_send.full_ts_signature.contains("encoding?")
+            && proc_send.full_ts_signature.contains("ctrl?:")
+            && proc_send.full_ts_signature.contains("resize?:"),
+        "proc_send full_ts_signature must keep cold flags: {}",
         proc_send.full_ts_signature
     );
 
@@ -831,8 +856,8 @@ fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
 }
 
 #[test]
-fn v212_default_yield_15s_and_proc_send_close_signature() {
-    assert_eq!(DEFAULT_YIELD_TIME_MS, 15_000);
+fn v212_default_yield_60s_and_proc_send_close_signature() {
+    assert_eq!(DEFAULT_YIELD_TIME_MS, 60_000);
     let specs = build_specs(&Operation::definitions());
     let proc_send = specs
         .iter()
@@ -841,7 +866,7 @@ fn v212_default_yield_15s_and_proc_send_close_signature() {
     assert!(
         proc_send
             .ts_signature
-            .contains("eof?:boolean;close?:boolean;"),
+            .contains("eof?:boolean;close?:boolean"),
         "proc_send hot sig must expose close?:boolean after eof?:boolean: {}",
         proc_send.ts_signature
     );
@@ -853,15 +878,19 @@ fn v212_default_yield_15s_and_proc_send_close_signature() {
 }
 
 #[test]
-fn w2c_read_opts_match_and_load_query_contract() {
+fn w2c_read_opts_pattern_and_load_query_contract() {
     let ts_block = emitted_alias_block();
     let read_opts_fields = extract_alias_fields(&ts_block, "ReadOpts");
     assert_eq!(
-        read_opts_fields.get("match"),
+        read_opts_fields.get("pattern"),
         Some(&true),
-        "ReadOpts must expose optional match?:string"
+        "ReadOpts must expose unified optional pattern?:string"
     );
     assert_eq!(read_opts_fields.get("outline"), Some(&true));
+    assert!(
+        !read_opts_fields.contains_key("symbol"),
+        "ReadOpts should demote symbol to help()"
+    );
 
     let specs = build_specs(&Operation::definitions());
     let read_spec = specs
@@ -869,21 +898,27 @@ fn w2c_read_opts_match_and_load_query_contract() {
         .find(|s| s.op_name == OperationKind::Read.as_str())
         .expect("Read spec");
     assert!(
-        read_spec
-            .full_ts_signature
-            .contains("outline?:boolean;match?:string;"),
-        "Read full_ts_signature must include match?:string right after outline?:boolean: {}",
+        read_spec.full_ts_signature.contains("pattern?:string;")
+            && read_spec.full_ts_signature.contains("outline?:boolean;"),
+        "Read full_ts_signature must include outline?:boolean and pattern?:string: {}",
+        read_spec.full_ts_signature
+    );
+    assert!(
+        !read_spec.full_ts_signature.contains("download_ticket"),
+        "Read must no longer expose duplicate download_ticket: {}",
         read_spec.full_ts_signature
     );
 
     let desc = render_tool_description("Exec", &specs, false);
     assert!(
-        desc.contains("load(k,{query?,section?,grep?})"),
-        "Exec prompt must document load query?: {desc}"
+        desc.contains("load(k,{jq?,query?,section?,grep?})"),
+        "Exec prompt must document load jq/query?: {desc}"
     );
     assert!(
-        desc.contains("load(\"_out_N\",{query,section,grep})"),
-        "SHELL_TIP must document load query: {desc}"
+        desc.contains(
+            r#"verbose>=2KiB auto-compacts w/ raw in load("_out_N"); compact:false disables"#
+        ),
+        "SHELL_TIP must document default auto-compact with boolean toggle: {desc}"
     );
     assert!(
         desc.contains("path:L1-L2,L3-L4/-N"),
@@ -925,9 +960,29 @@ fn every_inner_tool_property_has_param_doc_and_prunes_legacy_duplicates() {
 
     let shell_spec = specs.iter().find(|s| s.op_name == "Shell").unwrap();
     assert!(
-        shell_spec.ts_signature.contains(r#"compact?:"auto""#),
-        "{}",
+        shell_spec.ts_signature.contains("Cmd&")
+            && shell_spec.ts_signature.contains("timeout_ms?:number")
+            && shell_spec.ts_signature.contains("compact?:boolean")
+            && !shell_spec.ts_signature.contains("timeout_s")
+            && !shell_spec.ts_signature.contains("quiet?:")
+            && !shell_spec.ts_signature.contains("raw_ansi?:"),
+        "Shell hot sig must unify Cmd, timeout_ms, compact?:boolean and demote quiet/raw_ansi: {}",
         shell_spec.ts_signature
+    );
+    assert!(
+        shell_spec.full_ts_signature.contains("timeout_ms?:number")
+            && shell_spec.full_ts_signature.contains("compact?:boolean")
+            && shell_spec.full_ts_signature.contains("quiet?:boolean")
+            && shell_spec.full_ts_signature.contains("raw_ansi?:boolean"),
+        "Shell full_ts_signature mismatch: {}",
+        shell_spec.full_ts_signature
+    );
+
+    let proc_open_hot = specs.iter().find(|s| s.op_name == "ProcOpen").unwrap();
+    assert!(
+        proc_open_hot.ts_signature.contains("string|string[]|(Cmd&"),
+        "ProcOpen hot sig must mirror Shell's Cmd shorthand: {}",
+        proc_open_hot.ts_signature
     );
 
     let grep_spec = specs.iter().find(|s| s.op_name == "Grep").unwrap();
@@ -936,4 +991,32 @@ fn every_inner_tool_property_has_param_doc_and_prunes_legacy_duplicates() {
         "{}",
         grep_spec.ts_signature
     );
+
+    // Outer prompt must surface `cd(dir)`, `jq?`, and direct-return auto-AST nudge.
+    let desc = render_tool_description("Exec", &specs, false);
+    assert!(
+        desc.contains("cd(dir)"),
+        "missing cd(dir) in prompt: {desc}"
+    );
+    assert!(desc.contains("jq?"), "missing jq? in prompt: {desc}");
+    assert!(
+        !desc.contains("apply_patch"),
+        "removed apply_patch still in prompt: {desc}"
+    );
+    assert!(
+        !desc.contains("git("),
+        "removed git still in prompt: {desc}"
+    );
+    assert!(
+        !desc.contains("rename("),
+        "removed rename still in prompt: {desc}"
+    );
+
+    // Outer Markdown code fences are auto-stripped without touching real JS template literals.
+    let fenced = parse_exec_source("```ts\nconst x = 1;\nreturn x;\n```", None, None).unwrap();
+    assert_eq!(fenced.code.trim(), "const x = 1;\nreturn x;");
+    let bare_fenced = parse_exec_source("```\nreturn 42;\n```", None, None).unwrap();
+    assert_eq!(bare_fenced.code.trim(), "return 42;");
+    let non_js_fence = parse_exec_source("```json\n{\"a\": 1}\n```", None, None).unwrap();
+    assert!(non_js_fence.code.starts_with("```json"));
 }

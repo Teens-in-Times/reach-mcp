@@ -1,6 +1,5 @@
 //! Section-aware budgeting, failure priority, overflow dedup, and Manifest TOC spill
 //! for `=== <key> ===` plain-object outputs.
-use super::render::truncate_head_tail;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -531,10 +530,27 @@ pub(crate) fn budget_sections(
         out.push_str(" ===\n");
         let eff = effective_bodies[i].as_ref();
         if body_allocs[i] >= eff.len() {
-            out.push_str(eff);
+            let needs_close = (eff.contains("```") || eff.contains("~~~")) && {
+                let mut ft = super::wire_fence::FenceTracker::new();
+                ft.feed_str(eff);
+                ft.is_open()
+            };
+            if needs_close {
+                out.push_str(&super::digest::close_and_trim_fence_bounded(
+                    eff,
+                    body_allocs[i],
+                ));
+            } else {
+                out.push_str(eff);
+            }
         } else {
             let src = if is_dedup[i] { sec.body } else { eff };
-            out.push_str(&truncate_head_tail(src, body_allocs[i], None));
+            out.push_str(&super::digest::render_spilled_section(
+                src,
+                body_allocs[i],
+                spill_key,
+                sec.name,
+            ));
         }
     }
     if out.len() > max_bytes {
@@ -694,9 +710,19 @@ mod tests {
         assert_eq!(parsed.len(), 10);
         let fail_sec = parsed.iter().find(|s| s.name == "fail_step").expect("fail");
         assert!(
-            fail_sec.body.len() >= 3000,
-            "fail section got only {} bytes",
-            fail_sec.body.len()
+            fail_sec
+                .body
+                .contains("error[E0502]: cannot borrow as mutable")
+                && fail_sec.body.contains("TAIL_ROOT_CAUSE_MARKER"),
+            "fail section lost error or tail marker: {}",
+            fail_sec.body
+        );
+        // Either head+tail preserved >= 3000 B or 7-class BuildLog digest distilled it cleanly.
+        assert!(
+            fail_sec.body.len() >= 3000 || fail_sec.body.contains("[digest: build_log"),
+            "fail section neither retained budget nor distilled: len={} body={:?}",
+            fail_sec.body.len(),
+            fail_sec.body
         );
         for i in 0..9 {
             let name = format!("pass_{i:02}");
@@ -815,5 +841,126 @@ mod tests {
             }
         }
         assert!(saw_some, "expected at least one tight budget to succeed");
+    }
+
+    #[test]
+    fn oversized_json_and_build_log_sections_auto_distill_and_support_section_jq() {
+        let items: Vec<serde_json::Value> = (0..120)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "name": format!("service_{i:03}"),
+                    "status": if i == 42 { "degraded" } else { "healthy" },
+                    "payload": "x".repeat(40)
+                })
+            })
+            .collect();
+        let big_json = serde_json::to_string_pretty(&serde_json::json!({
+            "cluster": "tokyo",
+            "items": items
+        }))
+        .expect("json");
+        let big_log = format!(
+            "{}\nerror[E0382]: borrow of moved value: `req`\n  --> src/main.rs:42:9\n   |\n42 |     use_req(req);\n   |             ^^^ value used here after move\n{}\nerror: aborting due to 1 previous error",
+            (0..60)
+                .map(|i| format!("   Compiling dep_{i:03} v0.1.0"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (0..40)
+                .map(|i| format!("warning: unused variable `v_{i}`"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let combined = format!(
+            "=== ok ===\nsummary: ready\n\n=== apiJson ===\n{big_json}\n\n=== buildLog ===\n{big_log}"
+        );
+
+        let out = budget_sections(&combined, 4800, Some("_out_5")).expect("sectioned");
+        assert!(out.len() <= 4800, "len={}", out.len());
+        assert!(out.contains("[digest: json"), "expected json digest: {out}");
+        assert!(
+            out.contains("load(\"_out_5\", {section: \"apiJson\", jq})"),
+            "expected section+jq hint: {out}"
+        );
+        assert!(
+            out.contains("error[E0382]"),
+            "expected buildLog error preserved: {out}"
+        );
+
+        // Tighter budget where buildLog is also oversized must distill buildLog via 7-class digest.
+        let tight = budget_sections(&combined, 2400, Some("_out_5")).expect("tight sectioned");
+        assert!(tight.len() <= 2400, "len={}", tight.len());
+        assert!(
+            tight.contains("[digest: build_log") && tight.contains("error[E0382]"),
+            "expected build_log digest with error: {tight}"
+        );
+
+        // Verify `load("_out_5", { section: "apiJson", jq: ".items[42].status" })` works end-to-end.
+        let extracted = query_stored_raw(
+            &serde_json::to_string(&combined).expect("json str"),
+            &SpillQueryOpts {
+                section: Some("apiJson".to_owned()),
+                jq: Some(".items[42].status".to_owned()),
+                ..SpillQueryOpts::default()
+            },
+        )
+        .expect("section+jq query");
+        assert_eq!(extracted.trim(), "degraded");
+    }
+
+    #[test]
+    fn tight_fenced_passing_sections_never_leak_open_fence_into_failing_section() {
+        let mut parts = Vec::new();
+        for i in 0..10 {
+            let body = format!(
+                "```rust\nfn pass_{i}() {{\n{}\n}}\n```",
+                "    let v = 42;\n".repeat(12)
+            );
+            parts.push(format!("=== pass_{i} ===\n{body}"));
+        }
+        parts.push(
+            "=== fail_step ===\nerror[E0425]: cannot find value `missing_ident` in this scope\n  --> src/lib.rs:9:5"
+                .to_owned(),
+        );
+        let combined = parts.join("\n\n");
+        // Tight budget forces each passing section's allocation below `truncate_head_tail`'s
+        // omission-marker threshold (~40 B) while keeping `fail_step` intact.
+        let out = budget_sections(&combined, 1100, Some("_out_9")).expect("sectioned");
+        assert!(out.len() <= 1100, "len={}", out.len());
+
+        let mut ft = super::super::wire_fence::FenceTracker::new();
+        let mut fail_header_seen_outside_fence = false;
+        for line in out.split('\n') {
+            if line == "=== fail_step ===" {
+                assert!(
+                    !ft.is_open(),
+                    "=== fail_step === was swallowed inside an unclosed fence:\n{out}"
+                );
+                fail_header_seen_outside_fence = true;
+            }
+            ft.feed_line(line);
+        }
+        assert!(fail_header_seen_outside_fence, "missing fail_step:\n{out}");
+        assert!(!ft.is_open(), "unclosed fence at end of output:\n{out}");
+        assert!(out.contains("error[E0425]"), "{out}");
+    }
+
+    #[test]
+    fn ndjson_section_digest_emits_query_hint_instead_of_broken_jq_hint() {
+        let ndjson = (0..120)
+            .map(|i| format!(r#"{{"ts":{i},"level":"info","msg":"event_payload_{i:04}"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!("=== ok ===\nready\n\n=== events ===\n{ndjson}");
+        let out = budget_sections(&combined, 1200, Some("_out_7")).expect("sectioned");
+        assert!(out.len() <= 1200, "len={}", out.len());
+        assert!(
+            out.contains("load(\"_out_7\", {section: \"events\", query})"),
+            "NDJSON section must suggest query (not jq): {out}"
+        );
+        assert!(
+            !out.contains("{section: \"events\", jq}"),
+            "NDJSON section must not emit broken jq hint: {out}"
+        );
     }
 }

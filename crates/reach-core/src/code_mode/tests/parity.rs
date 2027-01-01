@@ -258,7 +258,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
     assert_eq!(mv["pngCode"], "unsupported_encoding");
 
-    // 4. `cwd` inheritance + `Delete` & `Rename` (guards, dir refusal, Recover restore).
+    // 4. `cwd` inheritance + `Delete` (guards, dir refusal, Recover restore).
     let proj = env.dir.path().join("proj");
     std::fs::create_dir_all(proj.join("adir")).unwrap();
     std::fs::write(proj.join("existing.txt"), "keep\n").unwrap();
@@ -282,33 +282,25 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                     // Per-call cwd override reaches sibling directory.
                     const sib = await tools.read({ cwd: "../batch", path: "f00.txt", metadata_only: true });
 
-                    // Rename refuses directory, existing target, same file, and wrong sha.
+                    // Delete refuses directory and wrong sha.
                     const errs = [];
                     for (const fn of [
                         () => tools.delete({ path: "adir" }),
-                        () => tools.rename({ from: "adir", to: "adir2" }),
-                        () => tools.rename({ from: "orig.txt", to: "existing.txt" }),
-                        () => tools.rename({ from: "orig.txt", to: "./orig.txt" }),
                         () => tools.delete({ path: "orig.txt", expected_sha256: "000000000000" }),
                     ]) {
                         try { await fn(); errs.push("UNEXPECTED_OK"); } catch (e) { errs.push(String(e)); }
                     }
 
-                    // Rename across new nested dir with short sha prefix.
-                    const rn = await tools.rename({ from: "orig.txt", to: "nested/moved.txt", expected_sha256: sha.slice(0, 12) });
-                    const movedSha = rn.files[0].sha256;
-
-                    // Delete moved file, then inspect & restore via Recover.
-                    const del = await tools.delete({ path: "nested/moved.txt", expected_sha256: movedSha });
+                    // Delete file with short sha prefix, then inspect & restore via Recover.
+                    const del = await tools.delete({ path: "orig.txt", expected_sha256: sha.slice(0, 12) });
                     const insp = await tools.recover({ id: del.id });
                     await tools.recover({ id: del.id, restore: true });
-                    const restored = await tools.read({ path: "nested/moved.txt" });
+                    const restored = await tools.read({ path: "orig.txt" });
 
                     text(JSON.stringify({
                         sibOk: sib.metadata_only === true,
                         errCount: errs.length,
                         noUnexpected: !errs.includes("UNEXPECTED_OK"),
-                        shaMatch: sha === movedSha,
                         delRecoverable: del.recovery_available === true,
                         restoredSha: restored.sha256 === sha,
                     }));
@@ -325,13 +317,11 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
         other => panic!("expected text, got {other:?}"),
     };
     assert_eq!(dv["sibOk"], true, "{dv}");
-    assert_eq!(dv["errCount"], 5, "{dv}");
+    assert_eq!(dv["errCount"], 2, "{dv}");
     assert_eq!(dv["noUnexpected"], true, "{dv}");
-    assert_eq!(dv["shaMatch"], true, "{dv}");
     assert_eq!(dv["delRecoverable"], true, "{dv}");
     assert_eq!(dv["restoredSha"], true, "{dv}");
-    assert!(!proj.join("orig.txt").exists());
-    assert!(proj.join("nested/moved.txt").exists());
+    assert!(proj.join("orig.txt").exists());
 }
 
 #[tokio::test]
@@ -619,7 +609,7 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
     assert!(
         all.contains("tools.recover:")
             && all.contains("tools.info:")
-            && all.contains("tools.apply_patch:"),
+            && all.contains("tools.transfer:"),
         "{all}"
     );
     let rec = hv["rec"].as_str().unwrap();

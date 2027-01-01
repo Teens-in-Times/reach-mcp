@@ -146,6 +146,7 @@ enum ValidatedEndpoint {
 fn prevalidate_endpoint_sync(
     ep: EndpointConfig,
     default_target: SocketAddr,
+    fleet_key_file: Option<PathBuf>,
 ) -> Result<ValidatedEndpoint> {
     match ep.clone() {
         EndpointConfig::Ssh(ssh) => {
@@ -214,7 +215,7 @@ fn prevalidate_endpoint_sync(
         }
         EndpointConfig::Gateway(gw) => {
             let name = gw.name.clone();
-            let gw_cfg = gw.to_gateway_config()?;
+            let gw_cfg = gw.to_gateway_config_with_fleet_key(fleet_key_file)?;
             anyhow::ensure!(
                 gw_cfg.listen.ip().is_loopback(),
                 "gateway endpoint '{name}' listen ({}) must be a loopback address",
@@ -235,10 +236,13 @@ fn prevalidate_endpoint_sync(
 async fn prevalidate_endpoint(
     ep: EndpointConfig,
     default_target: SocketAddr,
+    fleet_key_file: Option<PathBuf>,
 ) -> Result<ValidatedEndpoint> {
-    tokio::task::spawn_blocking(move || prevalidate_endpoint_sync(ep, default_target))
-        .await
-        .context("endpoint validation task panicked")?
+    tokio::task::spawn_blocking(move || {
+        prevalidate_endpoint_sync(ep, default_target, fleet_key_file)
+    })
+    .await
+    .context("endpoint validation task panicked")?
 }
 
 async fn bind_validated_endpoint(validated: ValidatedEndpoint) -> Result<PreparedEndpoint> {
@@ -330,8 +334,9 @@ async fn bind_validated_endpoint(validated: ValidatedEndpoint) -> Result<Prepare
 async fn prepare_endpoint(
     ep: EndpointConfig,
     default_target: SocketAddr,
+    fleet_key_file: Option<PathBuf>,
 ) -> Result<PreparedEndpoint> {
-    let validated = prevalidate_endpoint(ep, default_target).await?;
+    let validated = prevalidate_endpoint(ep, default_target, fleet_key_file).await?;
     bind_validated_endpoint(validated).await
 }
 
@@ -529,6 +534,7 @@ async fn apply_incremental_reload(
     running: &mut HashMap<String, RunningEndpoint>,
     registry: &StatusRegistry,
     epoch_store: Option<Arc<EpochStore>>,
+    fleet_key_file: Option<PathBuf>,
     parent_stop: &CancellationToken,
 ) {
     // 1. Always wake active TLS certificate reloaders immediately.
@@ -579,7 +585,10 @@ async fn apply_incremental_reload(
         };
         let new_eff_target = effective_endpoint_target(new_ep, new_cfg.target);
         if let Some(cur) = running.get_mut(&name) {
-            if cur.config == *new_ep && cur.effective_target == new_eff_target {
+            if cur.config == *new_ep
+                && cur.effective_target == new_eff_target
+                && !matches!(new_ep, EndpointConfig::Gateway(_))
+            {
                 kept_names.insert(name);
                 continue;
             }
@@ -591,8 +600,10 @@ async fn apply_incremental_reload(
             {
                 let new_gw_cloned = new_gw.clone();
                 let table_cloned = table.clone();
+                let fleet_key_cloned = fleet_key_file.clone();
                 let swap_res = tokio::task::spawn_blocking(move || {
-                    let gw_cfg = new_gw_cloned.to_gateway_config()?;
+                    let gw_cfg =
+                        new_gw_cloned.to_gateway_config_with_fleet_key(fleet_key_cloned)?;
                     table_cloned.replace_config(&gw_cfg)
                 })
                 .await
@@ -621,7 +632,7 @@ async fn apply_incremental_reload(
                 }
             }
         }
-        match prevalidate_endpoint(new_ep.clone(), new_cfg.target).await {
+        match prevalidate_endpoint(new_ep.clone(), new_cfg.target, fleet_key_file.clone()).await {
             Ok(valid) => {
                 prevalidated.insert(name.clone(), valid);
                 if let Some(old) = running.remove(&name) {
@@ -646,7 +657,7 @@ async fn apply_incremental_reload(
         if kept_names.contains(name) || prevalidated.contains_key(name) {
             continue;
         }
-        match prevalidate_endpoint(new_ep.clone(), new_cfg.target).await {
+        match prevalidate_endpoint(new_ep.clone(), new_cfg.target, fleet_key_file.clone()).await {
             Ok(valid) => {
                 prevalidated.insert(name.clone(), valid);
             }
@@ -682,7 +693,7 @@ async fn apply_incremental_reload(
                 );
                 if let Some((old_cfg, old_eff_target)) = rollback_candidates.remove(&name) {
                     let fallback_target = old_eff_target.unwrap_or(new_cfg.target);
-                    match prepare_endpoint(old_cfg, fallback_target).await {
+                    match prepare_endpoint(old_cfg, fallback_target, fleet_key_file.clone()).await {
                         Ok(restored) => {
                             let (ep_name, run_ep) = spawn_prepared_endpoint(
                                 restored,
@@ -761,13 +772,14 @@ pub(crate) async fn run_endpoints(
 
     let stop = CancellationToken::new();
     let status_file = managed_home.map(ReachHome::connect_status_file);
+    let fleet_key_file = managed_home.map(ReachHome::fleet_lease_key_file);
     let epoch_store = managed_home.map(|h| Arc::new(EpochStore::open(h.relay_epochs_file())));
     let registry = Arc::new(StatusRegistry::new(cfg.target.to_string()));
 
     // Prepare all initial endpoints before spawning so cert/key/auth/bind errors fail fast.
     let mut initial_prepared = Vec::with_capacity(cfg.endpoints.len());
     for ep in cfg.endpoints {
-        initial_prepared.push(prepare_endpoint(ep, cfg.target).await?);
+        initial_prepared.push(prepare_endpoint(ep, cfg.target, fleet_key_file.clone()).await?);
     }
 
     let mut running: HashMap<String, RunningEndpoint> = HashMap::new();
@@ -847,6 +859,7 @@ pub(crate) async fn run_endpoints(
                 &mut running,
                 &registry,
                 epoch_store.clone(),
+                fleet_key_file.clone(),
                 &stop,
             )
             .await;

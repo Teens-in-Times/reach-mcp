@@ -93,6 +93,20 @@ pub fn exposed_with_env_and_mode(
     )
 }
 
+fn annotate_max_output_tokens_schema(tool: &mut Tool, p: &Principal, server_default: usize) {
+    let default_tok = p.effective_max_output_tokens(server_default);
+    let desc = match p.effective_max_output_tokens_cap(server_default) {
+        Some(cap) => format!("Max tokens (default {default_tok}; >{cap} clamped)."),
+        None => format!("Max tokens (default {default_tok}; >host cap clamped)."),
+    };
+    let schema_map = std::sync::Arc::make_mut(&mut tool.input_schema);
+    if let Some(Value::Object(props)) = schema_map.get_mut("properties")
+        && let Some(Value::Object(mot)) = props.get_mut("max_output_tokens")
+    {
+        mot.insert("description".to_string(), Value::String(desc));
+    }
+}
+
 pub fn exposed_with_env_mode_and_surface(
     p: &Principal,
     default_cwd: Option<&std::path::Path>,
@@ -100,6 +114,26 @@ pub fn exposed_with_env_mode_and_surface(
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
     surface: crate::types::ToolSurface,
+) -> Vec<Tool> {
+    exposed_with_env_mode_surface_and_default_tokens(
+        p,
+        default_cwd,
+        shell,
+        mode,
+        host_label,
+        surface,
+        crate::types::DEFAULT_MAX_OUTPUT_TOKENS,
+    )
+}
+
+pub fn exposed_with_env_mode_surface_and_default_tokens(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    surface: crate::types::ToolSurface,
+    default_max_output_tokens: usize,
 ) -> Vec<Tool> {
     let mut out = Vec::new();
     let has_code_mode = match surface {
@@ -186,6 +220,9 @@ pub fn exposed_with_env_mode_and_surface(
             false,
             false,
         ));
+    }
+    for tool in &mut out {
+        annotate_max_output_tokens_schema(tool, p, default_max_output_tokens);
     }
     out
 }
@@ -474,6 +511,7 @@ mod tests {
             max_output_tokens: None,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
+            client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
         }
@@ -483,7 +521,7 @@ mod tests {
     fn v2_outer_surfaces_and_prompt_byte_budgets() {
         let full = test_principal(&["*"]);
 
-        // Unified: 3 tools (Exec, Wait, Cancel), total <= 6,800 B.
+        // Unified: 3 tools (Exec, Wait, Cancel), total <= 7,000 B.
         let unified_tools = exposed_with_env_mode_and_surface(
             &full,
             Some(std::path::Path::new("/tmp")),
@@ -504,13 +542,13 @@ mod tests {
         );
         let unified_bytes =
             unified_guide.len() + serde_json::to_string(&unified_tools).unwrap().len();
-        eprintln!("=== v0.4.3 Unified (*) total bytes: {unified_bytes} B (budget <= 6800 B) ===");
+        eprintln!("=== v0.4.12 Unified (*) total bytes: {unified_bytes} B (budget <= 7000 B) ===");
         assert!(
-            unified_bytes <= 6_800,
-            "Unified (*) total {unified_bytes} B exceeds 6,800 B budget"
+            unified_bytes <= 7_000,
+            "Unified (*) total {unified_bytes} B exceeds 7,000 B budget"
         );
 
-        // Split: 4 tools (Explore, Exec, Wait, Cancel), total <= 7,800 B.
+        // Split: 4 tools (Explore, Exec, Wait, Cancel), total <= 8,000 B.
         let split_tools = exposed_with_env_mode_and_surface(
             &full,
             Some(std::path::Path::new("/tmp")),
@@ -530,10 +568,10 @@ mod tests {
             crate::types::ToolSurface::Split,
         );
         let split_bytes = split_guide.len() + serde_json::to_string(&split_tools).unwrap().len();
-        eprintln!("=== v0.4.3 Split (*) total bytes: {split_bytes} B (budget <= 7800 B) ===");
+        eprintln!("=== v0.4.12 Split (*) total bytes: {split_bytes} B (budget <= 8000 B) ===");
         assert!(
-            split_bytes <= 7_800,
-            "Split (*) total {split_bytes} B exceeds 7,800 B budget"
+            split_bytes <= 8_000,
+            "Split (*) total {split_bytes} B exceeds 8,000 B budget"
         );
 
         // Hot ReadOpts must omit max_image_dim/original_image/metadata_only.

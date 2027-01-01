@@ -2,12 +2,13 @@
 mod endpoints;
 mod validate;
 
+pub use crate::relay::fleet_schema::{FleetMode, FleetSurface};
 pub use crate::relay::gateway_auth::NodePolicy;
 pub use endpoints::{
     DEFAULT_RELAY_MAX_STREAMS, DEFAULT_RELAY_PORT, EndpointConfig, GatewayEndpointConfig,
-    GatewayLocalRouteConfig, GatewayPeerConfig, GatewayRouteConfig, GatewayTlsRouteConfig,
-    MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayAdvanced, RelayAuthConfig,
-    RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
+    GatewayFleetConfig, GatewayLocalRouteConfig, GatewayPeerConfig, GatewayRouteConfig,
+    GatewayTlsRouteConfig, MAX_RELAY_MAX_STREAMS, ProxyEndpointConfig, RelayAdvanced,
+    RelayAuthConfig, RelayEndpointConfig, SshEndpointConfig, TlsAdvanced, TlsEndpointConfig,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -96,6 +97,9 @@ impl ConnectConfig {
                 }
                 EndpointConfig::Gateway(gw) => {
                     resolve_opt_rel_path(base_dir, &mut gw.auth_token_file);
+                    if let Some(fleet) = gw.fleet.as_mut() {
+                        resolve_opt_rel_path(base_dir, &mut fleet.lease_key_file);
+                    }
                     for peer in &mut gw.peers {
                         resolve_opt_rel_path(base_dir, &mut peer.client_cert);
                         resolve_opt_rel_path(base_dir, &mut peer.client_key);

@@ -10,8 +10,7 @@ use crate::{
     error::Code,
     files::{Search, search},
     image::{DEFAULT_MAX_DIM, Image, Options as ImageOptions, load_bytes_with_options},
-    operation::{GrepArgs, PatchArgs},
-    patch,
+    operation::GrepArgs,
     policy::Policy,
     results::CellStatus,
 };
@@ -142,7 +141,6 @@ fn wave2_02_image_malformed_all_formats_and_debug_redaction() {
         original_width: None,
         original_height: None,
         resized: false,
-        download_path: None,
         data: secret.clone(),
     };
     let dbg = format!("{img:?}");
@@ -529,104 +527,6 @@ fn wave2_09_non_git_grep_ignores_ancestor_gitignore_but_respects_local() {
     assert!(
         paths.iter().any(|p| p.ends_with("main.rs")),
         "non-git grep must include main.rs: {paths:?}"
-    );
-}
-
-fn test_sha256(bytes: &[u8]) -> String {
-    crate::util::hash(bytes)
-}
-
-#[test]
-fn wave2_10_patch_fuzzy_preserves_original_context_bytes_and_edge_cases() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_state, policy) = test_policy(dir.path());
-
-    // 1. Fuzzy match (curly quotes, em-dash, trailing whitespace) preserves unmodified context bytes verbatim.
-    let target = dir.path().join("doc.rs");
-    let orig =
-        "fn demo() {  \t\n    let s = \u{201C}hi\u{201D}; // a\u{2014}b\n    let x = 1;\n}\n";
-    fs::write(&target, orig).unwrap();
-    let patch_fuzzy = [
-        "*** Begin Patch",
-        "*** Update File: doc.rs",
-        "@@",
-        " fn demo() {",
-        "     let s = \"hi\"; // a-b",
-        "-    let x = 1;",
-        "+    let x = 2;",
-        " }",
-        "*** End Patch",
-    ]
-    .join("\n");
-    let p_fuzzy: PatchArgs =
-        serde_json::from_value(serde_json::json!({ "patch": patch_fuzzy, "expected_sha256": { "doc.rs": test_sha256(orig.as_bytes()) } })).unwrap();
-    let changes = patch::plan(dir.path(), &p_fuzzy, &policy).unwrap();
-    assert_eq!(changes.len(), 1);
-    let after = String::from_utf8(changes[0].after.clone().unwrap()).unwrap();
-    assert_eq!(
-        after,
-        "fn demo() {  \t\n    let s = \u{201C}hi\u{201D}; // a\u{2014}b\n    let x = 2;\n}\n",
-        "unmodified fuzzy-matched context lines must preserve exact original bytes"
-    );
-
-    // 2. Python indentation mismatch rejected with Conflict.
-    let py = dir.path().join("a.py");
-    fs::write(&py, "def f():\n    return 1\n").unwrap();
-    let patch_indent = [
-        "*** Begin Patch",
-        "*** Update File: a.py",
-        "@@",
-        "-  return 1",
-        "+  return 2",
-        "*** End Patch",
-    ]
-    .join("\n");
-    let p_indent: PatchArgs =
-        serde_json::from_value(serde_json::json!({ "patch": patch_indent, "expected_sha256": { "a.py": test_sha256(b"def f():\n    return 1\n") } })).unwrap();
-    let err_indent = match patch::plan(dir.path(), &p_indent, &policy) {
-        Err(e) => e,
-        Ok(_) => panic!("expected Conflict for Python indent mismatch"),
-    };
-    assert_eq!(err_indent.code, Code::Conflict);
-
-    // 3. Ambiguous match rejected with AmbiguousMatch.
-    let dup = dir.path().join("dup.py");
-    fs::write(&dup, "x = 1\ny = 2\nx = 1\n").unwrap();
-    let patch_amb = [
-        "*** Begin Patch",
-        "*** Update File: dup.py",
-        "@@",
-        "-x = 1",
-        "+x = 9",
-        "*** End Patch",
-    ]
-    .join("\n");
-    let p_amb: PatchArgs =
-        serde_json::from_value(serde_json::json!({ "patch": patch_amb, "expected_sha256": { "dup.py": test_sha256(b"x = 1\ny = 2\nx = 1\n") } })).unwrap();
-    let err_amb = match patch::plan(dir.path(), &p_amb, &policy) {
-        Err(e) => e,
-        Ok(_) => panic!("expected AmbiguousMatch for duplicate context"),
-    };
-    assert_eq!(err_amb.code, Code::AmbiguousMatch);
-
-    // 4. Pure EOF append works cleanly.
-    let tail = dir.path().join("tail.txt");
-    fs::write(&tail, "a\nb\n").unwrap();
-    let patch_eof = [
-        "*** Begin Patch",
-        "*** Update File: tail.txt",
-        "@@",
-        "+c",
-        "*** End of File",
-        "*** End Patch",
-    ]
-    .join("\n");
-    let p_eof: PatchArgs =
-        serde_json::from_value(serde_json::json!({ "patch": patch_eof, "expected_sha256": { "tail.txt": test_sha256(b"a\nb\n") } })).unwrap();
-    let eof_changes = patch::plan(dir.path(), &p_eof, &policy).unwrap();
-    assert_eq!(
-        String::from_utf8(eof_changes[0].after.clone().unwrap()).unwrap(),
-        "a\nb\nc\n"
     );
 }
 

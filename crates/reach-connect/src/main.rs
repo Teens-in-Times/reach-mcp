@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 mod peer_cli;
 mod runner;
+mod share_cli;
 
 use peer_cli::{PeerCommand, run_peer};
 use reach_connect::{
@@ -36,6 +37,7 @@ use reach_connect::{
     tls::mtls::MtlsMode,
 };
 use runner::{run_dial, run_endpoints};
+use share_cli::{ShareArgs, run_share};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -215,6 +217,8 @@ enum Command {
         #[command(subcommand)]
         action: PeerCommand,
     },
+    /// Generate a multi-route `reach-peer://v2/...` (or `--v1`) sharing ticket from local `connect.json`.
+    Share(ShareArgs),
     /// Generate Ed25519 keys, PSKs, self-signed certificates, or private CA chains without OpenSSL.
     Keygen {
         #[command(subcommand)]
@@ -340,6 +344,7 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 42400)),
             default_peer: None,
             auth_token_file: None,
+            fleet: None,
             peers: Vec::new(),
         }),
     };
@@ -868,6 +873,7 @@ fn run_cli(args: Args) -> Result<()> {
         Command::Reload => cmd_reload(&home),
         Command::Status => cmd_status(&home),
         Command::Peer { action } => run_peer(&home, &config_path, action),
+        Command::Share(share_args) => run_share(&config_path, share_args),
         Command::Doctor { json } => {
             let rt = build_multi_thread_rt()?;
             rt.block_on(run_doctor(&config_path, json))

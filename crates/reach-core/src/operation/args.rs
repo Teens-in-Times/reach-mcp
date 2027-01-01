@@ -82,8 +82,8 @@ args!(ReadArgs {
     #[serde(default)]
     pub outline: bool,
     /// Optional regex filter applied to symbol kinds/names/signatures when `outline: true` (e.g. `"fn run_"`).
-    #[serde(default, rename = "match", alias = "symbol_match")]
-    #[schemars(rename = "match")]
+    #[serde(default, rename = "pattern", alias = "match", alias = "symbol_match")]
+    #[schemars(rename = "pattern")]
     pub symbol_match: Option<String>,
     /// Extract a specific named symbol (e.g. `Hand::open` or `shell`) with its exact line range.
     #[serde(default)]
@@ -112,9 +112,6 @@ args!(ReadArgs {
     /// When true, emit a non-image binary/small video file (<= 8 MiB) via native MCP EmbeddedResource blob.
     #[serde(default)]
     pub emit_blob: bool,
-    /// When true, attach a short-lived streaming download ticket (`/transfer/<ticket>`) for media/binary files.
-    #[serde(default)]
-    pub download_ticket: bool,
 });
 
 args!(WriteArgs {
@@ -153,23 +150,6 @@ args!(DeleteArgs {
     #[serde(default)]
     pub preview: bool,
     /// Optional working directory for resolving relative `path`.
-    pub cwd: Option<PathBuf>,
-    /// Optional caller-generated idempotency UUID.
-    pub operation_id: Option<Uuid>,
-});
-
-args!(RenameArgs {
-    /// Existing source text file path (UTF-8 or lossless non-UTF-8, up to 16 MiB).
-    pub from: String,
-    /// Destination file path (must not already exist; missing parent directories are created automatically).
-    pub to: String,
-    /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for `from`.
-    #[serde(default)]
-    pub expected_sha256: Option<String>,
-    /// Dry-run mode: validate rename without modifying disk.
-    #[serde(default)]
-    pub preview: bool,
-    /// Optional working directory for resolving relative `from` and `to`.
     pub cwd: Option<PathBuf>,
     /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
@@ -312,7 +292,7 @@ args!(GrepArgs {
     /// Annotate each match with its enclosing symbol when supported by the outline extractor.
     #[serde(default)]
     pub include_symbols: bool,
-    /// Number of context lines before and after each match (like `rg -C`, 0..=25; seeds implicit OCC cache).
+    /// Number of context lines before and after each match (like `rg -C`, 0..=25; defaults to 2 when <=25 matches and not files_only; pass 0 to disable; seeds implicit OCC cache).
     pub context: Option<Number<0, 25>>,
     /// Optional AST node kind filter (`"def"`, `"call"`, `"import"`, `"comment"`, `"string"`).
     #[serde(default)]
@@ -341,39 +321,25 @@ args!(ShellArgs {
     /// Optional per-call shell override (pwsh, powershell, cmd, bash) when using `command`.
     #[serde(default)]
     pub shell: Option<crate::types::ShellKind>,
-    /// Maximum execution timeout in seconds (default 300, max 86400).
+    /// Maximum execution timeout in milliseconds (default 300000, max 86400000; alias `timeout_s` in seconds).
     #[serde(default)]
-    pub timeout_s: Option<Number<1, 86400>>,
+    pub timeout_ms: Option<Number<1, 86400000>>,
     /// When true and exit_code == 0 with >5 stdout lines, spill full stdout (or combined stdout+stderr if stderr > 64 KiB) to `_out_N` and return only the last 5 lines + `spill_key`.
     #[serde(default)]
     pub quiet: bool,
     /// When true, preserve raw `\r` progress overwrites and ANSI SGR escape sequences.
     #[serde(default)]
     pub raw_ansi: bool,
-    /// Opt-in deterministic output compactor (`"auto"`). Spills lossless full output to `_out_N` when compacted.
+    /// Deterministic output compactor (default true for verbose >=2 KiB non-JSON build/test output; pass `false` to disable; legacy `"auto"`/`"off"` accepted). Spills lossless full output to `_out_N` when compacted.
     #[serde(default)]
-    pub compact: Option<String>,
-});
-
-args!(PatchArgs {
-    /// Multi-file patch: `*** Begin Patch` ... `*** End Patch` OR standard Unified Diff (`--- a/<rel>`, `+++ b/<rel>`, `@@ ... @@`).
-    pub patch: String,
-    /// Required SHA-256 (8+ hex prefix or full 64-char) for every existing source file unless given inline via `@<hash>` or cached.
-    #[serde(default)]
-    pub expected_sha256: BTreeMap<String, String>,
-    /// Dry-run mode: validate patch and return diffs without modifying disk.
-    #[serde(default)]
-    pub preview: bool,
-    /// Optional working directory for resolving relative patch file paths.
-    pub cwd: Option<PathBuf>,
-    /// Optional caller-generated idempotency UUID.
-    pub operation_id: Option<Uuid>,
+    pub compact: Option<bool>,
 });
 
 args!(Empty {});
 
 args!(CancelArgs {
     /// Cell (`c_*`) or proc (`p_*`) ID.
+    #[serde(alias = "cell_id", alias = "proc_id")]
     pub id: String,
 });
 
@@ -409,30 +375,5 @@ args!(TransferArgs {
     #[serde(default)]
     pub ttl_s: Option<Number<10, 900>>,
     /// Optional working directory for resolving relative `path`.
-    pub cwd: Option<PathBuf>,
-});
-
-args!(GitArgs {
-    /// Read-only git operation: `"status"` | `"diff"` | `"log"` | `"blame"`.
-    pub op: String,
-    /// Optional workspace-relative or absolute path filter (required for `blame`).
-    #[serde(default)]
-    pub path: Option<String>,
-    /// For `diff`: show staged index changes (`--staged`).
-    #[serde(default)]
-    pub staged: bool,
-    /// For `diff`: unified context lines (default 3, max 20).
-    #[serde(default)]
-    pub unified: Option<Number<0, 20>>,
-    /// For `log`: max commits to return (default 20, max 100).
-    #[serde(default)]
-    pub limit: Option<Number<1, 100>>,
-    /// For `blame`: 1-based inclusive start line.
-    #[serde(default)]
-    pub start_line: Option<Number<1, 4294967295>>,
-    /// For `blame`: 1-based inclusive end line.
-    #[serde(default)]
-    pub end_line: Option<Number<1, 4294967295>>,
-    /// Optional working directory inside the target git repository.
     pub cwd: Option<PathBuf>,
 });

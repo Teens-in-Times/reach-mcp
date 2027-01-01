@@ -12,7 +12,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use profile::DocProfile;
-pub(crate) use renderers::render_spilled_with_profile;
+pub(crate) use renderers::{render_spilled_section, render_spilled_with_profile};
 
 pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
 
@@ -137,7 +137,7 @@ pub(crate) fn approx_lines(s: &str) -> usize {
 /// — even when `s.len() <= cap` (where `wire_fence::trim_utf8_fence_safe_to_bytes`
 /// early-returns without closing an unclosed fence).
 /// If `cap` is too small to accommodate a required closing fence, returns `""`.
-pub(super) fn close_and_trim_fence_bounded(s: &str, cap: usize) -> String {
+pub(in crate::code_mode::output) fn close_and_trim_fence_bounded(s: &str, cap: usize) -> String {
     if cap == 0 || s.is_empty() {
         return String::new();
     }

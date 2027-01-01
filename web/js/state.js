@@ -34,6 +34,10 @@ export const store = {
   state: null,
   configData: null,
   connectData: null,
+  gatewayStatus: null,
+  runtimeCells: null,
+  gatewayTemplates: Object.create(null),
+  connectSaveInFlight: false,
   metrics: null,
   recentChanges: [],
   rollbackInFlight: false,
@@ -182,6 +186,10 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.state = null;
   store.configData = null;
   store.connectData = null;
+  store.gatewayStatus = null;
+  store.runtimeCells = null;
+  store.gatewayTemplates = Object.create(null);
+  store.connectSaveInFlight = false;
   store.metrics = null;
   store.recentChanges = [];
   store.rollbackInFlight = false;

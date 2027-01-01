@@ -22,9 +22,7 @@ impl crate::operation::Mutation {
         match self {
             Self::Write(a) => file_ops::plan_write(cwd, a, policy),
             Self::Edit(a) => file_ops::plan_edit(cwd, a, policy),
-            Self::ApplyPatch(a) => crate::patch::plan(cwd, a, policy),
             Self::Delete(a) => file_ops::plan_delete(cwd, a, policy),
-            Self::Rename(a) => file_ops::plan_rename(cwd, a, policy),
         }
     }
 }
@@ -42,15 +40,9 @@ impl crate::operation::Operation {
             Self::Recover(a) => ctx.recover(a).await.map(Reply::Recover),
             Self::Info(a) => ctx.info(a).await.map(Reply::Info),
             Self::Transfer(a) => ctx.transfer(a).await.map(Reply::Transfer),
-            Self::Git(a) => ctx.git(a).await.map(Reply::Git),
             Self::Write(a) => ctx.mutation(Mutation::Write(a)).await.map(Reply::Write),
             Self::Edit(a) => ctx.mutation(Mutation::Edit(a)).await.map(Reply::Edit),
-            Self::ApplyPatch(a) => ctx
-                .mutation(Mutation::ApplyPatch(a))
-                .await
-                .map(Reply::ApplyPatch),
             Self::Delete(a) => ctx.mutation(Mutation::Delete(a)).await.map(Reply::Delete),
-            Self::Rename(a) => ctx.mutation(Mutation::Rename(a)).await.map(Reply::Rename),
         }
     }
 }

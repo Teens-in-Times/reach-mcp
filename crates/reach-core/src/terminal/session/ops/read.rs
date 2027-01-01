@@ -114,11 +114,6 @@ impl Terminals {
         ct: Option<&CancellationToken>,
         defer_advance: bool,
     ) -> Result<(ReadReceipt, bool, u64)> {
-        if a.screen && matches!(a.view, Some(View::Stream)) {
-            return Err(Failure::invalid(
-                "`screen: true` cannot be combined with `view: \"stream\"`",
-            ));
-        }
         let wait_pred = parse_wait_for(a.wait_for.as_deref())?;
         let s = self.get_live_or_expired(owner, &a.id)?;
         s.touch();

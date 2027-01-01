@@ -197,6 +197,7 @@
         (res) => {
           if (targetName === "read") {
             attachReadHelpers(res, wasRawRead, requestedReadOffset);
+            trackPendingNextSymbols(res);
           } else if (targetName === "shell" && res !== null && typeof res === "object") {
             try {
               if (!apply(hasOwn, res, ["stdout"]) || typeof res.stdout !== "string") {

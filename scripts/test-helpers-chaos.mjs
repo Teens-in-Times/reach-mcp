@@ -411,7 +411,7 @@ test("chaos: wrapTools mutating guards, split vs unified surface, cd nesting, an
   const seed = 0x7001_5eed_0000_0003n;
   const rng = new SplitMix64(seed);
   const allReadTools = ["read", "glob", "grep", "info"];
-  const allMutatingTools = ["write", "edit", "apply_patch", "delete", "rename", "shell", "proc_open"];
+  const allMutatingTools = ["write", "edit", "delete", "shell", "proc_open"];
   const relSegments = ["sub", "./nested", "a//b", "pkg_1", "src", "."];
 
   for (let iter = 0; iter < 50; iter++) {
@@ -800,17 +800,15 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
     "grep",
     "write",
     "edit",
-    "apply_patch",
     "proc_open",
     "proc_read",
     "proc_send",
     "delete",
-    "rename",
     "recover",
     "info",
   ];
 
-  // 14 tools * 9 read variants = 126 iterations so every tool & all 9 read variants execute.
+  // 12 tools * 9 read variants = 108 iterations so every tool & all 9 read variants execute.
   for (let iter = 0; iter < toolNames.length * 9; iter++) {
     let nextPayload = {};
     const rawTools = {};
@@ -819,7 +817,7 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
     }
 
     const { context, exports, emittedText } = createSandbox({ tools: rawTools });
-    exports.wrapTools(["write", "edit", "delete", "rename", "shell", "proc_open", "proc_send"]);
+    exports.wrapTools(["write", "edit", "delete", "shell", "proc_open", "proc_send"]);
     polluteAllPrototypesV2(context);
 
     const tool = toolNames[iter % toolNames.length];
@@ -938,13 +936,7 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
         },
         null,
       );
-    } else if (
-      tool === "write" ||
-      tool === "edit" ||
-      tool === "apply_patch" ||
-      tool === "delete" ||
-      tool === "rename"
-    ) {
+    } else if (tool === "write" || tool === "edit" || tool === "delete") {
       nextPayload = withOwnProto(
         {
           status: rng.choose(["completed", "failed"]),
@@ -1671,9 +1663,9 @@ test("chaos: v0.4.6 ls forwarding, edit aliases, settled Lean format, headers, h
   await context.tools.ls({});
   assert.deepEqual(calls[calls.length - 1], ["read", { path: "." }]);
 
-  // 2. edit(path, spec) must NOT see polluted old_string/oldText/files
+  // 2. edit(path, spec) must NOT see polluted Object.prototype.old_string/files; aliases pass cleanly to Rust SSOT
   await context.tools.edit("a.rs", { old_text: "x", new_text: "y" });
-  assert.deepEqual(calls[calls.length - 1], ["edit", { path: "a.rs", old_string: "x", new_string: "y" }]);
+  assert.deepEqual(calls[calls.length - 1], ["edit", { path: "a.rs", old_text: "x", new_text: "y" }]);
 
   const lean = (v) => {
     emittedText.length = 0;
@@ -1742,7 +1734,7 @@ test("r1 chaos: glob formatter survives Date.now and globalThis.Date overwrite",
   assert.ok(out.includes("10B"), out);
 });
 
-test("r2 chaos: normalizeEditPayload and tools.ls resist throwing setters on Array.prototype[0] and [1]", async () => {
+test("r2 chaos: tools.edit and tools.ls resist throwing setters on Array.prototype[0] and [1]", async () => {
   const calls = [];
   const { context, exports } = createSandbox({
     tools: {
@@ -1779,17 +1771,10 @@ test("r2 chaos: normalizeEditPayload and tools.ls resist throwing setters on Arr
   await vm.runInContext(
     `
     (async () => {
-      const e0 = { old_text: "a", new_text: "b" };
-      const e1 = { old_text: "c", new_text: "d" };
+      const e0 = { old_string: "a", new_string: "b" };
+      const e1 = { old_string: "c", new_string: "d" };
       const edits = Object.setPrototypeOf([e0, e1], null);
-      await tools.edit({ path: "a.rs", edits });
-
-      const f0Edits = Object.setPrototypeOf([{ old_text: "x", new_text: "y" }, { old_text: "m", new_text: "n" }], null);
-      const files = Object.setPrototypeOf([
-        { path: "f0.rs", edits: f0Edits },
-        { path: "f1.rs", old_text: "p", new_text: "q" },
-      ], null);
-      await tools.edit({ files });
+      await tools.edit("a.rs", edits);
 
       await tools.ls({ path: "src" }, { limit: 10 });
     })();
@@ -1797,7 +1782,7 @@ test("r2 chaos: normalizeEditPayload and tools.ls resist throwing setters on Arr
     context,
   );
 
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], [
     "edit",
     {
@@ -1808,20 +1793,5 @@ test("r2 chaos: normalizeEditPayload and tools.ls resist throwing setters on Arr
       ],
     },
   ]);
-  assert.deepEqual(calls[1], [
-    "edit",
-    {
-      files: [
-        {
-          path: "f0.rs",
-          edits: [
-            { old_string: "x", new_string: "y" },
-            { old_string: "m", new_string: "n" },
-          ],
-        },
-        { path: "f1.rs", old_string: "p", new_string: "q" },
-      ],
-    },
-  ]);
-  assert.deepEqual(calls[2], ["read", { path: "src" }]);
+  assert.deepEqual(calls[1], ["read", { path: "src" }]);
 });

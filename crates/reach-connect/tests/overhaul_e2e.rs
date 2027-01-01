@@ -1416,11 +1416,13 @@ async fn gateway_v2_multi_route_failover_local_tcp_token_broker_policy_and_statu
         listen: "127.0.0.1:0".parse().unwrap(),
         default_peer: Some("laptop".to_owned()),
         auth_token_file: Some(gw_tok_file.clone()),
+        fleet: None,
         peers: vec![
             GatewayPeer {
                 name: "laptop".to_owned(),
                 description: Some("Local Laptop".to_owned()),
                 policy: NodePolicy::Full,
+                lease_epoch: 0,
                 token_file: Some(laptop_tok_file.clone()),
                 read_only_token_file: None,
                 routes: vec![GatewayRoute::Local {
@@ -1433,6 +1435,7 @@ async fn gateway_v2_multi_route_failover_local_tcp_token_broker_policy_and_statu
                 name: "desktop".to_owned(),
                 description: Some("Home Desktop".to_owned()),
                 policy: desktop_policy,
+                lease_epoch: 0,
                 token_file: Some(desktop_full_tok_file.clone()),
                 read_only_token_file: Some(desktop_ro_tok_file.clone()),
                 routes: vec![
@@ -1464,6 +1467,7 @@ async fn gateway_v2_multi_route_failover_local_tcp_token_broker_policy_and_statu
                 name: "paused-box".to_owned(),
                 description: None,
                 policy: NodePolicy::Paused,
+                lease_epoch: 0,
                 token_file: None,
                 read_only_token_file: None,
                 routes: vec![GatewayRoute::Local {
@@ -1619,5 +1623,337 @@ async fn gateway_v2_multi_route_failover_local_tcp_token_broker_policy_and_statu
     let _ = gw_task.await;
     let _ = local_task.await;
     let _ = desk_task.await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_fleet_mcp_select_node_lease_stripping_policy_and_epoch_revocation() {
+    use reach_connect::relay::{
+        fleet::FleetConfig,
+        fleet_schema::{FleetMode, FleetSurface},
+        gateway::{
+            GatewayConfig, GatewayPeer, GatewayPeerTable, run_gateway_on_listener_with_table,
+        },
+        gateway_auth::NodePolicy,
+        gateway_routes::GatewayRoute,
+    };
+
+    let dir = temp_dir("fleet-mcp-e2e");
+    let gw_tok = dir.join("gw.token");
+    let desk_full = dir.join("desk-full.token");
+    let desk_ro = dir.join("desk-ro.token");
+    let fleet_key = dir.join("fleet-lease.key");
+    fs::write(&gw_tok, "gw-fleet-secret\n").unwrap();
+    fs::write(&desk_full, "desk-full-secret\n").unwrap();
+    fs::write(&desk_ro, "desk-ro-secret\n").unwrap();
+
+    // Stateful mock reach-core /mcp backend verifying Mcp-Session-Id, stripped `lease`, and token swap!
+    let mock_mcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_mcp.local_addr().unwrap();
+    let stop_all = CancellationToken::new();
+    let stop_mock = stop_all.child_token();
+    let mock_task = tokio::spawn(async move {
+        let mut seq = 0u64;
+        loop {
+            let (mut sock, _) = tokio::select! {
+                _ = stop_mock.cancelled() => break,
+                r = mock_mcp.accept() => match r { Ok(v) => v, Err(_) => break },
+            };
+            seq += 1;
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end;
+            loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = pos + 4;
+                    break;
+                }
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let cl = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body = raw[head_end..].to_vec();
+            while body.len() < cl {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            let auth_hdr = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let sid_hdr = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("mcp-session-id:"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let method = rpc["method"].as_str().unwrap_or("");
+            if method == "initialize" {
+                let resp_json = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "reach-core-mock", "version": "0.4.11" },
+                        "instructions": "Host: RTX-Desktop (windows/pwsh) cwd=D:\\Work"
+                    }
+                })
+                .to_string();
+                let sse = format!("event: message\ndata: {resp_json}\n\n");
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-{seq}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            } else if method.starts_with("notifications/") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            } else if method == "tools/call" {
+                let args = &rpc["params"]["arguments"];
+                assert!(
+                    args.get("lease").is_none(),
+                    "gateway MUST strip `lease` before forwarding to reach-core: {args}"
+                );
+                assert!(
+                    !sid_hdr.is_empty(),
+                    "gateway MUST attach Mcp-Session-Id when forwarding to stateful reach-core"
+                );
+                let resp_json = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "tool={} auth={} sid={}",
+                                rpc["params"]["name"].as_str().unwrap_or(""),
+                                auth_hdr,
+                                sid_hdr
+                            )
+                        }],
+                        "isError": false
+                    }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                    resp_json.len()
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            }
+        }
+    });
+
+    let make_cfg = |policy: NodePolicy, epoch: u64| GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        default_peer: Some("desktop".to_owned()),
+        auth_token_file: Some(gw_tok.clone()),
+        fleet: Some(FleetConfig {
+            enabled: true,
+            mode: FleetMode::Strict,
+            surface: FleetSurface::Split,
+            lease_ttl_secs: 600,
+            lease_key_file: Some(fleet_key.clone()),
+        }),
+        peers: vec![GatewayPeer {
+            name: "desktop".to_owned(),
+            description: Some("Home RTX".to_owned()),
+            policy,
+            lease_epoch: epoch,
+            token_file: Some(desk_full.clone()),
+            read_only_token_file: Some(desk_ro.clone()),
+            routes: vec![GatewayRoute::Local {
+                label: Some("loopback".to_owned()),
+                target: mock_addr,
+                connect_timeout_ms: Some(1_000),
+            }],
+        }],
+    };
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_table = GatewayPeerTable::from_config(&make_cfg(NodePolicy::Full, 0)).unwrap();
+    let gw_task = tokio::spawn(run_gateway_on_listener_with_table(
+        gw_listener,
+        gw_table.clone(),
+        32,
+        None,
+        stop_all.child_token(),
+    ));
+
+    async fn post_fleet(
+        addr: std::net::SocketAddr,
+        auth: Option<&str>,
+        body: &serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let body_str = body.to_string();
+        let auth_line = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let (head, payload) = out.split_once("\r\n\r\n").unwrap();
+        let status = head.lines().next().unwrap_or("").to_owned();
+        let json_val = serde_json::from_str(payload).unwrap_or_default();
+        (status, json_val)
+    }
+
+    // 1. Unauthorized /fleet/mcp returns 401.
+    let (st, _) = post_fleet(
+        gw_addr,
+        None,
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(st, "HTTP/1.1 401 Unauthorized");
+
+    // 2. Authorized initialize + tools/list exposes static 5-tool Split fleet catalog.
+    let (st, init_val) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"antigravity","version":"1.0"}}}),
+    )
+    .await;
+    assert_eq!(st, "HTTP/1.1 200 OK");
+    assert_eq!(init_val["result"]["serverInfo"]["name"], "reach-fleet");
+
+    let (_, list_val) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    )
+    .await;
+    let listed_tools = list_val["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed_tools.len(), 5);
+    let wait_tool = listed_tools
+        .iter()
+        .find(|t| t["name"] == "Wait")
+        .expect("Wait tool must be listed");
+    assert!(
+        wait_tool["inputSchema"]["properties"]
+            .get("wait_ms")
+            .is_some(),
+        "Wait schema must advertise wait_ms matching reach-core WaitArgs"
+    );
+    assert!(
+        wait_tool["inputSchema"]["properties"]
+            .get("timeout_ms")
+            .is_none(),
+        "Wait schema must not advertise unknown field timeout_ms"
+    );
+
+    // 3. Strict mode rejects Exec without lease.
+    let (_, no_lease) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"Exec","arguments":{"code":"1+1"}}}),
+    )
+    .await;
+    assert_eq!(no_lease["result"]["isError"], true);
+
+    // 4. SelectNode({ node: "desktop" }) mints lease and probes host env metadata!
+    let (_, sel) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"SelectNode","arguments":{"node":"desktop"}}}),
+    )
+    .await;
+    assert_eq!(sel["result"]["isError"], false);
+    let sel_text = sel["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        sel_text.contains("RTX-Desktop"),
+        "expected probed host env: {sel_text}"
+    );
+    let lease = sel_text
+        .split("lease=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 5. Exec with valid lease forwards cleanly, strips lease, uses full token, prefixes [node=desktop].
+    let (_, exec_res) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"Exec","arguments":{"lease":lease,"code":"1+1"}}}),
+    )
+    .await;
+    let exec_text = exec_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(exec_text.starts_with("[node=desktop]\n"), "{exec_text}");
+    assert!(exec_text.contains("desk-full-secret"), "{exec_text}");
+
+    // 6. Hot-reload desktop -> ReadOnly: Exec denied, Explore succeeds with fresh RO token session!
+    gw_table
+        .replace_config(&make_cfg(NodePolicy::ReadOnly, 0))
+        .unwrap();
+    let (_, exec_ro_denied) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"Exec","arguments":{"lease":lease,"code":"1+1"}}}),
+    )
+    .await;
+    assert_eq!(exec_ro_denied["result"]["isError"], true);
+
+    let (_, explore_ro) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Explore","arguments":{"lease":lease,"code":"1+1"}}}),
+    )
+    .await;
+    let explore_text = explore_ro["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(explore_text.contains("desk-ro-secret"), "{explore_text}");
+    assert!(!explore_text.contains("desk-full-secret"), "{explore_text}");
+
+    // 7. Bumping lease_epoch immediately revokes existing leases!
+    gw_table
+        .replace_config(&make_cfg(NodePolicy::Full, 1))
+        .unwrap();
+    let (_, revoked) = post_fleet(
+        gw_addr,
+        Some("gw-fleet-secret"),
+        &serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"Explore","arguments":{"lease":lease,"code":"1+1"}}}),
+    )
+    .await;
+    assert_eq!(revoked["result"]["isError"], true);
+    assert!(
+        revoked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("revoked")
+    );
+
+    stop_all.cancel();
+    let _ = gw_task.await;
+    let _ = mock_task.await;
     let _ = fs::remove_dir_all(&dir);
 }

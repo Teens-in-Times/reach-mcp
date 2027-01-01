@@ -379,7 +379,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     assert!(exec_desc.contains("type MutRes="));
     assert!(exec_desc.contains("type EditOp="));
     assert!(exec_desc.contains("sha256"));
-    assert!(exec_desc.contains("delete(") && exec_desc.contains("rename("));
+    assert!(exec_desc.contains("delete(") && !exec_desc.contains("rename("));
     assert!(!exec_desc.contains("type ShRes="));
     assert!(!exec_desc.contains("sandboxed V8 isolate"));
 
@@ -577,24 +577,27 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
 #[test]
 fn rollback_spill_commit_after_intervening_spill_preserves_fifo_order() {
     use crate::code_mode::store::{
-        StoreRegistry, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
+        MAX_SPILL_SLOTS, StoreRegistry, rollback_spill_commit, spill_text_entry,
+        spill_text_entry_reversible,
     };
     let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let key = "cred-fifo";
-    for i in 1..=4 {
+    for i in 1..=MAX_SPILL_SLOTS {
         let (k, _, _) = spill_text_entry(&stores, key, &format!("v{i}")).unwrap();
         assert_eq!(k, format!("_out_{i}"));
     }
-    let commit5 = spill_text_entry_reversible(&stores, key, "v5").unwrap();
-    assert_eq!(commit5.key, "_out_5");
-    // _out_1 was evicted when _out_5 entered the 4-entry spill ring.
+    let n1 = MAX_SPILL_SLOTS + 1;
+    let n2 = MAX_SPILL_SLOTS + 2;
+    let commit_n1 = spill_text_entry_reversible(&stores, key, "v_n1").unwrap();
+    assert_eq!(commit_n1.key, format!("_out_{n1}"));
+    // _out_1 was evicted when _out_{N+1} entered the MAX_SPILL_SLOTS spill ring.
 
-    // Concurrent spill advances ring to [_out_3, _out_4, _out_5, _out_6].
-    let (k6, _, _) = spill_text_entry(&stores, key, "v6").unwrap();
-    assert_eq!(k6, "_out_6");
+    // Concurrent spill advances ring to [_out_3 .. _out_{N+2}].
+    let (k_n2, _, _) = spill_text_entry(&stores, key, "v_n2").unwrap();
+    assert_eq!(k_n2, format!("_out_{n2}"));
 
-    // Rolling back _out_5 must NOT resurrect older _out_1 ahead of _out_3.
-    rollback_spill_commit(&stores, key, commit5);
+    // Rolling back _out_{N+1} must NOT resurrect older _out_1 ahead of _out_3.
+    rollback_spill_commit(&stores, key, commit_n1);
     let keys: Vec<String> = {
         let reg = stores.read().unwrap();
         reg.buckets[key]
@@ -603,7 +606,9 @@ fn rollback_spill_commit_after_intervening_spill_preserves_fifo_order() {
             .map(|e| e.key.clone())
             .collect()
     };
-    assert_eq!(keys, vec!["_out_3", "_out_4", "_out_6"]);
+    let mut expected: Vec<String> = (3..=MAX_SPILL_SLOTS).map(|i| format!("_out_{i}")).collect();
+    expected.push(format!("_out_{n2}"));
+    assert_eq!(keys, expected);
 }
 
 #[test]
@@ -725,19 +730,21 @@ fn sharded_store_global_bytes_tracks_insert_overwrite_delete_and_lru_eviction() 
 #[test]
 fn sharded_store_spill_rollback_restores_evicted_slot_and_global_bytes() {
     use crate::code_mode::store::{
-        get_spill, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
+        MAX_SPILL_SLOTS, get_spill, rollback_spill_commit, spill_text_entry,
+        spill_text_entry_reversible,
     };
 
     let stores = Arc::new(std::sync::RwLock::new(StoreRegistry::default()));
     let cred = "cred-rb-bytes";
-    for i in 1..=4 {
+    for i in 1..=MAX_SPILL_SLOTS {
         spill_text_entry(&stores, cred, &format!("slot-{i}")).unwrap();
     }
     let bytes_before = crate::util::rwlock_read_or_recover(&stores).global_bytes();
     assert!(bytes_before > 0);
 
-    let commit = spill_text_entry_reversible(&stores, cred, "slot-5-longer-payload").unwrap();
-    assert_eq!(commit.key, "_out_5");
+    let next_key = format!("_out_{}", MAX_SPILL_SLOTS + 1);
+    let commit = spill_text_entry_reversible(&stores, cred, "slot-next-longer-payload").unwrap();
+    assert_eq!(commit.key, next_key);
     assert!(get_spill(&stores, cred, "_out_1").is_none());
     assert_ne!(
         crate::util::rwlock_read_or_recover(&stores).global_bytes(),
@@ -745,7 +752,7 @@ fn sharded_store_spill_rollback_restores_evicted_slot_and_global_bytes() {
     );
 
     rollback_spill_commit(&stores, cred, commit);
-    assert!(get_spill(&stores, cred, "_out_5").is_none());
+    assert!(get_spill(&stores, cred, &next_key).is_none());
     assert!(get_spill(&stores, cred, "_out_1").is_some());
     assert_eq!(
         crate::util::rwlock_read_or_recover(&stores).global_bytes(),
@@ -840,5 +847,144 @@ async fn output_media_rejects_non_string_and_getter_exit_preserves_termination()
     assert!(
         !rendered_exit.contains("unreachable"),
         "exit() inside media getter must terminate cleanly: {rendered_exit}"
+    );
+}
+
+#[tokio::test]
+async fn acm_distillation_jq_slice_ts_strip_secret_redaction_and_cell_telemetry() {
+    let env = TestEnv::new();
+    let p = env.issue("alice", &["*"]);
+
+    // 1. Native Rust `load(key, { jq })` works on BOTH structured `store()` objects AND JSON strings!
+    let out1 = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    store("obj", { meta: { total: 3 }, items: [{ id: 10, name: "alpha" }, { id: 20, name: "beta" }, { id: 30, name: "gamma" }] });
+                    store("raw_json", JSON.stringify({ rows: [{ k: "first" }, { k: "last" }] }));
+                    return {
+                        lastObjName: load("obj", { jq: ".items[-1].name" }),
+                        objIds: JSON.parse(load("obj", { jq_path: ".items[0..2][*].id" })),
+                        objLen: load("obj", { jq: ".items | length" }),
+                        rawLast: load("raw_json", { path: "$.rows[-1].k" }),
+                    };
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.status, CellStatus::Completed, "{out1:?}");
+    let (r1, _) = out1.render();
+    assert!(r1.contains("gamma"), "{r1}");
+    assert!(r1.contains("[10,20]") || r1.contains("10"), "{r1}");
+    assert!(r1.contains("\"objLen\":\"3\"") || r1.contains("3"), "{r1}");
+    assert!(r1.contains("last"), "{r1}");
+
+    // 2. Telemetry ring buffer recorded the completed cell.
+    let snap = env.hand.code_mode.telemetry_snapshot(10);
+    assert!(snap.summary.total_cells >= 1);
+    assert!(!snap.cells.is_empty());
+
+    // 3. TypeScript type-annotation stripping fallback executes seamlessly under `ast` feature.
+    #[cfg(feature = "ast")]
+    {
+        let out_ts = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"
+                        interface Item { id: number; label: string; }
+                        type Out = { sum: number };
+                        const items: Item[] = [{ id: 4, label: "a" } as Item, { id: 6, label: "b" }];
+                        function sumIds(xs: Item[], base?: number): number {
+                            return xs.reduce((acc: number, it: Item) => acc + it.id, base ?? 0);
+                        }
+                        const res: Out = { sum: sumIds(items!) };
+                        res
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_ts.status, CellStatus::Completed, "{out_ts:?}");
+        let (rts, _) = out_ts.render();
+        assert!(rts.contains("10"), "expected TS cell sum=10, got: {rts}");
+    }
+
+    // 4. Secret redaction scrubs tokens in output AND errors when `redact_secrets = true`.
+    let mut redacting_cfg = (*env.hand.config).clone();
+    redacting_cfg.advanced.redact_secrets = true;
+    redacting_cfg.advanced.protect_sensitive_reads = true;
+    let redacting_hand = Arc::new(crate::engine::Hand::open(redacting_cfg).unwrap());
+    let out_red = redacting_hand
+        .code_mode
+        .execute(
+            redacting_hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"text("leaked=ghp_1234567890abcdef1234567890abcdef1234 and sk-proj-AbCdEf0123456789XyZ987")"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_red.status, CellStatus::Completed, "{out_red:?}");
+    let (rred, _) = out_red.render();
+    assert!(!rred.contains("ghp_1234567890"), "{rred}");
+    assert!(!rred.contains("sk-proj-AbCdEf"), "{rred}");
+    assert!(rred.contains("[REDACTED:GITHUB_TOKEN]"), "{rred}");
+    assert!(rred.contains("[REDACTED:SK_KEY]"), "{rred}");
+
+    // 5. `protect_sensitive_reads` blocks `tools.grep` from leaking `.env` and `secrets.json` while allowing `.env.example`.
+    let ws = &env.hand.config.default_cwd;
+    std::fs::write(ws.join(".env"), "TOP_SECRET_GREP_CANARY=hunter2\n").unwrap();
+    std::fs::write(
+        ws.join("secrets.json"),
+        r#"{"canary": "TOP_SECRET_GREP_CANARY"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".env.example"),
+        "PUBLIC_TEMPLATE_CANARY=TOP_SECRET_GREP_CANARY\n",
+    )
+    .unwrap();
+    let out_grep = redacting_hand
+        .code_mode
+        .execute(
+            redacting_hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code:
+                    r#"return await tools.grep({ pattern: "TOP_SECRET_GREP_CANARY", path: "." });"#
+                        .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_grep.status, CellStatus::Completed, "{out_grep:?}");
+    let (rgrep, _) = out_grep.render();
+    assert!(
+        rgrep.contains(".env.example"),
+        "template file must remain greppable: {rgrep}"
+    );
+    assert!(
+        !rgrep.contains("hunter2") && !rgrep.contains("secrets.json"),
+        "sensitive credential files must be excluded from grep walk: {rgrep}"
     );
 }

@@ -71,6 +71,7 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
 ///   `oneshot::send`.
 /// - `rollback_original == Some(orig)` means truncation/spill or gap rendering ran and `orig`
 ///   holds the lossless pre-truncation `RawSnapshot` for rollback.
+#[cfg(test)]
 pub(in crate::code_mode) fn prepare_delivery_snapshot(
     stores: &Arc<std::sync::RwLock<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
@@ -82,6 +83,30 @@ pub(in crate::code_mode) fn prepare_delivery_snapshot(
     Option<PendingSpill>,
     Option<output::RawSnapshot>,
 ) {
+    prepare_delivery_snapshot_with_redaction(stores, store_key, raw, max_tokens, false)
+}
+
+pub(in crate::code_mode) fn prepare_delivery_snapshot_with_redaction(
+    stores: &Arc<std::sync::RwLock<crate::code_mode::store::StoreRegistry>>,
+    store_key: &str,
+    mut raw: output::RawSnapshot,
+    max_tokens: usize,
+    redact_secrets: bool,
+) -> (
+    Vec<common::OutputItem>,
+    bool,
+    Option<PendingSpill>,
+    Option<output::RawSnapshot>,
+) {
+    if redact_secrets {
+        for item in &mut raw.collected.items {
+            if let common::OutputItem::Text { text } = item
+                && let std::borrow::Cow::Owned(clean) = crate::util::redact::redact_secrets(text)
+            {
+                *text = clean;
+            }
+        }
+    }
     if fits_budget_without_mutation(&raw, max_tokens) {
         return (raw.collected.items, raw.runtime_truncated, None, None);
     }
@@ -154,6 +179,9 @@ impl CellActor {
             if first_warning.is_none() {
                 first_warning = snap.idle_warning;
             }
+        }
+        if self.redact_secrets && !combined_delta.is_empty() {
+            combined_delta = crate::util::redact::redact_secrets(&combined_delta).into_owned();
         }
         if combined_delta.len() > LIVE_TAIL_DELTA_BYTES {
             let mut end = LIVE_TAIL_DELTA_BYTES;

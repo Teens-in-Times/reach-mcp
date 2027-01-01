@@ -20,5 +20,5 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
-pub use fs_ops::{plan_delete, plan_rename, plan_write};
+pub use fs_ops::{plan_delete, plan_write};
 pub use plan::plan_edit;

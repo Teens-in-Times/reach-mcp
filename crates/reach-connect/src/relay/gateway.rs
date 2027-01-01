@@ -33,6 +33,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::fleet::{FleetConfig, FleetHttpRequest, FleetRuntime, handle_fleet_request};
 use super::gateway_auth::{BrokerToken, GatewayAuth, NodePolicy, load_peer_broker_token};
 use super::gateway_http::{
     HEAD_READ_TIMEOUT, RequestBodyFraming, drive_gateway_upstream_exchange, find_header_end,
@@ -60,6 +61,7 @@ pub struct GatewayPeer {
     pub name: String,
     pub description: Option<String>,
     pub policy: NodePolicy,
+    pub lease_epoch: u64,
     pub token_file: Option<PathBuf>,
     pub read_only_token_file: Option<PathBuf>,
     pub routes: Vec<GatewayRoute>,
@@ -78,6 +80,7 @@ impl GatewayPeer {
             name,
             description: None,
             policy: NodePolicy::Full,
+            lease_epoch: 0,
             token_file: None,
             read_only_token_file: None,
             routes: vec![GatewayRoute::Tls {
@@ -101,6 +104,7 @@ pub struct GatewayConfig {
     pub listen: SocketAddr,
     pub default_peer: Option<String>,
     pub auth_token_file: Option<PathBuf>,
+    pub fleet: Option<FleetConfig>,
     pub peers: Vec<GatewayPeer>,
 }
 
@@ -109,6 +113,7 @@ pub struct GatewayConfig {
 pub struct PeerStatusSnapshot {
     pub name: String,
     pub policy: &'static str,
+    pub lease_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub brokered_token: bool,
@@ -124,15 +129,21 @@ pub struct GatewayStatusSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_peer: Option<String>,
     pub token_broker: bool,
+    pub fleet_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_surface: Option<&'static str>,
     pub peers: Vec<PeerStatusSnapshot>,
 }
 
-struct PreparedPeer {
-    name: String,
-    description: Option<String>,
-    policy: NodePolicy,
-    broker_token: Option<BrokerToken>,
-    routes: Vec<PreparedRoute>,
+pub(super) struct PreparedPeer {
+    pub(super) name: String,
+    pub(super) description: Option<String>,
+    pub(super) policy: NodePolicy,
+    pub(super) lease_epoch: u64,
+    pub(super) broker_token: Option<BrokerToken>,
+    pub(super) routes: Vec<PreparedRoute>,
 }
 
 impl PreparedPeer {
@@ -176,16 +187,18 @@ impl PreparedPeer {
             name: peer.name.clone(),
             description: peer.description.clone(),
             policy: peer.policy,
+            lease_epoch: peer.lease_epoch,
             broker_token,
             routes,
         })
     }
 
-    fn status_snapshot(&self) -> PeerStatusSnapshot {
+    pub(super) fn status_snapshot(&self) -> PeerStatusSnapshot {
         let (active_route, routes) = peer_route_snapshots(&self.routes);
         PeerStatusSnapshot {
             name: self.name.clone(),
             policy: self.policy.as_str(),
+            lease_epoch: self.lease_epoch,
             description: self.description.clone(),
             brokered_token: self.broker_token.is_some(),
             active_route,
@@ -200,6 +213,7 @@ struct GatewayRuntimeState {
     peers: HashMap<String, Arc<PreparedPeer>>,
     default_peer: Option<String>,
     auth: Option<GatewayAuth>,
+    fleet: Option<Arc<FleetRuntime>>,
 }
 
 /// Hot-reloadable peer routing table & auth state shared across active gateway connections.
@@ -213,7 +227,7 @@ pub struct GatewayPeerTable {
 
 impl GatewayPeerTable {
     pub fn new(peers: &[GatewayPeer]) -> Result<Self> {
-        let state = build_runtime_state(peers, None, None, None)?;
+        let state = build_runtime_state(peers, None, None, None, None, None)?;
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
         })
@@ -224,6 +238,8 @@ impl GatewayPeerTable {
             &cfg.peers,
             cfg.default_peer.as_deref(),
             cfg.auth_token_file.as_deref(),
+            cfg.fleet.as_ref(),
+            None,
             None,
         )?;
         Ok(Self {
@@ -232,12 +248,13 @@ impl GatewayPeerTable {
     }
 
     pub fn replace_peers(&self, peers: &[GatewayPeer]) -> Result<()> {
-        let (prev_peers, prev_default, prev_auth) = {
+        let (prev_peers, prev_default, prev_auth, prev_fleet) = {
             let guard = rwlock_read_or_recover(&self.state);
             (
                 guard.peers.clone(),
                 guard.default_peer.clone(),
                 guard.auth.clone(),
+                guard.fleet.clone(),
             )
         };
         let retained_default =
@@ -246,6 +263,7 @@ impl GatewayPeerTable {
             peers,
             retained_default.as_deref(),
             prev_auth,
+            prev_fleet,
             Some(&prev_peers),
         )?;
         *rwlock_write_or_recover(&self.state) = next;
@@ -253,12 +271,17 @@ impl GatewayPeerTable {
     }
 
     pub fn replace_config(&self, cfg: &GatewayConfig) -> Result<()> {
-        let prev = rwlock_read_or_recover(&self.state).peers.clone();
+        let (prev_peers, prev_fleet) = {
+            let guard = rwlock_read_or_recover(&self.state);
+            (guard.peers.clone(), guard.fleet.clone())
+        };
         let next = build_runtime_state(
             &cfg.peers,
             cfg.default_peer.as_deref(),
             cfg.auth_token_file.as_deref(),
-            Some(&prev),
+            cfg.fleet.as_ref(),
+            Some(&prev_peers),
+            prev_fleet.as_deref(),
         )?;
         *rwlock_write_or_recover(&self.state) = next;
         Ok(())
@@ -271,6 +294,27 @@ impl GatewayPeerTable {
         let lower = name.to_ascii_lowercase();
         let guard = rwlock_read_or_recover(&self.state);
         (guard.auth.clone(), guard.peers.get(&lower).cloned())
+    }
+
+    pub(super) fn snapshot_auth_and_fleet(
+        &self,
+    ) -> (Option<GatewayAuth>, Option<Arc<FleetRuntime>>) {
+        let guard = rwlock_read_or_recover(&self.state);
+        (guard.auth.clone(), guard.fleet.clone())
+    }
+
+    pub(super) fn get_peer(&self, name: &str) -> Option<Arc<PreparedPeer>> {
+        let lower = name.to_ascii_lowercase();
+        rwlock_read_or_recover(&self.state)
+            .peers
+            .get(&lower)
+            .cloned()
+    }
+
+    pub(super) fn get_default_peer(&self) -> Option<Arc<PreparedPeer>> {
+        let guard = rwlock_read_or_recover(&self.state);
+        let def = guard.default_peer.as_deref()?;
+        guard.peers.get(&def.to_ascii_lowercase()).cloned()
     }
 
     fn auth(&self) -> Option<GatewayAuth> {
@@ -288,11 +332,15 @@ impl GatewayPeerTable {
     }
 
     pub fn status_snapshot(&self) -> GatewayStatusSnapshot {
-        let (default_peer, token_broker, peer_arcs) = {
+        let (default_peer, token_broker, fleet_enabled, fleet_mode, fleet_surface, peer_arcs) = {
             let guard = rwlock_read_or_recover(&self.state);
+            let active_fleet = guard.fleet.as_ref().filter(|f| f.config.enabled);
             (
                 guard.default_peer.clone(),
                 guard.auth.is_some(),
+                active_fleet.is_some(),
+                active_fleet.map(|f| f.config.mode.as_str()),
+                active_fleet.map(|f| f.config.surface.as_str()),
                 guard.peers.values().cloned().collect::<Vec<_>>(),
             )
         };
@@ -303,6 +351,9 @@ impl GatewayPeerTable {
             ok: true,
             default_peer,
             token_broker,
+            fleet_enabled,
+            fleet_mode,
+            fleet_surface,
             peers,
         }
     }
@@ -312,16 +363,29 @@ fn build_runtime_state(
     peers: &[GatewayPeer],
     default_peer: Option<&str>,
     auth_token_file: Option<&std::path::Path>,
+    fleet_cfg: Option<&FleetConfig>,
     prev_peers: Option<&HashMap<String, Arc<PreparedPeer>>>,
+    prev_fleet: Option<&FleetRuntime>,
 ) -> Result<GatewayRuntimeState> {
     let auth = auth_token_file.map(GatewayAuth::from_file).transpose()?;
-    build_runtime_state_with_auth(peers, default_peer, auth, prev_peers)
+    let fleet = match fleet_cfg {
+        Some(fc) if fc.enabled => {
+            ensure!(
+                auth.is_some(),
+                "gateway fleet.enabled requires auth_token_file (Token Broker)"
+            );
+            Some(Arc::new(FleetRuntime::new(fc.clone(), prev_fleet)?))
+        }
+        _ => None,
+    };
+    build_runtime_state_with_auth(peers, default_peer, auth, fleet, prev_peers)
 }
 
 fn build_runtime_state_with_auth(
     peers: &[GatewayPeer],
     default_peer: Option<&str>,
     auth: Option<GatewayAuth>,
+    fleet: Option<Arc<FleetRuntime>>,
     prev_peers: Option<&HashMap<String, Arc<PreparedPeer>>>,
 ) -> Result<GatewayRuntimeState> {
     let gateway_auth_enabled = auth.is_some();
@@ -350,6 +414,7 @@ fn build_runtime_state_with_auth(
         peers: map,
         default_peer: canonical_default,
         auth,
+        fleet,
     })
 }
 
@@ -531,6 +596,7 @@ enum ParsedGatewayRequest {
         head_only: bool,
         auth_header: Option<String>,
     },
+    Fleet(FleetHttpRequest),
     Forward {
         peer_name: String,
         request_is_head: bool,
@@ -776,9 +842,39 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
+    if path_only == "/fleet/mcp" || path_only == "/fleet/mcp/" {
+        let body_framing = if has_transfer_encoding {
+            RequestBodyFraming::Chunked
+        } else if let Some(cl) = content_length
+            && cl > 0
+        {
+            RequestBodyFraming::ContentLength(cl)
+        } else {
+            RequestBodyFraming::None
+        };
+        let mut forward_headers = Vec::new();
+        for (lower, line) in &raw_headers {
+            // `/fleet/mcp` owns its outer tool surface (`fleet.surface`), so strip client
+            // `X-Reach-Surface` overrides to prevent desyncing Split/Unified enforcement.
+            if matches!(
+                lower.as_str(),
+                "x-reach-mode" | "x-reach-cwd" | "x-reach-max-output-tokens"
+            ) && let Some((name, val)) = line.split_once(':')
+            {
+                forward_headers.push((name.trim().to_owned(), val.trim().to_owned()));
+            }
+        }
+        return ParsedGatewayRequest::Fleet(FleetHttpRequest {
+            method: method.to_owned(),
+            body_framing,
+            auth_header,
+            forward_headers,
+        });
+    }
     let Some(after_prefix) = path_only.strip_prefix("/peers/") else {
         return ParsedGatewayRequest::NotFound(
-            "expected route '/peers/<peer_name>/<path>', '/status', or '/health'".to_owned(),
+            "expected route '/peers/<peer_name>/<path>', '/fleet/mcp', '/status', or '/health'"
+                .to_owned(),
         );
     };
     let (peer_name, sub_path) = match after_prefix.split_once('/') {
@@ -1009,6 +1105,9 @@ async fn handle_gateway_conn(
             write_http_json_response(&mut local, "404 Not Found", &body, head_method_prefix)
                 .await?;
             Ok(())
+        }
+        ParsedGatewayRequest::Fleet(fleet_req) => {
+            handle_fleet_request(local, table, fleet_req, body_tail, status, stop).await
         }
         ParsedGatewayRequest::Forward {
             peer_name,
@@ -1375,6 +1474,7 @@ Content-Length: 2\r\n\r\n";
                     listen: "0.0.0.0:0".parse().unwrap(),
                     default_peer: None,
                     auth_token_file: None,
+                    fleet: None,
                     peers: vec![],
                 },
                 None,
@@ -1776,6 +1876,7 @@ Content-Length: 2\r\n\r\n";
             name: "FriendBox".to_owned(),
             description: Some("v1".to_owned()),
             policy: NodePolicy::Full,
+            lease_epoch: 0,
             token_file: None,
             read_only_token_file: None,
             routes: vec![GatewayRoute::Tls {
@@ -1794,6 +1895,7 @@ Content-Length: 2\r\n\r\n";
             listen: "127.0.0.1:0".parse().unwrap(),
             default_peer: Some("friendbox".to_owned()),
             auth_token_file: None,
+            fleet: None,
             peers: vec![peer_v1.clone()],
         })
         .unwrap();
@@ -1845,6 +1947,7 @@ Content-Length: 2\r\n\r\n";
                 listen: "127.0.0.1:0".parse().unwrap(),
                 default_peer: Some("FRIENDBOX".to_owned()),
                 auth_token_file: None,
+                fleet: None,
                 peers: vec![peer_v2],
             })
             .unwrap();
@@ -1874,6 +1977,7 @@ Content-Length: 2\r\n\r\n";
             name: "FriendBox".to_owned(),
             description: Some("local".to_owned()),
             policy: NodePolicy::Full,
+            lease_epoch: 0,
             token_file: None,
             read_only_token_file: None,
             routes: vec![GatewayRoute::Local {
@@ -1928,6 +2032,7 @@ Content-Length: 2\r\n\r\n";
             name: name.to_owned(),
             description: None,
             policy,
+            lease_epoch: 0,
             token_file: Some(full_file.clone()),
             read_only_token_file: Some(ro_file.clone()),
             routes: vec![GatewayRoute::Local {
@@ -1941,6 +2046,7 @@ Content-Length: 2\r\n\r\n";
             listen: "127.0.0.1:0".parse().unwrap(),
             default_peer: Some("desk".to_owned()),
             auth_token_file: Some(auth_file),
+            fleet: None,
             peers: vec![mk_peer("Desk", NodePolicy::ReadOnly)],
         };
         let table = GatewayPeerTable::from_config(&cfg).unwrap();
@@ -1955,6 +2061,7 @@ Content-Length: 2\r\n\r\n";
             name: "Unbrokered".to_owned(),
             description: None,
             policy: NodePolicy::Full,
+            lease_epoch: 0,
             token_file: None,
             read_only_token_file: None,
             routes: vec![GatewayRoute::Local {
@@ -2014,10 +2121,12 @@ Content-Length: 2\r\n\r\n";
             listen: "127.0.0.1:0".parse().unwrap(),
             default_peer: None,
             auth_token_file: None,
+            fleet: None,
             peers: vec![GatewayPeer {
                 name: "broken".to_owned(),
                 description: None,
                 policy: NodePolicy::Full,
+                lease_epoch: 0,
                 token_file: None,
                 read_only_token_file: None,
                 routes: vec![GatewayRoute::Local {

@@ -185,3 +185,167 @@ pub(super) fn sensitive_mutation_rule(path: &Path) -> Option<&'static str> {
     }
     None
 }
+
+/// Inspect up to 64 KiB of a `.git/config` file for embedded credentials or auth tokens.
+fn has_sensitive_git_config_tokens(path: &Path) -> bool {
+    use std::io::Read as _;
+    const MAX_GIT_CONFIG_SCAN: u64 = 64 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    // Fail closed if `.git/config` exceeds 64 KiB so secrets past the scan window cannot slip through.
+    if meta.len() > MAX_GIT_CONFIG_SCAN {
+        return true;
+    }
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_GIT_CONFIG_SCAN as usize));
+    if f.take(MAX_GIT_CONFIG_SCAN + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    if (buf.len() as u64) > MAX_GIT_CONFIG_SCAN {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("extraheader")
+        || lower.contains("authorization:")
+        || lower.contains("password=")
+        || lower.contains("password =")
+        || text.contains("ghp_")
+        || text.contains("gho_")
+        || text.contains("ghu_")
+        || text.contains("ghs_")
+        || text.contains("ghr_")
+        || text.contains("github_pat_")
+        || text.contains("sk-")
+        || text.contains("npm_")
+    {
+        return true;
+    }
+    // Check embedded URL credentials (`https://user:pass@host` or `https://token@host`).
+    for scheme in ["https://", "http://"] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(scheme) {
+            let after = &rest[pos + scheme.len()..];
+            let authority_end = after
+                .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+                .unwrap_or(after.len());
+            let authority = &after[..authority_end];
+            if let Some(at_pos) = authority.find('@')
+                && at_pos > 0
+            {
+                return true;
+            }
+            rest = &after[authority_end..];
+        }
+    }
+    false
+}
+
+/// Detect sensitive credential/secret files when `protect_sensitive_reads` is enabled.
+/// Explicitly allows template files (`.env.example`, `.env.sample`, `.env.template`) and
+/// public SSH keys (`id_*.pub`), and permits clean `.git/config` files that embed no tokens.
+pub(super) fn sensitive_read_rule(path: &Path) -> Option<&'static str> {
+    let base_os = path.file_name()?;
+    let base = base_os.to_string_lossy();
+    let lower = base.to_ascii_lowercase();
+
+    // 1. `.env` and `.env.*` (except safe template examples).
+    if lower == ".env" || lower.starts_with(".env.") {
+        if matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        ) {
+            return None;
+        }
+        return Some(".env*");
+    }
+
+    // 2. Private SSH keys (allow `.pub` public keys). Also cover any `.ssh/id_*` private key.
+    let in_ssh_dir = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".ssh"));
+    if !lower.ends_with(".pub")
+        && ((in_ssh_dir && lower.starts_with("id_"))
+            || lower == "id_rsa"
+            || lower == "id_ed25519"
+            || lower == "id_ecdsa"
+            || lower == "id_dsa"
+            || lower.starts_with("id_rsa.")
+            || lower.starts_with("id_ed25519.")
+            || lower.starts_with("id_ecdsa.")
+            || lower.starts_with("id_dsa."))
+    {
+        return Some("private SSH key");
+    }
+
+    // 3. Well-known credential filenames & key/cert extensions.
+    if matches!(
+        lower.as_str(),
+        ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".htpasswd"
+            | ".git-credentials"
+            | ".envrc"
+            | "secrets.json"
+            | "secret.json"
+            | "secrets.yaml"
+            | "secret.yaml"
+            | "secrets.yml"
+            | "secret.yml"
+            | "secrets.toml"
+            | "secret.toml"
+            | "secrets.env"
+            | "secret.env"
+    ) {
+        return Some("sensitive credential file");
+    }
+    if matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx")
+    ) {
+        return Some("private key/keystore extension");
+    }
+
+    // 4. Sensitive credential directories (`.aws`, `.gnupg`, `.kube`, `.docker/config.json`)
+    //    and token-bearing `.git/config`.
+    let mut prev1: Option<std::borrow::Cow<'_, str>> = None;
+    for comp in path.components() {
+        let Component::Normal(os) = comp else {
+            continue;
+        };
+        let cur = os.to_string_lossy();
+        if comp_eq(&cur, ".aws") || comp_eq(&cur, ".gnupg") || comp_eq(&cur, ".kube") {
+            return Some("sensitive credential directory");
+        }
+        if let Some(p1) = prev1.as_deref() {
+            if comp_eq(p1, ".docker") && comp_eq(&cur, "config.json") {
+                return Some(".docker/config.json");
+            }
+            if comp_eq(p1, ".git")
+                && comp_eq(&cur, "config")
+                && has_sensitive_git_config_tokens(path)
+            {
+                return Some("token-bearing .git/config");
+            }
+        }
+        prev1 = Some(cur);
+    }
+
+    None
+}

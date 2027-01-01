@@ -12,6 +12,10 @@ use std::{
 };
 
 const MAX_CONNECT_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_GATEWAY_TOKEN_BYTES: u64 = 4 * 1024;
+const MAX_GATEWAY_STATUS_BYTES: usize = 256 * 1024;
+const MAX_GATEWAYS_PROBED: usize = 8;
+const GATEWAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 const DEFAULT_SELF_SIGNED_DAYS: u32 = 3650;
 const MAX_SELF_SIGNED_DAYS: u32 = 36_500;
 
@@ -268,8 +272,15 @@ pub(super) async fn put_connect_config(
     )
     .await
     .map_err(map_connect_lock_error)?;
-    let check_out = tokio::task::spawn_blocking(move || {
-        commit_connect_config_atomic(&home, &pretty, check_out)
+    let home_reload = home.clone();
+    let (check_out, reloaded) = tokio::task::spawn_blocking(move || {
+        let out = commit_connect_config_atomic(&home, &pretty, check_out)?;
+        let reloaded = if home_reload.connect_pid_file().is_file() {
+            connect_bridge::connect_reload(&home_reload).is_ok()
+        } else {
+            false
+        };
+        Ok::<_, ApiError>((out, reloaded))
     })
     .await
     .map_err(internal)??;
@@ -277,8 +288,269 @@ pub(super) async fn put_connect_config(
     Ok(Json(json!({
         "ok": true,
         "saved": true,
+        "reloaded": reloaded,
         "check_output": check_out,
     })))
+}
+
+fn read_gateway_bearer_token(
+    home: &ReachHome,
+    raw_path: &str,
+) -> std::result::Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("empty auth_token_file".to_owned());
+    }
+    let candidate = Path::new(trimmed);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        home.root().join(candidate)
+    };
+    let mut file = crate::changes::open_regular_read(&path, true)
+        .map_err(|_| "failed to open gateway auth token file".to_owned())?;
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_GATEWAY_TOKEN_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "failed to read gateway auth token file".to_owned())?;
+    if (buf.len() as u64) > MAX_GATEWAY_TOKEN_BYTES {
+        return Err("gateway auth token file exceeds 4 KiB cap".to_owned());
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| "gateway auth token file is not valid UTF-8".to_owned())?;
+    let token = text.trim();
+    if token.is_empty() || !token.bytes().all(|b| b > 0x20 && b < 0x7f) {
+        return Err("gateway auth token contains invalid characters".to_owned());
+    }
+    Ok(token.to_owned())
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let crlf = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if pos.checked_add(chunk_len)?.checked_add(2)? > raw.len() {
+            return None;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_GATEWAY_STATUS_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    None
+}
+
+async fn fetch_loopback_gateway_status(
+    addr: std::net::SocketAddr,
+    bearer: Option<&str>,
+) -> std::result::Result<Value, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    if !addr.ip().is_loopback() {
+        return Err("refusing non-loopback gateway listen address".to_owned());
+    }
+    let mut stream =
+        tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| "gateway status probe timed out".to_owned())?
+            .map_err(|_| "gateway listener is unreachable".to_owned())?;
+
+    let host_hdr = match addr.ip() {
+        std::net::IpAddr::V6(_) => format!("[{}]:{}", addr.ip(), addr.port()),
+        std::net::IpAddr::V4(_) => addr.to_string(),
+    };
+    let mut req = format!(
+        "GET /status HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "gateway status write timed out".to_owned())?
+        .map_err(|_| "gateway status write failed".to_owned())?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let read_res = tokio::time::timeout(GATEWAY_PROBE_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            if raw.len().saturating_add(n) > MAX_GATEWAY_STATUS_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "gateway status response exceeded 256 KiB cap",
+                ));
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err("failed to read gateway status response".to_owned()),
+        Err(_) => return Err("gateway status read timed out".to_owned()),
+    }
+
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("malformed HTTP response from gateway".to_owned());
+    };
+    let header_str = std::str::from_utf8(&raw[..hdr_end])
+        .map_err(|_| "non-UTF-8 HTTP headers from gateway".to_owned())?;
+    let mut lines = header_str.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line from gateway".to_owned())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status code from gateway".to_owned())?;
+    if status_code != 200 {
+        return Err(format!("gateway /status returned HTTP {status_code}"));
+    }
+    let is_chunked = lines.any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body_slice = &raw[hdr_end + 4..];
+    let decoded;
+    let body = if is_chunked {
+        decoded = decode_chunked_body(body_slice)
+            .ok_or_else(|| "malformed chunked gateway /status body".to_owned())?;
+        decoded.as_slice()
+    } else {
+        body_slice
+    };
+    serde_json::from_slice::<Value>(body)
+        .map_err(|_| "invalid JSON payload from gateway /status".to_owned())
+}
+
+pub(super) async fn gateway_status(State(admin): State<Admin>) -> ApiResult {
+    let home = home_from_admin(&admin);
+    let specs = tokio::task::spawn_blocking(move || {
+        let (_, cfg_opt) = read_connect_config_state(&home.connect_config_file());
+        let mut out = Vec::new();
+        let Some(endpoints) = cfg_opt
+            .as_ref()
+            .and_then(|v| v.get("endpoints"))
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for ep in endpoints.iter() {
+            if out.len() >= MAX_GATEWAYS_PROBED {
+                break;
+            }
+            if ep.get("kind").and_then(Value::as_str) != Some("gateway") {
+                continue;
+            }
+            let name = ep
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("gateway")
+                .to_owned();
+            let listen = ep
+                .get("listen")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let bearer_res = match ep.get("auth_token_file").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    read_gateway_bearer_token(&home, raw).map(Some)
+                }
+                _ => Ok(None),
+            };
+            out.push((name, listen, bearer_res));
+        }
+        out
+    })
+    .await
+    .map_err(internal)?;
+
+    let total = specs.len();
+    let mut results: Vec<Option<Value>> = vec![None; total];
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, (name, listen, bearer_res)) in specs.into_iter().enumerate() {
+        let parsed_addr = listen.parse::<std::net::SocketAddr>();
+        match (parsed_addr, bearer_res) {
+            (Err(_), _) => {
+                results[idx] = Some(json!({
+                    "name": name,
+                    "listen": listen,
+                    "reachable": false,
+                    "error": "invalid gateway listen address",
+                    "status": Value::Null,
+                }));
+            }
+            (Ok(addr), _) if !addr.ip().is_loopback() => {
+                results[idx] = Some(json!({
+                    "name": name,
+                    "listen": listen,
+                    "reachable": false,
+                    "error": "refusing non-loopback gateway listen address",
+                    "status": Value::Null,
+                }));
+            }
+            (Ok(_), Err(err)) => {
+                results[idx] = Some(json!({
+                    "name": name,
+                    "listen": listen,
+                    "reachable": false,
+                    "error": err,
+                    "status": Value::Null,
+                }));
+            }
+            (Ok(addr), Ok(bearer)) => {
+                join_set.spawn(async move {
+                    let entry = match fetch_loopback_gateway_status(addr, bearer.as_deref()).await {
+                        Ok(status) => json!({
+                            "name": name,
+                            "listen": listen,
+                            "reachable": true,
+                            "status": status,
+                        }),
+                        Err(err) => json!({
+                            "name": name,
+                            "listen": listen,
+                            "reachable": false,
+                            "error": err,
+                            "status": Value::Null,
+                        }),
+                    };
+                    (idx, entry)
+                });
+            }
+        }
+    }
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, entry)) = joined
+            && idx < results.len()
+        {
+            results[idx] = Some(entry);
+        }
+    }
+    let gateways: Vec<Value> = results.into_iter().flatten().collect();
+
+    Ok(Json(json!({ "gateways": gateways })))
 }
 
 async fn run_connect_action(admin: Admin, action: &'static str) -> ApiResult {

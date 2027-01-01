@@ -690,3 +690,381 @@ async fn antigravity_wait_proc_respects_wire_cap_without_explicit_max_output_tok
     );
     let _ = tool(&f, &f.a, "Cancel", json!({ "id": proc_id })).await;
 }
+
+#[tokio::test]
+async fn coding_agent_differentiated_truncation_clamps_llm_max_output_tokens_and_respects_header() {
+    let f = fixture(240);
+    let (tok_codex, tok_claude) = {
+        let mut store = Store::load(&f.auth).unwrap();
+        let (_, codex) = store
+            .issue("codex-user", "Codex", vec!["*".into()], Some(600))
+            .unwrap();
+        let (_, claude) = store
+            .issue("claude-user", "Claude", vec!["*".into()], Some(600))
+            .unwrap();
+        store.save(&f.auth).unwrap();
+        (codex, claude)
+    };
+
+    // Initialize three distinct coding agents: Antigravity, Codex, Claude Code.
+    init_client(&f, &f.a, "antigravity", None).await;
+    init_client(&f, &tok_codex, "openai-codex", None).await;
+    init_client(&f, &tok_claude, "claude-code", None).await;
+
+    let big_code = r#"
+        let s = "";
+        for (let i = 0; i < 900; i++) {
+            s += `row_${i}_payload_abcdefghijklmnopqrstuvwxyz0123456789\n`;
+        }
+        return s;
+    "#;
+
+    // 1. Antigravity LLM requesting 30,000 tokens is hard-clamped to 2,200 (<= 9,200 B wire cap).
+    let agy_resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": big_code, "max_output_tokens": 30_000 }),
+    )
+    .await;
+    let agy_txt = result_text(&agy_resp);
+    assert!(
+        agy_txt.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES + 256,
+        "Antigravity per-call max_output_tokens=30000 must clamp to conservative envelope: {} B",
+        agy_txt.len()
+    );
+    assert!(
+        agy_txt.contains("load(\"_out_"),
+        "Antigravity clamped output must spill cleanly to _out_N: {agy_txt}"
+    );
+
+    // 2. Codex LLM requesting 25,000 tokens is also hard-clamped to 2,200 (<= 9,200 B wire cap).
+    let codex_resp = tool(
+        &f,
+        &tok_codex,
+        "Exec",
+        json!({ "code": big_code, "max_output_tokens": 25_000 }),
+    )
+    .await;
+    let codex_txt = result_text(&codex_resp);
+    assert!(
+        codex_txt.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES + 256,
+        "Codex per-call max_output_tokens=25000 must clamp to 2,200 tokens: {} B",
+        codex_txt.len()
+    );
+
+    // 3. Claude Code defaults to 6,000 tokens (~24 KiB) and clamps LLM 40,000 -> 10,000 (~40 KiB),
+    //    returning significantly more inline content than Antigravity/Codex while staying bounded.
+    let claude_default = tool(&f, &tok_claude, "Exec", json!({ "code": big_code })).await;
+    let claude_default_txt = result_text(&claude_default);
+    assert!(
+        claude_default_txt.len() > 16_000 && claude_default_txt.len() <= 24_500,
+        "Claude Code default should budget ~24 KiB, got {} B",
+        claude_default_txt.len()
+    );
+    let claude_clamped = tool(
+        &f,
+        &tok_claude,
+        "Exec",
+        json!({ "code": big_code, "max_output_tokens": 40_000 }),
+    )
+    .await;
+    let claude_clamped_txt = result_text(&claude_clamped);
+    assert!(
+        claude_clamped_txt.len() > 30_000 && claude_clamped_txt.len() <= 40_600,
+        "Claude Code explicit 40k should clamp to 10k (~40 KiB), got {} B",
+        claude_clamped_txt.len()
+    );
+
+    // 4. Operator HTTP header override (`X-Reach-Max-Output-Tokens: 12000`) overrides Antigravity auto-cap.
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 999,
+        "method": "tools/call",
+        "params": {
+            "name": "Exec",
+            "arguments": { "code": big_code }
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:1")
+        .header("authorization", format!("Bearer {}", f.a))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("x-reach-max-output-tokens", "12000")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    let header_txt = result_text(&parsed);
+    assert!(
+        header_txt.len() > 20_000,
+        "explicit X-Reach-Max-Output-Tokens header must override auto agent cap, got {} B",
+        header_txt.len()
+    );
+
+    // 5. Monotonicity with `X-Reach-Max-Output-Tokens`:
+    //    (a) Tighter header (`1500`) + LLM `max_output_tokens: 30000` still clamps to Antigravity's 2,200 cap.
+    //    (b) Raised header (`12000`) + LLM `max_output_tokens: 40000` clamps monotonically to 12,000 (~48 KiB), not 40,000.
+    let call_with_header = |hdr: &'static str, explicit_tok: usize| {
+        let app = f.app.clone();
+        let token = f.a.clone();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1000 + explicit_tok,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": { "code": big_code, "max_output_tokens": explicit_tok }
+            }
+        });
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:1")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("x-reach-max-output-tokens", hdr)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let raw = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&raw).unwrap();
+            result_text(&parsed).to_owned()
+        }
+    };
+
+    let tight_hdr_txt = call_with_header("1500", 30_000).await;
+    assert!(
+        tight_hdr_txt.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES + 256,
+        "tighter header 1500 + LLM 30000 must still clamp at Antigravity ceiling, got {} B",
+        tight_hdr_txt.len()
+    );
+
+    let big_code_60k = r#"
+        let s = "";
+        for (let i = 0; i < 2000; i++) {
+            s += `row_${i}_payload_abcdefghijklmnopqrstuvwxyz0123456789_0123456789\n`;
+        }
+        return s;
+    "#;
+    let raised_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:1")
+        .header("authorization", format!("Bearer {}", f.a))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("x-reach-max-output-tokens", "12000")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1002,
+                "method": "tools/call",
+                "params": {
+                    "name": "Exec",
+                    "arguments": { "code": big_code_60k, "max_output_tokens": 40_000 }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let raised_res = f.app.clone().oneshot(raised_req).await.unwrap();
+    assert_eq!(raised_res.status(), StatusCode::OK);
+    let raised_raw = axum::body::to_bytes(raised_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let raised_parsed: Value = serde_json::from_slice(&raised_raw).unwrap();
+    let raised_txt = result_text(&raised_parsed);
+    assert!(
+        raised_txt.len() > 30_000 && raised_txt.len() <= 49_000,
+        "raised header 12000 + LLM 40000 must clamp monotonically to ~48 KiB (12000 tok), got {} B",
+        raised_txt.len()
+    );
+}
+
+#[tokio::test]
+async fn tools_list_annotates_host_max_output_tokens_and_outer_aliases_work_symmetrically() {
+    let f = fixture(240);
+    let (tok_claude, tok_generic) = {
+        let mut store = Store::load(&f.auth).unwrap();
+        let (_, claude) = store
+            .issue("list-claude", "Claude", vec!["*".into()], Some(600))
+            .unwrap();
+        let (_, generic) = store
+            .issue("list-generic", "Generic", vec!["*".into()], Some(600))
+            .unwrap();
+        store.save(&f.auth).unwrap();
+        (claude, generic)
+    };
+
+    init_client(&f, &f.a, "antigravity", None).await;
+    init_client(&f, &tok_claude, "claude-code", None).await;
+    init_client(&f, &tok_generic, "custom-runner", None).await;
+
+    let max_tok_desc = |tools_resp: &Value, tool_name: &str| -> String {
+        tools_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing tool {tool_name}: {tools_resp}"))["inputSchema"]
+            ["properties"]["max_output_tokens"]["description"]
+            .as_str()
+            .expect("max_output_tokens description")
+            .to_owned()
+    };
+
+    let (st_agy, list_agy, _) = rpc(&f, Some(&f.a), "tools/list", json!({})).await;
+    assert_eq!(st_agy, StatusCode::OK);
+    assert_eq!(
+        max_tok_desc(&list_agy, "Exec"),
+        "Max tokens (default 2200; >2200 clamped)."
+    );
+    assert_eq!(
+        max_tok_desc(&list_agy, "Wait"),
+        "Max tokens (default 2200; >2200 clamped)."
+    );
+
+    let (st_cc, list_cc, _) = rpc(&f, Some(&tok_claude), "tools/list", json!({})).await;
+    assert_eq!(st_cc, StatusCode::OK);
+    assert_eq!(
+        max_tok_desc(&list_cc, "Exec"),
+        "Max tokens (default 6000; >10000 clamped)."
+    );
+
+    let (st_gen, list_gen, _) = rpc(&f, Some(&tok_generic), "tools/list", json!({})).await;
+    assert_eq!(st_gen, StatusCode::OK);
+    assert_eq!(
+        max_tok_desc(&list_gen, "Exec"),
+        "Max tokens (default 10000; >host cap clamped)."
+    );
+
+    // Outer symmetric aliases: Exec.timeout_s, Wait.timeout_ms/proc_id, Cancel.cell_id/proc_id.
+    let exec_ts = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": "return 'ok_timeout_s';", "timeout_s": 5 }),
+    )
+    .await;
+    assert!(result_text(&exec_ts).contains("ok_timeout_s"), "{exec_ts}");
+
+    // Exec timeout_s=0 or conflict with yield_ms must fail cleanly with InvalidArguments.
+    let exec_conflict = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": "return 1;", "yield_ms": 1000, "timeout_s": 5 }),
+    )
+    .await;
+    assert_eq!(exec_conflict["result"]["isError"], true, "{exec_conflict}");
+
+    // Yield a cell and cancel it via `cell_id` alias on `Cancel` (plus check Wait with `timeout_ms`).
+    let yielded = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": "await sleep(5000); return 'late';", "yield_ms": 200 }),
+    )
+    .await;
+    let cell_id = yielded_cell_id(&yielded);
+    let wait_alias = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({ "cell_id": cell_id, "timeout_ms": 100 }),
+    )
+    .await;
+    assert!(
+        result_text(&wait_alias).contains(&cell_id),
+        "Wait with cell_id + timeout_ms failed: {wait_alias}"
+    );
+    let cancel_alias = tool(&f, &f.a, "Cancel", json!({ "cell_id": cell_id })).await;
+    assert_ne!(
+        cancel_alias["result"]["isError"], true,
+        "Cancel with cell_id alias must succeed: {cancel_alias}"
+    );
+    let cancel_dup = tool(
+        &f,
+        &f.a,
+        "Cancel",
+        json!({ "id": cell_id, "cell_id": cell_id }),
+    )
+    .await;
+    assert_eq!(cancel_dup["result"]["isError"], true, "{cancel_dup}");
+
+    // Shared-credential stateless fallback: after `tok_generic` initialized as `custom-runner`
+    // (Generic), a stateless request carrying `User-Agent: codex/0.9.1` must NOT be clobbered
+    // by the cached Generic entry on either `tools/list` or `tools/call`.
+    let ua_list_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:1")
+        .header("authorization", format!("Bearer {tok_generic}"))
+        .header("user-agent", "codex/0.9.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":77,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let ua_list_res = f.app.clone().oneshot(ua_list_req).await.unwrap();
+    assert_eq!(ua_list_res.status(), StatusCode::OK);
+    let ua_list_raw = axum::body::to_bytes(ua_list_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ua_list_json: Value = serde_json::from_slice(&ua_list_raw).unwrap();
+    assert_eq!(
+        max_tok_desc(&ua_list_json, "Exec"),
+        "Max tokens (default 2200; >2200 clamped)."
+    );
+
+    let ua_call_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:1")
+        .header("authorization", format!("Bearer {tok_generic}"))
+        .header("user-agent", "codex/0.9.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 78,
+                "method": "tools/call",
+                "params": {
+                    "name": "Exec",
+                    "arguments": {
+                        "code": "let s = ''; for (let i = 0; i < 900; i++) s += `r_${i}_abcdefghijklmnopqrstuvwxyz0123456789\\n`; return s;",
+                        "max_output_tokens": 30000
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ua_call_res = f.app.clone().oneshot(ua_call_req).await.unwrap();
+    assert_eq!(ua_call_res.status(), StatusCode::OK);
+    let ua_call_raw = axum::body::to_bytes(ua_call_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ua_call_json: Value = serde_json::from_slice(&ua_call_raw).unwrap();
+    let ua_call_txt = result_text(&ua_call_json);
+    assert!(
+        ua_call_txt.len() <= crate::code_mode::output::ANTIGRAVITY_CONSERVATIVE_RAW_BYTES + 256,
+        "shared-credential stateless Codex UA must stay clamped at 2200 tokens, got {} B",
+        ua_call_txt.len()
+    );
+}

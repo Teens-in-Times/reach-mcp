@@ -261,8 +261,8 @@
 
   const REQUIRE_HINTS = setPrototypeOf(
     {
-      fs: "Use `tools.read`, `tools.write`, `tools.edit`, `tools.delete`, `tools.rename`, `tools.glob`, or `tools.grep` instead of `require('fs')`.",
-      "fs/promises": "Use `tools.read`, `tools.write`, `tools.edit`, `tools.delete`, `tools.rename`, `tools.glob`, or `tools.grep` instead of `require('fs/promises')`.",
+      fs: "Use `tools.read`, `tools.write`, `tools.edit`, `tools.delete`, `tools.glob`, or `tools.grep` instead of `require('fs')`.",
+      "fs/promises": "Use `tools.read`, `tools.write`, `tools.edit`, `tools.delete`, `tools.glob`, or `tools.grep` instead of `require('fs/promises')`.",
       child_process: "Use `tools.shell(...)` or `tools.proc_open(...)` instead of `require('child_process')`.",
       os: "Use `process.platform`, `await tools.info()`, or `await tools.shell(...)` instead of `require('os')`.",
       http: "Network modules are unavailable in the V8 sandbox; use `tools.shell(...)` for HTTP calls.",

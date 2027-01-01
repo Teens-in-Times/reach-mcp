@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 pub(super) const SH_INLINE_STREAM_LIMIT: usize = 64 * 1024;
 pub(super) const SH_JSON_INLINE_LIMIT: usize = 512 * 1024;
+/// Upper bound for exempting valid JSON stdout from compaction (covers >512 KiB JSON so it
+/// falls cleanly through to pure-stdout `_out_N` spill + `r.json()` recovery).
+pub(super) const SH_JSON_COMPACT_EXEMPT_LIMIT: usize = 2 * 1024 * 1024;
 pub(super) const SH_QUIET_TAIL_LINES: usize = 5;
 
 /// Returns true when `s` trimmed looks like a JSON object/array and parses as valid JSON.

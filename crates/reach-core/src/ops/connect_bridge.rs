@@ -328,6 +328,17 @@ pub fn connect_stop(home: &ReachHome) -> Result<String> {
     run_connect_args(&bin, &args, TIMEOUT_STOP)
 }
 
+/// Trigger in-place hot reload via `reach-connect --home <home> reload`.
+pub fn connect_reload(home: &ReachHome) -> Result<String> {
+    let bin = require_connect_bin()?;
+    let args = vec![
+        "--home".into(),
+        home.root().as_os_str().to_os_string(),
+        "reload".into(),
+    ];
+    run_connect_args(&bin, &args, TIMEOUT_FAST)
+}
+
 /// Validate a `connect.json` file using `reach-connect check --config <path>`.
 pub fn connect_check_file(path: &Path) -> Result<String> {
     let bin = require_connect_bin()?;

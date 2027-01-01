@@ -1,10 +1,9 @@
-//! Engine handlers for cold `transfer` and `git` primitives, plus `read(..., { download_ticket })`.
-use super::{Context, blocking};
+//! Engine handlers for cold `transfer` primitive.
+use super::Context;
 use crate::{
     error::{Code, Failure, Result},
-    files::{self as file_ops, ReadEntry},
-    operation::{GitArgs, TransferArgs},
-    policy::Policy,
+    files as file_ops,
+    operation::TransferArgs,
     results::TransferReply,
 };
 use std::{fs, io::Read, path::Path};
@@ -132,78 +131,6 @@ impl Context<'_> {
                 "unknown transfer action '{other}'; expected one of: download_ticket, revoke, upload_hint"
             ))),
         }
-    }
-
-    pub(crate) async fn git(self, a: GitArgs) -> Result<file_ops::git::GitReply> {
-        self.hand.audit.telemetry().record_git_call();
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        let req_cwd = a.cwd.clone();
-        let (cwd, policy) = blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = super::Hand::resolve_cwd_blocking_with_mode(
-                &config,
-                &base_policy,
-                req_cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-                false,
-            )?;
-            Ok((cwd, policy))
-        })
-        .await?;
-        file_ops::git::run_git_op(&cwd, &policy, &a).await
-    }
-}
-
-/// Attaches a short-lived `/transfer/<ticket>` path to media/binary `ReadEntry` results when
-/// `download_ticket: true` was requested. Checks entry variant BEFORE issuing a ticket so
-/// non-media reads never consume a ticket slot.
-pub(super) fn attach_download_ticket_if_requested(
-    entry: &mut ReadEntry,
-    cwd: &Path,
-    raw_path: &str,
-    policy: &Policy,
-    tickets: &crate::transfer::TransferTicketStore,
-    credential_id: &str,
-) {
-    let entry_path = match entry {
-        ReadEntry::Image(i) => i.path.to_string_lossy().into_owned(),
-        ReadEntry::Audio(a) => a.path.to_string_lossy().into_owned(),
-        ReadEntry::Blob(b) => b.path.to_string_lossy().into_owned(),
-        ReadEntry::MediaMeta(m) => m.path.to_string_lossy().into_owned(),
-        ReadEntry::BinaryChunk(c) => c.path.to_string_lossy().into_owned(),
-        _ => return,
-    };
-    let target_str = if entry_path.is_empty() {
-        raw_path
-    } else {
-        entry_path.as_str()
-    };
-    let resolved = file_ops::resolve(cwd, target_str);
-    let Ok(canon) = policy.check_canonical(&resolved) else {
-        return;
-    };
-    let Ok(meta) = fs::metadata(&canon) else {
-        return;
-    };
-    if !meta.is_file() {
-        return;
-    }
-    let Ok((rec, _)) = tickets.issue(canon, Some(credential_id.to_owned()), None) else {
-        return;
-    };
-    let dl = format!("/transfer/{}", rec.ticket);
-    match entry {
-        ReadEntry::Image(i) => i.download_path = Some(dl),
-        ReadEntry::Audio(a) => a.download_path = Some(dl),
-        ReadEntry::Blob(b) => b.download_path = Some(dl),
-        ReadEntry::MediaMeta(m) => m.download_path = Some(dl),
-        ReadEntry::BinaryChunk(c) => c.download_path = Some(dl),
-        _ => {}
     }
 }
 

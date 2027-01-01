@@ -5,7 +5,11 @@
 //! the final output within `FINISHED_CELL_TTL`.
 use crate::{
     audit::Audit,
-    code_mode::{output::RawSnapshot, types::CellStatus},
+    code_mode::{
+        output::RawSnapshot,
+        telemetry::{CellTelemetryRecord, CellTelemetryStore},
+        types::CellStatus,
+    },
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -16,6 +20,39 @@ pub(super) const MAX_FINISHED_CELLS_PER_PRINCIPAL: usize = 32;
 pub(super) const MAX_FINISHED_CELLS_GLOBAL: usize = 128;
 pub(super) const MAX_FINISHED_CELL_BYTES_GLOBAL: usize = 32 * 1024 * 1024;
 
+/// Deferred cell telemetry flushed once when a parked `FinishedCell` is consumed via `Wait`,
+/// or flushed with actual delivered bytes if the parked cell expires/evicts unconsumed.
+pub(super) struct PendingParkedTelemetry {
+    store: Arc<CellTelemetryStore>,
+    record: Option<CellTelemetryRecord>,
+}
+
+impl PendingParkedTelemetry {
+    pub(super) fn new(store: Arc<CellTelemetryStore>, record: CellTelemetryRecord) -> Self {
+        Self {
+            store,
+            record: Some(record),
+        }
+    }
+
+    pub(super) fn finish_consumed(&mut self, delivered_bytes: usize, spilled: bool) {
+        if let Some(mut rec) = self.record.take() {
+            rec.returned_bytes = rec.returned_bytes.saturating_add(delivered_bytes);
+            rec.raw_intermediate_bytes = rec.raw_intermediate_bytes.max(rec.returned_bytes);
+            rec.spilled = rec.spilled || spilled;
+            self.store.record(rec);
+        }
+    }
+}
+
+impl Drop for PendingParkedTelemetry {
+    fn drop(&mut self) {
+        if let Some(rec) = self.record.take() {
+            self.store.record(rec);
+        }
+    }
+}
+
 pub(super) struct FinishedCell {
     pub(super) owner: String,
     pub(super) cell_id: String,
@@ -25,6 +62,7 @@ pub(super) struct FinishedCell {
     pub(super) approx_bytes: usize,
     pub(super) finished_at: tokio::time::Instant,
     pub(super) audit: Option<Arc<Audit>>,
+    pub(super) pending_telemetry: Option<PendingParkedTelemetry>,
 }
 
 /// Bounded per-principal + global FIFO cache holding finished yielded-cell outputs after their

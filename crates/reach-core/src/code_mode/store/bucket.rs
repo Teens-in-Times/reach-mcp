@@ -12,9 +12,9 @@ use std::{
 pub(in crate::code_mode) type StoreValueMap = HashMap<String, (common::SharedRawJson, usize)>;
 pub(in crate::code_mode) type SpillCacheMap = HashMap<String, Arc<SpillDecodedCache>>;
 
-pub(crate) const MAX_SPILL_SLOTS: usize = 4;
+pub(crate) const MAX_SPILL_SLOTS: usize = 12;
 pub(crate) const MAX_SPILL_BYTES: usize = 1024 * 1024;
-pub(crate) const SPILL_TTL: Duration = Duration::from_secs(600);
+pub(crate) const SPILL_TTL: Duration = Duration::from_secs(1800);
 
 #[derive(Clone)]
 pub(in crate::code_mode) struct SpillEntry {
@@ -436,32 +436,35 @@ mod tests {
             (Arc::new(rv), len)
         };
 
-        // Start with 3 spills: [_out_1, _out_2, _out_3]
-        for i in 1..=3 {
+        // Start with (MAX_SPILL_SLOTS - 1) spills: [_out_1 .. _out_{N-1}]
+        let pre = MAX_SPILL_SLOTS - 1;
+        for i in 1..=pre {
             let (raw, len) = mk_raw(&format!("payload_{i}"));
             let _ = bucket.spill_reversible(raw, len, &global);
         }
-        // Speculative commit4 (_out_4, evicts nothing) -> [_out_1, _out_2, _out_3, _out_4]
-        let (raw4, len4) = mk_raw("payload_4");
-        let commit4 = bucket.spill_reversible(raw4, len4, &global);
-        // Speculative commit5 (_out_5, evicts _out_1) -> [_out_2, _out_3, _out_4, _out_5]
-        let (raw5, len5) = mk_raw("payload_5");
-        let commit5 = bucket.spill_reversible(raw5, len5, &global);
+        // Speculative commit_n (_out_{N}, evicts nothing) -> [_out_1 .. _out_{N}]
+        let (raw_n, len_n) = mk_raw(&format!("payload_{MAX_SPILL_SLOTS}"));
+        let commit_n = bucket.spill_reversible(raw_n, len_n, &global);
+        // Speculative commit_n1 (_out_{N+1}, evicts _out_1) -> [_out_2 .. _out_{N+1}]
+        let (raw_n1, len_n1) = mk_raw(&format!("payload_{}", MAX_SPILL_SLOTS + 1));
+        let commit_n1 = bucket.spill_reversible(raw_n1, len_n1, &global);
         assert!(bucket.get_spill("_out_1", &global).0.is_none());
 
-        // commit4 rolls back first -> [_out_2, _out_3, _out_5] (3 entries, _out_2 still at front)
-        bucket.rollback_spill(commit4, &global);
-        // _out_6 enters (3 < 4 slots, evicts nothing) -> [_out_2, _out_3, _out_5, _out_6], spill_seq == 6
-        let (raw6, len6) = mk_raw("payload_6");
-        let _ = bucket.spill_reversible(raw6, len6, &global);
-        assert_eq!(bucket.spill_seq, 6);
+        // commit_n rolls back first -> [_out_2 .. _out_{N-1}, _out_{N+1}] (N-1 entries, _out_2 still at front)
+        bucket.rollback_spill(commit_n, &global);
+        // _out_{N+2} enters (N-1 < N slots, evicts nothing) -> [_out_2 .. _out_{N-1}, _out_{N+1}, _out_{N+2}]
+        let (raw_n2, len_n2) = mk_raw(&format!("payload_{}", MAX_SPILL_SLOTS + 2));
+        let _ = bucket.spill_reversible(raw_n2, len_n2, &global);
+        assert_eq!(bucket.spill_seq, (MAX_SPILL_SLOTS + 2) as u64);
 
-        // Now commit5 (_out_5) rolls back while spill_seq == 6 (`was_latest == false`),
+        // Now commit_n1 (_out_{N+1}) rolls back while spill_seq == N+2 (`was_latest == false`),
         // and _out_1 is contiguous with front _out_2 (1 + 1 == 2) -> _out_1 is restored cleanly!
-        bucket.rollback_spill(commit5, &global);
-        assert_eq!(bucket.spill_seq, 6);
+        bucket.rollback_spill(commit_n1, &global);
+        assert_eq!(bucket.spill_seq, (MAX_SPILL_SLOTS + 2) as u64);
         let keys: Vec<String> = bucket.spills.iter().map(|e| e.key.clone()).collect();
-        assert_eq!(keys, vec!["_out_1", "_out_2", "_out_3", "_out_6"]);
+        let mut expected: Vec<String> = (1..=pre).map(|i| format!("_out_{i}")).collect();
+        expected.push(format!("_out_{}", MAX_SPILL_SLOTS + 2));
+        assert_eq!(keys, expected);
         assert_eq!(bucket.spill_bytes, global.load(Ordering::Relaxed));
 
         // Verify drain_on_evict clears retained entries & spills immediately.

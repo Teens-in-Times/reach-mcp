@@ -101,7 +101,7 @@ pub(super) fn render_reply_outcome(
 
 fn resolve_wait_max_tokens(p: &Principal, server_default: usize, explicit: Option<usize>) -> usize {
     let effective_default = p.effective_max_output_tokens(server_default);
-    p.cap_explicit_max_output_tokens(explicit)
+    p.cap_explicit_max_output_tokens_with_default(explicit, server_default)
         .unwrap_or(effective_default)
         .clamp(
             crate::types::MIN_MAX_OUTPUT_TOKENS,
@@ -219,13 +219,42 @@ fn append_deadline_notice_bounded(text: String, max_tokens: usize, notice: &str)
     bound_wait_text(text, max_tokens, false, Some(notice))
 }
 
+fn normalize_outer_timeout_s(
+    arguments: &mut Value,
+    ms_key: &str,
+    tool_name: &str,
+) -> crate::error::Result<()> {
+    let Some(map) = arguments.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(raw) = map.remove("timeout_s") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let Some(secs) = raw.as_u64().filter(|&n| (1..=86_400).contains(&n)) else {
+        return Err(attach_signature(
+            crate::error::Failure::invalid(format!(
+                "`timeout_s` must be an integer 1..=86400 seconds (pass milliseconds via `{ms_key}`)."
+            )),
+            tool_name,
+        ));
+    };
+    let ms = secs
+        .saturating_mul(1_000)
+        .min(crate::code_mode::schema::MAX_YIELD_TIME_MS);
+    map.insert(ms_key.to_string(), Value::from(ms));
+    Ok(())
+}
+
 impl Hand {
     pub(super) fn decode_outer_op(
         &self,
         p: &Principal,
         surface: crate::types::ToolSurface,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> crate::error::Result<OuterOp> {
         let decode_outer = |err: serde_json::Error| {
             attach_signature(crate::error::Failure::invalid(err.to_string()), name)
@@ -245,10 +274,14 @@ impl Hand {
                     &[
                         ("yield_ms", "yield_time_ms"),
                         ("yield_ms", "timeout_ms"),
+                        ("yield_ms", "timeout_s"),
                         ("yield_time_ms", "timeout_ms"),
+                        ("yield_time_ms", "timeout_s"),
+                        ("timeout_ms", "timeout_s"),
                     ],
                     name,
                 )?;
+                normalize_outer_timeout_s(&mut arguments, "yield_ms", name)?;
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
                 let read_only = if name == "Explore" {
@@ -263,9 +296,20 @@ impl Hand {
             "Wait" => {
                 reject_duplicate_aliases(
                     &arguments,
-                    &[("id", "cell_id"), ("wait_ms", "yield_time_ms")],
+                    &[
+                        ("id", "cell_id"),
+                        ("id", "proc_id"),
+                        ("cell_id", "proc_id"),
+                        ("wait_ms", "yield_time_ms"),
+                        ("wait_ms", "timeout_ms"),
+                        ("wait_ms", "timeout_s"),
+                        ("yield_time_ms", "timeout_ms"),
+                        ("yield_time_ms", "timeout_s"),
+                        ("timeout_ms", "timeout_s"),
+                    ],
                     name,
                 )?;
+                normalize_outer_timeout_s(&mut arguments, "wait_ms", name)?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
                 let target = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -300,6 +344,11 @@ impl Hand {
                 }
             }
             "Cancel" => {
+                reject_duplicate_aliases(
+                    &arguments,
+                    &[("id", "cell_id"), ("id", "proc_id"), ("cell_id", "proc_id")],
+                    name,
+                )?;
                 let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
                 let id = args.id.trim();
                 if crate::types::is_cell_id(id) {

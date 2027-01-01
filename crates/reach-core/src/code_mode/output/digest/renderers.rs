@@ -16,11 +16,109 @@ const LOG_PANIC_BLOCK_MAX_LINES: usize = 64;
 const LOG_ERR_BLOCK_MAX_LINES: usize = 14;
 const LOG_WARN_BLOCK_MAX_LINES: usize = 20;
 
-fn spill_footer(total_bytes: usize, total_lines: usize, kind: DocKind, key: &str) -> String {
+fn spill_footer(
+    total_bytes: usize,
+    total_lines: usize,
+    kind: DocKind,
+    key: &str,
+    can_jq: bool,
+) -> String {
+    let hint = if can_jq {
+        format!("load(\"{key}\", {{jq}}) or load(\"{key}\", {{query}})")
+    } else {
+        format!("load(\"{key}\", {{query}})")
+    };
     format!(
-        "\n... [{total_bytes} bytes ({total_lines} lines, {kind_str}) -> saved in load(\"{key}\"); filter in JS without re-running, or load(\"{key}\", {{query}})] ...",
+        "\n... [{total_bytes} bytes ({total_lines} lines, {kind_str}) -> saved in load(\"{key}\"); filter in JS without re-running, or {hint}] ...",
         kind_str = kind.as_str(),
     )
+}
+
+fn spill_section_footer(
+    total_bytes: usize,
+    total_lines: usize,
+    kind: DocKind,
+    key: &str,
+    section_name: &str,
+    can_jq: bool,
+) -> String {
+    let sec_json =
+        serde_json::to_string(section_name).unwrap_or_else(|_| format!("\"{section_name}\""));
+    let hint = if can_jq {
+        format!("load(\"{key}\", {{section: {sec_json}, jq}})")
+    } else {
+        format!("load(\"{key}\", {{section: {sec_json}, query}})")
+    };
+    format!(
+        "\n... [{total_bytes}B ({total_lines}L, {kind_str}) -> {hint}] ...",
+        kind_str = kind.as_str(),
+    )
+}
+
+/// Entry point called by `sections::budget_sections` for each oversized `=== <key> ===` section.
+/// Applies 7-class semantic distillation (JSON skeleton, BuildLog error blocks, Diff/Code/Markdown
+/// outline, Table sample) whenever `spill_key` is present and the section has sufficient budget,
+/// falling back seamlessly to `truncate_head_tail` for `DocKind::Flat` or tight budgets.
+pub(crate) fn render_spilled_section(
+    text: &str,
+    max_bytes: usize,
+    spill_key: Option<&str>,
+    section_name: &str,
+) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return close_and_trim_fence_bounded(text, max_bytes);
+    }
+    let Some(key) = spill_key else {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    };
+    if max_bytes < MIN_STRUCTURED_BUDGET_BYTES {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    }
+
+    let profile = DocProfile::analyze(text, None, true);
+    if profile.kind == DocKind::Flat {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    }
+
+    let footer = spill_section_footer(
+        profile.byte_len,
+        profile.line_count,
+        profile.kind,
+        key,
+        section_name,
+        profile.parsed_json.is_some(),
+    );
+    if footer.len() + 96 >= max_bytes {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    }
+    let body_budget = max_bytes - footer.len();
+
+    let body = match profile.kind {
+        DocKind::Json => render_json_digest(text, &profile, body_budget),
+        DocKind::Table => render_table_digest(text, &profile, body_budget),
+        DocKind::BuildLog => render_build_log_digest(text, &profile, body_budget),
+        DocKind::Markdown | DocKind::Code | DocKind::Diff => {
+            render_chunk_map_digest(text, &profile, body_budget)
+        }
+        DocKind::Flat => None,
+    };
+
+    let Some(mut rendered_body) = body else {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    };
+
+    rendered_body = close_and_trim_fence_bounded(&rendered_body, body_budget);
+    if rendered_body.is_empty() {
+        return close_and_trim_fence_bounded(&truncate_head_tail(text, max_bytes, None), max_bytes);
+    }
+
+    let mut out = String::with_capacity(rendered_body.len() + footer.len());
+    out.push_str(&rendered_body);
+    out.push_str(&footer);
+    close_and_trim_fence_bounded(&out, max_bytes)
 }
 
 /// Entry point called by `render_collected` when non-sectioned output exceeds budget.
@@ -62,7 +160,13 @@ pub(crate) fn render_spilled_with_profile(
         return truncate_head_tail(text, max_bytes, Some(key));
     }
 
-    let footer = spill_footer(profile.byte_len, profile.line_count, profile.kind, key);
+    let footer = spill_footer(
+        profile.byte_len,
+        profile.line_count,
+        profile.kind,
+        key,
+        profile.parsed_json.is_some(),
+    );
     if footer.len() + 96 >= max_bytes {
         return truncate_head_tail(text, max_bytes, Some(key));
     }

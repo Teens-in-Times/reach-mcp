@@ -22,6 +22,12 @@ enum OutputProfile {
     Generic,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ShellCommandHint<'a> {
+    Shell(&'a str),
+    Argv(&'a [String]),
+}
+
 /// Deterministically compacts verbose shell stdout when `compact == "auto"`.
 #[cfg(test)]
 pub fn compact_shell_output(
@@ -32,24 +38,66 @@ pub fn compact_shell_output(
     compact_shell_stream(command_hint, text, exit_code, false)
 }
 
+pub(crate) const COMPACT_DEFAULT_AUTO_MIN_BYTES: usize = 2_048;
+pub(crate) const COMPACT_EXPLICIT_AUTO_MIN_BYTES: usize = 512;
+
 /// Deterministically compacts verbose shell output for either stdout (`is_stderr = false`)
 /// or stderr (`is_stderr = true`). Skips stdout folding when the final command stage is an
-/// exact-read tool (`cat`, `diff`, `git diff`, `git show`, `rg`, `grep`, `ls`, `head`, `tail`, `nl`).
+/// exact-read tool (`cat`, `diff`, `git diff`, `git show`, `git grep`, `git blame`, `rg`, `grep`,
+/// `ls`, `head`, `tail`, `nl`, `type`, `findstr`, `get-content`, `select-string`, `dir`, etc.).
+#[cfg(test)]
 pub fn compact_shell_stream(
     command_hint: &str,
     text: &str,
     exit_code: Option<i32>,
     is_stderr: bool,
 ) -> CompactOutcome {
+    compact_shell_stream_with_min_bytes(
+        command_hint,
+        text,
+        exit_code,
+        is_stderr,
+        COMPACT_EXPLICIT_AUTO_MIN_BYTES,
+    )
+}
+
+/// Like [`compact_shell_stream`], with a caller-specified minimum byte threshold
+/// (`2 KiB` for implicit default `"auto"`, `512 B` for explicit `compact: "auto"`).
+#[cfg(test)]
+pub fn compact_shell_stream_with_min_bytes(
+    command_hint: &str,
+    text: &str,
+    exit_code: Option<i32>,
+    is_stderr: bool,
+    min_bytes: usize,
+) -> CompactOutcome {
+    compact_shell_stream_for_hint(
+        ShellCommandHint::Shell(command_hint),
+        text,
+        exit_code,
+        is_stderr,
+        min_bytes,
+    )
+}
+
+/// Like [`compact_shell_stream_with_min_bytes`], accepting structured [`ShellCommandHint`] so
+/// `argv` commands are never reparsed through shell whitespace/pipe splitting.
+pub fn compact_shell_stream_for_hint(
+    hint: ShellCommandHint<'_>,
+    text: &str,
+    exit_code: Option<i32>,
+    is_stderr: bool,
+    min_bytes: usize,
+) -> CompactOutcome {
     let orig_len = text.len();
-    if orig_len < 512 {
+    if orig_len < min_bytes {
         return CompactOutcome {
             text: text.to_owned(),
             bytes_saved: 0,
             compacted: false,
         };
     }
-    if !is_stderr && is_exact_read_command(command_hint) {
+    if !is_stderr && is_exact_read_hint(hint) {
         return CompactOutcome {
             text: text.to_owned(),
             bytes_saved: 0,
@@ -57,8 +105,8 @@ pub fn compact_shell_stream(
         };
     }
 
-    let preserve_warnings = is_linter_command(command_hint);
-    let profile = detect_profile(command_hint, text);
+    let preserve_warnings = is_linter_hint(hint);
+    let profile = detect_profile_hint(hint, text);
     let candidate = match profile {
         OutputProfile::Cargo => compact_cargo(text, exit_code),
         OutputProfile::NodeTest => compact_node_test(text, exit_code),
@@ -83,33 +131,84 @@ pub fn compact_shell_stream(
     }
 }
 
-/// Returns `true` when the final pipeline/compound stage is an exact-read command whose stdout
-/// should never have consecutive identical lines folded.
-pub fn is_exact_read_command(command_hint: &str) -> bool {
-    let stage = final_command_stage(command_hint);
-    let mut tokens = stage.split_whitespace();
-    let Some(first_raw) = tokens.find(|t| !is_env_assignment(t)) else {
-        return false;
-    };
+fn is_exact_read_cmd_tokens<'a>(first_raw: &str, mut rest: impl Iterator<Item = &'a str>) -> bool {
     let first = normalize_cmd_name(first_raw);
     match first.as_str() {
-        "cat" | "diff" | "rg" | "grep" | "egrep" | "fgrep" | "ls" | "head" | "tail" | "nl" => true,
+        "cat" | "diff" | "rg" | "grep" | "egrep" | "fgrep" | "ls" | "head" | "tail" | "nl"
+        | "type" | "findstr" | "get-content" | "gc" | "select-string" | "sls" | "get-childitem"
+        | "gci" | "dir" | "more" => true,
         "git" => {
-            while let Some(t) = tokens.next() {
+            while let Some(t) = rest.next() {
                 if matches!(
                     t,
                     "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
                 ) {
-                    let _ = tokens.next();
+                    let _ = rest.next();
                     continue;
                 }
                 if !t.starts_with('-') {
-                    return matches!(t.to_ascii_lowercase().as_str(), "diff" | "show");
+                    return matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "diff" | "show" | "grep" | "blame"
+                    );
                 }
             }
             false
         }
         _ => false,
+    }
+}
+
+/// Returns `true` when the command (shell pipeline or structured `argv`) invokes an exact-read
+/// tool whose stdout should never have consecutive identical lines folded.
+pub fn is_exact_read_hint(hint: ShellCommandHint<'_>) -> bool {
+    match hint {
+        ShellCommandHint::Shell(command_hint) => {
+            let stage = final_command_stage(command_hint);
+            let mut tokens = stage.split_whitespace();
+            let Some(first_raw) = tokens.find(|t| !is_env_assignment(t)) else {
+                return false;
+            };
+            is_exact_read_cmd_tokens(first_raw, tokens)
+        }
+        ShellCommandHint::Argv(argv) => {
+            let Some((first_raw, rest)) = argv.split_first() else {
+                return false;
+            };
+            is_exact_read_cmd_tokens(first_raw, rest.iter().map(String::as_str))
+        }
+    }
+}
+
+/// Returns `true` when the final pipeline/compound stage is an exact-read command whose stdout
+/// should never have consecutive identical lines folded.
+#[cfg(test)]
+pub fn is_exact_read_command(command_hint: &str) -> bool {
+    is_exact_read_hint(ShellCommandHint::Shell(command_hint))
+}
+
+fn is_linter_hint(hint: ShellCommandHint<'_>) -> bool {
+    match hint {
+        ShellCommandHint::Shell(command_hint) => is_linter_command(command_hint),
+        ShellCommandHint::Argv(argv) => {
+            let Some((first_raw, rest)) = argv.split_first() else {
+                return false;
+            };
+            let exe = normalize_cmd_name(first_raw);
+            if matches!(
+                exe.as_str(),
+                "eslint" | "ruff" | "mypy" | "tsc" | "biome" | "pyright" | "dotnet"
+            ) {
+                return true;
+            }
+            if exe == "cargo" {
+                return rest.iter().any(|t| t.eq_ignore_ascii_case("clippy"));
+            }
+            if exe == "go" {
+                return rest.iter().any(|t| t.eq_ignore_ascii_case("vet"));
+            }
+            false
+        }
     }
 }
 
@@ -199,7 +298,12 @@ fn normalize_cmd_name(tok: &str) -> String {
     let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\''));
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = base.to_ascii_lowercase();
-    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_owned()
 }
 
 #[inline]
@@ -377,6 +481,35 @@ fn join_headers_and_kept(headers: &[String], kept: &[&str]) -> String {
         out.push_str(line);
     }
     out
+}
+
+fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile {
+    match hint {
+        ShellCommandHint::Shell(command_hint) => detect_profile(command_hint, text),
+        ShellCommandHint::Argv(argv) => {
+            let exe = argv
+                .first()
+                .map(|s| normalize_cmd_name(s))
+                .unwrap_or_default();
+            if exe == "cargo" || text.contains("   Compiling ") || text.contains("test result: ") {
+                return OutputProfile::Cargo;
+            }
+            if exe == "pytest" || text.contains("==== test session starts ====") {
+                return OutputProfile::Pytest;
+            }
+            if matches!(exe.as_str(), "vitest" | "jest")
+                || (exe == "npm" && argv[1..].iter().any(|a| a == "test"))
+                || (exe == "node" && argv[1..].iter().any(|a| a == "--test"))
+                || text.contains("TAP version ")
+            {
+                return OutputProfile::NodeTest;
+            }
+            if exe == "git" {
+                return OutputProfile::Git;
+            }
+            OutputProfile::Generic
+        }
+    }
 }
 
 fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
@@ -702,10 +835,33 @@ mod tests {
     }
 
     #[test]
-    fn exact_read_detection_respects_quotes_and_env_prefix() {
+    fn exact_read_detection_respects_quotes_env_prefix_argv_and_windows_cmds() {
         assert!(is_exact_read_command("FOO=bar /usr/bin/cat foo.rs"));
         assert!(is_exact_read_command("git -C repo diff --stat"));
+        assert!(is_exact_read_command("git grep needle"));
+        assert!(is_exact_read_command("git blame src/lib.rs"));
+        assert!(is_exact_read_command("Get-Content src/lib.rs"));
+        assert!(is_exact_read_command("Select-String -Pattern foo src/"));
+        assert!(is_exact_read_command("type README.md"));
+        assert!(is_exact_read_command("findstr /n foo bar.txt"));
         assert!(!is_exact_read_command("echo \"a | cat b\""));
         assert!(!is_exact_read_command("git status"));
+
+        // Structured argv preserves pipe characters inside regex args and spaces inside exe paths.
+        let rg_argv = vec!["rg".to_owned(), "foo|bar".to_owned(), "src/".to_owned()];
+        assert!(is_exact_read_hint(ShellCommandHint::Argv(&rg_argv)));
+        let git_win_argv = vec![
+            r"C:\Program Files\Git\bin\git.exe".to_owned(),
+            "diff".to_owned(),
+            "--stat".to_owned(),
+        ];
+        assert!(is_exact_read_hint(ShellCommandHint::Argv(&git_win_argv)));
+        let git_status_argv = vec![
+            r"C:\Program Files\Git\bin\git.exe".to_owned(),
+            "status".to_owned(),
+        ];
+        assert!(!is_exact_read_hint(ShellCommandHint::Argv(
+            &git_status_argv
+        )));
     }
 }

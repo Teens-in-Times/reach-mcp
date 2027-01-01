@@ -2,7 +2,7 @@
 //! and operation metadata lookup helpers for `CodeMode`.
 use super::{
     CodeMode,
-    actor::payload::{items_byte_len, prepare_delivery_snapshot},
+    actor::payload::{items_byte_len, prepare_delivery_snapshot_with_redaction},
     common,
     schema::{self, DEFAULT_YIELD_TIME_MS},
     types::{ActorRequest, CellOutput, cell_missing},
@@ -23,7 +23,7 @@ impl CodeMode {
         max_tokens: usize,
     ) -> Result<CellOutput> {
         let ttl = self.finished_cell_ttl();
-        let fc = {
+        let mut fc = {
             let mut reg = lock_or_recover(&self.finished_cells);
             reg.take_owned(
                 &principal.credential_id,
@@ -33,21 +33,37 @@ impl CodeMode {
             )
         }
         .ok_or_else(|| cell_missing(cell_id))?;
-        let (items, truncated, pending_spill, _) =
-            prepare_delivery_snapshot(&self.stores, &fc.owner, fc.raw, max_tokens);
+        let (items, truncated, pending_spill, _) = prepare_delivery_snapshot_with_redaction(
+            &self.stores,
+            &fc.owner,
+            fc.raw,
+            max_tokens,
+            self.redact_secrets,
+        );
         let bytes = items_byte_len(&items);
+        let did_spill = pending_spill.is_some();
         if let Some(ref audit) = fc.audit {
-            if pending_spill.is_some() {
+            if did_spill {
                 audit.telemetry().record_spill_to_store();
             }
             audit.telemetry().record_cell_output_bytes(bytes as u64);
         }
+        if let Some(mut pt) = fc.pending_telemetry.take() {
+            pt.finish_consumed(bytes, did_spill);
+        }
+        let error = fc.error.map(|e| {
+            if self.redact_secrets {
+                crate::util::redact::redact_secrets(&e).into_owned()
+            } else {
+                e
+            }
+        });
         Ok(CellOutput {
             cell_id: fc.cell_id,
             status: fc.status,
             wall_time_ms: 0,
             items,
-            error: fc.error,
+            error,
             truncated,
             already_finished: false,
             live_tail: None,
@@ -76,7 +92,10 @@ impl CodeMode {
         let effective_default =
             principal.effective_max_output_tokens(self.default_max_output_tokens);
         let max_tokens = principal
-            .cap_explicit_max_output_tokens(max_output_tokens)
+            .cap_explicit_max_output_tokens_with_default(
+                max_output_tokens,
+                self.default_max_output_tokens,
+            )
             .unwrap_or(effective_default)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
         let mut yield_ms = wait_ms

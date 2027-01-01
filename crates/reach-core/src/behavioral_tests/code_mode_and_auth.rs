@@ -286,13 +286,8 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
             "Edit",
             json!({ "path": "inside.txt", "old_string": "hello", "new_string": "bye", "expected_sha256": "000000000000" }),
         ),
-        (
-            "ApplyPatch",
-            json!({ "patch": "*** Begin Patch\n*** End Patch\n" }),
-        ),
         ("Delete", json!({ "path": "inside.txt" })),
         ("Delete", json!({ "path": "sub", "empty_dir": true })),
-        ("Rename", json!({ "from": "inside.txt", "to": "other.txt" })),
         (
             "Recover",
             json!({ "source_task_id": "00000000-0000-0000-0000-000000000000" }),
@@ -346,7 +341,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
         );
     }
 
-    // 3. Traversal outside granted root denied across Read, Write, Delete, Delete(empty_dir), Rename, Glob, Grep.
+    // 3. Traversal outside granted root denied across Read, Write, Delete, Delete(empty_dir), Glob, Grep.
     let read_sec = h
         .call_err(&alice, "Read", json!({ "path": "../secret.txt" }))
         .await;
@@ -358,14 +353,6 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
         (
             "Delete",
             json!({ "path": "../outside_empty", "empty_dir": true }),
-        ),
-        (
-            "Rename",
-            json!({ "from": "../secret.txt", "to": "stolen.txt" }),
-        ),
-        (
-            "Rename",
-            json!({ "from": "inside.txt", "to": "../escaped.txt" }),
         ),
         ("Glob", json!({ "cwd": "..", "pattern": "*.txt" })),
         ("Grep", json!({ "cwd": "..", "pattern": "top-secret" })),
@@ -451,7 +438,7 @@ async fn schema_and_chained_sha_invariants() {
     assert!(!explore_desc.contains("delete("));
     assert!(!explore_desc.contains("rename("));
 
-    // 3. Chained 16-hex sha256: Write(create) -> Edit -> Rename -> Delete -> Recover, zero Reads.
+    // 3. Chained 16-hex sha256: Write(create) -> Edit -> Delete -> Recover, zero Reads.
     let w = reply_json(
         &h.hand
             .execute_for(
@@ -484,31 +471,18 @@ async fn schema_and_chained_sha_invariants() {
     assert_eq!(sha2.len(), 16);
     assert_ne!(sha1, sha2);
 
-    let r = reply_json(
-        &h.hand
-            .execute_for(
-                &full,
-                "Rename",
-                json!({ "from": "chain.txt", "to": "chain-moved.txt", "expected_sha256": sha2 }),
-            )
-            .await
-            .unwrap(),
-    );
-    let sha3 = r["files"][0]["sha256"].as_str().unwrap().to_owned();
-    assert_eq!(sha2, sha3);
-
     let d = reply_json(
         &h.hand
             .execute_for(
                 &full,
                 "Delete",
-                json!({ "path": "chain-moved.txt", "expected_sha256": sha3 }),
+                json!({ "path": "chain.txt", "expected_sha256": sha2 }),
             )
             .await
             .unwrap(),
     );
     let del_id = d["id"].as_str().unwrap().to_owned();
-    assert!(!h.root.join("chain-moved.txt").exists());
+    assert!(!h.root.join("chain.txt").exists());
 
     let insp = reply_json(
         &h.hand
@@ -528,10 +502,7 @@ async fn schema_and_chained_sha_invariants() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read(h.root.join("chain-moved.txt")).unwrap(),
-        b"v2\r\n"
-    );
+    assert_eq!(std::fs::read(h.root.join("chain.txt")).unwrap(), b"v2\r\n");
 }
 
 #[tokio::test]

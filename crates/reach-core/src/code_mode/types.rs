@@ -167,7 +167,7 @@ impl JsonSchema for InputsArg {
 pub struct ExecArgs {
     /// Async JS.
     pub code: String,
-    /// Frozen INPUTS (`{k:v}`).
+    /// Frozen INPUTS (`[{key,value}]` or `{k:v}`).
     #[serde(default)]
     pub inputs: InputsArg,
     /// Default existing dir.
@@ -185,10 +185,10 @@ pub struct ExecArgs {
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
     /// `c_*`/`p_*` ID (omit to list).
-    #[serde(default, alias = "cell_id")]
+    #[serde(default, alias = "cell_id", alias = "proc_id")]
     pub id: Option<String>,
     /// Wait ms (<=300000).
-    #[serde(default, alias = "yield_time_ms")]
+    #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
     pub wait_ms: Option<u64>,
     /// Max tokens.
     #[serde(default)]

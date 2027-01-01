@@ -164,6 +164,7 @@ fn router_inner(
         .route("/web/js/{name}", get(assets::js))
         .route("/api/login", post(auth::login))
         .route("/api/state", get(state_api::state))
+        .route("/api/runtime/cells", get(state_api::runtime_cells))
         .route("/api/journal/recent", get(journal_api::list_recent))
         .route("/api/journal/rollback", post(journal_api::rollback))
         .route("/api/credentials", post(credentials::issue))
@@ -177,6 +178,10 @@ fn router_inner(
         .route("/api/connect/stop", post(connect_api::connect_stop))
         .route("/api/connect/restart", post(connect_api::connect_restart))
         .route("/api/connect/keygen", post(connect_api::connect_keygen))
+        .route(
+            "/api/connect/gateway/status",
+            get(connect_api::gateway_status),
+        )
         .route("/api/logs/{target}", get(logs_api::get_logs))
         .route("/api/service/restart", post(service_api::restart_service))
         .route("/api/service/upgrade", post(service_api::upgrade_service))
