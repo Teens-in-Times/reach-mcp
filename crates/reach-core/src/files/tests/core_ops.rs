@@ -406,6 +406,7 @@ fn read_auto_full_json_up_to_256k_and_double_prefix_not_found_hint_respects_poli
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
         client_max_output_tokens_cap: None,
+        client_kind: crate::types::CodingAgentKind::Generic,
     };
     let restricted = Policy::with_base(&base, &cfg, &p).unwrap();
     let r_denied_dup: ReadArgs = serde_json::from_value(serde_json::json!({
@@ -655,6 +656,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: crate::types::CodingAgentKind::Generic,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
     let dir_args: ReadArgs =

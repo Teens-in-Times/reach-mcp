@@ -100,6 +100,7 @@ impl Harness {
             client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         }
     }
 

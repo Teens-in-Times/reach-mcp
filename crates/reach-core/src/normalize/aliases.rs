@@ -4,7 +4,8 @@ use crate::operation::OperationKind;
 use serde_json::{Map, Value};
 
 fn camel_to_snake(key: &str) -> Option<String> {
-    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) || !key.bytes().any(|b| b.is_ascii_lowercase())
+    {
         return None;
     }
     if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -66,7 +67,7 @@ fn normalize_camel_case_keys(
         if let Some(val) = map.remove(&camel) {
             map.insert(snake.clone(), val);
             rewritten_targets.insert(snake);
-            stats.alias_rewrites += 1;
+            stats.record_alias(&camel);
         }
     }
     Ok(rewritten_targets)
@@ -163,7 +164,7 @@ fn normalize_grep_type(
     map.remove("type");
     map.insert("glob".to_owned(), Value::String(glob.to_owned()));
     if !camel_rewritten.contains("type") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("type");
     }
     Ok(())
 }
@@ -359,7 +360,7 @@ fn normalize_write_overwrite(
             // file tools) while keeping strict OCC enforcement completely intact downstream.
             map.remove("overwrite");
             if !camel_rewritten.contains("overwrite") {
-                stats.alias_rewrites += 1;
+                stats.record_alias("overwrite");
             }
             Ok(())
         }
@@ -413,7 +414,7 @@ fn apply_aliases(
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
             if !camel_rewritten.contains(alias) {
-                stats.alias_rewrites += 1;
+                stats.record_alias(alias);
             }
         }
     }
@@ -477,7 +478,7 @@ fn normalize_shell_timeout(
             map.remove(ms_key);
             map.insert("timeout_ms".to_owned(), Value::from(ms));
             if !camel_rewritten.contains(ms_key) {
-                stats.alias_rewrites += 1;
+                stats.record_alias(ms_key);
             }
         }
         return Ok(());
@@ -499,7 +500,7 @@ fn normalize_shell_timeout(
             Value::from(secs.saturating_mul(1_000)),
         );
         if !camel_rewritten.contains(sec_key) {
-            stats.alias_rewrites += 1;
+            stats.record_alias(sec_key);
         }
     }
     Ok(())
@@ -527,12 +528,12 @@ fn normalize_shell_compact(
     } else if trimmed.eq_ignore_ascii_case("auto") {
         map.insert("compact".to_owned(), Value::Bool(true));
         if !camel_rewritten.contains("compact") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("compact");
         }
     } else if trimmed.eq_ignore_ascii_case("off") {
         map.insert("compact".to_owned(), Value::Bool(false));
         if !camel_rewritten.contains("compact") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("compact");
         }
     } else {
         return Err(Failure::invalid(format!(
@@ -584,7 +585,7 @@ fn normalize_end_line(
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
     if !camel_rewritten.contains("end_line") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("end_line");
     }
     Ok(())
 }
@@ -608,7 +609,7 @@ fn normalize_read_encoding(
     if enc.is_empty() || enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
         map.remove("encoding");
         if !camel_rewritten.contains("encoding") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("encoding");
         }
         return Ok(());
     }
@@ -616,7 +617,7 @@ fn normalize_read_encoding(
         map.remove("encoding");
         map.insert("binary".to_owned(), Value::Bool(true));
         if !camel_rewritten.contains("encoding") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("encoding");
         }
         return Ok(());
     }
@@ -677,7 +678,7 @@ fn normalize_proc_open_program(
     }
     map.insert("argv".to_owned(), Value::Array(argv));
     if !camel_rewritten.contains("program") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("program");
     }
     Ok(())
 }

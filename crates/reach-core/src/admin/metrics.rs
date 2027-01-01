@@ -9,7 +9,12 @@ pub(super) async fn get_metrics(State(admin): State<Admin>) -> ApiResult {
 }
 
 pub(super) async fn reset_metrics(State(admin): State<Admin>) -> ApiResult {
-    admin.hand.audit.telemetry().reset();
+    let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
+    tokio::task::spawn_blocking(move || {
+        audit_handle.reset_telemetry();
+    })
+    .await
+    .map_err(super::internal)?;
     audit(&admin, "metrics.reset", "telemetry").await;
     let snapshot = admin.hand.audit.telemetry().snapshot();
     Ok(Json(json!({

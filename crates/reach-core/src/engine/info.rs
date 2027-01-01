@@ -125,7 +125,10 @@ impl Context<'_> {
             .send_cancellable(&self.principal.id, a, self.request_ct.as_ref())
             .await?;
         if receipt.conpty_newline_rewritten {
-            self.hand.audit.telemetry().record_alias_rewrite();
+            self.hand
+                .audit
+                .telemetry()
+                .record_alias_rewrites_for_agent(self.principal.client_kind, 1);
         }
         Ok(receipt)
     }

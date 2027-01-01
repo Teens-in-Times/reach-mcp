@@ -1,0 +1,674 @@
+use super::*;
+use crate::audit::telemetry_persist;
+use crate::code_mode::CellStageTracker;
+use crate::operation::OperationKind;
+use crate::process::LiveTail;
+use crate::types::CodingAgentKind;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+struct M0Fixture {
+    _root: tempfile::TempDir,
+    home: crate::ReachHome,
+    hand: Hand,
+    mcp_app: Router,
+    token_a: String,
+    token_b: String,
+}
+
+fn m0_fixture() -> M0Fixture {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = crate::ReachHome::new(root.path().join(".reach_home"));
+    std::fs::create_dir_all(home.root()).expect("create home");
+    let auth_path = home.credentials_file();
+    let mut store = Store::default();
+    let (_, token_a) = store
+        .issue("alice", "Alice", vec!["*".into()], Some(3600))
+        .expect("issue alice");
+    let (_, token_b) = store
+        .issue("bob", "Bob", vec!["*".into()], Some(3600))
+        .expect("issue bob");
+    store.save(&auth_path).expect("save auth");
+
+    let mut config = Config::for_home(&home, root.path().to_path_buf());
+    config.listen = "127.0.0.1:1".parse().expect("listen addr");
+    config.admin_listen = None;
+    config.advanced.requests_per_minute = 600;
+    let hand = Hand::open(config).expect("open hand");
+    let mcp_app = crate::http::router(hand.clone(), CancellationToken::new());
+    M0Fixture {
+        _root: root,
+        home,
+        hand,
+        mcp_app,
+        token_a,
+        token_b,
+    }
+}
+
+async fn mcp_post(
+    app: &Router,
+    token: &str,
+    user_agent: Option<&str>,
+    payload: Value,
+) -> (StatusCode, String, String) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {token}"));
+    if let Some(ua) = user_agent {
+        builder = builder.header("user-agent", ua);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(Body::from(payload.to_string())).expect("body"))
+        .await
+        .expect("oneshot");
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
+    (status, ctype, raw)
+}
+
+#[tokio::test]
+async fn telemetry_zero_pii_blocks_env_keys_secrets_and_freeform_maps() {
+    let fx = m0_fixture();
+    std::fs::write(fx._root.path().join("hello.txt"), "hello world\n").expect("write hello.txt");
+
+    // 1. Tier 1: Freeform `ExecArgs.inputs` object & array keys + `ShellArgs.env` keys must NEVER
+    // enter unknown_fields_by_key or alias_rewrites_by_key.
+    #[cfg(windows)]
+    let echo_cmd = "Write-Output ok";
+    #[cfg(not(windows))]
+    let echo_cmd = "echo ok";
+
+    let (_, _, ok_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("claude-code/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "inputs": {
+                        "OPENAI_API_KEY": "sk-proj-super-secret-value",
+                        "STRIPE_SECRET": "rk_live_987654321",
+                        "custom_freeform_alice_map_entry": "/Users/alice/.ssh/id_ed25519"
+                    },
+                    "code": format!(
+                        r#"
+                        const r = await tools.read({{ file_path: "hello.txt" }});
+                        const s = await tools.shell({{
+                            command: {},
+                            env: {{
+                                OPENAI_API_KEY: "sk-env-secret",
+                                STRIPE_SECRET: "rk-env-secret",
+                                AWS_SECRET_ACCESS_KEY: "aws-secret",
+                                MY_DATABASE_URI: "postgres://alice:hunter2@db.internal/prod"
+                            }}
+                        }});
+                        return {{ ok: r.ok, code: s.exit_code }};
+                        "#,
+                        serde_json::to_string(echo_cmd).expect("cmd json")
+                    )
+                }
+            }
+        }),
+    )
+    .await;
+    let ok_val: Value = serde_json::from_str(&ok_raw).expect("parse Exec JSON");
+    assert_ne!(ok_val["result"]["isError"], true, "{ok_raw}");
+
+    // 2. Tier 2 + Tier 3: Fire unknown fields on both outer `Exec` and inner `Read` / `Edit` / `Shell`:
+    //    - ALL_CAPS env vars (`OPENAI_API_KEY`, `STRIPE_SECRET`, `AWS_REGION`)
+    //    - Sensitive substrings (`openai_api_key`, `stripe_secret`, `access_token`, `db_password`,
+    //      `user_pwd`, `oauth_client`, `user_cred`, `pg_dsn`, `webhook_sig`, `session_cookie`,
+    //      `bearer_jwt`, `private_pem`, `tax_ssn`)
+    //    - File paths & non-identifiers (`/Users/alice/secret.pem`, `C:\Users\alice\id_rsa`)
+    //    - Positive near-miss typos (`file_paht`, `replacemnt`), harness probe (`dangerouslyDisableSandbox`),
+    //      and unrelated identifier (`completely_unrecognized_widget` -> `_other`).
+    let _ = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("claude-code/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "code": "return 1;",
+                    "OPENAI_API_KEY": "sk-outer-leak"
+                }
+            }
+        }),
+    )
+    .await;
+
+    let (_, _, probe_raw) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("claude-code/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "code": r#"
+                        const badCalls = [
+                            () => tools.read({ path: "hello.txt", OPENAI_API_KEY: "sk-1" }),
+                            () => tools.read({ path: "hello.txt", STRIPE_SECRET: "rk-1" }),
+                            () => tools.read({ path: "hello.txt", AWS_REGION: "us-east-1" }),
+                            () => tools.read({ path: "hello.txt", openai_api_key: "sk-2" }),
+                            () => tools.read({ path: "hello.txt", stripe_secret: "rk-2" }),
+                            () => tools.read({ path: "hello.txt", access_token: "tok" }),
+                            () => tools.read({ path: "hello.txt", db_password: "pw" }),
+                            () => tools.read({ path: "hello.txt", user_pwd: "pw" }),
+                            () => tools.read({ path: "hello.txt", oauth_header: "au" }),
+                            () => tools.read({ path: "hello.txt", client_cred: "cr" }),
+                            () => tools.read({ path: "hello.txt", pg_dsn: "dsn" }),
+                            () => tools.read({ path: "hello.txt", webhook_sig: "sig" }),
+                            () => tools.read({ path: "hello.txt", session_cookie: "ck" }),
+                            () => tools.read({ path: "hello.txt", bearer_val: "br" }),
+                            () => tools.read({ path: "hello.txt", private_material: "pem" }),
+                            () => tools.read({ path: "hello.txt", holder_ssn: "000" }),
+                            () => tools.read({ path: "hello.txt", "/Users/alice/secret.pem": 1 }),
+                            () => tools.read({ path: "hello.txt", "C:\\Users\\alice\\id_rsa": 1 }),
+                            () => tools.read({ file_paht: "hello.txt" }),
+                            () => tools.edit({ path: "hello.txt", old_string: "a", replacemnt: "b" }),
+                            () => tools.shell({ command: "echo 1", dangerouslyDisableSandbox: true }),
+                            () => tools.shell({ command: "echo 1", cvv: "123" }),
+                            () => tools.read({ path: "hello.txt", otp: "999999" }),
+                            () => tools.read({ path: "hello.txt", completely_unrecognized_widget: true })
+                        ];
+                        for (const fn of badCalls) {
+                            try { await fn(); } catch (_) {}
+                        }
+                        return "probed";
+                    "#
+                }
+            }
+        }),
+    )
+    .await;
+    let probe_val: Value = serde_json::from_str(&probe_raw).expect("parse probe JSON");
+    assert_ne!(probe_val["result"]["isError"], true, "{probe_raw}");
+
+    // Flush Audit single-writer thread so `<state_dir>/telemetry.json` is written atomically.
+    fx.hand.audit.flush();
+    let tel_path = fx.home.telemetry_file();
+    assert!(
+        tel_path.is_file(),
+        "expected telemetry.json at {}",
+        tel_path.display()
+    );
+
+    let mem_json = serde_json::to_string(&fx.hand.audit.telemetry().snapshot()).expect("snap json");
+    let disk_json = std::fs::read_to_string(&tel_path).expect("read telemetry.json");
+
+    let forbidden = [
+        "OPENAI_API_KEY",
+        "openai_api_key",
+        "STRIPE_SECRET",
+        "stripe_secret",
+        "AWS_REGION",
+        "AWS_SECRET_ACCESS_KEY",
+        "MY_DATABASE_URI",
+        "custom_freeform_alice_map_entry",
+        "access_token",
+        "db_password",
+        "user_pwd",
+        "oauth_header",
+        "client_cred",
+        "pg_dsn",
+        "webhook_sig",
+        "session_cookie",
+        "bearer_val",
+        "private_material",
+        "holder_ssn",
+        "secret.pem",
+        "id_rsa",
+        "id_ed25519",
+        "sk-proj",
+        "rk_live",
+        "hunter2",
+        "\"cvv\"",
+        "\"otp\"",
+        "completely_unrecognized_widget",
+    ];
+    for needle in forbidden {
+        assert!(
+            !mem_json.contains(needle),
+            "PII/secret `{needle}` leaked into in-memory TelemetrySnapshot: {mem_json}"
+        );
+        assert!(
+            !disk_json.contains(needle),
+            "PII/secret `{needle}` leaked into persisted telemetry.json: {disk_json}"
+        );
+    }
+
+    // Persisted file MUST NOT contain `recent_friction` or principal `alice`.
+    assert!(!disk_json.contains("recent_friction"), "{disk_json}");
+    assert!(!disk_json.contains("alice"), "{disk_json}");
+
+    // Verify positive Friction Radar signal survived intact for ClaudeCode!
+    for expected in [
+        "claude_code",
+        "file_path",
+        "file_paht",
+        "replacemnt",
+        "dangerouslyDisableSandbox",
+        "_other",
+    ] {
+        assert!(
+            mem_json.contains(expected) && disk_json.contains(expected),
+            "expected legitimate Friction Radar signal `{expected}` in mem & disk:\nmem={mem_json}\ndisk={disk_json}"
+        );
+    }
+
+    // Verify byte-accounting conservation across per-agent buckets and global snapshot.
+    let snap = fx.hand.audit.telemetry().snapshot();
+    let sum_agent_out: u64 = snap
+        .by_agent
+        .values()
+        .map(|a| a.stats.output_bytes_total)
+        .sum();
+    assert_eq!(sum_agent_out, snap.output_bytes_total);
+
+    // Verify tampered `telemetry.json` on disk with sensitive alias keys or invalid op names is scrubbed on reload.
+    let mut tampered: Value = serde_json::from_str(&disk_json).expect("parse disk json");
+    if let Some(arr) = tampered["alias_rewrites_by_key"].as_array_mut() {
+        arr.push(
+            json!({ "agent": "claude_code", "op": "Read", "field": "openAiApiKey", "count": 9 }),
+        );
+        arr.push(json!({ "agent": "claude_code", "op": "Read\nInject", "field": "file_path", "count": 9 }));
+    }
+    let tampered_path = fx._root.path().join("tampered-telemetry.json");
+    std::fs::write(&tampered_path, serde_json::to_vec(&tampered).expect("vec"))
+        .expect("write tampered");
+    let reloaded_clean =
+        serde_json::to_string(&telemetry_persist::load_or_new(&tampered_path).snapshot())
+            .expect("snap");
+    assert!(!reloaded_clean.contains("openAiApiKey"), "{reloaded_clean}");
+    assert!(!reloaded_clean.contains("Inject"), "{reloaded_clean}");
+}
+
+#[tokio::test]
+async fn telemetry_single_writer_reset_epoch_no_resurrection() {
+    // Part 1: Deterministic pre-reset stale snapshot barriers must refuse to overwrite post-reset disk state.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    let audit = crate::audit::Audit::open_with_options(
+        &state_dir,
+        5 * 1024 * 1024,
+        Duration::from_millis(15),
+    )
+    .expect("open audit");
+    let tel_path = state_dir.join("telemetry.json");
+
+    audit
+        .telemetry()
+        .record_cell_start_for_agent(CodingAgentKind::Codex);
+    audit
+        .telemetry()
+        .record_alias_rewrite_key(CodingAgentKind::Codex, "Shell", "cmd");
+    audit.flush();
+    assert!(tel_path.is_file());
+
+    // Capture a dirty epoch & snapshot right before reset, then reset and verify stale epoch cannot write.
+    audit
+        .telemetry()
+        .record_cell_start_for_agent(CodingAgentKind::ClaudeCode);
+    let (stale_epoch, _stale_snap) = audit
+        .telemetry()
+        .persisted_snapshot_with_epoch()
+        .expect("pre-reset snapshot");
+    audit.reset_telemetry();
+    assert!(
+        audit.telemetry().reset_epoch() > stale_epoch,
+        "reset_epoch must advance monotonically across reset"
+    );
+    // Attempting to restore dirty for stale epoch must be a no-op, and flush_if_dirty must not resurrect data.
+    audit.telemetry().restore_dirty_if_epoch(stale_epoch);
+    assert!(
+        !telemetry_persist::flush_if_dirty(audit.telemetry(), &tel_path).expect("flush_if_dirty")
+    );
+
+    let reloaded_1 = telemetry_persist::load_or_new(&tel_path).snapshot();
+    assert_eq!(reloaded_1.code_mode.cells_total, 0);
+    assert!(reloaded_1.by_agent.is_empty());
+    assert!(reloaded_1.top_alias_rewrites.is_empty());
+
+    // Part 2: Concurrent multi-thread writer + `Audit::flush` + `Audit::reset_telemetry` stress race.
+    let audit = Arc::new(audit);
+    let writers_active = Arc::new(AtomicBool::new(true));
+    let mut handles = Vec::new();
+    for t_idx in 0..4 {
+        let a = Arc::clone(&audit);
+        let active = Arc::clone(&writers_active);
+        handles.push(std::thread::spawn(move || {
+            let agent = if t_idx % 2 == 0 {
+                CodingAgentKind::ClaudeCode
+            } else {
+                CodingAgentKind::Antigravity
+            };
+            let mut i = 0u64;
+            while active.load(Ordering::Acquire) {
+                a.telemetry().record_cell_start_for_agent(agent);
+                a.telemetry()
+                    .record_alias_rewrite_key(agent, "Read", "file_path");
+                if i.is_multiple_of(16) {
+                    a.flush();
+                }
+                i += 1;
+            }
+        }));
+    }
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(8));
+        audit.reset_telemetry();
+    }
+    writers_active.store(false, Ordering::Release);
+    for h in handles {
+        h.join().expect("writer thread join");
+    }
+
+    // Final reset raced against concurrent `flush()` calls: once `reset_telemetry()` returns,
+    // zero pre-reset counts may survive in memory OR resurrect on disk.
+    let a_flusher = Arc::clone(&audit);
+    let flusher = std::thread::spawn(move || {
+        for _ in 0..8 {
+            a_flusher.flush();
+        }
+    });
+    flusher.join().expect("flusher join");
+    audit.reset_telemetry();
+    audit.flush();
+
+    let mem_after = audit.telemetry().snapshot();
+    assert_eq!(mem_after.code_mode.cells_total, 0);
+    assert_eq!(mem_after.ergonomics.alias_rewrites, 0);
+    assert!(mem_after.by_agent.is_empty());
+    assert!(mem_after.top_alias_rewrites.is_empty());
+
+    let disk_after = telemetry_persist::load_or_new(&tel_path).snapshot();
+    assert_eq!(disk_after.code_mode.cells_total, 0);
+    assert_eq!(disk_after.ergonomics.alias_rewrites, 0);
+    assert!(disk_after.by_agent.is_empty());
+    assert!(disk_after.top_alias_rewrites.is_empty());
+}
+
+#[tokio::test]
+async fn stage_tracker_parallel_fast_ops_never_clobber_long_shell() {
+    // 1. Direct `CellStageTracker` unit verification: 1 long `Shell` + 7 concurrent fast `Read`s
+    // (full `MAX_INFLIGHT_TOOLS_PER_CELL = 8`) finishing in arbitrary order never clobber `Shell`.
+    let stage = CellStageTracker::new();
+    let tail = Arc::new(LiveTail::new());
+    tail.push_stream(
+        b"\r\x1b[1;32m   Building\x1b[0m [====>   ] 42/88: confidential-core-crate",
+        true,
+    );
+    let shell_guard = stage.enter(OperationKind::Shell, Some(Arc::clone(&tail)));
+    assert_eq!(shell_guard.op_seq(), 1);
+
+    let mut read_guards = Vec::new();
+    for _ in 0..7 {
+        read_guards.push(stage.enter(OperationKind::Read, None));
+    }
+    assert_eq!(stage.inflight_count(), 8);
+    let hint_all = stage.format_stage_hint().expect("stage hint with 8 active");
+    assert_eq!(hint_all, "op #1: shell - Building 42/88, +7 active");
+    assert!(!hint_all.contains("confidential"));
+
+    // Fast reads complete out-of-order (plus an 8th fast read entering and finishing).
+    read_guards.swap_remove(3);
+    read_guards.swap_remove(0);
+    drop(read_guards);
+    let extra_fast_read = stage.enter(OperationKind::Read, None);
+    drop(extra_fast_read);
+
+    assert_eq!(stage.inflight_count(), 1);
+    assert_eq!(
+        stage.format_stage_hint().as_deref(),
+        Some("op #1: shell - Building 42/88")
+    );
+    drop(shell_guard);
+    assert_eq!(stage.inflight_count(), 0);
+    assert!(stage.format_stage_hint().is_none());
+
+    // 2. End-to-end Streamable HTTP MCP test:
+    //    (a) Request WITHOUT `progressToken` emits zero `notifications/progress` and increments
+    //        `progress_notifications_sent` by 0.
+    //    (b) `Exec` WITH `progressToken` running `Promise.all` (8 fast `tools.read` + 1 long
+    //        `tools.shell` emitting Cargo progress) streams sanitized `Building 42/88` milestone,
+    //        yields `c_<hex>`, and subsequent `Wait({ id: "c_<hex>" })` WITH `progressToken`
+    //        seamlessly rebinds the same `CellStageTracker` and continues streaming stage progress!
+    let fx = m0_fixture();
+    for i in 0..8 {
+        std::fs::write(
+            fx._root.path().join(format!("fast_{i}.txt")),
+            format!("v{i}"),
+        )
+        .expect("write fast file");
+    }
+
+    // (a) No `progressToken` -> plain JSON response, zero progress notifications emitted.
+    #[cfg(windows)]
+    let short_sleep_cmd = "Start-Sleep -Milliseconds 2200; Write-Output NO_TOK_OK";
+    #[cfg(not(windows))]
+    let short_sleep_cmd = "sleep 2.2; echo NO_TOK_OK";
+
+    let before_notifs = fx
+        .hand
+        .audit
+        .telemetry()
+        .snapshot()
+        .ergonomics
+        .progress_notifications_sent;
+    let (st_no_tok, ct_no_tok, raw_no_tok) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_a,
+        Some("codex/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "code": format!(
+                        "const r = await tools.shell({}); return r.stdout;",
+                        serde_json::to_string(short_sleep_cmd).expect("cmd")
+                    ),
+                    "yield_ms": 10000
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_no_tok, StatusCode::OK);
+    assert!(
+        ct_no_tok.contains("application/json"),
+        "expected zero-SSE JSON response without progressToken, got {ct_no_tok}"
+    );
+    assert!(
+        !raw_no_tok.contains("notifications/progress"),
+        "{raw_no_tok}"
+    );
+    let after_no_tok_notifs = fx
+        .hand
+        .audit
+        .telemetry()
+        .snapshot()
+        .ergonomics
+        .progress_notifications_sent;
+    assert_eq!(after_no_tok_notifs, before_notifs);
+
+    // (b) `Exec` yields at ~2.5s while `Promise.all` runs 1 long shell (5.5s) + 8 fast reads,
+    //     then `Wait` rebinds with a new `progressToken` and receives seamless stage heartbeats.
+    #[cfg(windows)]
+    let (build_sim_shell, build_sim_cmd) = (
+        "cmd",
+        "echo Building [====^> ] 42/88: private_billing_crate>&2 & ping -n 7 127.0.0.1 >nul & echo BUILD_ALL_DONE",
+    );
+    #[cfg(not(windows))]
+    let (build_sim_shell, build_sim_cmd) = (
+        "bash",
+        "printf 'Building [====> ] 42/88: private_billing_crate\\r' >&2; sleep 6; echo BUILD_ALL_DONE",
+    );
+
+    let js_code = format!(
+        r#"
+        const shPromise = tools.shell({{ shell: "{}", command: {}, timeout_ms: 25000 }});
+        const reads = await Promise.all([
+            tools.read("fast_0.txt"),
+            tools.read("fast_1.txt"),
+            tools.read("fast_2.txt"),
+            tools.read("fast_3.txt"),
+            tools.read("fast_4.txt"),
+            tools.read("fast_5.txt"),
+            tools.read("fast_6.txt"),
+            tools.read("fast_7.txt"),
+        ]);
+        const shRes = await shPromise;
+        text(JSON.stringify({{ reads: reads.length, out: (shRes.stdout || "").trim() }}));
+        "#,
+        build_sim_shell,
+        serde_json::to_string(build_sim_cmd).expect("build cmd")
+    );
+
+    let (st_exec, ct_exec, sse_exec) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_b,
+        Some("claude-code/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "code": js_code,
+                    "yield_ms": 2500
+                },
+                "_meta": { "progressToken": "tok-exec-stage" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_exec, StatusCode::OK);
+    assert!(ct_exec.contains("text/event-stream"), "{ct_exec}");
+    assert!(
+        sse_exec.contains("notifications/progress") && sse_exec.contains("tok-exec-stage"),
+        "Exec SSE must include initial progress notification: {sse_exec}"
+    );
+
+    // Extract the yielded `c_<hex>` cell ID from the final JSON-RPC result event in `sse_exec`
+    // and confirm `peek_milestone` did NOT consume `read_cursor` (yielded `[live shell delta]` intact).
+    let exec_result_json: Value = sse_exec
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v.get("id") == Some(&json!(11)))
+        .unwrap_or_else(|| panic!("missing id=11 response in Exec SSE: {sse_exec}"));
+    assert!(
+        result_text(&exec_result_json).contains("[live shell delta]"),
+        "peek_milestone must preserve unread [live shell delta] on yield: {exec_result_json}"
+    );
+    let cell_id = yielded_cell_id(&exec_result_json);
+
+    // Now call `Wait({ id: cell_id, wait_ms: 15000 })` with `_meta.progressToken = "tok-wait-rebind"`.
+    // The new request's `ProgressStageSlot` rebinds the yielded cell's `CellStageTracker` and
+    // streams `"Wait running (... op #1: shell - Building 42/88)"` before completion!
+    let (st_wait, ct_wait, sse_wait) = mcp_post(
+        &fx.mcp_app,
+        &fx.token_b,
+        Some("claude-code/1.0"),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "Wait",
+                "arguments": {
+                    "id": cell_id,
+                    "wait_ms": 15000
+                },
+                "_meta": { "progressToken": "tok-wait-rebind" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_wait, StatusCode::OK);
+    assert!(ct_wait.contains("text/event-stream"), "{ct_wait}");
+    assert!(
+        sse_wait.contains("tok-wait-rebind") && sse_wait.contains("shell - Building 42/88"),
+        "Wait SSE must rebind CellStageTracker and emit sanitized milestone: {sse_wait}"
+    );
+
+    // Validate every emitted progress notification is pure ASCII, <= 120 bytes, and zero-leakage.
+    let mut progress_msgs = Vec::new();
+    for data_line in sse_exec
+        .lines()
+        .chain(sse_wait.lines())
+        .filter_map(|l| l.strip_prefix("data: "))
+    {
+        if let Ok(v) = serde_json::from_str::<Value>(data_line)
+            && v.get("method") == Some(&json!("notifications/progress"))
+        {
+            let msg = v["params"]["message"].as_str().expect("progress message");
+            assert!(msg.is_ascii(), "non-ASCII progress message: {msg}");
+            assert!(
+                msg.len() <= 120,
+                "oversized progress message ({}): {msg}",
+                msg.len()
+            );
+            assert!(
+                !msg.contains("private_billing_crate"),
+                "progress message leaked crate name: {msg}"
+            );
+            progress_msgs.push(msg.to_owned());
+        }
+    }
+    assert!(
+        progress_msgs.len() >= 2,
+        "expected progress notifications across both Exec and Wait: {progress_msgs:?}"
+    );
+
+    let wait_result_json: Value = sse_wait
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v.get("id") == Some(&json!(12)))
+        .unwrap_or_else(|| panic!("missing id=12 response in Wait SSE: {sse_wait}"));
+    assert!(
+        result_text(&wait_result_json).contains("BUILD_ALL_DONE"),
+        "expected final cell completion output: {wait_result_json}"
+    );
+}

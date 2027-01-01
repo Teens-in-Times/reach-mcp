@@ -331,7 +331,10 @@ impl Context<'_> {
                     self.hand
                         .audit
                         .telemetry()
-                        .record_shell_compact_bytes_saved(saved as u64);
+                        .record_shell_compact_bytes_saved_for_agent(
+                            self.principal.client_kind,
+                            saved as u64,
+                        );
                 }
             }
         }

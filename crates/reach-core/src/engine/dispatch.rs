@@ -249,14 +249,43 @@ impl Hand {
         .await
     }
 
-    fn record_normalize_stats(&self, stats: crate::normalize::NormalizeStats) {
+    fn record_normalize_stats(
+        &self,
+        agent: crate::types::CodingAgentKind,
+        op_name: &str,
+        stats: crate::normalize::NormalizeStats,
+    ) {
         let tel = self.audit.telemetry();
-        for _ in 0..stats.alias_rewrites {
-            tel.record_alias_rewrite();
+        if stats.dialect_hits > 0 {
+            tel.record_dialect_hits_for_agent(agent, stats.dialect_hits);
         }
-        for _ in 0..stats.bound_clamps {
-            tel.record_bound_clamp();
+        for key in &stats.rewritten_keys {
+            tel.record_alias_rewrite_key(agent, op_name, key);
         }
+        let unkeyed = stats
+            .alias_rewrites
+            .saturating_sub(stats.rewritten_keys.len() as u64);
+        if unkeyed > 0 {
+            tel.record_alias_rewrites_for_agent(agent, unkeyed);
+        }
+        if stats.bound_clamps > 0 {
+            tel.record_bound_clamps(stats.bound_clamps);
+        }
+    }
+
+    fn record_decode_failure(
+        &self,
+        agent: crate::types::CodingAgentKind,
+        raw_name: &str,
+        err: &Failure,
+    ) {
+        let op_name = match crate::operation::OperationKind::from_name(raw_name) {
+            Some(kind) => kind.as_str(),
+            None => raw_name,
+        };
+        self.audit
+            .telemetry()
+            .record_unknown_field_from_error(agent, op_name, &err.message);
     }
 
     #[cfg(test)]
@@ -267,8 +296,9 @@ impl Hand {
     }
 
     pub async fn execute_for(&self, p: &Principal, name: &str, args: Value) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)?;
-        self.record_normalize_stats(stats);
+        let (op, stats) = Operation::decode_with_stats(name, args)
+            .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
+        self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation(p, op).await
     }
 
@@ -282,8 +312,9 @@ impl Hand {
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
     ) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)?;
-        self.record_normalize_stats(stats);
+        let (op, stats) = Operation::decode_with_stats(name, args)
+            .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
+        self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
             principal: p,
             operation: op,
@@ -301,8 +332,11 @@ impl Hand {
         &self,
         call: crate::code_mode::CancellableRawCall<'_>,
     ) -> Result<Reply> {
-        let (op, stats) = Operation::decode_str_with_stats(call.name, call.args_json)?;
-        self.record_normalize_stats(stats);
+        let (op, stats) =
+            Operation::decode_str_with_stats(call.name, call.args_json).inspect_err(|e| {
+                self.record_decode_failure(call.principal.client_kind, call.name, e)
+            })?;
+        self.record_normalize_stats(call.principal.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
             principal: call.principal,
             operation: op,
@@ -353,7 +387,8 @@ impl Hand {
         let started = std::time::Instant::now();
         let op_name = operation.name();
         if let Err(err) = ensure_allowed(p, op_name) {
-            self.audit.telemetry().record_inner_op(
+            self.audit.telemetry().record_inner_op_for_agent(
+                p.client_kind,
                 &p.id,
                 op_name,
                 false,
@@ -371,7 +406,8 @@ impl Hand {
                     format!("proc_open(pty={}) requires `{required}` scope", a.pty),
                     "Use a credential with the required scope or omit `pty: true`.",
                 );
-                self.audit.telemetry().record_inner_op(
+                self.audit.telemetry().record_inner_op_for_agent(
+                    p.client_kind,
                     &p.id,
                     op_name,
                     false,
@@ -407,7 +443,8 @@ impl Hand {
             Ok(_) => (true, None),
             Err(err) => (false, Some(err.code.as_str())),
         };
-        self.audit.telemetry().record_inner_op(
+        self.audit.telemetry().record_inner_op_for_agent(
+            p.client_kind,
             &p.id,
             op_name,
             ok,

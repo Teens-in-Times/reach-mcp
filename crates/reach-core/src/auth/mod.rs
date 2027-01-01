@@ -110,6 +110,7 @@ impl Credential {
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
             client_max_output_tokens_cap: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         }
     }
 }
@@ -120,7 +121,7 @@ pub struct Store {
     pub credentials: BTreeMap<String, Credential>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Principal {
     pub credential_id: String,
     pub id: String,
@@ -138,6 +139,7 @@ pub struct Principal {
     pub request_max_output_tokens: Option<usize>,
     pub client_default_max_output_tokens: Option<usize>,
     pub client_max_output_tokens_cap: Option<usize>,
+    pub client_kind: crate::types::CodingAgentKind,
 }
 
 impl Principal {
@@ -241,6 +243,7 @@ impl Principal {
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
             client_max_output_tokens_cap: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         }
     }
 
@@ -263,6 +266,7 @@ impl Principal {
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
             client_max_output_tokens_cap: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         }
     }
 }

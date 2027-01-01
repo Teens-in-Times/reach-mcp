@@ -17,10 +17,19 @@ use paths::clean_path;
 use paths::clean_paths;
 
 /// Counters emitted by argument normalization (must not depend on `crate::audit`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NormalizeStats {
+    pub dialect_hits: u64,
     pub alias_rewrites: u64,
     pub bound_clamps: u64,
+    pub rewritten_keys: Vec<String>,
+}
+
+impl NormalizeStats {
+    pub(super) fn record_alias(&mut self, key: &str) {
+        self.alias_rewrites += 1;
+        self.rewritten_keys.push(key.to_owned());
+    }
 }
 
 fn fmt_decode_err<E: std::fmt::Display>(

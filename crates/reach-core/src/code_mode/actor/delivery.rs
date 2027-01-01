@@ -3,6 +3,7 @@ use super::{
     CellActor,
     payload::{
         PendingSpill, drain_raw_snapshot, items_byte_len, prepare_delivery_snapshot_with_redaction,
+        saved_delivery_bytes,
     },
 };
 use crate::{
@@ -146,6 +147,7 @@ impl CellActor {
         let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
             self.drain_snapshot_deferred(obs.max_tokens);
         let bytes = items_byte_len(&items);
+        let saved_bytes = saved_delivery_bytes(bytes, rollback_items.as_ref());
         let live_tail = self.snapshot_live_tail();
         match obs.reply.send(CellOutput {
             cell_id: self.cell_id.clone(),
@@ -165,8 +167,16 @@ impl CellActor {
                 self.commit_pending_spill(pending_spill);
                 self.cell_id_delivered = true;
                 let tel = self.hand.audit().telemetry();
-                tel.record_cell_output_bytes((bytes) as u64);
-                tel.record_cell_outcome(CellOutcome::Yielded, truncated);
+                tel.record_cell_delivery_for_agent(
+                    self.initial_principal.client_kind,
+                    bytes as u64,
+                    saved_bytes,
+                );
+                tel.record_cell_outcome_for_agent(
+                    self.initial_principal.client_kind,
+                    CellOutcome::Yielded,
+                    truncated,
+                );
                 true
             }
             Err(failed_output) => {
@@ -229,10 +239,11 @@ impl CellActor {
             CellStatus::Terminated => CellOutcome::Cancelled,
             CellStatus::Yielded => CellOutcome::Yielded,
         };
-        self.hand
-            .audit()
-            .telemetry()
-            .record_cell_outcome(outcome, truncated);
+        self.hand.audit().telemetry().record_cell_outcome_for_agent(
+            self.initial_principal.client_kind,
+            outcome,
+            truncated,
+        );
         let calls = lock_or_recover(&self.recorded_calls).clone();
         let raw_intermediate_bytes: usize = calls
             .iter()
@@ -288,6 +299,7 @@ impl CellActor {
         let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
             self.drain_snapshot_deferred(obs.max_tokens);
         let bytes = items_byte_len(&items);
+        let saved_bytes = saved_delivery_bytes(bytes, rollback_items.as_ref());
         match obs.reply.send(CellOutput {
             cell_id: self.cell_id.clone(),
             status: term_status,
@@ -304,7 +316,11 @@ impl CellActor {
                 self.hand
                     .audit()
                     .telemetry()
-                    .record_cell_output_bytes((bytes) as u64);
+                    .record_cell_delivery_for_agent(
+                        self.initial_principal.client_kind,
+                        bytes as u64,
+                        saved_bytes,
+                    );
                 self.record_terminal_outcome(term_status, truncated);
                 true
             }
@@ -380,6 +396,7 @@ impl CellActor {
             reg.insert(
                 FinishedCell {
                     owner: self.store_key.clone(),
+                    client_kind: self.initial_principal.client_kind,
                     cell_id: self.cell_id.clone(),
                     status,
                     error,
@@ -433,6 +450,7 @@ impl CellActor {
                     self.redact_secrets,
                 );
             let bytes = items_byte_len(&items);
+            let saved_bytes = saved_delivery_bytes(bytes, rollback_snapshot.as_ref());
             match reply.send(CellOutput {
                 cell_id: fc.cell_id.clone(),
                 status: fc.status,
@@ -447,24 +465,33 @@ impl CellActor {
                     let did_spill = pending_spill.is_some();
                     self.record_delivered_bytes(bytes, did_spill);
                     self.commit_pending_spill(pending_spill);
-                    if let Some(ref audit) = fc.audit {
-                        audit.telemetry().record_cell_output_bytes(bytes as u64);
-                    }
+                    let audit = fc.audit.as_deref().unwrap_or_else(|| self.hand.audit());
+                    audit.telemetry().record_cell_delivery_for_agent(
+                        fc.client_kind,
+                        bytes as u64,
+                        saved_bytes,
+                    );
+                    let outcome = match fc.status {
+                        CellStatus::Completed => CellOutcome::Completed,
+                        CellStatus::Failed => CellOutcome::Failed,
+                        CellStatus::Terminated => CellOutcome::Cancelled,
+                        CellStatus::Yielded => CellOutcome::Yielded,
+                    };
                     if let Some(mut pt) = fc.pending_telemetry.take() {
                         pt.finish_consumed(bytes, did_spill);
                         self.outcome_recorded = true;
-                        let outcome = match fc.status {
-                            CellStatus::Completed => CellOutcome::Completed,
-                            CellStatus::Failed => CellOutcome::Failed,
-                            CellStatus::Terminated => CellOutcome::Cancelled,
-                            CellStatus::Yielded => CellOutcome::Yielded,
-                        };
-                        self.hand
-                            .audit()
-                            .telemetry()
-                            .record_cell_outcome(outcome, truncated);
-                    } else {
-                        self.record_terminal_outcome(fc.status, truncated);
+                        audit.telemetry().record_cell_outcome_for_agent(
+                            fc.client_kind,
+                            outcome,
+                            truncated,
+                        );
+                    } else if !self.outcome_recorded {
+                        self.outcome_recorded = true;
+                        audit.telemetry().record_cell_outcome_for_agent(
+                            fc.client_kind,
+                            outcome,
+                            truncated,
+                        );
                     }
                 }
                 Err(failed_output) => {
@@ -483,6 +510,7 @@ impl CellActor {
                     reg.insert(
                         FinishedCell {
                             owner: fc.owner,
+                            client_kind: fc.client_kind,
                             cell_id: fc.cell_id,
                             status: fc.status,
                             error: fc.error,
@@ -507,10 +535,11 @@ impl CellActor {
                 CellStatus::Terminated => CellOutcome::Cancelled,
                 CellStatus::Yielded => CellOutcome::Yielded,
             };
-            self.hand
-                .audit()
-                .telemetry()
-                .record_cell_outcome(outcome, false);
+            self.hand.audit().telemetry().record_cell_outcome_for_agent(
+                self.initial_principal.client_kind,
+                outcome,
+                false,
+            );
         }
     }
 
@@ -528,6 +557,7 @@ impl CellActor {
             let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(obs.max_tokens);
             let bytes = items_byte_len(&items);
+            let saved_bytes = saved_delivery_bytes(bytes, rollback_items.as_ref());
             was_truncated = truncated;
             match obs.reply.send(CellOutput {
                 cell_id: self.cell_id.clone(),
@@ -545,7 +575,11 @@ impl CellActor {
                     self.hand
                         .audit()
                         .telemetry()
-                        .record_cell_output_bytes((bytes) as u64);
+                        .record_cell_delivery_for_agent(
+                            self.initial_principal.client_kind,
+                            bytes as u64,
+                            saved_bytes,
+                        );
                     delivered = true;
                 }
                 Err(failed_output) => {
@@ -600,6 +634,7 @@ impl CellActor {
                 let (items, truncated, pending_spill, rollback_snapshot, runtime_truncated) =
                     self.drain_snapshot_deferred(prev.max_tokens);
                 let bytes = items_byte_len(&items);
+                let saved_bytes = saved_delivery_bytes(bytes, rollback_snapshot.as_ref());
                 was_truncated = truncated;
                 match prev.reply.send(CellOutput {
                     cell_id: self.cell_id.clone(),
@@ -617,7 +652,11 @@ impl CellActor {
                         self.hand
                             .audit()
                             .telemetry()
-                            .record_cell_output_bytes((bytes) as u64);
+                            .record_cell_delivery_for_agent(
+                                self.initial_principal.client_kind,
+                                bytes as u64,
+                                saved_bytes,
+                            );
                         delivered = true;
                     }
                     Err(failed_output) => {
@@ -646,6 +685,7 @@ impl CellActor {
             let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(max_tokens);
             let bytes = items_byte_len(&items);
+            let saved_bytes = saved_delivery_bytes(bytes, rollback_items.as_ref());
             was_truncated = truncated;
             match reply.send(CellOutput {
                 cell_id: self.cell_id.clone(),
@@ -663,7 +703,11 @@ impl CellActor {
                     self.hand
                         .audit()
                         .telemetry()
-                        .record_cell_output_bytes((bytes) as u64);
+                        .record_cell_delivery_for_agent(
+                            self.initial_principal.client_kind,
+                            bytes as u64,
+                            saved_bytes,
+                        );
                     delivered = true;
                 }
                 Err(failed_output) => {
@@ -777,6 +821,7 @@ mod tests {
             client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         };
         let (mut actor, _event_rx, req_rx) = CellActor::new(CellActorArgs {
             cell_id: cell_id.into(),
@@ -805,6 +850,7 @@ mod tests {
             finished_cells: Arc::clone(&finished_cells),
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             cell_status: Arc::new(AtomicU8::new(0)),
+            stage: crate::code_mode::stage::CellStageTracker::new(),
             started_at: tokio::time::Instant::now(),
             stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),
@@ -941,6 +987,7 @@ mod tests {
             client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         };
         let (mut actor, _event_rx, mut req_rx) = CellActor::new(CellActorArgs {
             cell_id: "cell-bug08".into(),
@@ -969,6 +1016,7 @@ mod tests {
             finished_cells,
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             cell_status: Arc::new(AtomicU8::new(0)),
+            stage: crate::code_mode::stage::CellStageTracker::new(),
             started_at: tokio::time::Instant::now(),
             stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(4)),

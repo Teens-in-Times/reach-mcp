@@ -104,6 +104,7 @@ pub(super) fn validate_default_cwd_for_policy(
         request_max_output_tokens: None,
         client_default_max_output_tokens: None,
         client_max_output_tokens_cap: None,
+        client_kind: crate::types::CodingAgentKind::Generic,
     };
     let pol = crate::policy::Policy::with_base(base_policy, config, &temp_principal)
         .map_err(fail_from)?;

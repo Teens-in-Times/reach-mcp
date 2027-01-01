@@ -93,6 +93,13 @@ impl Terminals {
             .count()
     }
 
+    pub fn active_count_for(&self, owner: &str) -> usize {
+        rwlock_read_or_recover(&self.sessions)
+            .values()
+            .filter(|s| s.owner.as_ref() == owner && lock_or_recover(&s.record).state.active())
+            .count()
+    }
+
     pub fn ledger_stats(&self) -> (usize, usize) {
         let sessions = rwlock_read_or_recover(&self.sessions);
         let tombstones = rwlock_read_or_recover(&self.tombstones);

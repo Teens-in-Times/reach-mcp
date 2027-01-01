@@ -181,6 +181,127 @@ impl Durability {
     }
 }
 
+/// Identified MCP coding-agent family for host-specific telemetry, output budgeting, and dialect defaults.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingAgentKind {
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    GeminiCli,
+    Cursor,
+    IdeAgent, // Windsurf / Cline / Roo Code / OpenCode / VS Code Copilot / Zed
+    #[default]
+    Generic,
+}
+
+impl CodingAgentKind {
+    pub const ALL: [Self; 7] = [
+        Self::Antigravity,
+        Self::Codex,
+        Self::ClaudeCode,
+        Self::GeminiCli,
+        Self::Cursor,
+        Self::IdeAgent,
+        Self::Generic,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+            Self::GeminiCli => "gemini_cli",
+            Self::Cursor => "cursor",
+            Self::IdeAgent => "ide_agent",
+            Self::Generic => "generic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "antigravity" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "claude_code" => Some(Self::ClaudeCode),
+            "gemini_cli" => Some(Self::GeminiCli),
+            "cursor" => Some(Self::Cursor),
+            "ide_agent" => Some(Self::IdeAgent),
+            "generic" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+}
+
+fn has_ident_token(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == needle)
+}
+
+/// Returns `true` when `raw` matches an Antigravity client name, title, or `User-Agent` string.
+pub fn is_antigravity_agent_str(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("antigravity") || has_ident_token(&lower, "agy")
+}
+
+/// Pure classifier mapping a single MCP client name, title, or HTTP `User-Agent` string
+/// to a [`CodingAgentKind`] when recognized.
+pub fn match_coding_agent_str(raw: &str) -> Option<CodingAgentKind> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("antigravity") || has_ident_token(&lower, "agy") {
+        return Some(CodingAgentKind::Antigravity);
+    }
+    if lower.contains("openai-codex") || has_ident_token(&lower, "codex") {
+        return Some(CodingAgentKind::Codex);
+    }
+    if lower.contains("claude-code") || has_ident_token(&lower, "claude") {
+        return Some(CodingAgentKind::ClaudeCode);
+    }
+    if lower.contains("gemini-cli")
+        || lower.contains("gemini_cli")
+        || has_ident_token(&lower, "gemini")
+    {
+        return Some(CodingAgentKind::GeminiCli);
+    }
+    if has_ident_token(&lower, "cursor") {
+        return Some(CodingAgentKind::Cursor);
+    }
+    if lower.contains("windsurf")
+        || lower.contains("codeium")
+        || lower.contains("opencode")
+        || lower.contains("roo-code")
+        || lower.contains("roo_code")
+        || lower.contains("roocode")
+        || lower.contains("copilot")
+        || lower.contains("vscode")
+        || lower.contains("vs-code")
+        || lower.contains("visual studio code")
+        || has_ident_token(&lower, "cline")
+        || has_ident_token(&lower, "zed")
+    {
+        return Some(CodingAgentKind::IdeAgent);
+    }
+    None
+}
+
+/// Detect the [`CodingAgentKind`] from MCP `initialize` `clientInfo.name`, fallback
+/// `clientInfo.title`, and optional HTTP `User-Agent` header.
+pub fn detect_coding_agent_kind(
+    client_name: &str,
+    client_title: Option<&str>,
+    user_agent: Option<&str>,
+) -> CodingAgentKind {
+    match_coding_agent_str(client_name)
+        .or_else(|| client_title.and_then(match_coding_agent_str))
+        .or_else(|| user_agent.and_then(match_coding_agent_str))
+        .unwrap_or(CodingAgentKind::Generic)
+}
+
 /// Effective prompt framing sent to an MCP client during `initialize` and `tools/list`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -518,5 +639,32 @@ mod tests {
         assert_eq!(max_ok.get(), 12000);
         assert!(serde_json::from_str::<Limit>("3").is_err());
         assert!(serde_json::from_str::<Limit>("12001").is_err());
+    }
+
+    #[test]
+    fn coding_agent_kind_serde_and_recognizers_roundtrip() {
+        for kind in CodingAgentKind::ALL {
+            let s = serde_json::to_string(&kind).expect("serialize CodingAgentKind");
+            assert_eq!(s, format!("\"{}\"", kind.as_str()));
+            let parsed: CodingAgentKind = serde_json::from_str(&s).expect("deserialize");
+            assert_eq!(parsed, kind);
+            assert_eq!(CodingAgentKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            detect_coding_agent_kind("claude-code", None, None),
+            CodingAgentKind::ClaudeCode
+        );
+        assert_eq!(
+            detect_coding_agent_kind("mcp-client", None, Some("openai-codex/0.1")),
+            CodingAgentKind::Codex
+        );
+        assert_eq!(
+            detect_coding_agent_kind("agy-cli", None, None),
+            CodingAgentKind::Antigravity
+        );
+        assert_eq!(
+            detect_coding_agent_kind("custom-runner", None, Some("reqwest/0.12")),
+            CodingAgentKind::Generic
+        );
     }
 }

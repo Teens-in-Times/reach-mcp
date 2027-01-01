@@ -29,6 +29,7 @@ pub(crate) fn cmd_catalog() -> Result<()> {
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: reach_core::types::CodingAgentKind::Generic,
     };
     println!(
         "{}",

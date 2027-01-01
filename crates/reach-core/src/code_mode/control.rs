@@ -2,9 +2,12 @@
 //! and operation metadata lookup helpers for `CodeMode`.
 use super::{
     CodeMode,
-    actor::payload::{items_byte_len, prepare_delivery_snapshot_with_redaction},
+    actor::payload::{
+        items_byte_len, prepare_delivery_snapshot_with_redaction, saved_delivery_bytes,
+    },
     common,
     schema::{self, DEFAULT_YIELD_TIME_MS},
+    stage::CellStageTracker,
     types::{ActorRequest, CellOutput, cell_missing},
 };
 use crate::{
@@ -12,7 +15,7 @@ use crate::{
     error::{Code, Result},
     util::lock_or_recover,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 
 impl CodeMode {
@@ -33,20 +36,26 @@ impl CodeMode {
             )
         }
         .ok_or_else(|| cell_missing(cell_id))?;
-        let (items, truncated, pending_spill, _) = prepare_delivery_snapshot_with_redaction(
-            &self.stores,
-            &fc.owner,
-            fc.raw,
-            max_tokens,
-            self.redact_secrets,
-        );
+        let (items, truncated, pending_spill, rollback_snap) =
+            prepare_delivery_snapshot_with_redaction(
+                &self.stores,
+                &fc.owner,
+                fc.raw,
+                max_tokens,
+                self.redact_secrets,
+            );
         let bytes = items_byte_len(&items);
+        let saved_bytes = saved_delivery_bytes(bytes, rollback_snap.as_ref());
         let did_spill = pending_spill.is_some();
         if let Some(ref audit) = fc.audit {
             if did_spill {
                 audit.telemetry().record_spill_to_store();
             }
-            audit.telemetry().record_cell_output_bytes(bytes as u64);
+            audit.telemetry().record_cell_delivery_for_agent(
+                fc.client_kind,
+                bytes as u64,
+                saved_bytes,
+            );
         }
         if let Some(mut pt) = fc.pending_telemetry.take() {
             pt.finish_consumed(bytes, did_spill);
@@ -89,6 +98,26 @@ impl CodeMode {
         max_output_tokens: Option<usize>,
         host_max_wait_ms: Option<u64>,
     ) -> Result<CellOutput> {
+        self.wait_cell_with_deadline_and_stage(
+            principal,
+            cell_id,
+            wait_ms,
+            max_output_tokens,
+            host_max_wait_ms,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_cell_with_deadline_and_stage(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+        wait_ms: Option<u64>,
+        max_output_tokens: Option<usize>,
+        host_max_wait_ms: Option<u64>,
+        on_stage: Option<&(dyn Fn(Arc<CellStageTracker>) + Send + Sync)>,
+    ) -> Result<CellOutput> {
         let effective_default =
             principal.effective_max_output_tokens(self.default_max_output_tokens);
         let max_tokens = principal
@@ -105,7 +134,10 @@ impl CodeMode {
         if let Some(cap) = host_max_wait_ms {
             yield_ms = yield_ms.min(cap);
         }
-        if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
+        if let Ok((req_tx, stage)) = self.lookup_owned_cell_with_stage(principal, cell_id) {
+            if let Some(bind) = on_stage {
+                bind(stage);
+            }
             let (reply_tx, reply_rx) = oneshot::channel();
             if req_tx
                 .send(ActorRequest::Observe {

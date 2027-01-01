@@ -69,6 +69,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: reach_core::types::CodingAgentKind::Generic,
     };
     let ro = Principal {
         credential_id: ro_id,
@@ -87,6 +88,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: reach_core::types::CodingAgentKind::Generic,
     };
     (dir, hand, rw, ro)
 }
@@ -472,6 +474,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: reach_core::types::CodingAgentKind::Generic,
     };
     let p2 = Principal {
         credential_id: cred2_id,
@@ -490,6 +493,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         client_max_output_tokens_cap: None,
         default_cwd: None,
         request_default_cwd: None,
+        client_kind: reach_core::types::CodingAgentKind::Generic,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.

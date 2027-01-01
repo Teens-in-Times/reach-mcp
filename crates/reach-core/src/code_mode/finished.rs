@@ -55,6 +55,7 @@ impl Drop for PendingParkedTelemetry {
 
 pub(super) struct FinishedCell {
     pub(super) owner: String,
+    pub(super) client_kind: crate::types::CodingAgentKind,
     pub(super) cell_id: String,
     pub(super) status: CellStatus,
     pub(super) error: Option<String>,

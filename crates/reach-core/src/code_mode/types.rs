@@ -345,6 +345,7 @@ pub(super) struct CellHandle {
     pub(super) owner: String,
     pub(super) started_at: tokio::time::Instant,
     pub(super) status: Arc<AtomicU8>,
+    pub(super) stage: Arc<super::stage::CellStageTracker>,
     pub(super) req_tx: tokio_mpsc::UnboundedSender<ActorRequest>,
 }
 
