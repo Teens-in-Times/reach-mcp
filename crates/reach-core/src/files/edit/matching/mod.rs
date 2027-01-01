@@ -33,6 +33,101 @@ pub(super) use fuzzy::{try_dedent_unique_edit, try_trimmed_line_edit};
 pub(super) use recovery::{MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix};
 pub(super) use spans::{adapt_crlf, collect_raw_line_spans};
 
+const SCOPED_EDIT_DRIFT_SLACK_LINES: usize = 25;
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::files::edit) fn apply_scoped_single_edit(
+    path: &Path,
+    text: &str,
+    old_string: &str,
+    new_string: &str,
+    start_line: usize,
+    end_line: usize,
+    replace_all: bool,
+    before_bytes: &[u8],
+) -> Result<(String, Option<&'static str>)> {
+    if old_string.is_empty() {
+        return Err(Failure::invalid("old_string must not be empty"));
+    }
+    if start_line == 0 || end_line < start_line {
+        return Err(Failure::invalid(
+            "Invalid line range: require 1 <= start_line <= end_line",
+        ));
+    }
+    let (line_spans, _, _) = collect_raw_line_spans(text);
+    if !line_spans.is_empty() {
+        let total = line_spans.len();
+        if start_line <= total && end_line <= total {
+            let ws_byte = line_spans[start_line - 1].start;
+            let we_byte = line_spans[end_line - 1].end;
+            if let Ok((replaced, mb)) = apply_single_edit(
+                path,
+                &text[ws_byte..we_byte],
+                old_string,
+                new_string,
+                replace_all,
+                before_bytes,
+            ) {
+                let mut out = String::with_capacity(
+                    text.len()
+                        .saturating_sub(we_byte - ws_byte)
+                        .saturating_add(replaced.len()),
+                );
+                out.push_str(&text[..ws_byte]);
+                out.push_str(&replaced);
+                out.push_str(&text[we_byte..]);
+                return Ok((out, mb));
+            }
+        }
+        let slack_s = start_line
+            .saturating_sub(SCOPED_EDIT_DRIFT_SLACK_LINES)
+            .max(1)
+            .min(total);
+        let slack_e = end_line
+            .saturating_add(SCOPED_EDIT_DRIFT_SLACK_LINES)
+            .min(total);
+        if slack_s <= slack_e && (slack_s, slack_e) != (start_line, end_line) {
+            let ws_byte = line_spans[slack_s - 1].start;
+            let we_byte = line_spans[slack_e - 1].end;
+            if let Ok((replaced, mb)) = apply_single_edit(
+                path,
+                &text[ws_byte..we_byte],
+                old_string,
+                new_string,
+                replace_all,
+                before_bytes,
+            ) {
+                let mut out = String::with_capacity(
+                    text.len()
+                        .saturating_sub(we_byte - ws_byte)
+                        .saturating_add(replaced.len()),
+                );
+                out.push_str(&text[..ws_byte]);
+                out.push_str(&replaced);
+                out.push_str(&text[we_byte..]);
+                return Ok((out, mb));
+            }
+        }
+    }
+    match apply_single_edit(
+        path,
+        text,
+        old_string,
+        new_string,
+        replace_all,
+        before_bytes,
+    ) {
+        Err(err) => Err(err),
+        Ok(_) => Err(Failure::new(
+            Code::Conflict,
+            format!(
+                "old_string was not found within or near requested line range {start_line}..={end_line}"
+            ),
+            "Re-read the target region or omit `start_line`/`end_line` to match across the full file.",
+        )),
+    }
+}
+
 pub(super) fn apply_single_edit(
     path: &Path,
     text: &str,

@@ -492,6 +492,44 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
   assert.ok(settingsText.includes("策略 Hook 拦截 3"), "policy_hook_denials missing");
   assert.ok(byId.get("metrics-reset-btn"), "Reset Metrics button missing");
 
+  // v0.5 M0 Friction Radar: per-agent efficiency table + Top 10 friction leaderboards + Micro-Delta candidates
+  store.metrics.raw_output_bytes_total = 20480;
+  store.metrics.output_bytes_total = 5120;
+  store.metrics.compression_savings_ratio = 0.75;
+  store.metrics.by_agent = {
+    claude_code: {
+      cells_total: 4,
+      cells_completed: 4,
+      cells_failed: 0,
+      inner_ops_total: 14,
+      inner_op_errors: 0,
+      dialect_hits: 0,
+      alias_rewrites: 6,
+      unknown_fields: 1,
+      raw_output_bytes_total: 16384,
+      output_bytes_total: 4096,
+      avg_ops_per_cell: 3.5,
+      success_rate: 1.0,
+      compression_savings_ratio: 0.75,
+    },
+  };
+  store.metrics.top_alias_rewrites = [
+    { agent: "claude_code", op: "Read", field: "file_path", count: 6 },
+  ];
+  store.metrics.top_unknown_fields = [
+    { agent: "claude_code", op: "Shell", field: "dangerouslyDisableSandbox", count: 2 },
+  ];
+  store.metrics.micro_delta_candidates = [
+    { agent: "claude_code", op: "Read", field: "file_path", count: 6 },
+  ];
+  renderSettingsTab({});
+  const radarText = collectText(byId.get("panel-settings"));
+  assert.ok(radarText.includes("Claude Code"), "per-agent Claude Code label missing");
+  assert.ok(radarText.includes("3.50"), "per-agent avg_ops_per_cell missing");
+  assert.ok(radarText.includes("file_path"), "top alias rewrite field missing");
+  assert.ok(radarText.includes("dangerouslyDisableSandbox"), "top unknown field missing");
+  assert.ok(byId.get("metrics-micro-delta-candidates"), "Micro-Delta candidates card missing");
+
   assert.deepEqual(htmlSinks, []);
 });
 
@@ -1651,6 +1689,18 @@ test("Gateway v2 governance UI, Fleet modal preservation, Runtime cell telemetry
   renderSettingsTab({}, { force: true });
   assert.equal(byId.get("cfg-protect-sensitive-reads").checked, true);
   assert.equal(byId.get("cfg-redact-secrets").checked, true);
+
+  const { buildMetricsSection } = await importWebModule("metrics.js");
+  const protoMetrics = buildMetricsSection({
+    uptime_ms: 1000,
+    by_agent: {
+      constructor: { cells_total: 1, cells_completed: 1, inner_ops_total: 2, success_rate: 1.0 },
+      toString: { cells_total: 1, cells_completed: 1, inner_ops_total: 1, success_rate: 1.0 },
+    },
+  });
+  const protoText = collectText(protoMetrics);
+  assert.ok(protoText.includes("constructor"), protoText);
+  assert.ok(!protoText.includes("function Object()"), protoText);
 
   clearClientSession();
   assert.equal(store.gatewayStatus, null);

@@ -228,6 +228,7 @@ impl PrincipalSpec {
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
             client_max_output_tokens_cap: None,
+            client_kind: reach_core::types::CodingAgentKind::Generic,
         }
     }
 

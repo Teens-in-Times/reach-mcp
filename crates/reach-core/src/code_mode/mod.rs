@@ -19,6 +19,7 @@ mod nested_call;
 pub(crate) mod output;
 pub(crate) mod runtime;
 pub mod schema;
+pub(crate) mod stage;
 pub(crate) mod store;
 pub mod telemetry;
 mod twin;
@@ -51,6 +52,7 @@ pub use schema::{
     render_tool_description_with_env, render_tool_description_with_env_and_mode,
     render_wait_description, render_wait_description_for_surface,
 };
+pub(crate) use stage::CellStageTracker;
 pub(crate) use types::BYTES_PER_TOKEN;
 pub use types::{
     CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry,
@@ -360,6 +362,29 @@ impl CodeMode {
         allow_sync_grace: bool,
         host_max_wait_ms: Option<u64>,
     ) -> Result<CellOutput> {
+        self.execute_with_grace_deadline_and_stage(
+            hand,
+            principal,
+            read_only,
+            args,
+            allow_sync_grace,
+            host_max_wait_ms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_with_grace_deadline_and_stage(
+        &self,
+        hand: Arc<dyn CodeModeHost>,
+        principal: Principal,
+        read_only: bool,
+        args: ExecArgs,
+        allow_sync_grace: bool,
+        host_max_wait_ms: Option<u64>,
+        on_stage: Option<&(dyn Fn(Arc<CellStageTracker>) + Send + Sync)>,
+    ) -> Result<CellOutput> {
         if args.code.len() > common::MAX_INPUT_TOTAL_BYTES {
             return Err(Failure::invalid(format!(
                 "`code` exceeds {}-byte limit",
@@ -367,7 +392,11 @@ impl CodeMode {
             )));
         }
         if args.inputs.from_object {
-            hand.audit().telemetry().record_alias_rewrite();
+            hand.audit().telemetry().record_alias_rewrite_key(
+                principal.client_kind,
+                "Exec",
+                "inputs",
+            );
         }
         common::validate_inputs(
             args.inputs
@@ -422,6 +451,7 @@ impl CodeMode {
         let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
         let started_at = tokio::time::Instant::now();
         let cell_status = Arc::new(AtomicU8::new(0));
+        let stage = CellStageTracker::new();
         let mut req_tx = Some(req_tx);
         let mut cell_id = String::new();
         for attempt in 0..=64 {
@@ -460,7 +490,7 @@ impl CodeMode {
                     format!(
                         "Too many active code-mode cells for this principal (limit {MAX_ACTIVE_CELLS_PER_PRINCIPAL})"
                     ),
-                    "Call Cancel({ id }) on finished or unneeded cells.",
+                    "Wait briefly for concurrent cells to finish, or call Wait({}) / Cancel({ id }) on unneeded cells.",
                 ));
             }
             if let Some(tx) = req_tx.take() {
@@ -471,6 +501,7 @@ impl CodeMode {
                         owner: principal.credential_id.clone(),
                         started_at,
                         status: Arc::clone(&cell_status),
+                        stage: Arc::clone(&stage),
                         req_tx: tx,
                     },
                 );
@@ -568,6 +599,9 @@ impl CodeMode {
             sync_grace_remaining,
             reply: reply_tx,
         };
+        if let Some(bind) = on_stage {
+            bind(Arc::clone(&stage));
+        }
         let cell_lifetime = self.cell_lifetime();
         let finished_cell_ttl = self.finished_cell_ttl();
         let sleep_guard = crate::sleep::acquire();
@@ -592,6 +626,7 @@ impl CodeMode {
             finished_cells: Arc::clone(&self.finished_cells),
             recent_closed: Arc::clone(&self.recent_closed),
             cell_status,
+            stage,
             started_at,
             stores: Arc::clone(&self.stores),
             global_tool_slots: Arc::clone(&self.global_tool_slots),
@@ -619,11 +654,14 @@ impl CodeMode {
         Ok(out)
     }
 
-    fn lookup_owned_cell(
+    fn lookup_owned_cell_with_stage(
         &self,
         principal: &Principal,
         cell_id: &str,
-    ) -> Result<tokio_mpsc::UnboundedSender<ActorRequest>> {
+    ) -> Result<(
+        tokio_mpsc::UnboundedSender<ActorRequest>,
+        Arc<CellStageTracker>,
+    )> {
         let mut cells = lock_or_recover(&self.cells);
         cells.retain(|_, h| !h.req_tx.is_closed());
         let Some(handle) = cells.get(cell_id) else {
@@ -632,7 +670,16 @@ impl CodeMode {
         if handle.owner != principal.credential_id {
             return Err(cell_missing(cell_id));
         }
-        Ok(handle.req_tx.clone())
+        Ok((handle.req_tx.clone(), Arc::clone(&handle.stage)))
+    }
+
+    fn lookup_owned_cell(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+    ) -> Result<tokio_mpsc::UnboundedSender<ActorRequest>> {
+        self.lookup_owned_cell_with_stage(principal, cell_id)
+            .map(|(tx, _)| tx)
     }
 
     /// Read-only wait on a yielded cell, strictly verifying principal ownership with a

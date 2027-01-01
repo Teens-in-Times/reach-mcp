@@ -1,15 +1,24 @@
-//! Privacy-preserving in-memory telemetry for Reach MCP.
+//! Privacy-preserving telemetry & Friction Radar for Reach MCP.
 //!
 //! Strictly excludes file paths, file contents, command text, stdout/stderr,
-//! inputs, and credentials/tokens. Only aggregated counters and bounded
-//! friction metadata (`ts_ms`, `principal`, `tool`, `code`, `duration_ms`) are kept.
+//! freeform `inputs`/`env` keys, and credentials/tokens. Only aggregated counters,
+//! 3-tier zero-PII filtered unknown-field / alias-rewrite buckets (capped at 128 slots),
+//! and bounded in-memory friction metadata (`ts_ms`, `principal`, `tool`, `code`, `duration_ms`) are kept.
 
+#[cfg(test)]
+pub(crate) use super::friction_filter::MAX_FRICTION_KEY_BUCKETS;
+pub(crate) use super::friction_filter::{
+    BoundedFrictionBuckets, FrictionKeyCount, TOP_FRICTION_LIMIT, classify_unknown_field_key,
+    is_safe_alias_bucket_key, parse_serde_unknown_field,
+};
+use super::telemetry_persist::{PersistedTelemetry, TELEMETRY_FILE_VERSION};
+use crate::types::CodingAgentKind;
 use crate::util::{lock_or_recover, now_ms};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(crate) const RECENT_FRICTION_CAP: usize = 100;
@@ -22,7 +31,8 @@ pub(crate) enum CellOutcome {
     Cancelled,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct ToolStats {
     pub calls: u64,
     pub errors: u64,
@@ -41,7 +51,8 @@ impl ToolStats {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct InnerOpStats {
     pub calls: u64,
     pub errors: u64,
@@ -65,7 +76,8 @@ impl InnerOpStats {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct CodeModeStats {
     pub cells_total: u64,
     pub cells_completed: u64,
@@ -79,9 +91,13 @@ pub(crate) struct CodeModeStats {
     pub spill_reads_count: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct ErgonomicsStats {
+    pub dialect_hits: u64,
     pub alias_rewrites: u64,
+    pub unknown_fields: u64,
+    pub friction_bucket_overflow_count: u64,
     pub bound_clamps: u64,
     pub occ_cache_hits: u64,
     pub occ_cache_misses: u64,
@@ -97,9 +113,66 @@ pub(crate) struct ErgonomicsStats {
     pub policy_hook_denials: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct AgentTelemetryStats {
+    pub cells_total: u64,
+    pub cells_completed: u64,
+    pub cells_failed: u64,
+    pub inner_ops_total: u64,
+    pub inner_op_errors: u64,
+    pub dialect_hits: u64,
+    pub alias_rewrites: u64,
+    pub unknown_fields: u64,
+    pub raw_output_bytes_total: u64,
+    pub output_bytes_total: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct AgentTelemetrySnapshot {
+    #[serde(flatten)]
+    pub stats: AgentTelemetryStats,
+    pub avg_ops_per_cell: f64,
+    pub success_rate: f64,
+    pub compression_savings_ratio: f64,
+}
+
+impl AgentTelemetryStats {
+    fn to_snapshot(&self) -> AgentTelemetrySnapshot {
+        let avg_ops_per_cell = if self.cells_total > 0 {
+            self.inner_ops_total as f64 / self.cells_total as f64
+        } else {
+            0.0
+        };
+        let success_rate = if self.inner_ops_total > 0 {
+            self.inner_ops_total.saturating_sub(self.inner_op_errors) as f64
+                / self.inner_ops_total as f64
+        } else if self.cells_total > 0 {
+            self.cells_completed as f64 / self.cells_total as f64
+        } else {
+            0.0
+        };
+        let compression_savings_ratio =
+            compute_compression_ratio(self.raw_output_bytes_total, self.output_bytes_total);
+        AgentTelemetrySnapshot {
+            stats: self.clone(),
+            avg_ops_per_cell,
+            success_rate,
+            compression_savings_ratio,
+        }
+    }
+}
+
+pub(crate) fn compute_compression_ratio(raw_bytes: u64, out_bytes: u64) -> f64 {
+    if raw_bytes == 0 || out_bytes == 0 || out_bytes >= raw_bytes {
+        0.0
+    } else {
+        (1.0 - (out_bytes as f64 / raw_bytes as f64)).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Default)]
 struct AtomicCounters {
-    // CodeMode counters (10)
     cells_total: AtomicU64,
     cells_completed: AtomicU64,
     cells_failed: AtomicU64,
@@ -108,10 +181,13 @@ struct AtomicCounters {
     inner_ops_total: AtomicU64,
     output_truncated_cells: AtomicU64,
     output_bytes_total: AtomicU64,
+    cell_digest_or_trunc_saved_bytes: AtomicU64,
     spill_to_store_count: AtomicU64,
     spill_reads_count: AtomicU64,
-    // Ergonomics counters (8)
+    dialect_hits: AtomicU64,
     alias_rewrites: AtomicU64,
+    unknown_fields: AtomicU64,
+    friction_bucket_overflow_count: AtomicU64,
     bound_clamps: AtomicU64,
     occ_cache_hits: AtomicU64,
     occ_cache_misses: AtomicU64,
@@ -128,7 +204,40 @@ struct AtomicCounters {
 }
 
 impl AtomicCounters {
-    fn snapshot(&self) -> (CodeModeStats, ErgonomicsStats) {
+    fn from_persisted(cm: &CodeModeStats, erg: &ErgonomicsStats, cell_saved: u64) -> Self {
+        Self {
+            cells_total: AtomicU64::new(cm.cells_total),
+            cells_completed: AtomicU64::new(cm.cells_completed),
+            cells_failed: AtomicU64::new(cm.cells_failed),
+            cells_yielded: AtomicU64::new(cm.cells_yielded),
+            cells_cancelled: AtomicU64::new(cm.cells_cancelled),
+            inner_ops_total: AtomicU64::new(cm.inner_ops_total),
+            output_truncated_cells: AtomicU64::new(cm.output_truncated_cells),
+            output_bytes_total: AtomicU64::new(cm.output_bytes_total),
+            cell_digest_or_trunc_saved_bytes: AtomicU64::new(cell_saved),
+            spill_to_store_count: AtomicU64::new(cm.spill_to_store_count),
+            spill_reads_count: AtomicU64::new(cm.spill_reads_count),
+            dialect_hits: AtomicU64::new(erg.dialect_hits),
+            alias_rewrites: AtomicU64::new(erg.alias_rewrites),
+            unknown_fields: AtomicU64::new(erg.unknown_fields),
+            friction_bucket_overflow_count: AtomicU64::new(erg.friction_bucket_overflow_count),
+            bound_clamps: AtomicU64::new(erg.bound_clamps),
+            occ_cache_hits: AtomicU64::new(erg.occ_cache_hits),
+            occ_cache_misses: AtomicU64::new(erg.occ_cache_misses),
+            shell_hints_emitted: AtomicU64::new(erg.shell_hints_emitted),
+            sandbox_tips_emitted: AtomicU64::new(erg.sandbox_tips_emitted),
+            dedent_edit_hits: AtomicU64::new(erg.dedent_edit_hits),
+            edit_not_found_count: AtomicU64::new(erg.edit_not_found_count),
+            media_audio_emits: AtomicU64::new(erg.media_audio_emits),
+            transfer_downloads: AtomicU64::new(erg.transfer_downloads),
+            shell_compact_bytes_saved: AtomicU64::new(erg.shell_compact_bytes_saved),
+            proc_cursor_gap_events: AtomicU64::new(erg.proc_cursor_gap_events),
+            progress_notifications_sent: AtomicU64::new(erg.progress_notifications_sent),
+            policy_hook_denials: AtomicU64::new(erg.policy_hook_denials),
+        }
+    }
+
+    fn snapshot_with_saved(&self) -> (CodeModeStats, ErgonomicsStats, u64) {
         let code_mode = CodeModeStats {
             cells_total: self.cells_total.load(Ordering::Relaxed),
             cells_completed: self.cells_completed.load(Ordering::Relaxed),
@@ -142,7 +251,12 @@ impl AtomicCounters {
             spill_reads_count: self.spill_reads_count.load(Ordering::Relaxed),
         };
         let ergonomics = ErgonomicsStats {
+            dialect_hits: self.dialect_hits.load(Ordering::Relaxed),
             alias_rewrites: self.alias_rewrites.load(Ordering::Relaxed),
+            unknown_fields: self.unknown_fields.load(Ordering::Relaxed),
+            friction_bucket_overflow_count: self
+                .friction_bucket_overflow_count
+                .load(Ordering::Relaxed),
             bound_clamps: self.bound_clamps.load(Ordering::Relaxed),
             occ_cache_hits: self.occ_cache_hits.load(Ordering::Relaxed),
             occ_cache_misses: self.occ_cache_misses.load(Ordering::Relaxed),
@@ -157,7 +271,10 @@ impl AtomicCounters {
             progress_notifications_sent: self.progress_notifications_sent.load(Ordering::Relaxed),
             policy_hook_denials: self.policy_hook_denials.load(Ordering::Relaxed),
         };
-        (code_mode, ergonomics)
+        let cell_saved = self
+            .cell_digest_or_trunc_saved_bytes
+            .load(Ordering::Relaxed);
+        (code_mode, ergonomics, cell_saved)
     }
 
     fn reset(&self) {
@@ -169,9 +286,15 @@ impl AtomicCounters {
         self.inner_ops_total.store(0, Ordering::Relaxed);
         self.output_truncated_cells.store(0, Ordering::Relaxed);
         self.output_bytes_total.store(0, Ordering::Relaxed);
+        self.cell_digest_or_trunc_saved_bytes
+            .store(0, Ordering::Relaxed);
         self.spill_to_store_count.store(0, Ordering::Relaxed);
         self.spill_reads_count.store(0, Ordering::Relaxed);
+        self.dialect_hits.store(0, Ordering::Relaxed);
         self.alias_rewrites.store(0, Ordering::Relaxed);
+        self.unknown_fields.store(0, Ordering::Relaxed);
+        self.friction_bucket_overflow_count
+            .store(0, Ordering::Relaxed);
         self.bound_clamps.store(0, Ordering::Relaxed);
         self.occ_cache_hits.store(0, Ordering::Relaxed);
         self.occ_cache_misses.store(0, Ordering::Relaxed);
@@ -211,9 +334,12 @@ pub(crate) struct TelemetrySnapshot {
     pub inner_ops: BTreeMap<String, InnerOpStats>,
     pub code_mode: CodeModeStats,
     pub ergonomics: ErgonomicsStats,
+    pub by_agent: BTreeMap<CodingAgentKind, AgentTelemetrySnapshot>,
     pub recent_friction: VecDeque<FrictionEvent>,
     pub avg_ops_per_cell: f64,
+    pub raw_output_bytes_total: u64,
     pub output_bytes_total: u64,
+    pub compression_savings_ratio: f64,
     pub avg_output_bytes_per_cell: f64,
     pub spill_to_store_count: u64,
     pub spill_reads_count: u64,
@@ -222,12 +348,18 @@ pub(crate) struct TelemetrySnapshot {
     pub overall_success_rate: f64,
     pub occ_hit_rate: f64,
     pub top_error_codes: Vec<ErrorCodeCount>,
+    pub top_alias_rewrites: Vec<FrictionKeyCount>,
+    pub top_unknown_fields: Vec<FrictionKeyCount>,
+    pub micro_delta_candidates: Vec<FrictionKeyCount>,
 }
 
 struct TelemetryState {
     started_at_ms: u64,
     outer_tools: BTreeMap<String, ToolStats>,
     inner_ops: BTreeMap<String, InnerOpStats>,
+    by_agent: BTreeMap<CodingAgentKind, AgentTelemetryStats>,
+    alias_rewrites_by_key: BoundedFrictionBuckets,
+    unknown_fields_by_key: BoundedFrictionBuckets,
     recent_friction: VecDeque<FrictionEvent>,
 }
 
@@ -237,6 +369,9 @@ impl TelemetryState {
             started_at_ms,
             outer_tools: BTreeMap::new(),
             inner_ops: BTreeMap::new(),
+            by_agent: BTreeMap::new(),
+            alias_rewrites_by_key: BoundedFrictionBuckets::default(),
+            unknown_fields_by_key: BoundedFrictionBuckets::default(),
             recent_friction: VecDeque::new(),
         }
     }
@@ -259,6 +394,7 @@ impl TelemetryState {
         now: u64,
         code_mode: CodeModeStats,
         ergonomics: ErgonomicsStats,
+        cell_saved_bytes: u64,
     ) -> TelemetrySnapshot {
         let uptime_ms = now.saturating_sub(self.started_at_ms);
 
@@ -312,6 +448,24 @@ impl TelemetryState {
         top_error_codes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.code.cmp(&b.code)));
 
         let output_bytes_total = code_mode.output_bytes_total;
+        let raw_output_bytes_total = output_bytes_total
+            .saturating_add(cell_saved_bytes)
+            .saturating_add(ergonomics.shell_compact_bytes_saved);
+        let compression_savings_ratio =
+            compute_compression_ratio(raw_output_bytes_total, output_bytes_total);
+
+        let by_agent = self
+            .by_agent
+            .iter()
+            .map(|(&kind, stats)| (kind, stats.to_snapshot()))
+            .collect();
+
+        let top_alias_rewrites = self.alias_rewrites_by_key.top_n(TOP_FRICTION_LIMIT);
+        let top_unknown_fields = self.unknown_fields_by_key.top_n(TOP_FRICTION_LIMIT);
+        let micro_delta_candidates = self
+            .alias_rewrites_by_key
+            .micro_delta_candidates(TOP_FRICTION_LIMIT);
+
         let spill_to_store_count = code_mode.spill_to_store_count;
         let spill_reads_count = code_mode.spill_reads_count;
         let dedent_edit_hits = ergonomics.dedent_edit_hits;
@@ -324,9 +478,12 @@ impl TelemetryState {
             inner_ops: self.inner_ops.clone(),
             code_mode,
             ergonomics,
+            by_agent,
             recent_friction: self.recent_friction.clone(),
             avg_ops_per_cell,
+            raw_output_bytes_total,
             output_bytes_total,
+            compression_savings_ratio,
             avg_output_bytes_per_cell,
             spill_to_store_count,
             spill_reads_count,
@@ -335,6 +492,9 @@ impl TelemetryState {
             overall_success_rate,
             occ_hit_rate,
             top_error_codes,
+            top_alias_rewrites,
+            top_unknown_fields,
+            micro_delta_candidates,
         }
     }
 }
@@ -343,6 +503,8 @@ impl TelemetryState {
 pub(crate) struct Telemetry {
     counters: Arc<AtomicCounters>,
     state: Arc<Mutex<TelemetryState>>,
+    dirty: Arc<AtomicBool>,
+    reset_epoch: Arc<AtomicU64>,
 }
 
 impl Default for Telemetry {
@@ -356,7 +518,78 @@ impl Telemetry {
         Self {
             counters: Arc::new(AtomicCounters::default()),
             state: Arc::new(Mutex::new(TelemetryState::new(now_ms()))),
+            dirty: Arc::new(AtomicBool::new(false)),
+            reset_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn from_persisted(p: PersistedTelemetry) -> Self {
+        let counters = AtomicCounters::from_persisted(
+            &p.code_mode,
+            &p.ergonomics,
+            p.cell_digest_or_trunc_saved_bytes,
+        );
+        let state = TelemetryState {
+            started_at_ms: now_ms(),
+            outer_tools: p.outer_tools,
+            inner_ops: p.inner_ops,
+            by_agent: p.by_agent,
+            alias_rewrites_by_key: BoundedFrictionBuckets::from_persisted(
+                p.alias_rewrites_by_key,
+                false,
+            ),
+            unknown_fields_by_key: BoundedFrictionBuckets::from_persisted(
+                p.unknown_fields_by_key,
+                true,
+            ),
+            recent_friction: VecDeque::new(),
+        };
+        Self {
+            counters: Arc::new(counters),
+            state: Arc::new(Mutex::new(state)),
+            dirty: Arc::new(AtomicBool::new(false)),
+            reset_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn restore_dirty_if_epoch(&self, epoch: u64) {
+        if self.reset_epoch() == epoch {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn persisted_snapshot_with_epoch(&self) -> Option<(u64, PersistedTelemetry)> {
+        let e1 = self.reset_epoch.load(Ordering::Acquire);
+        let state = lock_or_recover(&self.state);
+        let (code_mode, ergonomics, cell_saved) = self.counters.snapshot_with_saved();
+        let snap = PersistedTelemetry {
+            version: TELEMETRY_FILE_VERSION,
+            updated_at_ms: now_ms(),
+            outer_tools: state.outer_tools.clone(),
+            inner_ops: state.inner_ops.clone(),
+            code_mode,
+            ergonomics,
+            cell_digest_or_trunc_saved_bytes: cell_saved,
+            by_agent: state.by_agent.clone(),
+            alias_rewrites_by_key: state.alias_rewrites_by_key.entries().to_vec(),
+            unknown_fields_by_key: state.unknown_fields_by_key.entries().to_vec(),
+        };
+        let e2 = self.reset_epoch.load(Ordering::Acquire);
+        drop(state);
+        (e1 == e2).then_some((e1, snap))
     }
 
     pub(crate) fn record_outer_tool(
@@ -381,10 +614,32 @@ impl Telemetry {
                 duration_ms,
             );
         }
+        drop(state);
+        self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_inner_op(
         &self,
+        principal: &str,
+        op: &str,
+        ok: bool,
+        duration_ms: u64,
+        error_code: Option<&str>,
+    ) {
+        self.record_inner_op_for_agent(
+            CodingAgentKind::Generic,
+            principal,
+            op,
+            ok,
+            duration_ms,
+            error_code,
+        );
+    }
+
+    pub(crate) fn record_inner_op_for_agent(
+        &self,
+        agent: CodingAgentKind,
         principal: &str,
         op: &str,
         ok: bool,
@@ -400,24 +655,53 @@ impl Telemetry {
             .entry(op.to_owned())
             .or_default()
             .record(ok, duration_ms, error_code);
+        let agent_entry = state.by_agent.entry(agent).or_default();
+        agent_entry.inner_ops_total = agent_entry.inner_ops_total.saturating_add(1);
         if !ok {
+            agent_entry.inner_op_errors = agent_entry.inner_op_errors.saturating_add(1);
             state.push_friction(principal, op, error_code.unwrap_or("unknown"), duration_ms);
         }
+        drop(state);
+        self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub(crate) fn record_cell_start(&self) {
-        self.counters.cells_total.fetch_add(1, Ordering::Relaxed);
+        self.record_cell_start_for_agent(CodingAgentKind::Generic);
     }
 
+    pub(crate) fn record_cell_start_for_agent(&self, agent: CodingAgentKind) {
+        let mut state = lock_or_recover(&self.state);
+        self.counters.cells_total.fetch_add(1, Ordering::Relaxed);
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.cells_total = entry.cells_total.saturating_add(1);
+        drop(state);
+        self.mark_dirty();
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_cell_outcome(&self, outcome: CellOutcome, output_truncated: bool) {
+        self.record_cell_outcome_for_agent(CodingAgentKind::Generic, outcome, output_truncated);
+    }
+
+    pub(crate) fn record_cell_outcome_for_agent(
+        &self,
+        agent: CodingAgentKind,
+        outcome: CellOutcome,
+        output_truncated: bool,
+    ) {
+        let mut state = lock_or_recover(&self.state);
+        let entry = state.by_agent.entry(agent).or_default();
         match outcome {
             CellOutcome::Completed => {
                 self.counters
                     .cells_completed
                     .fetch_add(1, Ordering::Relaxed);
+                entry.cells_completed = entry.cells_completed.saturating_add(1);
             }
             CellOutcome::Failed => {
                 self.counters.cells_failed.fetch_add(1, Ordering::Relaxed);
+                entry.cells_failed = entry.cells_failed.saturating_add(1);
             }
             CellOutcome::Yielded => {
                 self.counters.cells_yielded.fetch_add(1, Ordering::Relaxed);
@@ -433,18 +717,51 @@ impl Telemetry {
                 .output_truncated_cells
                 .fetch_add(1, Ordering::Relaxed);
         }
+        drop(state);
+        self.mark_dirty();
     }
 
+    pub(crate) fn record_output_truncated_cell(&self) {
+        self.counters
+            .output_truncated_cells
+            .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_cell_output_bytes(&self, bytes: u64) {
+        self.record_cell_delivery_for_agent(CodingAgentKind::Generic, bytes, 0);
+    }
+
+    pub(crate) fn record_cell_delivery_for_agent(
+        &self,
+        agent: CodingAgentKind,
+        delivered_bytes: u64,
+        saved_bytes: u64,
+    ) {
+        let mut state = lock_or_recover(&self.state);
         self.counters
             .output_bytes_total
-            .fetch_add(bytes, Ordering::Relaxed);
+            .fetch_add(delivered_bytes, Ordering::Relaxed);
+        if saved_bytes > 0 {
+            self.counters
+                .cell_digest_or_trunc_saved_bytes
+                .fetch_add(saved_bytes, Ordering::Relaxed);
+        }
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.output_bytes_total = entry.output_bytes_total.saturating_add(delivered_bytes);
+        entry.raw_output_bytes_total = entry
+            .raw_output_bytes_total
+            .saturating_add(delivered_bytes.saturating_add(saved_bytes));
+        drop(state);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_spill_to_store(&self) {
         self.counters
             .spill_to_store_count
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     #[cfg(test)]
@@ -460,96 +777,227 @@ impl Telemetry {
         self.counters
             .spill_reads_count
             .fetch_add(clamped, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
+    pub(crate) fn record_dialect_hits_for_agent(&self, agent: CodingAgentKind, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut state = lock_or_recover(&self.state);
+        self.counters
+            .dialect_hits
+            .fetch_add(count, Ordering::Relaxed);
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.dialect_hits = entry.dialect_hits.saturating_add(count);
+        drop(state);
+        self.mark_dirty();
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_alias_rewrite(&self) {
         self.counters.alias_rewrites.fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
+    pub(crate) fn record_alias_rewrites_for_agent(&self, agent: CodingAgentKind, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let mut state = lock_or_recover(&self.state);
+        self.counters
+            .alias_rewrites
+            .fetch_add(count, Ordering::Relaxed);
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.alias_rewrites = entry.alias_rewrites.saturating_add(count);
+        drop(state);
+        self.mark_dirty();
+    }
+
+    pub(crate) fn record_alias_rewrite_key(
+        &self,
+        agent: CodingAgentKind,
+        op_name: &str,
+        alias_key: &str,
+    ) {
+        let mut state = lock_or_recover(&self.state);
+        self.counters.alias_rewrites.fetch_add(1, Ordering::Relaxed);
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.alias_rewrites = entry.alias_rewrites.saturating_add(1);
+        if is_safe_alias_bucket_key(alias_key)
+            && !state
+                .alias_rewrites_by_key
+                .record(agent, op_name, alias_key)
+        {
+            self.counters
+                .friction_bucket_overflow_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(state);
+        self.mark_dirty();
+    }
+
+    pub(crate) fn record_unknown_field_from_error(
+        &self,
+        agent: CodingAgentKind,
+        op_name: &str,
+        error_message: &str,
+    ) {
+        let Some((bad, candidates)) = parse_serde_unknown_field(error_message) else {
+            return;
+        };
+        let classified = classify_unknown_field_key(op_name, bad, &candidates);
+        let mut state = lock_or_recover(&self.state);
+        self.counters.unknown_fields.fetch_add(1, Ordering::Relaxed);
+        let entry = state.by_agent.entry(agent).or_default();
+        entry.unknown_fields = entry.unknown_fields.saturating_add(1);
+        if let Some(bucket_key) = classified
+            && !state
+                .unknown_fields_by_key
+                .record(agent, op_name, &bucket_key)
+        {
+            self.counters
+                .friction_bucket_overflow_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(state);
+        self.mark_dirty();
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_bound_clamp(&self) {
-        self.counters.bound_clamps.fetch_add(1, Ordering::Relaxed);
+        self.record_bound_clamps(1);
+    }
+
+    pub(crate) fn record_bound_clamps(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.counters
+            .bound_clamps
+            .fetch_add(count, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_occ_cache_hit(&self) {
         self.counters.occ_cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_occ_cache_miss(&self) {
         self.counters
             .occ_cache_misses
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_shell_hint(&self) {
         self.counters
             .shell_hints_emitted
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_sandbox_tip(&self) {
         self.counters
             .sandbox_tips_emitted
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_dedent_edit_hit(&self) {
         self.counters
             .dedent_edit_hits
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_edit_not_found(&self) {
         self.counters
             .edit_not_found_count
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_media_audio_emit(&self) {
         self.counters
             .media_audio_emits
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_transfer_download(&self) {
         self.counters
             .transfer_downloads
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
-    pub(crate) fn record_shell_compact_bytes_saved(&self, bytes: u64) {
-        self.counters
-            .shell_compact_bytes_saved
-            .fetch_add(bytes, Ordering::Relaxed);
+    pub(crate) fn record_shell_compact_bytes_saved_for_agent(
+        &self,
+        agent: CodingAgentKind,
+        saved_bytes: u64,
+        direct_delivered_bytes: Option<u64>,
+    ) {
+        if saved_bytes == 0 && direct_delivered_bytes.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut state = lock_or_recover(&self.state);
+        if saved_bytes > 0 {
+            self.counters
+                .shell_compact_bytes_saved
+                .fetch_add(saved_bytes, Ordering::Relaxed);
+        }
+        let entry = state.by_agent.entry(agent).or_default();
+        if let Some(delivered) = direct_delivered_bytes {
+            self.counters
+                .output_bytes_total
+                .fetch_add(delivered, Ordering::Relaxed);
+            entry.output_bytes_total = entry.output_bytes_total.saturating_add(delivered);
+            entry.raw_output_bytes_total = entry
+                .raw_output_bytes_total
+                .saturating_add(delivered.saturating_add(saved_bytes));
+        } else {
+            entry.raw_output_bytes_total = entry.raw_output_bytes_total.saturating_add(saved_bytes);
+        }
+        drop(state);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_proc_cursor_gap(&self) {
         self.counters
             .proc_cursor_gap_events
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_progress_notification(&self) {
         self.counters
             .progress_notifications_sent
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn record_policy_hook_denial(&self) {
         self.counters
             .policy_hook_denials
             .fetch_add(1, Ordering::Relaxed);
+        self.mark_dirty();
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
         let state = lock_or_recover(&self.state);
-        let (code_mode, ergonomics) = self.counters.snapshot();
-        state.snapshot(now_ms(), code_mode, ergonomics)
+        let (code_mode, ergonomics, cell_saved) = self.counters.snapshot_with_saved();
+        state.snapshot(now_ms(), code_mode, ergonomics, cell_saved)
     }
 
     pub(crate) fn reset(&self) {
         let mut state = lock_or_recover(&self.state);
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.counters.reset();
         *state = TelemetryState::new(now_ms());
+        self.dirty.store(true, Ordering::Release);
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -595,6 +1043,8 @@ mod tests {
         assert_eq!(snap.code_mode.inner_ops_total, 4);
         assert_eq!(snap.code_mode.output_truncated_cells, 1);
         assert_eq!(snap.output_bytes_total, 800);
+        assert_eq!(snap.raw_output_bytes_total, 800);
+        assert!((snap.compression_savings_ratio - 0.0).abs() < f64::EPSILON);
         assert!((snap.avg_output_bytes_per_cell - 400.0).abs() < f64::EPSILON);
         assert_eq!(snap.spill_to_store_count, 1);
         assert_eq!(snap.spill_reads_count, 1);
@@ -621,11 +1071,15 @@ mod tests {
         let after = t.snapshot();
         assert_eq!(after.code_mode.cells_total, 0);
         assert_eq!(after.output_bytes_total, 0);
+        assert_eq!(after.raw_output_bytes_total, 0);
         assert_eq!(after.avg_output_bytes_per_cell, 0.0);
         assert_eq!(after.spill_to_store_count, 0);
         assert_eq!(after.spill_reads_count, 0);
         assert_eq!(after.dedent_edit_hits, 0);
         assert_eq!(after.edit_not_found_count, 0);
+        assert!(after.by_agent.is_empty());
+        assert!(after.top_alias_rewrites.is_empty());
+        assert!(after.top_unknown_fields.is_empty());
     }
 
     #[test]
@@ -641,5 +1095,59 @@ mod tests {
             snap.recent_friction.back().unwrap().duration_ms,
             (RECENT_FRICTION_CAP + 24) as u64
         );
+    }
+
+    #[test]
+    fn friction_buckets_cap_at_128_and_protect_high_frequency_entries_from_flooding() {
+        let t = Telemetry::new();
+        for i in 0..MAX_FRICTION_KEY_BUCKETS {
+            let op = format!("Op{i}");
+            let msg = "unknown field `description`, expected `path`";
+            t.record_unknown_field_from_error(CodingAgentKind::ClaudeCode, &op, msg);
+            t.record_unknown_field_from_error(CodingAgentKind::ClaudeCode, &op, msg);
+        }
+        for i in 0..50 {
+            let op = format!("Flood{i}");
+            t.record_unknown_field_from_error(
+                CodingAgentKind::Codex,
+                &op,
+                "unknown field `explanation`, expected `path`",
+            );
+        }
+        let snap = t.snapshot();
+        assert_eq!(snap.ergonomics.friction_bucket_overflow_count, 50);
+        assert!(
+            snap.top_unknown_fields
+                .iter()
+                .all(|e| e.agent == CodingAgentKind::ClaudeCode && e.count == 2)
+        );
+    }
+
+    #[test]
+    fn shell_compact_compression_ratio_preserves_conservation_and_never_inflates_to_100_pct() {
+        let t = Telemetry::new();
+        t.record_shell_compact_bytes_saved_for_agent(CodingAgentKind::Codex, 8_000, None);
+        let inflight = t.snapshot();
+        assert_eq!(inflight.output_bytes_total, 0);
+        assert_eq!(inflight.compression_savings_ratio, 0.0);
+        assert_eq!(
+            inflight.by_agent[&CodingAgentKind::Codex].compression_savings_ratio,
+            0.0
+        );
+
+        t.reset();
+        t.record_shell_compact_bytes_saved_for_agent(
+            CodingAgentKind::ClaudeCode,
+            8_000,
+            Some(2_000),
+        );
+        let direct = t.snapshot();
+        assert_eq!(direct.output_bytes_total, 2_000);
+        assert_eq!(direct.raw_output_bytes_total, 10_000);
+        assert!((direct.compression_savings_ratio - 0.80).abs() < 1e-9);
+        let claude = &direct.by_agent[&CodingAgentKind::ClaudeCode];
+        assert_eq!(claude.stats.output_bytes_total, 2_000);
+        assert_eq!(claude.stats.raw_output_bytes_total, 10_000);
+        assert!((claude.compression_savings_ratio - 0.80).abs() < 1e-9);
     }
 }

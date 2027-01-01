@@ -10,12 +10,14 @@ use std::{
 };
 
 const LIVE_TAIL_RING_CAP: usize = 4096;
+const PEEK_MILESTONE_STACK_CAP: usize = 512;
 const IDLE_STUCK_SECS: u64 = 10;
 
 struct LiveTailRing {
     ring: VecDeque<u8>,
     total_bytes: u64,
     read_cursor: u64,
+    last_seq: u64,
 }
 
 impl LiveTailRing {
@@ -24,10 +26,37 @@ impl LiveTailRing {
             ring: VecDeque::new(),
             total_bytes: 0,
             read_cursor: 0,
+            last_seq: 0,
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    /// Copy at most the trailing `512` bytes of the ring into `out` on the stack without
+    /// mutating `read_cursor` or allocating on the heap.
+    fn peek_tail_stack(&self, out: &mut [u8; PEEK_MILESTONE_STACK_CAP]) -> (usize, bool) {
+        let (s1, s2) = self.ring.as_slices();
+        let ring_len = s1.len() + s2.len();
+        if ring_len == 0 {
+            return (0, false);
+        }
+        let take = ring_len.min(PEEK_MILESTONE_STACK_CAP);
+        let start_idx = ring_len - take;
+        if start_idx < s1.len() {
+            let first_len = s1.len() - start_idx;
+            out[..first_len].copy_from_slice(&s1[start_idx..]);
+            if take > first_len {
+                let second_len = take - first_len;
+                out[first_len..take].copy_from_slice(&s2[..second_len]);
+            }
+        } else {
+            let s2_start = start_idx - s1.len();
+            out[..take].copy_from_slice(&s2[s2_start..s2_start + take]);
+        }
+        let mid_stream = self.total_bytes > (take as u64);
+        (take, mid_stream)
+    }
+
+    fn push(&mut self, chunk: &[u8], seq: u64) {
+        self.last_seq = seq;
         self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
         if chunk.len() >= LIVE_TAIL_RING_CAP {
             self.ring.clear();
@@ -124,6 +153,21 @@ struct LiveTailState {
     stdout: LiveTailRing,
     stderr: LiveTailRing,
     last_output_at: Option<Instant>,
+    write_seq: u64,
+}
+
+fn decode_peek_slice(raw: &[u8], mid_stream: bool) -> std::borrow::Cow<'_, str> {
+    if raw.is_empty() {
+        return std::borrow::Cow::Borrowed("");
+    }
+    let mut lead = 0usize;
+    if mid_stream {
+        while lead < raw.len().min(3) && (raw[lead] & 0xC0) == 0x80 {
+            lead += 1;
+        }
+    }
+    let valid = trim_incomplete_utf8_tail(&raw[lead..]);
+    String::from_utf8_lossy(valid)
 }
 
 /// Lightweight per-cell live output handle populated by the currently running inner `sh`.
@@ -150,6 +194,7 @@ impl LiveTail {
                 stdout: LiveTailRing::new(),
                 stderr: LiveTailRing::new(),
                 last_output_at: None,
+                write_seq: 0,
             }),
         }
     }
@@ -170,11 +215,54 @@ impl LiveTail {
         }
         let mut s = lock_or_recover(&self.state);
         s.last_output_at = Some(Instant::now());
+        s.write_seq = s.write_seq.saturating_add(1);
+        let seq = s.write_seq;
         if is_stderr {
-            s.stderr.push(chunk);
+            s.stderr.push(chunk, seq);
         } else {
-            s.stdout.push(chunk);
+            s.stdout.push(chunk, seq);
         }
+    }
+
+    /// Non-consuming read-only milestone peek for MCP `notifications/progress` heartbeats.
+    ///
+    /// Copies at most `512` trailing bytes per stream onto the stack inside a brief lock,
+    /// **never advances `read_cursor`**, trims split leading/trailing UTF-8 continuation bytes,
+    /// and extracts only integer-templated ASCII milestones.
+    pub fn peek_milestone(&self) -> Option<String> {
+        let mut out_buf = [0u8; PEEK_MILESTONE_STACK_CAP];
+        let mut err_buf = [0u8; PEEK_MILESTONE_STACK_CAP];
+        let (out_len, out_mid, out_seq, err_len, err_mid, err_seq, idle_secs) = {
+            let s = lock_or_recover(&self.state);
+            let (out_len, out_mid) = s.stdout.peek_tail_stack(&mut out_buf);
+            let (err_len, err_mid) = s.stderr.peek_tail_stack(&mut err_buf);
+            let idle = s
+                .last_output_at
+                .unwrap_or(self.started_at)
+                .elapsed()
+                .as_secs();
+            (
+                out_len,
+                out_mid,
+                s.stdout.last_seq,
+                err_len,
+                err_mid,
+                s.stderr.last_seq,
+                idle,
+            )
+        };
+
+        let out_text = decode_peek_slice(&out_buf[..out_len], out_mid);
+        let err_text = decode_peek_slice(&err_buf[..err_len], err_mid);
+        let (primary, secondary) = if err_seq >= out_seq && err_len > 0 {
+            (err_text.as_ref(), out_text.as_ref())
+        } else {
+            (out_text.as_ref(), err_text.as_ref())
+        };
+
+        super::milestone::extract_milestone_from_text(primary)
+            .or_else(|| super::milestone::extract_milestone_from_text(secondary))
+            .or_else(|| super::milestone::format_idle_milestone(idle_secs))
     }
 
     /// Read only incremental delta bytes since the previous call (capped at `max_bytes`),

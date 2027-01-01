@@ -1,4 +1,6 @@
+pub(crate) mod friction_filter;
 pub(crate) mod telemetry;
+pub(crate) mod telemetry_persist;
 
 pub(crate) use telemetry::Telemetry;
 
@@ -43,6 +45,7 @@ struct CallRow<'a> {
 enum AuditMsg {
     Line(Vec<u8>),
     Flush(SyncSender<()>),
+    ResetTelemetry(SyncSender<()>),
     Shutdown,
 }
 
@@ -177,41 +180,93 @@ impl Audit {
         Self::open_with_limit(state, ROTATE_BYTES)
     }
     pub(crate) fn open_with_limit(state: &Path, limit: u64) -> Result<Self> {
+        Self::open_with_options(
+            state,
+            limit,
+            telemetry_persist::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
+        )
+    }
+
+    pub(crate) fn open_with_options(
+        state: &Path,
+        limit: u64,
+        telemetry_flush_interval: Duration,
+    ) -> Result<Self> {
         std::fs::create_dir_all(state)?;
         let mut writer = Writer::open(state.join("audit.jsonl"), limit)?;
+        let telemetry_path = state.join("telemetry.json");
+        let telemetry = Arc::new(telemetry_persist::load_or_new(&telemetry_path));
+        let telemetry_for_worker = Arc::clone(&telemetry);
+        let flush_period = telemetry_flush_interval.max(Duration::from_millis(5));
         let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_CHANNEL_CAPACITY);
         let worker = std::thread::Builder::new()
             .name("reach-audit".into())
             .spawn(move || {
                 let mut stop = false;
-                while !stop && let Ok(first) = rx.recv() {
-                    let mut handle_msg = |msg: AuditMsg| -> bool {
-                        match msg {
-                            AuditMsg::Line(line) => {
-                                if let Err(e) = writer.write_line(&line) {
-                                    eprintln!("Audit write failed: {e}");
+                let mut last_tel_flush = Instant::now();
+                while !stop {
+                    let wait = flush_period.saturating_sub(last_tel_flush.elapsed());
+                    match rx.recv_timeout(wait) {
+                        Ok(first) => {
+                            let mut handle_msg = |msg: AuditMsg| -> bool {
+                                match msg {
+                                    AuditMsg::Line(line) => {
+                                        if let Err(e) = writer.write_line(&line) {
+                                            eprintln!("Audit write failed: {e}");
+                                        }
+                                        false
+                                    }
+                                    AuditMsg::Flush(done) => {
+                                        writer.flush();
+                                        let _ = telemetry_persist::flush_if_dirty(
+                                            &telemetry_for_worker,
+                                            &telemetry_path,
+                                        );
+                                        last_tel_flush = Instant::now();
+                                        let _ = done.send(());
+                                        false
+                                    }
+                                    AuditMsg::ResetTelemetry(done) => {
+                                        let _ = telemetry_persist::write_current_snapshot(
+                                            &telemetry_for_worker,
+                                            &telemetry_path,
+                                        );
+                                        last_tel_flush = Instant::now();
+                                        let _ = done.send(());
+                                        false
+                                    }
+                                    AuditMsg::Shutdown => true,
                                 }
-                                false
+                            };
+                            if handle_msg(first) {
+                                stop = true;
                             }
-                            AuditMsg::Flush(done) => {
-                                writer.flush();
-                                let _ = done.send(());
-                                false
+                            while !stop && let Ok(next) = rx.try_recv() {
+                                if handle_msg(next) {
+                                    stop = true;
+                                }
                             }
-                            AuditMsg::Shutdown => true,
+                            writer.flush();
+                            if !stop && last_tel_flush.elapsed() >= flush_period {
+                                let _ = telemetry_persist::flush_if_dirty(
+                                    &telemetry_for_worker,
+                                    &telemetry_path,
+                                );
+                                last_tel_flush = Instant::now();
+                            }
                         }
-                    };
-                    if handle_msg(first) {
-                        stop = true;
-                    }
-                    while !stop && let Ok(next) = rx.try_recv() {
-                        if handle_msg(next) {
-                            stop = true;
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = telemetry_persist::flush_if_dirty(
+                                &telemetry_for_worker,
+                                &telemetry_path,
+                            );
+                            last_tel_flush = Instant::now();
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    writer.flush();
                 }
                 writer.flush();
+                let _ = telemetry_persist::flush_if_dirty(&telemetry_for_worker, &telemetry_path);
             })?;
         Ok(Self {
             tx,
@@ -219,7 +274,7 @@ impl Audit {
             dropped: AtomicU64::new(0),
             epoch: Instant::now(),
             last_drop_warn_ms: AtomicU64::new(0),
-            telemetry: Arc::new(Telemetry::new()),
+            telemetry,
         })
     }
     pub(crate) fn telemetry(&self) -> &Telemetry {
@@ -297,10 +352,21 @@ impl Audit {
             .send(AuditMsg::Line(line))
             .map_err(|_| anyhow::anyhow!("audit writer stopped"))
     }
-    /// Wait until all previously enqueued audit entries are flushed to disk.
+    /// Wait until all previously enqueued audit entries and dirty telemetry are flushed to disk.
     pub fn flush(&self) {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         if self.tx.send(AuditMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
+
+    /// Atomically increment `reset_epoch`, clear in-memory telemetry, and synchronously persist
+    /// the post-reset snapshot via the single `Audit` writer thread so pre-reset snapshots
+    /// can never resurrect on disk.
+    pub fn reset_telemetry(&self) {
+        self.telemetry.reset();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        if self.tx.send(AuditMsg::ResetTelemetry(done_tx)).is_ok() {
             let _ = done_rx.recv();
         }
     }

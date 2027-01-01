@@ -404,6 +404,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             client_max_output_tokens_cap: None,
             default_cwd: None,
             request_default_cwd: None,
+            client_kind: crate::types::CodingAgentKind::Generic,
         }
     };
     let out_default = hand
@@ -944,11 +945,13 @@ fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
         reg.insert(
             FinishedCell {
                 owner: "alice".into(),
+                client_kind: crate::types::CodingAgentKind::Generic,
                 cell_id: format!("c_a_{i}"),
                 status: CellStatus::Completed,
                 error: None,
                 raw: crate::code_mode::output::RawSnapshot::default(),
                 approx_bytes: 16,
+                truncated_recorded: false,
                 finished_at: now,
                 audit: None,
                 pending_telemetry: None,
@@ -975,11 +978,13 @@ fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
             reg.insert(
                 FinishedCell {
                     owner: format!("u_{p}"),
+                    client_kind: crate::types::CodingAgentKind::Generic,
                     cell_id: format!("c_{p}_{i}"),
                     status: CellStatus::Completed,
                     error: None,
                     raw: crate::code_mode::output::RawSnapshot::default(),
                     approx_bytes: 16,
+                    truncated_recorded: false,
                     finished_at: now,
                     audit: None,
                     pending_telemetry: None,

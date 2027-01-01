@@ -102,6 +102,10 @@ impl ReachHome {
         self.state_dir().join("audit.jsonl")
     }
 
+    pub fn telemetry_file(&self) -> PathBuf {
+        self.state_dir().join("telemetry.json")
+    }
+
     pub fn tasks_dir(&self) -> PathBuf {
         self.state_dir().join("tasks")
     }

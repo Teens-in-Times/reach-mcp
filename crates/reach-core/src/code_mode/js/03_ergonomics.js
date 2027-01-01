@@ -17,10 +17,63 @@
           `tools.${toolName}() options argument must be a plain object`,
         );
       }
+      const basePath = typeof own(base, "path") === "string" ? own(base, "path") : undefined;
+      const baseCmd = typeof own(base, "command") === "string" ? own(base, "command") : undefined;
+      const basePat = typeof own(base, "pattern") === "string" ? own(base, "pattern") : undefined;
+      const baseContent = typeof own(base, "content") === "string" ? own(base, "content") : undefined;
       const optKeys = objectKeys(optsArg);
       for (let i = 0; i < optKeys.length; i++) {
         const k = own(optKeys, i);
-        merged[k] = own(optsArg, k);
+        const v = own(optsArg, k);
+        if (
+          basePath !== undefined &&
+          v === basePath &&
+          (k === "file_path" ||
+            k === "filePath" ||
+            k === "FilePath" ||
+            k === "file" ||
+            k === "File" ||
+            k === "target_file" ||
+            k === "targetFile" ||
+            k === "TargetFile" ||
+            k === "absolute_path" ||
+            k === "absolutePath" ||
+            k === "AbsolutePath")
+        ) {
+          continue;
+        }
+        if (
+          baseCmd !== undefined &&
+          v === baseCmd &&
+          (k === "cmd" ||
+            k === "Cmd" ||
+            k === "command_line" ||
+            k === "commandLine" ||
+            k === "CommandLine")
+        ) {
+          continue;
+        }
+        if (
+          basePat !== undefined &&
+          v === basePat &&
+          ((toolName === "glob" && (k === "glob" || k === "Glob")) ||
+            (toolName === "grep" &&
+              (k === "query" || k === "Query" || k === "regex" || k === "Regex")))
+        ) {
+          continue;
+        }
+        if (
+          baseContent !== undefined &&
+          v === baseContent &&
+          (k === "text" ||
+            k === "Text" ||
+            k === "code_content" ||
+            k === "codeContent" ||
+            k === "CodeContent")
+        ) {
+          continue;
+        }
+        merged[k] = v;
       }
     }
     const baseKeys = objectKeys(base);

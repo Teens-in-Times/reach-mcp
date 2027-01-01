@@ -3142,3 +3142,107 @@ test("auto-AST roadmap appends [next symbols (file): ...] when r.text is unpacke
     assert.ok(!emittedText[0].includes("[shell spill:"), emittedText[0]);
   }
 });
+
+test("v0.5 M0 GCD bridge: cd(dir) merges workdir without injecting conflicting cwd, StartLine hints raw_text, and positional aliases dedup iff identical", async () => {
+  const seen = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (a) => {
+        seen.push({ op: "read", args: Object.assign({}, a) });
+        return { path: a.path || "x", text: "15: hello_from_line_15\n" };
+      },
+      shell: async (a) => {
+        seen.push({ op: "shell", args: Object.assign({}, a) });
+        return { exit_code: 0, stdout: "ok\n", stderr: "" };
+      },
+    },
+  });
+  exports.wrapTools(["shell"]);
+
+  const res = await vm.runInContext(
+    `
+    (async () => {
+      cd("crates/reach-core");
+      const r1 = await tools.read("src/lib.rs", { file_path: "src/lib.rs", StartLine: 15, workdir: "sub" });
+      const r2 = await tools.read("src/lib.rs", { TargetFile: "src/other.rs" });
+      const s1 = await tools.shell("cargo check", { CommandLine: "cargo check", cwd: "benches", workdir: "examples" });
+      return r1.raw_text;
+    })()
+    `,
+    context,
+  );
+  assert.equal(res, "hello_from_line_15\n");
+  // r1: identical file_path deduplicated, workdir joined with cellCwd without injecting cwd
+  assert.equal(seen[0].args.path, "src/lib.rs");
+  assert.equal(seen[0].args.file_path, undefined);
+  assert.equal(seen[0].args.cwd, undefined);
+  assert.ok(
+    seen[0].args.workdir === "crates/reach-core/sub" ||
+      seen[0].args.workdir === "crates\\reach-core\\sub",
+    JSON.stringify(seen[0].args),
+  );
+  // r2: differing TargetFile preserved so Rust fail-closed alias conflict check catches it
+  assert.equal(seen[1].args.path, "src/lib.rs");
+  assert.equal(seen[1].args.TargetFile, "src/other.rs");
+  // s1: identical CommandLine deduplicated; conflicting cwd + workdir both passed untouched to Rust
+  assert.equal(seen[2].args.command, "cargo check");
+  assert.equal(seen[2].args.CommandLine, undefined);
+  assert.equal(seen[2].args.cwd, "benches");
+  assert.equal(seen[2].args.workdir, "examples");
+});
+
+test("v0.5 M0 review fixes: PascalCase Workdir under cd(), null offset fallback to startLine, and full positional dedup", async () => {
+  const seen = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (a) => {
+        seen.push({ op: "read", args: Object.assign({}, a) });
+        return { path: a.path || "x", text: "22: line_twenty_two\n" };
+      },
+      shell: async (a) => {
+        seen.push({ op: "shell", args: Object.assign({}, a) });
+        return { exit_code: 0, stdout: "ok\n", stderr: "" };
+      },
+      glob: async (a) => {
+        seen.push({ op: "glob", args: Object.assign({}, a) });
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      grep: async (a) => {
+        seen.push({ op: "grep", args: Object.assign({}, a) });
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      write: async (a) => {
+        seen.push({ op: "write", args: Object.assign({}, a) });
+        return { status: "committed", ok: true };
+      },
+    },
+  });
+  exports.wrapTools(["shell", "write"]);
+
+  const rawTxt = await vm.runInContext(
+    `
+    (async () => {
+      cd("crates/reach-core");
+      const s = await tools.shell("cargo test", { commandLine: "cargo test", Workdir: "tests" });
+      const r = await tools.read("src/lib.rs", { FilePath: "src/lib.rs", offset: null, startLine: 22 });
+      await tools.glob("*.rs", { glob: "*.rs" });
+      await tools.grep("needle", { query: "needle" });
+      await tools.write("out.txt", "hello", { codeContent: "hello" });
+      return r.raw_text;
+    })()
+    `,
+    context,
+  );
+  assert.equal(rawTxt, "line_twenty_two\n");
+  assert.equal(seen[0].args.commandLine, undefined);
+  assert.equal(seen[0].args.cwd, undefined);
+  assert.ok(
+    seen[0].args.Workdir === "crates/reach-core/tests" ||
+      seen[0].args.Workdir === "crates\\reach-core\\tests",
+    JSON.stringify(seen[0].args),
+  );
+  assert.equal(seen[1].args.FilePath, undefined);
+  assert.equal(seen[2].args.glob, undefined);
+  assert.equal(seen[3].args.query, undefined);
+  assert.equal(seen[4].args.codeContent, undefined);
+});

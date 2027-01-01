@@ -8,6 +8,13 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
         failure.recovery = "tools.info() takes no arguments (returns runtime/env metadata). To inspect a tool's TypeScript signature, call help(\"<name>\") in JS (e.g. help(\"write\")).".to_string();
         return failure;
     }
+    if OperationKind::from_name(op_name) == Some(OperationKind::Read)
+        && failure.message.contains("limit:")
+        && failure.message.contains("got 0")
+    {
+        failure.recovery = "Omit `limit` for the default read window (<=400 lines auto-full), pass a positive integer (1..=2000), or pass `metadata_only: true` for file stats without text.".to_string();
+        return failure;
+    }
     let Some((bad, candidates)) = parse_unknown_field(&failure.message) else {
         return failure;
     };

@@ -4,7 +4,8 @@ use crate::operation::OperationKind;
 use serde_json::{Map, Value};
 
 fn camel_to_snake(key: &str) -> Option<String> {
-    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) || !key.bytes().any(|b| b.is_ascii_lowercase())
+    {
         return None;
     }
     if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -66,7 +67,7 @@ fn normalize_camel_case_keys(
         if let Some(val) = map.remove(&camel) {
             map.insert(snake.clone(), val);
             rewritten_targets.insert(snake);
-            stats.alias_rewrites += 1;
+            stats.record_alias(&camel);
         }
     }
     Ok(rewritten_targets)
@@ -86,8 +87,21 @@ fn normalize_edit_items(
         apply_aliases(
             obj,
             &[
-                ("old_string", &["old_text", "old", "target", "search"]),
-                ("new_string", &["new_text", "new", "replacement", "replace"]),
+                (
+                    "old_string",
+                    &["old_text", "old", "target", "search", "target_content"],
+                ),
+                (
+                    "new_string",
+                    &[
+                        "new_text",
+                        "new",
+                        "replacement",
+                        "replace",
+                        "replacement_content",
+                    ],
+                ),
+                ("replace_all", &["allow_multiple"]),
             ],
             Some(&ctx),
             &cc,
@@ -163,8 +177,104 @@ fn normalize_grep_type(
     map.remove("type");
     map.insert("glob".to_owned(), Value::String(glob.to_owned()));
     if !camel_rewritten.contains("type") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("type");
     }
+    Ok(())
+}
+
+fn normalize_grep_head_limit(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("head_limit") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove("head_limit");
+        return Ok(());
+    }
+    if map.get("limit").is_some_and(|v| !v.is_null()) {
+        return Err(Failure::invalid(
+            "Conflicting arguments: both `limit` and `head_limit` were provided",
+        ));
+    }
+    let Some(n) = raw.as_u64() else {
+        return Err(Failure::invalid(
+            "`head_limit` must be a non-negative integer (0 for max 1000, or 1..=1000)",
+        ));
+    };
+    let mapped = if n == 0 || n > 1000 {
+        if n > 1000 {
+            stats.bound_clamps += 1;
+        }
+        1000
+    } else {
+        n
+    };
+    map.remove("head_limit");
+    map.insert("limit".to_owned(), Value::from(mapped));
+    if !camel_rewritten.contains("head_limit") {
+        stats.record_alias("head_limit");
+    }
+    Ok(())
+}
+
+fn normalize_grep_output_mode(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("output_mode") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove("output_mode");
+        return Ok(());
+    }
+    if map.get("files_only").is_some_and(|v| !v.is_null()) {
+        return Err(Failure::invalid(
+            "Conflicting arguments: both `files_only` and `output_mode` were provided",
+        ));
+    }
+    let files_only = match raw.as_str().map(str::trim) {
+        Some("files_with_matches") => true,
+        Some("content") => false,
+        Some("count") => {
+            return Err(Failure::invalid(
+                "tools.grep does not support `output_mode: \"count\"`; omit `output_mode` (or use `files_only: true`) and read `.matches.length` in JS",
+            ));
+        }
+        _ => {
+            return Err(Failure::invalid(
+                "invalid grep `output_mode`; expected `\"content\"` or `\"files_with_matches\"` (or pass `files_only: true`/`false`)",
+            ));
+        }
+    };
+    map.remove("output_mode");
+    map.insert("files_only".to_owned(), Value::Bool(files_only));
+    if !camel_rewritten.contains("output_mode") {
+        stats.record_alias("output_mode");
+    }
+    Ok(())
+}
+
+fn normalize_grep_line_numbers_flag(
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("-n") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove("-n");
+        return Ok(());
+    }
+    if !raw.is_boolean() {
+        return Err(Failure::invalid("`-n` in grep must be a boolean"));
+    }
+    map.remove("-n");
+    stats.record_alias("-n");
     Ok(())
 }
 
@@ -176,13 +286,24 @@ pub(super) fn normalize_aliases(
     let cc = normalize_camel_case_keys(map, None, stats)?;
     match kind {
         OperationKind::Read => {
+            if !map.contains_key("start_line")
+                && map.get("offset").and_then(Value::as_u64) == Some(0)
+            {
+                map.insert("offset".to_owned(), Value::from(1u64));
+                stats.bound_clamps += 1;
+            }
             apply_aliases(
                 map,
                 &[
-                    ("path", &["file_path", "file"]),
+                    (
+                        "path",
+                        &["file_path", "file", "target_file", "absolute_path"],
+                    ),
+                    ("cwd", &["workdir"]),
                     ("offset", &["start_line"]),
                     ("limit", &["max_lines", "lines", "num_lines", "count"]),
                     ("pattern", &["match", "symbol_match"]),
+                    ("byte_offset", &["content_offset"]),
                 ],
                 None,
                 &cc,
@@ -209,7 +330,18 @@ pub(super) fn normalize_aliases(
             map,
             &[
                 ("pattern", &["glob"]),
-                ("path", &["dir", "directory", "root"]),
+                (
+                    "path",
+                    &[
+                        "dir",
+                        "directory",
+                        "root",
+                        "search_directory",
+                        "search_path",
+                        "directory_path",
+                    ],
+                ),
+                ("cwd", &["workdir"]),
             ],
             None,
             &cc,
@@ -220,31 +352,74 @@ pub(super) fn normalize_aliases(
                 map,
                 &[
                     ("pattern", &["query", "regex"]),
-                    ("path", &["dir", "directory", "root"]),
+                    (
+                        "path",
+                        &[
+                            "dir",
+                            "directory",
+                            "root",
+                            "search_path",
+                            "search_directory",
+                            "directory_path",
+                        ],
+                    ),
+                    ("cwd", &["workdir"]),
                     ("glob", &["include", "file_glob", "file_pattern"]),
                     ("fixed_strings", &["literal"]),
-                    ("case_insensitive", &["ignore_case"]),
-                    ("context", &["context_lines"]),
+                    ("case_insensitive", &["ignore_case", "-i"]),
+                    ("context", &["context_lines", "-C"]),
                 ],
                 None,
                 &cc,
                 stats,
             )?;
             normalize_grep_type(map, &cc, stats)?;
+            normalize_grep_head_limit(map, &cc, stats)?;
+            if map.get("limit").and_then(Value::as_u64) == Some(0) {
+                // Mirror Claude Code `head_limit: 0` ("unlimited") when the model uses `limit: 0`.
+                map.insert("limit".to_owned(), Value::from(1000u64));
+                stats.bound_clamps += 1;
+            }
+            normalize_grep_output_mode(map, &cc, stats)?;
+            normalize_grep_line_numbers_flag(map, stats)?;
         }
         OperationKind::Shell => {
-            apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
+            apply_aliases(
+                map,
+                &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
+                None,
+                &cc,
+                stats,
+            )?;
             normalize_shell_timeout(map, &cc, stats)?;
             normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcOpen => {
-            apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
+            apply_aliases(
+                map,
+                &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
+                None,
+                &cc,
+                stats,
+            )?;
             normalize_proc_open_program(map, &cc, stats)?;
         }
         OperationKind::ProcRead => {
             apply_aliases(
                 map,
-                &[("id", &["terminal_id", "proc_id"])],
+                &[
+                    (
+                        "id",
+                        &[
+                            "terminal_id",
+                            "proc_id",
+                            "session_id",
+                            "command_id",
+                            "task_id",
+                        ],
+                    ),
+                    ("wait_ms", &["yield_time_ms", "timeout_ms"]),
+                ],
                 None,
                 &cc,
                 stats,
@@ -254,8 +429,18 @@ pub(super) fn normalize_aliases(
             apply_aliases(
                 map,
                 &[
-                    ("id", &["terminal_id", "proc_id"]),
-                    ("text", &["input", "content"]),
+                    (
+                        "id",
+                        &[
+                            "terminal_id",
+                            "proc_id",
+                            "session_id",
+                            "command_id",
+                            "task_id",
+                        ],
+                    ),
+                    ("text", &["input", "content", "chars"]),
+                    ("wait_ms", &["yield_time_ms", "timeout_ms"]),
                 ],
                 None,
                 &cc,
@@ -266,9 +451,27 @@ pub(super) fn normalize_aliases(
             apply_aliases(
                 map,
                 &[
-                    ("path", &["file_path", "file"]),
-                    ("old_string", &["old_text", "old", "target", "search"]),
-                    ("new_string", &["new_text", "new", "replacement", "replace"]),
+                    (
+                        "path",
+                        &["file_path", "file", "target_file", "absolute_path"],
+                    ),
+                    ("cwd", &["workdir"]),
+                    (
+                        "old_string",
+                        &["old_text", "old", "target", "search", "target_content"],
+                    ),
+                    (
+                        "new_string",
+                        &[
+                            "new_text",
+                            "new",
+                            "replacement",
+                            "replace",
+                            "replacement_content",
+                        ],
+                    ),
+                    ("replace_all", &["allow_multiple"]),
+                    ("edits", &["replacement_chunks"]),
                     ("expected_sha256", &["sha256"]),
                 ],
                 None,
@@ -288,9 +491,26 @@ pub(super) fn normalize_aliases(
                     apply_aliases(
                         obj,
                         &[
-                            ("path", &["file_path", "file"]),
-                            ("old_string", &["old_text", "old", "target", "search"]),
-                            ("new_string", &["new_text", "new", "replacement", "replace"]),
+                            (
+                                "path",
+                                &["file_path", "file", "target_file", "absolute_path"],
+                            ),
+                            (
+                                "old_string",
+                                &["old_text", "old", "target", "search", "target_content"],
+                            ),
+                            (
+                                "new_string",
+                                &[
+                                    "new_text",
+                                    "new",
+                                    "replacement",
+                                    "replace",
+                                    "replacement_content",
+                                ],
+                            ),
+                            ("replace_all", &["allow_multiple"]),
+                            ("edits", &["replacement_chunks"]),
                             ("expected_sha256", &["sha256"]),
                         ],
                         Some(&ctx),
@@ -308,8 +528,12 @@ pub(super) fn normalize_aliases(
             apply_aliases(
                 map,
                 &[
-                    ("path", &["file_path", "file"]),
-                    ("content", &["text"]),
+                    (
+                        "path",
+                        &["file_path", "file", "target_file", "absolute_path"],
+                    ),
+                    ("cwd", &["workdir"]),
+                    ("content", &["text", "code_content"]),
                     ("expected_sha256", &["sha256"]),
                 ],
                 None,
@@ -321,7 +545,11 @@ pub(super) fn normalize_aliases(
         OperationKind::Delete => apply_aliases(
             map,
             &[
-                ("path", &["file_path", "file"]),
+                (
+                    "path",
+                    &["file_path", "file", "target_file", "absolute_path"],
+                ),
+                ("cwd", &["workdir"]),
                 ("expected_sha256", &["sha256"]),
             ],
             None,
@@ -331,15 +559,28 @@ pub(super) fn normalize_aliases(
         OperationKind::Recover => {
             apply_aliases(
                 map,
-                &[("id", &["source_task_id", "task_id"])],
+                &[
+                    ("id", &["source_task_id", "task_id"]),
+                    ("cwd", &["workdir"]),
+                ],
                 None,
                 &cc,
                 stats,
             )?;
         }
-        OperationKind::Transfer => {
-            apply_aliases(map, &[("path", &["file_path", "file"])], None, &cc, stats)?
-        }
+        OperationKind::Transfer => apply_aliases(
+            map,
+            &[
+                (
+                    "path",
+                    &["file_path", "file", "target_file", "absolute_path"],
+                ),
+                ("cwd", &["workdir"]),
+            ],
+            None,
+            &cc,
+            stats,
+        )?,
         OperationKind::Info => {}
     }
     Ok(())
@@ -359,7 +600,7 @@ fn normalize_write_overwrite(
             // file tools) while keeping strict OCC enforcement completely intact downstream.
             map.remove("overwrite");
             if !camel_rewritten.contains("overwrite") {
-                stats.alias_rewrites += 1;
+                stats.record_alias("overwrite");
             }
             Ok(())
         }
@@ -413,7 +654,7 @@ fn apply_aliases(
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
             if !camel_rewritten.contains(alias) {
-                stats.alias_rewrites += 1;
+                stats.record_alias(alias);
             }
         }
     }
@@ -438,18 +679,19 @@ fn normalize_shell_timeout(
             map.remove(key);
         }
     }
-    let ms_keys: Vec<&str> = ["timeout_ms", "wait_ms"]
+    let ms_keys: Vec<&str> = ["timeout_ms", "wait_ms", "timeout"]
         .into_iter()
         .filter(|k| map.contains_key(*k))
         .collect();
-    let sec_keys: Vec<&str> = ["timeout_s", "timeout_seconds", "timeout", "wait_seconds"]
+    let sec_keys: Vec<&str> = ["timeout_s", "timeout_seconds", "wait_seconds"]
         .into_iter()
         .filter(|k| map.contains_key(*k))
         .collect();
     if ms_keys.len() > 1 {
-        return Err(Failure::invalid(
-            "Conflicting arguments: provide either `timeout_ms` or `wait_ms`, not both.",
-        ));
+        return Err(Failure::invalid(format!(
+            "Conflicting arguments: multiple millisecond timeout keys were provided (`{}` and `{}`)",
+            ms_keys[0], ms_keys[1]
+        )));
     }
     if sec_keys.len() > 1 {
         return Err(Failure::invalid(format!(
@@ -468,6 +710,12 @@ fn normalize_shell_timeout(
                 "`{ms_key}` must be a positive integer in milliseconds (1..=86400000)."
             )));
         };
+        if ms_key == "timeout" && ms < 100 {
+            return Err(Failure::invalid(format!(
+                "`timeout` is in milliseconds (>= 100 ms, got {ms}); pass `timeout_ms` (e.g. {}) for milliseconds or `timeout_s` (e.g. {ms}) for seconds.",
+                ms.saturating_mul(1_000)
+            )));
+        }
         if ms > 86_400_000 {
             return Err(Failure::invalid(format!(
                 "`{ms_key}` exceeds the maximum of 86400000 ms (86400 seconds)."
@@ -477,7 +725,7 @@ fn normalize_shell_timeout(
             map.remove(ms_key);
             map.insert("timeout_ms".to_owned(), Value::from(ms));
             if !camel_rewritten.contains(ms_key) {
-                stats.alias_rewrites += 1;
+                stats.record_alias(ms_key);
             }
         }
         return Ok(());
@@ -499,7 +747,7 @@ fn normalize_shell_timeout(
             Value::from(secs.saturating_mul(1_000)),
         );
         if !camel_rewritten.contains(sec_key) {
-            stats.alias_rewrites += 1;
+            stats.record_alias(sec_key);
         }
     }
     Ok(())
@@ -527,12 +775,12 @@ fn normalize_shell_compact(
     } else if trimmed.eq_ignore_ascii_case("auto") {
         map.insert("compact".to_owned(), Value::Bool(true));
         if !camel_rewritten.contains("compact") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("compact");
         }
     } else if trimmed.eq_ignore_ascii_case("off") {
         map.insert("compact".to_owned(), Value::Bool(false));
         if !camel_rewritten.contains("compact") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("compact");
         }
     } else {
         return Err(Failure::invalid(format!(
@@ -584,7 +832,7 @@ fn normalize_end_line(
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
     if !camel_rewritten.contains("end_line") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("end_line");
     }
     Ok(())
 }
@@ -608,7 +856,7 @@ fn normalize_read_encoding(
     if enc.is_empty() || enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
         map.remove("encoding");
         if !camel_rewritten.contains("encoding") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("encoding");
         }
         return Ok(());
     }
@@ -616,7 +864,7 @@ fn normalize_read_encoding(
         map.remove("encoding");
         map.insert("binary".to_owned(), Value::Bool(true));
         if !camel_rewritten.contains("encoding") {
-            stats.alias_rewrites += 1;
+            stats.record_alias("encoding");
         }
         return Ok(());
     }
@@ -677,7 +925,7 @@ fn normalize_proc_open_program(
     }
     map.insert("argv".to_owned(), Value::Array(argv));
     if !camel_rewritten.contains("program") {
-        stats.alias_rewrites += 1;
+        stats.record_alias("program");
     }
     Ok(())
 }

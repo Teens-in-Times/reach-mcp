@@ -2,7 +2,7 @@
 
 use super::{
     apply::{apply_line_range_edit, merge_matched_by, parse_op_line_range, validate_symbol_arg},
-    matching::{adapt_crlf, apply_single_edit, collect_raw_line_spans},
+    matching::{adapt_crlf, apply_scoped_single_edit, apply_single_edit, collect_raw_line_spans},
 };
 use crate::{
     changes,
@@ -322,6 +322,21 @@ pub(super) fn apply_batch_mixed_edits(
                 before_bytes,
             )
             .map_err(|err| tag_err(display_label, err, Some(idx))),
+            (Some(old), true, None) => {
+                parse_op_line_range(op, display_label, idx).and_then(|(s, e)| {
+                    apply_scoped_single_edit(
+                        path,
+                        &current,
+                        old,
+                        &op.new_string,
+                        s,
+                        e,
+                        op.replace_all || default_replace_all,
+                        before_bytes,
+                    )
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))
+                })
+            }
             (None, true, None) => parse_op_line_range(op, display_label, idx).and_then(|(s, e)| {
                 apply_line_range_edit(&current, s, e, &op.new_string)
                     .map(|next| (next, None))

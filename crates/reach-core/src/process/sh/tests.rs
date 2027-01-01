@@ -172,6 +172,69 @@ async fn unix_sh_background_grandchild_returns_fast_without_drain_hang() {
 }
 
 #[test]
+fn peek_milestone_ring_wrap_utf8_and_cr_progress() {
+    let tail = LiveTail::new();
+
+    // 1. Overflow the 4,096 B ring buffer with multi-byte UTF-8 ("编译构建日志🚀机密路径/")
+    //    so both the 4,096 B ring head AND the 512 B stack peek window slice right through
+    //    multi-byte UTF-8 continuation bytes.
+    let utf8_filler = "编译构建日志🚀机密路径/".repeat(260); // > 7,000 bytes
+    assert!(utf8_filler.len() > 4096 + 1024);
+    tail.push_stream(utf8_filler.as_bytes(), true);
+
+    // 2. Append pure `\r`-delimited ANSI-colored Cargo progress frames + trailing incomplete UTF-8
+    //    lead bytes (`[0xE6, 0x9C]` — 2 of 3 bytes of '机') to verify tail UTF-8 trimming.
+    let mut cr_frames = Vec::new();
+    cr_frames.extend_from_slice(
+        b"\r\x1b[1;32m   Building\x1b[0m [===>     ] 17/88: secret_auth_service",
+    );
+    cr_frames.extend_from_slice(
+        b"\r\x1b[1;32m   Building\x1b[0m [======>  ] 63/88: ultra_private_billing_crate ",
+    );
+    cr_frames.extend_from_slice(&[0xE6, 0x9C]); // Incomplete 3-byte UTF-8 tail
+    tail.push_stream(&cr_frames, true);
+
+    // 3. `peek_milestone` extracts newest `\r` integer frame, leaks zero crate/path text,
+    //    produces pure ASCII, and leaves `read_cursor` at 0!
+    let m1 = tail.peek_milestone().expect("expected Building milestone");
+    let m2 = tail.peek_milestone().expect("idempotent second peek");
+    assert_eq!(m1, "Building 63/88");
+    assert_eq!(m2, "Building 63/88");
+    assert!(m1.is_ascii());
+    assert!(!m1.contains("secret") && !m1.contains("private") && !m1.contains('\u{FFFD}'));
+
+    // Verify `read_delta` still sees the full unread ring window (proving `read_cursor` stayed 0).
+    let snap = tail.read_delta(4096);
+    let delta = snap.delta.expect("expected full unconsumed delta");
+    assert!(
+        delta.contains("63/88: ultra_private_billing_crate"),
+        "peek_milestone must never advance read_cursor; delta={delta:?}"
+    );
+
+    // 4. Verify test runner, test result, percentage, and >=10s idle templates.
+    tail.push_stream(b"\nrunning 37 tests\n", false);
+    assert_eq!(tail.peek_milestone().as_deref(), Some("running 37 tests"));
+
+    tail.push_stream(
+        b"test result: FAILED. 35 passed; 2 failed; 0 ignored\n",
+        false,
+    );
+    assert_eq!(
+        tail.peek_milestone().as_deref(),
+        Some("35 passed, 2 failed")
+    );
+
+    tail.push_stream(b"\rDownloading artifacts [78%]", true);
+    assert_eq!(tail.peek_milestone().as_deref(), Some("progress 78%"));
+
+    let idle_tail = LiveTail::new();
+    idle_tail.push_stream(b"waiting for network socket...\n", false);
+    assert_eq!(idle_tail.peek_milestone(), None);
+    idle_tail.backdate_last_output_for_test(Duration::from_secs(12));
+    assert_eq!(idle_tail.peek_milestone().as_deref(), Some("idle 12s"));
+}
+
+#[test]
 fn live_tail_splits_stdout_and_stderr_fairly() {
     let tail = LiveTail::new();
     let big_out = "a".repeat(200);

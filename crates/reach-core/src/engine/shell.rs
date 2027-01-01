@@ -270,6 +270,7 @@ impl Context<'_> {
             && compact_mode == ShellCompactMode::DefaultAuto
             && stdout.len() <= SH_JSON_COMPACT_EXEMPT_LIMIT
             && is_valid_ndjson_stdout(&stdout);
+        let mut compact_saved_bytes = 0usize;
         if !quiet_applied
             && let Some(min_bytes) = compact_mode.min_bytes()
             && !outcome.timed_out
@@ -327,12 +328,7 @@ impl Context<'_> {
                         }
                     }
                 }
-                if saved > 0 {
-                    self.hand
-                        .audit
-                        .telemetry()
-                        .record_shell_compact_bytes_saved(saved as u64);
-                }
+                compact_saved_bytes = saved;
             }
         }
         let json_inline_passthrough = stdout_is_valid_json
@@ -370,6 +366,20 @@ impl Context<'_> {
             &mut truncated,
             spill_key.as_deref(),
         );
+        if compact_saved_bytes > 0 {
+            let direct_delivered = self
+                .cell_id
+                .is_none()
+                .then(|| stdout.len().saturating_add(stderr.len()) as u64);
+            self.hand
+                .audit
+                .telemetry()
+                .record_shell_compact_bytes_saved_for_agent(
+                    self.principal.client_kind,
+                    compact_saved_bytes as u64,
+                    direct_delivered,
+                );
+        }
 
         FormattedStreams {
             stdout,

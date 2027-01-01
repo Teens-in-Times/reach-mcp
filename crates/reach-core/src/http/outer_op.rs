@@ -1,5 +1,6 @@
 use super::deadline::HostDeadlinePolicy;
 use super::overrides::{attach_signature, reject_duplicate_aliases};
+use super::progress::ProgressStageSlot;
 use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
 use rmcp::model::{ContentBlock, ResourceContents};
 use serde_json::Value;
@@ -248,6 +249,17 @@ fn normalize_outer_timeout_s(
     Ok(())
 }
 
+fn collect_present_outer_aliases<'a>(arguments: &Value, candidates: &[&'a str]) -> Vec<&'a str> {
+    let Some(map) = arguments.as_object() else {
+        return Vec::new();
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+        .collect()
+}
+
 impl Hand {
     pub(super) fn decode_outer_op(
         &self,
@@ -257,7 +269,11 @@ impl Hand {
         mut arguments: Value,
     ) -> crate::error::Result<OuterOp> {
         let decode_outer = |err: serde_json::Error| {
-            attach_signature(crate::error::Failure::invalid(err.to_string()), name)
+            let msg = err.to_string();
+            self.audit
+                .telemetry()
+                .record_unknown_field_from_error(p.client_kind, name, &msg);
+            attach_signature(crate::error::Failure::invalid(msg), name)
         };
         let invalid_id = |id: &str| {
             attach_signature(
@@ -270,8 +286,9 @@ impl Hand {
         match name {
             "Explore" | "Exec" => {
                 reject_duplicate_aliases(
-                    &arguments,
+                    &mut arguments,
                     &[
+                        ("cwd", "workdir"),
                         ("yield_ms", "yield_time_ms"),
                         ("yield_ms", "timeout_ms"),
                         ("yield_ms", "timeout_s"),
@@ -281,9 +298,18 @@ impl Hand {
                     ],
                     name,
                 )?;
+                let used_aliases = collect_present_outer_aliases(
+                    &arguments,
+                    &["workdir", "yield_time_ms", "timeout_ms", "timeout_s"],
+                );
                 normalize_outer_timeout_s(&mut arguments, "yield_ms", name)?;
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
+                for alias in used_aliases {
+                    self.audit
+                        .telemetry()
+                        .record_alias_rewrite_key(p.client_kind, name, alias);
+                }
                 let read_only = if name == "Explore" {
                     true
                 } else if surface == crate::types::ToolSurface::Unified {
@@ -295,11 +321,14 @@ impl Hand {
             }
             "Wait" => {
                 reject_duplicate_aliases(
-                    &arguments,
+                    &mut arguments,
                     &[
                         ("id", "cell_id"),
                         ("id", "proc_id"),
+                        ("id", "session_id"),
                         ("cell_id", "proc_id"),
+                        ("cell_id", "session_id"),
+                        ("proc_id", "session_id"),
                         ("wait_ms", "yield_time_ms"),
                         ("wait_ms", "timeout_ms"),
                         ("wait_ms", "timeout_s"),
@@ -309,9 +338,25 @@ impl Hand {
                     ],
                     name,
                 )?;
+                let used_aliases = collect_present_outer_aliases(
+                    &arguments,
+                    &[
+                        "cell_id",
+                        "proc_id",
+                        "session_id",
+                        "yield_time_ms",
+                        "timeout_ms",
+                        "timeout_s",
+                    ],
+                );
                 normalize_outer_timeout_s(&mut arguments, "wait_ms", name)?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
+                for alias in used_aliases {
+                    self.audit
+                        .telemetry()
+                        .record_alias_rewrite_key(p.client_kind, name, alias);
+                }
                 let target = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let bad_wf = || {
                     attach_signature(
@@ -345,11 +390,27 @@ impl Hand {
             }
             "Cancel" => {
                 reject_duplicate_aliases(
-                    &arguments,
-                    &[("id", "cell_id"), ("id", "proc_id"), ("cell_id", "proc_id")],
+                    &mut arguments,
+                    &[
+                        ("id", "cell_id"),
+                        ("id", "proc_id"),
+                        ("id", "session_id"),
+                        ("cell_id", "proc_id"),
+                        ("cell_id", "session_id"),
+                        ("proc_id", "session_id"),
+                    ],
                     name,
                 )?;
+                let used_aliases = collect_present_outer_aliases(
+                    &arguments,
+                    &["cell_id", "proc_id", "session_id"],
+                );
                 let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
+                for alias in used_aliases {
+                    self.audit
+                        .telemetry()
+                        .record_alias_rewrite_key(p.client_kind, name, alias);
+                }
                 let id = args.id.trim();
                 if crate::types::is_cell_id(id) {
                     Ok(OuterOp::CancelCell(id.to_owned()))
@@ -363,6 +424,7 @@ impl Hand {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_outer_op(
         &self,
         p: &Principal,
@@ -371,6 +433,7 @@ impl Hand {
         request_ct: &CancellationToken,
         host_deadline: Option<HostDeadlinePolicy>,
         call_started: Instant,
+        progress_slot: Option<&Arc<ProgressStageSlot>>,
     ) -> crate::error::Result<(String, bool, Vec<ContentBlock>)> {
         let host_max_wait_ms =
             host_deadline.map(|d| d.effective_max_wait_ms(call_started.elapsed()));
@@ -391,8 +454,24 @@ impl Hand {
                     self.config.advanced.default_max_output_tokens,
                     args.max_output_tokens,
                 );
+                let bind_cb = progress_slot.cloned().map(|slot| {
+                    move |stage: Arc<crate::code_mode::CellStageTracker>| {
+                        slot.bind_cell(stage);
+                    }
+                });
+                let bind_ref = bind_cb
+                    .as_ref()
+                    .map(|f| f as &(dyn Fn(Arc<crate::code_mode::CellStageTracker>) + Send + Sync));
                 tokio::select! {
-                    res = self.code_mode.execute_with_grace_and_deadline(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe, host_max_wait_ms) => {
+                    res = self.code_mode.execute_with_grace_deadline_and_stage(
+                        Arc::new(self.clone()),
+                        p.clone(),
+                        effective_ro,
+                        args,
+                        keepalive_safe,
+                        host_max_wait_ms,
+                        bind_ref,
+                    ) => {
                         res.map(|c| {
                             let hit_host_deadline = matches!(
                                 (host_deadline, host_max_wait_ms),
@@ -452,8 +531,23 @@ impl Hand {
                     self.config.advanced.default_max_output_tokens,
                     max_output_tokens,
                 );
+                let bind_cb = progress_slot.cloned().map(|slot| {
+                    move |stage: Arc<crate::code_mode::CellStageTracker>| {
+                        slot.bind_cell(stage);
+                    }
+                });
+                let bind_ref = bind_cb
+                    .as_ref()
+                    .map(|f| f as &(dyn Fn(Arc<crate::code_mode::CellStageTracker>) + Send + Sync));
                 tokio::select! {
-                    res = self.code_mode.wait_cell_with_deadline(p, &id, wait_ms, max_output_tokens, host_max_wait_ms) => {
+                    res = self.code_mode.wait_cell_with_deadline_and_stage(
+                        p,
+                        &id,
+                        wait_ms,
+                        max_output_tokens,
+                        host_max_wait_ms,
+                        bind_ref,
+                    ) => {
                         res.map(|c| {
                             let hit_host_deadline = matches!(
                                 (host_deadline, host_max_wait_ms),

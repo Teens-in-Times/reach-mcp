@@ -297,18 +297,7 @@ pub(super) fn extract_request_call_limit_ms(
     Ok(None)
 }
 
-/// Identified MCP coding-agent family for differentiated output budgeting & truncation ceilings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CodingAgentKind {
-    Antigravity,
-    Codex,
-    ClaudeCode,
-    GeminiCli,
-    Cursor,
-    IdeAgent,
-    Generic,
-}
+pub(crate) use crate::types::CodingAgentKind;
 
 /// Differentiated default output budget and automatic LLM per-call ceiling for a coding agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,58 +365,6 @@ impl AgentTruncProfile {
     }
 }
 
-fn has_ident_token(lower: &str, needle: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| t == needle)
-}
-
-fn is_antigravity_name(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("antigravity") || has_ident_token(&lower, "agy")
-}
-
-fn match_coding_agent_str(raw: &str) -> Option<CodingAgentKind> {
-    let lower = raw.to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.contains("antigravity") || has_ident_token(&lower, "agy") {
-        return Some(CodingAgentKind::Antigravity);
-    }
-    if lower.contains("openai-codex") || has_ident_token(&lower, "codex") {
-        return Some(CodingAgentKind::Codex);
-    }
-    if lower.contains("claude-code") || has_ident_token(&lower, "claude") {
-        return Some(CodingAgentKind::ClaudeCode);
-    }
-    if lower.contains("gemini-cli")
-        || lower.contains("gemini_cli")
-        || has_ident_token(&lower, "gemini")
-    {
-        return Some(CodingAgentKind::GeminiCli);
-    }
-    if has_ident_token(&lower, "cursor") {
-        return Some(CodingAgentKind::Cursor);
-    }
-    if lower.contains("windsurf")
-        || lower.contains("codeium")
-        || lower.contains("opencode")
-        || lower.contains("roo-code")
-        || lower.contains("roo_code")
-        || lower.contains("roocode")
-        || lower.contains("copilot")
-        || lower.contains("vscode")
-        || lower.contains("vs-code")
-        || lower.contains("visual studio code")
-        || has_ident_token(&lower, "cline")
-        || has_ident_token(&lower, "zed")
-    {
-        return Some(CodingAgentKind::IdeAgent);
-    }
-    None
-}
-
 /// Detect the coding agent profile from MCP `initialize` `clientInfo.name`, fallback
 /// `clientInfo.title`, and optional HTTP `User-Agent` header.
 pub(crate) fn detect_agent_profile(
@@ -435,14 +372,11 @@ pub(crate) fn detect_agent_profile(
     client_title: Option<&str>,
     user_agent: Option<&str>,
 ) -> AgentTruncProfile {
-    let kind = match_coding_agent_str(client_name)
-        .or_else(|| client_title.and_then(match_coding_agent_str))
-        .or_else(|| user_agent.and_then(match_coding_agent_str))
-        .unwrap_or(CodingAgentKind::Generic);
+    let kind = crate::types::detect_coding_agent_kind(client_name, client_title, user_agent);
     let mut profile = AgentTruncProfile::for_kind(kind);
-    if is_antigravity_name(client_name)
-        || client_title.is_some_and(is_antigravity_name)
-        || user_agent.is_some_and(is_antigravity_name)
+    if crate::types::is_antigravity_agent_str(client_name)
+        || client_title.is_some_and(crate::types::is_antigravity_agent_str)
+        || user_agent.is_some_and(crate::types::is_antigravity_agent_str)
     {
         profile.is_antigravity = true;
     }
@@ -452,7 +386,8 @@ pub(crate) fn detect_agent_profile(
 /// Returns true when MCP `initialize` `clientInfo.name` (or fallback `title`) identifies Antigravity.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_antigravity_client(name: &str, title: Option<&str>) -> bool {
-    is_antigravity_name(name) || title.is_some_and(is_antigravity_name)
+    crate::types::is_antigravity_agent_str(name)
+        || title.is_some_and(crate::types::is_antigravity_agent_str)
 }
 
 /// Host-adaptive default output token cap derived from MCP `initialize` `clientInfo.name`
@@ -476,19 +411,32 @@ pub(super) fn attach_signature(
 }
 
 pub(super) fn reject_duplicate_aliases(
-    arguments: &serde_json::Value,
+    arguments: &mut serde_json::Value,
     pairs: &[(&str, &str)],
     tool_name: &str,
 ) -> crate::error::Result<()> {
-    if let Some(obj) = arguments.as_object() {
+    if let Some(obj) = arguments.as_object_mut() {
         for &(canonical, alias) in pairs {
-            if obj.contains_key(canonical) && obj.contains_key(alias) {
+            let has_canonical = obj.get(canonical).is_some_and(|v| !v.is_null());
+            let has_alias = obj.get(alias).is_some_and(|v| !v.is_null());
+            if has_canonical && has_alias {
                 return Err(attach_signature(
                     crate::error::Failure::invalid(format!(
                         "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
                     )),
                     tool_name,
                 ));
+            }
+        }
+        // Prune null-valued alias keys (or null canonical when a non-null alias is present)
+        // so serde #[serde(alias = "...")] does not fail with `duplicate field` on `null`.
+        for &(canonical, alias) in pairs {
+            if obj.get(alias).is_some_and(serde_json::Value::is_null) {
+                obj.remove(alias);
+            } else if obj.get(alias).is_some()
+                && obj.get(canonical).is_some_and(serde_json::Value::is_null)
+            {
+                obj.remove(canonical);
             }
         }
     }

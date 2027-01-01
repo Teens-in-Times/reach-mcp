@@ -121,5 +121,6 @@ mod default_cwd;
 mod mcp_deadline_and_meta;
 mod policy_and_isolation;
 mod surface_and_prompt;
+mod v05_m0_telemetry_progress;
 mod v32_transfer_media_git;
 mod v33_ergonomics_security;

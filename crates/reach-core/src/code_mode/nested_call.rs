@@ -118,6 +118,7 @@ pub(super) struct NestedToolCall {
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) default_cwd: Option<PathBuf>,
     pub(super) active_live_tail: Arc<Mutex<Vec<Arc<LiveTail>>>>,
+    pub(super) stage: Arc<crate::code_mode::stage::CellStageTracker>,
     pub(super) is_durable_task: bool,
     pub(super) recorded_calls: Arc<Mutex<Vec<crate::code_mode::telemetry::InnerToolCallStat>>>,
 }
@@ -348,6 +349,7 @@ pub(super) async fn execute_nested_tool_call(
     if let Some(ref cwd) = call.fallback_principal.request_default_cwd {
         p.request_default_cwd = Some(cwd.clone());
     }
+    p.client_kind = call.fallback_principal.client_kind;
     if !p.allows(&call.op_name)
         || (call.read_only && !call.hand.code_mode().is_read_only_op(&call.op_name))
     {
@@ -388,19 +390,23 @@ pub(super) async fn execute_nested_tool_call(
         (None, None)
     };
 
-    let (live_tail, _live_tail_guard) = if call.op_name == "Shell" || call.op_name == "Sh" {
-        let lt = Arc::new(LiveTail::new());
-        lock_or_recover(&call.active_live_tail).push(Arc::clone(&lt));
-        let guard = scopeguard::guard(
-            (Arc::clone(&call.active_live_tail), Arc::clone(&lt)),
-            |(slot, handle)| {
-                lock_or_recover(&slot).retain(|cur| !Arc::ptr_eq(cur, &handle));
-            },
-        );
-        (Some(lt), Some(guard))
-    } else {
-        (None, None)
-    };
+    let op_kind = crate::operation::OperationKind::from_name(&call.op_name);
+    let (live_tail, _live_tail_guard) =
+        if matches!(op_kind, Some(crate::operation::OperationKind::Shell)) {
+            let lt = Arc::new(LiveTail::new());
+            lock_or_recover(&call.active_live_tail).push(Arc::clone(&lt));
+            let guard = scopeguard::guard(
+                (Arc::clone(&call.active_live_tail), Arc::clone(&lt)),
+                |(slot, handle)| {
+                    lock_or_recover(&slot).retain(|cur| !Arc::ptr_eq(cur, &handle));
+                },
+            );
+            (Some(lt), Some(guard))
+        } else {
+            (None, None)
+        };
+
+    let stage_guard = op_kind.map(|kind| call.stage.enter(kind, live_tail.clone()));
 
     let res = call
         .hand
@@ -415,6 +421,7 @@ pub(super) async fn execute_nested_tool_call(
             cell_id: Some(call.cell_id.as_str()),
         })
         .await;
+    drop(stage_guard);
     drop(_live_tail_guard);
     drop(_input_res);
     if let Some(tid) = tracked_task_id {

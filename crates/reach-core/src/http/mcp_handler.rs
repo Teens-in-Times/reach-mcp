@@ -4,7 +4,7 @@ use super::overrides::{
     CodingAgentKind, RequestCallLimitMs, RequestDefaultCwd, RequestMaxOutputTokens,
     RequestPromptMode, RequestToolSurface, detect_agent_profile,
 };
-use super::progress::spawn_progress_keepalive;
+use super::progress::{ProgressStageSlot, spawn_progress_keepalive};
 use crate::{auth::Principal, catalog, engine::Hand};
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
@@ -36,10 +36,15 @@ impl McpServer {
             .is_none_or(|pi| pi.client_info == Implementation::default());
         if !peer_is_default {
             let _ = self.client_profiles.get_and_touch(&p.credential_id);
-            return ctx.peer.peer_info().is_some_and(|pi| {
-                detect_agent_profile(&pi.client_info.name, pi.client_info.title.as_deref(), ua)
-                    .is_antigravity
-            });
+            if let Some(pi) = ctx.peer.peer_info() {
+                let agent =
+                    detect_agent_profile(&pi.client_info.name, pi.client_info.title.as_deref(), ua);
+                p.client_kind = agent.kind;
+                p.client_default_max_output_tokens = agent.default_max_output_tokens;
+                p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+                return agent.is_antigravity;
+            }
+            return false;
         }
         let ua_agent = detect_agent_profile("", None, ua);
         // When a stateless HTTP call carries an explicit coding-agent User-Agent (e.g. Claude Code
@@ -47,11 +52,20 @@ impl McpServer {
         // without clobbering or being clobbered by another client's persisted initialize profile.
         if ua_agent.kind != CodingAgentKind::Generic {
             let _ = self.client_profiles.get_and_touch(&p.credential_id);
+            p.client_kind = ua_agent.kind;
             p.client_default_max_output_tokens = ua_agent.default_max_output_tokens;
             p.client_max_output_tokens_cap = ua_agent.per_call_cap_tokens;
             return ua_agent.is_antigravity;
         }
         if let Some(profile) = self.client_profiles.get_and_touch(&p.credential_id) {
+            if let Some(kind) = profile
+                .client_kind
+                .filter(|k| *k != CodingAgentKind::Generic)
+            {
+                p.client_kind = kind;
+            } else if profile.is_antigravity {
+                p.client_kind = CodingAgentKind::Antigravity;
+            }
             let cached_is_specific = profile.client_kind != Some(CodingAgentKind::Generic)
                 || profile.max_output_tokens.is_some()
                 || profile.is_antigravity;
@@ -118,11 +132,13 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
             peer_info.client_info.title.as_deref(),
             ua,
         );
+        p.client_kind = agent.kind;
         p.client_default_max_output_tokens = agent.default_max_output_tokens;
         p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
     } else if let Some(ua_str) = ua {
         let agent = detect_agent_profile("", None, Some(ua_str));
         if agent.kind != CodingAgentKind::Generic {
+            p.client_kind = agent.kind;
             p.client_default_max_output_tokens = agent.default_max_output_tokens;
             p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
         }
@@ -180,13 +196,16 @@ impl ServerHandler for McpServer {
         request: InitializeRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
-        let p = principal(&ctx)?;
+        let mut p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
         let agent = detect_agent_profile(
             &request.client_info.name,
             request.client_info.title.as_deref(),
             request_user_agent(&ctx),
         );
+        p.client_kind = agent.kind;
+        p.client_default_max_output_tokens = agent.default_max_output_tokens;
+        p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
         self.client_profiles
             .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
             .await;
@@ -323,19 +342,18 @@ impl ServerHandler for McpServer {
                 })??;
             }
             let outer_op = self.hand.decode_outer_op(&p, surface, &name, arguments)?;
-            let terms_for_hint = self.hand.terminals.clone();
-            let status_hint: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
-                Some(Arc::new(move || {
-                    let active = terms_for_hint.active_count();
-                    (active > 0).then(|| format!("active_procs={active}"))
-                }));
-            let (progress_stop, progress_task) = spawn_progress_keepalive(
+            let (progress_slot, progress_stop, progress_task): (
+                Option<Arc<ProgressStageSlot>>,
+                _,
+                _,
+            ) = spawn_progress_keepalive(
                 &ctx,
                 name.clone(),
                 self.hand.audit.telemetry_arc(),
-                status_hint,
+                &p.id,
+                &self.hand.terminals,
             );
-            let _progress_guard = progress_stop.clone().drop_guard();
+            let _progress_guard = progress_stop.as_ref().map(|s| s.clone().drop_guard());
             let exec_outcome = self
                 .hand
                 .dispatch_outer_op(
@@ -345,11 +363,18 @@ impl ServerHandler for McpServer {
                     &request_ct,
                     host_deadline,
                     started,
+                    progress_slot.as_ref(),
                 )
                 .await;
-            progress_stop.cancel();
-            if let Some(handle) = progress_task {
-                let _ = handle.await;
+            if let Some(stop) = progress_stop {
+                stop.cancel();
+            }
+            if let Some(mut handle) = progress_task
+                && tokio::time::timeout(std::time::Duration::from_millis(50), &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
             }
             exec_outcome
         }

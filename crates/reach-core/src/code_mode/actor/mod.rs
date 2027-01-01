@@ -99,6 +99,7 @@ pub(super) struct CellActorArgs {
     pub(super) finished_cells: Arc<Mutex<FinishedCellRegistry>>,
     pub(super) recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     pub(super) cell_status: Arc<AtomicU8>,
+    pub(super) stage: Arc<crate::code_mode::stage::CellStageTracker>,
     pub(super) started_at: tokio::time::Instant,
     pub(super) stores: Arc<RwLock<StoreRegistry>>,
     pub(super) global_tool_slots: Arc<Semaphore>,
@@ -121,6 +122,7 @@ struct CellActor {
     finished_cell_ttl: Duration,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     cell_status: Arc<AtomicU8>,
+    stage: Arc<crate::code_mode::stage::CellStageTracker>,
     started_at: tokio::time::Instant,
     stores: Arc<RwLock<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
@@ -170,7 +172,10 @@ impl CellActor {
             completed_cleanly: AtomicBool::new(false),
         };
         let reply_budget_kib = common::MAX_PENDING_HOST_BYTES_PER_CELL.div_ceil(1024);
-        args.hand.audit().telemetry().record_cell_start();
+        args.hand
+            .audit()
+            .telemetry()
+            .record_cell_start_for_agent(args.initial_principal.client_kind);
         let actor = Self {
             cell_id: args.cell_id,
             hand: args.hand,
@@ -186,6 +191,7 @@ impl CellActor {
             finished_cell_ttl: args.finished_cell_ttl,
             recent_closed: args.recent_closed,
             cell_status: args.cell_status,
+            stage: args.stage,
             started_at: args.started_at,
             stores: args.stores,
             global_tool_slots: args.global_tool_slots,

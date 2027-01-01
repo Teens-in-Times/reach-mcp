@@ -147,6 +147,15 @@ pub(in crate::code_mode) fn items_byte_len(items: &[common::OutputItem]) -> usiz
         .sum()
 }
 
+pub(in crate::code_mode) fn saved_delivery_bytes(
+    delivered_bytes: usize,
+    rollback_snapshot: Option<&output::RawSnapshot>,
+) -> u64 {
+    rollback_snapshot
+        .map(|orig| items_byte_len(&orig.collected.items).saturating_sub(delivered_bytes) as u64)
+        .unwrap_or(0)
+}
+
 impl CellActor {
     pub(super) fn has_recent_live_tail(&self, max_idle_ms: u64) -> bool {
         let tails = lock_or_recover(&self.active_live_tail);

@@ -21,10 +21,10 @@ use std::{
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use uuid::Uuid;
 
-pub(super) const MAX_ACTIVE_CELLS_GLOBAL: usize = 16;
-pub(super) const MAX_ACTIVE_CELLS_PER_PRINCIPAL: usize = 8;
+pub(super) const MAX_ACTIVE_CELLS_GLOBAL: usize = 48;
+pub(super) const MAX_ACTIVE_CELLS_PER_PRINCIPAL: usize = 24;
 pub(super) const MAX_CELL_LIFETIME: Duration = Duration::from_secs(600);
-pub(super) const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 32;
+pub(super) const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 64;
 pub(super) const MAX_INFLIGHT_TOOLS_PER_CELL: usize = 8;
 pub(super) const MAX_STORE_BUCKETS_GLOBAL: usize = 16;
 pub(super) const MAX_IMAGES_PER_RESPONSE: usize = 8;
@@ -171,7 +171,7 @@ pub struct ExecArgs {
     #[serde(default)]
     pub inputs: InputsArg,
     /// Default existing dir.
-    #[serde(default)]
+    #[serde(default, alias = "workdir")]
     pub cwd: Option<PathBuf>,
     /// Yield ms (<=300000).
     #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
@@ -185,7 +185,7 @@ pub struct ExecArgs {
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
     /// `c_*`/`p_*` ID (omit to list).
-    #[serde(default, alias = "cell_id", alias = "proc_id")]
+    #[serde(default, alias = "cell_id", alias = "proc_id", alias = "session_id")]
     pub id: Option<String>,
     /// Wait ms (<=300000).
     #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
@@ -345,6 +345,7 @@ pub(super) struct CellHandle {
     pub(super) owner: String,
     pub(super) started_at: tokio::time::Instant,
     pub(super) status: Arc<AtomicU8>,
+    pub(super) stage: Arc<super::stage::CellStageTracker>,
     pub(super) req_tx: tokio_mpsc::UnboundedSender<ActorRequest>,
 }
 
