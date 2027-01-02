@@ -4,8 +4,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::config::ShellKind;
+use std::collections::BTreeMap;
+#[cfg(any(windows, test))]
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
     path::{Path, PathBuf},
 };

@@ -4,7 +4,10 @@
 //! 3. `terminal_stream_folds_progress_but_preserves_every_warning_and_error`
 
 use crate::common::hand::{HandFixture, PrincipalSpec};
-use reach_core::types::{Number, ProcOpenArgs, ProcReadArgs};
+#[cfg(windows)]
+use reach_core::types::Number;
+use reach_core::types::{ProcOpenArgs, ProcReadArgs};
+#[cfg(windows)]
 use serde_json::{Value, json};
 
 #[cfg(windows)]
