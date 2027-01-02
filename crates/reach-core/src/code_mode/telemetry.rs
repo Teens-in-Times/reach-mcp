@@ -7,6 +7,18 @@ use std::{collections::VecDeque, sync::Mutex};
 
 const MAX_TELEMETRY_CELLS: usize = 100;
 const MAX_CALLS_PER_CELL_RECORD: usize = 64;
+const MAX_V2_DELTA_SLOTS: usize = 128;
+
+/// Incremental Telemetry v2 cell accumulator drained by outer `Exec` / `Explore` / `Wait` / `Cancel`.
+#[derive(Clone, Debug, Default)]
+pub struct CellV2TelemetryDelta {
+    pub op_calls: Vec<crate::audit::telemetry_db::TelemetryOpCallInsert>,
+    pub op_pascal_names: Vec<&'static str>,
+    pub shell_saved_bytes: u64,
+    pub cell_saved_bytes: u64,
+    pub spill_reads: u64,
+    pub last_tip_emitted: Option<crate::audit::telemetry_v2::TipEmitted>,
+}
 
 /// Summary of one inner `tools.*` call executed inside a Code Mode cell.
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +70,7 @@ pub struct CellTelemetrySnapshot {
 struct InnerState {
     summary: CellTelemetrySummary,
     cells: VecDeque<CellTelemetryRecord>,
+    v2_deltas: VecDeque<(String, CellV2TelemetryDelta)>,
 }
 
 /// Thread-safe bounded ring buffer recording recent completed Code Mode cells.
@@ -122,6 +135,79 @@ impl CellTelemetryStore {
         CellTelemetrySnapshot {
             summary: guard.summary.clone(),
             cells,
+        }
+    }
+
+    pub(crate) fn push_v2_op(
+        &self,
+        cell_id: &str,
+        op_pascal: Option<&'static str>,
+        op_call: crate::audit::telemetry_db::TelemetryOpCallInsert,
+        shell_saved_bytes: u64,
+        tip_emitted: Option<crate::audit::telemetry_v2::TipEmitted>,
+    ) {
+        let mut guard = lock_or_recover(&self.inner);
+        let pos = guard.v2_deltas.iter().position(|(id, _)| id == cell_id);
+        let entry = if let Some(idx) = pos {
+            &mut guard.v2_deltas[idx].1
+        } else {
+            if guard.v2_deltas.len() >= MAX_V2_DELTA_SLOTS {
+                guard.v2_deltas.pop_front();
+            }
+            guard
+                .v2_deltas
+                .push_back((cell_id.to_owned(), CellV2TelemetryDelta::default()));
+            let last_idx = guard.v2_deltas.len() - 1;
+            &mut guard.v2_deltas[last_idx].1
+        };
+        if let Some(p) = op_pascal {
+            entry.op_pascal_names.push(p);
+        }
+        entry.op_calls.push(op_call);
+        entry.shell_saved_bytes = entry.shell_saved_bytes.saturating_add(shell_saved_bytes);
+        if tip_emitted.is_some() {
+            entry.last_tip_emitted = tip_emitted;
+        }
+    }
+
+    pub(crate) fn add_v2_delivery_meta(
+        &self,
+        cell_id: &str,
+        cell_saved_bytes: u64,
+        spill_reads: u64,
+    ) {
+        if cell_saved_bytes == 0 && spill_reads == 0 {
+            return;
+        }
+        let mut guard = lock_or_recover(&self.inner);
+        if let Some((_, entry)) = guard.v2_deltas.iter_mut().find(|(id, _)| id == cell_id) {
+            entry.cell_saved_bytes = entry.cell_saved_bytes.saturating_add(cell_saved_bytes);
+            entry.spill_reads = entry.spill_reads.saturating_add(spill_reads);
+        } else {
+            if guard.v2_deltas.len() >= MAX_V2_DELTA_SLOTS {
+                guard.v2_deltas.pop_front();
+            }
+            guard.v2_deltas.push_back((
+                cell_id.to_owned(),
+                CellV2TelemetryDelta {
+                    cell_saved_bytes,
+                    spill_reads,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn take_v2_delta(&self, cell_id: &str) -> CellV2TelemetryDelta {
+        let mut guard = lock_or_recover(&self.inner);
+        if let Some(idx) = guard.v2_deltas.iter().position(|(id, _)| id == cell_id) {
+            guard
+                .v2_deltas
+                .remove(idx)
+                .map(|(_, d)| d)
+                .unwrap_or_default()
+        } else {
+            CellV2TelemetryDelta::default()
         }
     }
 }

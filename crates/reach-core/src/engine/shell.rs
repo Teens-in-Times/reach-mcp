@@ -367,6 +367,12 @@ impl Context<'_> {
             spill_key.as_deref(),
         );
         if compact_saved_bytes > 0 {
+            if let Some(ref sink) = self.shell_saved_bytes {
+                sink.fetch_add(
+                    compact_saved_bytes as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let direct_delivered = self
                 .cell_id
                 .is_none()

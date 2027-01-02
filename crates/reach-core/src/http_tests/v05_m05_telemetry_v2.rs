@@ -1,0 +1,624 @@
+use super::*;
+use crate::audit::{
+    telemetry_db::{RetentionLimits, TelemetryEventInsert, TelemetryOpCallInsert},
+    telemetry_query::{
+        RawMetricsCompareParams, RawMetricsQueryParams, TelemetryQueryFilter, compare_telemetry_db,
+        format_cli_summary, query_telemetry_db,
+    },
+    telemetry_v2::{ErrorCategory, ErrorSubkind, IDIOM_INPUTS, IDIOM_RAW_OBJ, TipEmitted},
+};
+use crate::types::{CodingAgentKind, TelemetryMode};
+use std::time::Duration;
+
+struct V2FullFixture {
+    _root: tempfile::TempDir,
+    home: crate::ReachHome,
+    hand: Hand,
+    mcp_app: Router,
+    admin_app: Router,
+    mcp_token: String,
+    admin_cookie: String,
+    admin_session: String,
+    admin_csrf: String,
+}
+
+async fn v2_full_fixture(telemetry_mode: TelemetryMode) -> V2FullFixture {
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = crate::ReachHome::new(root.path().join(".reach_home"));
+    std::fs::create_dir_all(home.root()).expect("create home");
+    let auth_path = home.credentials_file();
+    let mut store = Store::default();
+    let (_, mcp_token) = store
+        .issue(
+            "alice_secret_principal",
+            "Alice",
+            vec!["*".into()],
+            Some(3600),
+        )
+        .expect("issue alice");
+    store.save(&auth_path).expect("save auth");
+
+    let listen: std::net::SocketAddr = "127.0.0.1:42373".parse().expect("listen");
+    let admin_listen: std::net::SocketAddr = "127.0.0.1:42374".parse().expect("admin_listen");
+    let mut config = Config::for_home(&home, root.path().to_path_buf());
+    config.listen = listen;
+    config.admin_listen = Some(admin_listen);
+    config.advanced.requests_per_minute = 600;
+    config.advanced.telemetry = telemetry_mode;
+
+    let tickets_file = config.tickets_file.clone();
+    let hand = Hand::open(config).expect("open hand");
+    let mcp_app = crate::http::router(hand.clone(), CancellationToken::new());
+    let admin_app = crate::admin::router(hand.clone(), admin_listen);
+    let url = crate::admin::login_url(admin_listen, &tickets_file).expect("login_url");
+    let ticket = url.split("#ticket=").nth(1).expect("ticket").to_owned();
+
+    // Log in to Admin API to obtain dual-factor cookie + session + CSRF token.
+    let login_req = Request::builder()
+        .method("POST")
+        .uri("/api/login")
+        .header("host", admin_listen.to_string())
+        .header("origin", "http://127.0.0.1:42374")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "ticket": ticket }).to_string()))
+        .expect("login req");
+    let login_res = admin_app.clone().oneshot(login_req).await.expect("login");
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let admin_cookie = login_res
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("set-cookie")
+        .to_owned();
+    let login_bytes = login_res
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let login_json: Value = serde_json::from_slice(&login_bytes).expect("json");
+    let admin_session = login_json["session"].as_str().expect("session").to_owned();
+    let admin_csrf = login_json["csrf"].as_str().expect("csrf").to_owned();
+
+    V2FullFixture {
+        _root: root,
+        home,
+        hand,
+        mcp_app,
+        admin_app,
+        mcp_token,
+        admin_cookie,
+        admin_session,
+        admin_csrf,
+    }
+}
+
+async fn mcp_call_with_headers(
+    app: &Router,
+    token: &str,
+    extra_headers: &[(&str, &str)],
+    payload: Value,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {token}"));
+    for &(k, v) in extra_headers {
+        builder = builder.header(k, v);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(Body::from(payload.to_string())).expect("body"))
+        .await
+        .expect("oneshot");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+async fn admin_get(fx: &V2FullFixture, uri: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("host", "127.0.0.1:42374")
+        .header("cookie", &fx.admin_cookie)
+        .header("x-reach-session", &fx.admin_session)
+        .body(Body::empty())
+        .expect("admin get");
+    let res = fx.admin_app.clone().oneshot(req).await.expect("oneshot");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+async fn admin_post_reset(fx: &V2FullFixture) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/metrics/reset")
+        .header("host", "127.0.0.1:42374")
+        .header("origin", "http://127.0.0.1:42374")
+        .header("cookie", &fx.admin_cookie)
+        .header("x-reach-session", &fx.admin_session)
+        .header("x-reach-csrf", &fx.admin_csrf)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .expect("admin reset");
+    let res = fx.admin_app.clone().oneshot(req).await.expect("oneshot");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+#[tokio::test]
+async fn telemetry_v2_sqlite_zero_pii_version_diff_and_off_switch() {
+    // 1. Verify `advanced.telemetry = "off"` and `REACH_TELEMETRY=off` create ZERO DB / JSON files.
+    assert_eq!(
+        crate::types::resolve_telemetry_mode_with_env(TelemetryMode::Local, Some("off")),
+        TelemetryMode::Off
+    );
+    assert_eq!(
+        crate::types::resolve_telemetry_mode_with_env(TelemetryMode::Local, Some("0")),
+        TelemetryMode::Off
+    );
+    {
+        let off_fx = v2_full_fixture(TelemetryMode::Off).await;
+        std::fs::write(off_fx._root.path().join("probe.txt"), "hello\n").expect("write");
+        let (st, _) = mcp_call_with_headers(
+            &off_fx.mcp_app,
+            &off_fx.mcp_token,
+            &[("user-agent", "claude-code/1.0")],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "Explore",
+                    "arguments": { "code": "return await tools.read('probe.txt');" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        off_fx.hand.audit.flush();
+
+        let (q_st, q_body) = admin_get(&off_fx, "/api/metrics/query").await;
+        assert_eq!(q_st, StatusCode::OK);
+        assert_eq!(q_body["telemetry_mode"], "off");
+        assert_eq!(q_body["db_exists"], false);
+        assert!(
+            !off_fx.home.telemetry_db_file().exists(),
+            "telemetry.db must NOT be created when advanced.telemetry = off"
+        );
+        assert!(
+            !off_fx.home.telemetry_file().exists(),
+            "telemetry.json must NOT be created when advanced.telemetry = off"
+        );
+    }
+
+    // 2. Verify local SQLite 3-table recording, zero-PII enforcement, 1-Turn self-healing,
+    //    quadratic context-replay token floor, and Version A vs B diff.
+    let fx = v2_full_fixture(TelemetryMode::Local).await;
+    let secret_file = fx._root.path().join("secret_project_alpha.txt");
+    std::fs::write(&secret_file, "top_secret_alpha_payload_line_1\n").expect("write secret file");
+
+    // Seed a historical v0.4.12 event with lower Ops/Cell and higher error/alias rate for A-vs-B comparison.
+    let now = crate::util::now_ms();
+    fx.hand
+        .audit
+        .telemetry_db()
+        .try_record(TelemetryEventInsert {
+            ts_ms: now.saturating_sub(3_600_000),
+            reach_version: "0.4.12".to_owned(),
+            git_sha: "509833c".to_owned(),
+            profile_tag: "split:guided:canonical".to_owned(),
+            sess_hash: "s_041300000001".to_owned(),
+            turn_idx: 1,
+            agent_kind: CodingAgentKind::ClaudeCode,
+            outer_tool: "Exec",
+            outer_keys_json: "[\"code\"]".to_owned(),
+            max_tok_req: None,
+            max_tok_eff: Some(8000),
+            inner_ops_count: 1,
+            seq_motif: "Read".to_owned(),
+            idioms_mask: 0,
+            dur_ms: 35,
+            raw_bytes: 500,
+            out_bytes: 500,
+            shell_saved_bytes: 0,
+            turns_saved: 0,
+            ctx_floor_tokens: 1700,
+            ok: false,
+            err_cat: Some(ErrorCategory::JsSyntax),
+            err_sub: Some(ErrorSubkind::MultilineWriteQuoteEscape),
+            tip_emitted: Some(TipEmitted::InputsMultiline),
+            recovered_prev: false,
+            op_calls: vec![TelemetryOpCallInsert {
+                ts_ms: now.saturating_sub(3_600_000),
+                op_name: "read",
+                call_form: "obj",
+                keys_json: "[\"path\"]".to_owned(),
+                aliases_json: Some("[\"file_path\"]".to_owned()),
+                unknown_keys_json: None,
+                clamps_json: None,
+                shell_flavor: None,
+                compact_mode: None,
+                dur_ms: 10,
+                ok: false,
+                err_cat: Some(ErrorCategory::ArgValidation),
+                err_sub: Some(ErrorSubkind::UnknownField),
+            }],
+        });
+
+    // Turn 1 (current version, same MCP session): trigger an OCC unread edit failure with sensitive strings.
+    let (s1, r1) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[
+            ("user-agent", "claude-code/1.0"),
+            ("mcp-session-id", "sess-zero-pii-check-1"),
+            ("x-reach-context-tokens", "12000"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "inputs": {
+                        "OPENAI_API_KEY": "sk-proj-ULTRA-SECRET-VALUE-9999",
+                        "STRIPE_SECRET": "rk_live_ULTRA_SECRET_8888",
+                        "ssh_private_path": "/Users/alice/.ssh/id_ed25519"
+                    },
+                    "code": "return await tools.edit({ path: 'secret_project_alpha.txt', old_string: 'top_secret_alpha_payload_line_1', new_string: 'patched_alpha_line' });"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(r1["result"]["isError"], true);
+
+    // Turn 2 (immediately following turn in same session): positional `tools.read(...)` + `tools.edit(...)`
+    // succeeds in 1 turn (`recovered_prev = 1` AND `turns_saved = 1`, `ctx_floor_tokens >= 12000`)!
+    let (s2, r2) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[
+            ("user-agent", "claude-code/1.0"),
+            ("mcp-session-id", "sess-zero-pii-check-1"),
+            ("x-reach-context-tokens", "12500"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "inputs": [{ "key": "NEW_LINE", "value": "patched_via_inputs_cleanly" }],
+                    "code": "const f = await tools.read('secret_project_alpha.txt'); const e = await tools.edit({ file_path: 'secret_project_alpha.txt', old_string: 'top_secret_alpha_payload_line_1', new_string: INPUTS.NEW_LINE, dangerous_custom_secret_token: undefined }); return { f, e };"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_ne!(r2["result"]["isError"], Value::Bool(true), "{r2}");
+
+    fx.hand.audit.flush();
+
+    // Query `/api/metrics/query`
+    let (qs, qjson) = admin_get(&fx, "/api/metrics/query?window=all").await;
+    assert_eq!(qs, StatusCode::OK, "{qjson}");
+    assert_eq!(qjson["db_exists"], true);
+    assert!(qjson["hero"]["turns_saved"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        qjson["hero"]["context_replay_tokens_saved_floor"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 12_500,
+        "compound replay floor must incorporate X-Reach-Context-Tokens * turns_saved: {qjson}"
+    );
+    assert!(
+        qjson["hero"]["recovered_1turn_total"].as_u64().unwrap_or(0) >= 1,
+        "1-Turn recovery after OCC error must be recorded: {qjson}"
+    );
+    assert!(
+        qjson["idioms"]["pos_calls"].as_u64().unwrap_or(0) >= 1
+            && qjson["idioms"]["obj_calls"].as_u64().unwrap_or(0) >= 1,
+        "positional vs object call_form must be distinguished: {qjson}"
+    );
+    let motifs: Vec<&str> = qjson["sequences"]
+        .as_array()
+        .expect("sequences")
+        .iter()
+        .filter_map(|s| s["seq_motif"].as_str())
+        .collect();
+    assert!(
+        motifs.contains(&"Read->Edit"),
+        "expected collapsed motif Read->Edit, got {motifs:?}"
+    );
+
+    // Query `/api/metrics/compare` (`0.4.12` vs current package version)
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let (cs, cjson) = admin_get(
+        &fx,
+        &format!("/api/metrics/compare?ver_a=0.4.12&ver_b={cur_ver}"),
+    )
+    .await;
+    assert_eq!(cs, StatusCode::OK, "{cjson}");
+    assert_eq!(cjson["ready"], true);
+    let ops_diff = cjson["diffs"]
+        .as_array()
+        .expect("diffs")
+        .iter()
+        .find(|d| d["metric_id"] == "avg_ops_per_cell")
+        .expect("avg_ops_per_cell diff");
+    assert!(
+        ops_diff["val_b"].as_f64().unwrap_or(0.0) > ops_diff["val_a"].as_f64().unwrap_or(0.0),
+        "Version B Ops/Cell should exceed Version A: {ops_diff}"
+    );
+    assert_eq!(ops_diff["improved"], true);
+
+    // Query `/api/metrics/export` and inspect raw SQLite bytes on disk for ZERO PII leakage!
+    let (es, ejson) = admin_get(&fx, "/api/metrics/export").await;
+    assert_eq!(es, StatusCode::OK);
+    let exported_str = serde_json::to_string(&ejson).expect("serialize export");
+    let raw_db_bytes = std::fs::read(fx.home.telemetry_db_file()).expect("read telemetry.db");
+    let raw_wal_bytes =
+        std::fs::read(fx.home.telemetry_db_file().with_extension("db-wal")).unwrap_or_default();
+    let combined_disk = format!(
+        "{}\n{}\n{}",
+        exported_str,
+        String::from_utf8_lossy(&raw_db_bytes),
+        String::from_utf8_lossy(&raw_wal_bytes),
+    );
+    for forbidden in [
+        "secret_project_alpha",
+        "top_secret_alpha_payload",
+        "patched_via_inputs_cleanly",
+        "sk-proj-ULTRA-SECRET-VALUE-9999",
+        "rk_live_ULTRA_SECRET_8888",
+        "id_ed25519",
+        "OPENAI_API_KEY",
+        "STRIPE_SECRET",
+        "ssh_private_path",
+        "NEW_LINE",
+        "dangerous_custom_secret_token",
+        "alice_secret_principal",
+        "sess-zero-pii-check-1",
+    ] {
+        assert!(
+            !combined_disk.contains(forbidden),
+            "ZERO-PII VIOLATION: forbidden token `{forbidden}` leaked into export or SQLite!"
+        );
+    }
+
+    // Verify CLI summary formatter produces clean human-readable output with version diff.
+    let filter = TelemetryQueryFilter::from_raw(&RawMetricsQueryParams::default()).expect("filter");
+    let cli_q = query_telemetry_db(
+        &fx.home.telemetry_db_file(),
+        TelemetryMode::Local,
+        0,
+        &filter,
+    )
+    .expect("cli query");
+    let cli_cmp = compare_telemetry_db(
+        &fx.home.telemetry_db_file(),
+        &RawMetricsCompareParams {
+            ver_a: Some("0.4.13".into()),
+            ver_b: Some(cur_ver.into()),
+            ..Default::default()
+        },
+    )
+    .expect("cli compare");
+    let cli_text = format_cli_summary(&cli_q, Some(&cli_cmp));
+    assert!(cli_text.contains("Turns Saved"));
+    assert!(cli_text.contains("Version Comparison: v0.4.13 vs"));
+
+    // 3. `POST /api/metrics/reset` must wipe memory + telemetry.json + telemetry.db synchronously.
+    let (rs, _) = admin_post_reset(&fx).await;
+    assert_eq!(rs, StatusCode::OK);
+    let (qs_after, q_after) = admin_get(&fx, "/api/metrics/query").await;
+    assert_eq!(qs_after, StatusCode::OK);
+    assert_eq!(q_after["hero"]["events_total"], 0);
+    assert_eq!(q_after["hero"]["turns_saved"], 0);
+}
+
+#[tokio::test]
+async fn telemetry_v2_corrupt_db_self_heals_and_90d_row_cap_rolls_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("mkdir");
+    let db_path = state_dir.join("telemetry.db");
+
+    // Write corrupt non-SQLite bytes to `telemetry.db` before opening `Audit`.
+    std::fs::write(&db_path, b"CORRUPT_HEADER_NOT_SQLITE_3_BYTES_XXXX").expect("write corrupt");
+
+    let audit = crate::audit::Audit::open_with_full_options(
+        &state_dir,
+        1024 * 1024,
+        Duration::from_secs(60),
+        TelemetryMode::Local,
+        RetentionLimits {
+            max_event_rows: 6,
+            retention_days: 90,
+            batch_max_items: 8,
+            batch_flush_ms: 50,
+        },
+    )
+    .expect("Audit::open must self-heal corrupt telemetry.db without failing");
+
+    // Verify corrupt file was quarantined to `telemetry.db.corrupt.<ts>`.
+    let has_corrupt_backup = std::fs::read_dir(&state_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("telemetry.db.corrupt.")
+        });
+    assert!(
+        has_corrupt_backup,
+        "corrupt telemetry.db must be backed up to telemetry.db.corrupt.<ts>"
+    );
+
+    // Insert 12 events (4 older than 100 days + 8 recent, exceeding `max_event_rows = 6`).
+    let now = crate::util::now_ms();
+    let old_ts = now.saturating_sub(100 * 86_400_000);
+    for i in 0..12u64 {
+        let ts = if i < 4 {
+            old_ts + i * 1000
+        } else {
+            now + i * 1000
+        };
+        audit.telemetry_db().try_record(TelemetryEventInsert {
+            ts_ms: ts,
+            reach_version: "0.5.0".to_owned(),
+            git_sha: "abc1234".to_owned(),
+            profile_tag: "unified:guided:canonical".to_owned(),
+            sess_hash: "s_abcdef012345".to_owned(),
+            turn_idx: i + 1,
+            agent_kind: CodingAgentKind::Antigravity,
+            outer_tool: "Exec",
+            outer_keys_json: "[\"code\"]".to_owned(),
+            max_tok_req: None,
+            max_tok_eff: Some(2200),
+            inner_ops_count: 3,
+            seq_motif: "Read+->Edit".to_owned(),
+            idioms_mask: IDIOM_INPUTS | IDIOM_RAW_OBJ,
+            dur_ms: 12,
+            raw_bytes: 2_400,
+            out_bytes: 400,
+            shell_saved_bytes: 0,
+            turns_saved: 2,
+            ctx_floor_tokens: 2_000,
+            ok: true,
+            err_cat: None,
+            err_sub: None,
+            tip_emitted: None,
+            recovered_prev: false,
+            op_calls: vec![TelemetryOpCallInsert {
+                ts_ms: ts,
+                op_name: "read",
+                call_form: "pos",
+                keys_json: "[\"path\"]".to_owned(),
+                aliases_json: None,
+                unknown_keys_json: None,
+                clamps_json: None,
+                shell_flavor: None,
+                compact_mode: None,
+                dur_ms: 4,
+                ok: true,
+                err_cat: None,
+                err_sub: None,
+            }],
+        });
+    }
+    audit.telemetry_db().run_maintenance();
+    audit.flush();
+
+    // Live `telemetry_events` must be capped to <= 6 rows, while `All` query preserves all 12 cells & 24 turns_saved!
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    let live_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM telemetry_events;", [], |r| r.get(0))
+        .expect("live count");
+    let rollup_cells: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(cells_total), 0) FROM telemetry_daily_rollups;",
+            [],
+            |r| r.get(0),
+        )
+        .expect("rollup cells");
+    assert_eq!(
+        live_cnt, 6,
+        "live telemetry_events should be pruned to max_event_rows=6"
+    );
+    assert_eq!(
+        rollup_cells, 6,
+        "pruned 6 events must be rolled up into telemetry_daily_rollups"
+    );
+
+    let all_filter =
+        TelemetryQueryFilter::from_raw(&RawMetricsQueryParams::default()).expect("all filter");
+    let all_resp = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter)
+        .expect("query all after rollup");
+    assert_eq!(all_resp.hero.cells_total, 12);
+    assert_eq!(all_resp.hero.turns_saved, 24);
+    assert_eq!(all_resp.hero.inner_ops_total, 36);
+}
+
+#[tokio::test]
+async fn telemetry_v2_fail_closed_headers_and_query_injection_guards() {
+    let fx = v2_full_fixture(TelemetryMode::Local).await;
+
+    // 1. Malformed or duplicate `X-Reach-Context-Tokens` headers fail closed with HTTP 400.
+    for bad_val in ["-5", "abc", "999999999", ""] {
+        let (st, _) = mcp_call_with_headers(
+            &fx.mcp_app,
+            &fx.mcp_token,
+            &[("x-reach-context-tokens", bad_val)],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected HTTP 400 for X-Reach-Context-Tokens={bad_val:?}"
+        );
+    }
+
+    let (dup_st, _) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[
+            ("x-reach-context-tokens", "1500"),
+            ("x-reach-context-tokens", "2500"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .await;
+    assert_eq!(dup_st, StatusCode::BAD_REQUEST);
+
+    // 2. Malformed or injection-attempt query parameters on `/api/metrics/{query,compare,export}` return HTTP 400.
+    for bad_uri in [
+        "/api/metrics/query?window=999y",
+        "/api/metrics/query?agent=evil_agent",
+        "/api/metrics/query?version=0.5.0%27%20OR%201%3D1--",
+        "/api/metrics/query?profile=UPPER_BAD/../../etc",
+        "/api/metrics/query?unexpected_param=1",
+        "/api/metrics/compare?ver_a=bad/slash&ver_b=0.5.0",
+        "/api/metrics/export?days=0",
+    ] {
+        let (st, body) = admin_get(&fx, bad_uri).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected HTTP 400 for {bad_uri}, got {st} ({body})"
+        );
+    }
+}

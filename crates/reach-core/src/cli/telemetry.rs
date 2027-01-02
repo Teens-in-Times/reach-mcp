@@ -1,0 +1,101 @@
+//! Offline CLI `reach telemetry summary` and `reach telemetry clear` subcommands.
+
+use super::args::TelemetryCommand;
+use anyhow::{Result, bail};
+use reach_core::{
+    Config, ReachHome, TelemetryMode,
+    audit::{
+        telemetry_db::clear_sqlite_db_on_disk,
+        telemetry_query::{
+            RawMetricsCompareParams, RawMetricsQueryParams, TelemetryQueryFilter,
+            compare_telemetry_db, format_cli_summary, query_telemetry_db,
+        },
+    },
+};
+
+fn parse_compare_range(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    let Some((lhs, rhs)) = trimmed.split_once("..") else {
+        bail!("Invalid `--compare` range `{raw}`; expected `<v1>..<v2>` (e.g. `0.4.13..0.5.0`)");
+    };
+    let a = lhs.trim();
+    let b = rhs.trim();
+    if a.is_empty() || b.is_empty() {
+        bail!("Invalid `--compare` range `{raw}`; both `<v1>` and `<v2>` must be non-empty");
+    }
+    Ok((a.to_owned(), b.to_owned()))
+}
+
+pub(crate) fn cmd_telemetry(
+    home: &ReachHome,
+    config: Option<&Config>,
+    command: TelemetryCommand,
+) -> Result<()> {
+    let effective_mode = config.map_or_else(
+        || reach_core::types::resolve_effective_telemetry_mode(TelemetryMode::Local),
+        Config::effective_telemetry_mode,
+    );
+    match command {
+        TelemetryCommand::Summary {
+            version,
+            compare,
+            days,
+        } => {
+            let raw_q = RawMetricsQueryParams {
+                window: None,
+                days,
+                version,
+                agent: None,
+                profile: None,
+            };
+            let filter = TelemetryQueryFilter::from_raw(&raw_q)
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            let db_path = home.telemetry_db_file();
+            let resp = query_telemetry_db(&db_path, effective_mode, 0, &filter)
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            let cmp = match compare {
+                Some(spec) => {
+                    let (ver_a, ver_b) = parse_compare_range(&spec)?;
+                    Some(
+                        compare_telemetry_db(
+                            &db_path,
+                            &RawMetricsCompareParams {
+                                ver_a: Some(ver_a),
+                                ver_b: Some(ver_b),
+                                days,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| anyhow::anyhow!("{}", e.message))?,
+                    )
+                }
+                None => None,
+            };
+            print!("{}", format_cli_summary(&resp, cmp.as_ref()));
+            Ok(())
+        }
+        TelemetryCommand::Clear => {
+            let json_path = home.telemetry_file();
+            let mut cleared_any = false;
+            if json_path.exists() {
+                std::fs::remove_file(&json_path)?;
+                cleared_any = true;
+            }
+            if clear_sqlite_db_on_disk(&home.telemetry_db_file())? {
+                cleared_any = true;
+            }
+            if cleared_any {
+                println!(
+                    "Cleared local telemetry data under {}",
+                    home.state_dir().display()
+                );
+            } else {
+                println!(
+                    "No local telemetry files present under {}",
+                    home.state_dir().display()
+                );
+            }
+            Ok(())
+        }
+    }
+}

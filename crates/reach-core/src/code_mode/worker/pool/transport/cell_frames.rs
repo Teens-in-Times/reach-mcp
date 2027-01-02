@@ -251,7 +251,11 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
                         }
                     }
                     WorkerMsg::ToolCall {
-                        id, op_name, input, ..
+                        id,
+                        op_name,
+                        input,
+                        positional,
+                        ..
                     } => {
                         // Charge actual IPC frame size so a faulty worker cannot under-report.
                         if event_tx
@@ -260,6 +264,7 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
                                 op_name,
                                 input,
                                 input_bytes: frame_len,
+                                positional,
                             })
                             .is_err()
                         {

@@ -1,6 +1,6 @@
 // Native ESM entrypoint: auth, VSCode-style workbench shell, 5-tab router, polling, i18n, shortcuts, and actions.
 import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, triggerCoreRestartAndWait, triggerCoreRollbackAndWait, triggerCoreUpgradeAndWait } from "./api.js";
-import { $, closeDialog, copyText, el, showToast } from "./dom.js";
+import { $, closeDialog, copyText, downloadText, el, showToast } from "./dom.js";
 import { applyStaticI18n, getLocale, initLocale, setLocale, t } from "./i18n.js";
 import { icon } from "./icons.js";
 import { TABS, TAB_META, clearClientSession, formatClockTime, getEffectiveTheme, initTheme, isEndpointOnline, parseTabFromHash, store, toggleTheme } from "./state.js";
@@ -324,10 +324,43 @@ async function loadRuntimeCells({ silent = false, fromPoll = false } = {}) {
   }
 }
 
+function buildV2QueryString() {
+  const v2 = store.telemetryV2 || {};
+  const qs = new URLSearchParams();
+  if (v2.window) qs.set("window", v2.window);
+  if (v2.version && v2.version !== "all") qs.set("version", v2.version);
+  if (v2.agent && v2.agent !== "all") qs.set("agent", v2.agent);
+  return qs.toString();
+}
+
+function buildV2CompareString() {
+  const v2 = store.telemetryV2 || {};
+  const qs = new URLSearchParams();
+  if (v2.window) qs.set("window", v2.window);
+  if (v2.agent && v2.agent !== "all") qs.set("agent", v2.agent);
+  if (v2.verA) qs.set("ver_a", v2.verA);
+  if (v2.verB) qs.set("ver_b", v2.verB);
+  return qs.toString();
+}
+
 async function loadMetrics({ silent = false, fromPoll = false } = {}) {
   const epoch = store.authEpoch, seq = ++metricsSeq;
-  try { const data = await apiRequest("/api/metrics"); if (epoch === store.authEpoch && seq === metricsSeq) { store.metrics = data; if (store.activeTab === "settings") renderActiveTab({ fromPoll }); } }
-  catch (err) { if (epoch === store.authEpoch && seq === metricsSeq) handleAuthError(err, t("读取指标失败"), silent); }
+  try {
+    const qStr = buildV2QueryString();
+    const cmpStr = buildV2CompareString();
+    const [m0, v2Query, v2Compare] = await Promise.all([
+      apiRequest("/api/metrics"),
+      apiRequest(qStr ? `/api/metrics/query?${qStr}` : "/api/metrics/query").catch(() => null),
+      apiRequest(cmpStr ? `/api/metrics/compare?${cmpStr}` : "/api/metrics/compare").catch(() => null),
+    ]);
+    if (epoch !== store.authEpoch || seq !== metricsSeq) return;
+    store.metrics = m0;
+    if (v2Query) store.telemetryV2.query = v2Query;
+    if (v2Compare) store.telemetryV2.compare = v2Compare;
+    if (store.activeTab === "settings") renderActiveTab({ fromPoll });
+  } catch (err) {
+    if (epoch === store.authEpoch && seq === metricsSeq) handleAuthError(err, t("读取指标失败"), silent);
+  }
 }
 
 let logsSeq = 0;
@@ -492,6 +525,18 @@ export const actions = {
     return epoch === store.authEpoch ? res : null;
   },
   onRefreshMetrics: () => loadMetrics(),
+  onExportMetrics: async () => {
+    const epoch = store.authEpoch;
+    try {
+      const qStr = buildV2QueryString();
+      const data = await apiRequest(qStr ? `/api/metrics/export?${qStr}` : "/api/metrics/export");
+      if (epoch !== store.authEpoch) return;
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadText(`reach-telemetry-v2-${stamp}.json`, JSON.stringify(data, null, 2));
+    } catch (err) {
+      if (epoch === store.authEpoch) handleAuthError(err, t("导出遥测 JSON 失败"));
+    }
+  },
   onResetMetrics: async () => {
     const epoch = store.authEpoch;
     try {
@@ -499,6 +544,9 @@ export const actions = {
       const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} });
       if (epoch !== store.authEpoch) return;
       store.metrics = res.metrics || null;
+      store.telemetryV2.query = null;
+      store.telemetryV2.compare = null;
+      await loadMetrics({ silent: true, fromPoll: true });
       renderActiveTab({ fromPoll: true });
       showToast(t("指标已重置"), "ok");
     } catch (err) {

@@ -39,6 +39,19 @@ export const store = {
   gatewayTemplates: Object.create(null),
   connectSaveInFlight: false,
   metrics: null,
+  telemetryV2: {
+    query: null,
+    compare: null,
+    window: "30d",
+    version: "all",
+    agent: "all",
+    compareEnabled: false,
+    verA: "",
+    verB: "",
+    trendMode: "calls_err",
+    subView: "diagnosis",
+    paramOp: "read",
+  },
   recentChanges: [],
   rollbackInFlight: false,
   logs: {
@@ -191,6 +204,17 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.gatewayTemplates = Object.create(null);
   store.connectSaveInFlight = false;
   store.metrics = null;
+  store.telemetryV2.query = null;
+  store.telemetryV2.compare = null;
+  store.telemetryV2.window = "30d";
+  store.telemetryV2.version = "all";
+  store.telemetryV2.agent = "all";
+  store.telemetryV2.compareEnabled = false;
+  store.telemetryV2.verA = "";
+  store.telemetryV2.verB = "";
+  store.telemetryV2.trendMode = "calls_err";
+  store.telemetryV2.subView = "diagnosis";
+  store.telemetryV2.paramOp = "read";
   store.recentChanges = [];
   store.rollbackInFlight = false;
   store.restartPending = false;

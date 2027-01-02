@@ -17,7 +17,7 @@ use std::{
     sync::LazyLock,
 };
 
-pub use crate::types::{Durability, ExecLimits, PromptMode, ShellKind, ToolSurface};
+pub use crate::types::{Durability, ExecLimits, PromptMode, ShellKind, TelemetryMode, ToolSurface};
 
 pub const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42373));
@@ -282,6 +282,11 @@ impl Config {
 
     pub fn exec_limits(&self) -> ExecLimits {
         self.advanced.exec_limits()
+    }
+
+    /// Resolve effective local telemetry mode, honoring `REACH_TELEMETRY` highest-precedence override.
+    pub fn effective_telemetry_mode(&self) -> TelemetryMode {
+        crate::types::resolve_effective_telemetry_mode(self.advanced.telemetry)
     }
 
     pub fn connect_status_file(&self) -> PathBuf {

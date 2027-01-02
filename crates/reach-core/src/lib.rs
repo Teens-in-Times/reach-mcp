@@ -1,5 +1,5 @@
 pub mod admin;
-pub(crate) mod audit;
+pub mod audit;
 pub mod auth;
 pub mod catalog;
 pub(crate) mod changes;
@@ -31,7 +31,8 @@ pub(crate) mod util;
 #[cfg(windows)]
 mod windows_pty;
 pub use config::{
-    AdvancedConfig, Config, Durability, PromptMode, ReachHome, ShellKind, ToolSurface,
+    AdvancedConfig, Config, Durability, PromptMode, ReachHome, ShellKind, TelemetryMode,
+    ToolSurface,
 };
 #[cfg(windows)]
 pub use windows_pty::{DetachedProcess, spawn_detached_with_stdio};

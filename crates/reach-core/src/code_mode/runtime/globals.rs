@@ -93,6 +93,7 @@ pub(super) fn install_base_globals<'s>(
         "store" => store_callback, "load" => load_callback, "store_keys" => store_keys_callback,
         "yield_control" => yield_control_callback, "exit" => exit_callback,
         "setTimeout" => set_timeout_callback, "clearTimeout" => clear_timeout_callback,
+        "__reach_mark_call_form" => mark_call_form_callback,
     );
     let perf = v8::Object::new(scope);
     bind_fn(scope, perf, "now", perf_now_callback)?;
@@ -428,6 +429,13 @@ pub(super) fn resolve_tool(
     }
     Ok(())
 }
+
+v8_cb!(mark_call_form_callback(scope, args, _retval) {
+    let is_pos = args.get(0).boolean_value(scope);
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+        state.host.next_call_positional = is_pos;
+    }
+});
 
 v8_cb!(tool_callback(scope, args, mut retval) {
     let Some(idx) = args

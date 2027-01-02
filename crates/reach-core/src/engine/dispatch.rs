@@ -324,6 +324,7 @@ impl Hand {
             default_cwd,
             live_tail: None,
             cell_id: None,
+            shell_saved_bytes: None,
         })
         .await
     }
@@ -346,8 +347,285 @@ impl Hand {
             default_cwd: call.default_cwd,
             live_tail: call.live_tail,
             cell_id: call.cell_id.map(str::to_owned),
+            shell_saved_bytes: None,
         })
         .await
+    }
+
+    pub(crate) async fn execute_for_cancellable_raw_v2(
+        &self,
+        call: crate::code_mode::CancellableRawCall<'_>,
+        positional: bool,
+    ) -> (Result<Reply>, crate::code_mode::InnerCallV2Outcome) {
+        use crate::audit::telemetry_db::TelemetryOpCallInsert;
+        use crate::audit::telemetry_v2::{classify_structured_failure, sanitize_inner_op_meta};
+        use crate::operation::OperationKind;
+        use serde::Deserialize as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let ts_ms = crate::util::now_ms();
+        let started = std::time::Instant::now();
+        let kind = OperationKind::from_name(call.name);
+        let op_pascal = kind.map(OperationKind::as_str);
+
+        let parsed_raw = {
+            let mut de = serde_json::Deserializer::from_str(call.args_json);
+            Value::deserialize(&mut de)
+                .ok()
+                .filter(|_| de.end().is_ok())
+        };
+
+        let Some(k) = kind else {
+            let err = match Operation::decode_str_with_stats(call.name, call.args_json) {
+                Ok(_) => Failure::invalid("Unknown operation"),
+                Err(e) => e,
+            };
+            self.record_decode_failure(call.principal.client_kind, call.name, &err);
+            let meta = sanitize_inner_op_meta(
+                None,
+                positional,
+                parsed_raw.as_ref(),
+                &[],
+                &[],
+                Some(&err.message),
+                self.config.shell,
+            );
+            let (cat, sub, tip) =
+                classify_structured_failure(None, err.code, &err.message, &err.recovery, false);
+            let row = TelemetryOpCallInsert {
+                ts_ms,
+                op_name: meta.op_name,
+                call_form: meta.call_form,
+                keys_json: meta.keys_json,
+                aliases_json: meta.aliases_json,
+                unknown_keys_json: meta.unknown_keys_json,
+                clamps_json: meta.clamps_json,
+                shell_flavor: meta.shell_flavor,
+                compact_mode: meta.compact_mode,
+                dur_ms: started.elapsed().as_millis() as u64,
+                ok: false,
+                err_cat: Some(cat),
+                err_sub: Some(sub),
+            };
+            return (
+                Err(err),
+                crate::code_mode::InnerCallV2Outcome {
+                    op_pascal: None,
+                    op_call: Some(row),
+                    shell_saved_bytes: 0,
+                    tip_emitted: tip,
+                },
+            );
+        };
+
+        let Some(raw_val) = parsed_raw else {
+            let err = match Operation::decode_str_with_stats(call.name, call.args_json) {
+                Ok(_) => Failure::invalid("Invalid JSON arguments"),
+                Err(e) => e,
+            };
+            self.record_decode_failure(call.principal.client_kind, call.name, &err);
+            let meta = sanitize_inner_op_meta(
+                Some(k),
+                positional,
+                None,
+                &[],
+                &[],
+                Some(&err.message),
+                self.config.shell,
+            );
+            let (cat, sub, tip) =
+                classify_structured_failure(Some(k), err.code, &err.message, &err.recovery, false);
+            let row = TelemetryOpCallInsert {
+                ts_ms,
+                op_name: meta.op_name,
+                call_form: meta.call_form,
+                keys_json: meta.keys_json,
+                aliases_json: meta.aliases_json,
+                unknown_keys_json: meta.unknown_keys_json,
+                clamps_json: meta.clamps_json,
+                shell_flavor: meta.shell_flavor,
+                compact_mode: meta.compact_mode,
+                dur_ms: started.elapsed().as_millis() as u64,
+                ok: false,
+                err_cat: Some(cat),
+                err_sub: Some(sub),
+            };
+            return (
+                Err(err),
+                crate::code_mode::InnerCallV2Outcome {
+                    op_pascal,
+                    op_call: Some(row),
+                    shell_saved_bytes: 0,
+                    tip_emitted: tip,
+                },
+            );
+        };
+
+        let raw_backup = raw_val.clone();
+        let (norm_val, stats) = match crate::normalize::normalize_args_with_stats(k, raw_val) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_decode_failure(call.principal.client_kind, call.name, &err);
+                let meta = sanitize_inner_op_meta(
+                    Some(k),
+                    positional,
+                    Some(&raw_backup),
+                    &[],
+                    &[],
+                    Some(&err.message),
+                    self.config.shell,
+                );
+                let (cat, sub, tip) = classify_structured_failure(
+                    Some(k),
+                    err.code,
+                    &err.message,
+                    &err.recovery,
+                    false,
+                );
+                let row = TelemetryOpCallInsert {
+                    ts_ms,
+                    op_name: meta.op_name,
+                    call_form: meta.call_form,
+                    keys_json: meta.keys_json,
+                    aliases_json: meta.aliases_json,
+                    unknown_keys_json: meta.unknown_keys_json,
+                    clamps_json: meta.clamps_json,
+                    shell_flavor: meta.shell_flavor,
+                    compact_mode: meta.compact_mode,
+                    dur_ms: started.elapsed().as_millis() as u64,
+                    ok: false,
+                    err_cat: Some(cat),
+                    err_sub: Some(sub),
+                };
+                return (
+                    Err(err),
+                    crate::code_mode::InnerCallV2Outcome {
+                        op_pascal,
+                        op_call: Some(row),
+                        shell_saved_bytes: 0,
+                        tip_emitted: tip,
+                    },
+                );
+            }
+        };
+
+        let norm_snapshot = norm_val.clone();
+        let op = match Operation::decode_pre_normalized(k, norm_val) {
+            Ok(op) => op,
+            Err(err) => {
+                self.record_decode_failure(call.principal.client_kind, call.name, &err);
+                let meta = sanitize_inner_op_meta(
+                    Some(k),
+                    positional,
+                    Some(&norm_snapshot),
+                    &stats.rewritten_keys,
+                    &stats.clamped_keys,
+                    Some(&err.message),
+                    self.config.shell,
+                );
+                let (cat, sub, tip) = classify_structured_failure(
+                    Some(k),
+                    err.code,
+                    &err.message,
+                    &err.recovery,
+                    false,
+                );
+                let row = TelemetryOpCallInsert {
+                    ts_ms,
+                    op_name: meta.op_name,
+                    call_form: meta.call_form,
+                    keys_json: meta.keys_json,
+                    aliases_json: meta.aliases_json,
+                    unknown_keys_json: meta.unknown_keys_json,
+                    clamps_json: meta.clamps_json,
+                    shell_flavor: meta.shell_flavor,
+                    compact_mode: meta.compact_mode,
+                    dur_ms: started.elapsed().as_millis() as u64,
+                    ok: false,
+                    err_cat: Some(cat),
+                    err_sub: Some(sub),
+                };
+                return (
+                    Err(err),
+                    crate::code_mode::InnerCallV2Outcome {
+                        op_pascal,
+                        op_call: Some(row),
+                        shell_saved_bytes: 0,
+                        tip_emitted: tip,
+                    },
+                );
+            }
+        };
+
+        let meta = sanitize_inner_op_meta(
+            Some(k),
+            positional,
+            Some(&norm_snapshot),
+            &stats.rewritten_keys,
+            &stats.clamped_keys,
+            None,
+            self.config.shell,
+        );
+        self.record_normalize_stats(call.principal.client_kind, op.name(), stats);
+        let shell_saved_sink = Arc::new(AtomicU64::new(0));
+        let res = self
+            .execute_operation_inner(DispatchRequest {
+                principal: call.principal,
+                operation: op,
+                cancel: Some(call.cancel),
+                request_ct: None,
+                internal_task_id: call.internal_task_id,
+                default_cwd: call.default_cwd,
+                live_tail: call.live_tail,
+                cell_id: call.cell_id.map(str::to_owned),
+                shell_saved_bytes: Some(Arc::clone(&shell_saved_sink)),
+            })
+            .await;
+
+        let dur_ms = started.elapsed().as_millis() as u64;
+        let shell_saved = shell_saved_sink.load(Ordering::Relaxed);
+        let (ok, err_cat, err_sub, tip_emitted) = match &res {
+            Ok(reply) if reply.execution_failed() => {
+                let (cat, sub, tip) = classify_reply_failure_v2(k, reply);
+                (false, Some(cat), Some(sub), tip)
+            }
+            Ok(_) => (true, None, None, None),
+            Err(err) => {
+                let (cat, sub, tip) = classify_structured_failure(
+                    Some(k),
+                    err.code,
+                    &err.message,
+                    &err.recovery,
+                    false,
+                );
+                (false, Some(cat), Some(sub), tip)
+            }
+        };
+
+        let row = TelemetryOpCallInsert {
+            ts_ms,
+            op_name: meta.op_name,
+            call_form: meta.call_form,
+            keys_json: meta.keys_json,
+            aliases_json: meta.aliases_json,
+            unknown_keys_json: meta.unknown_keys_json,
+            clamps_json: meta.clamps_json,
+            shell_flavor: meta.shell_flavor,
+            compact_mode: meta.compact_mode,
+            dur_ms,
+            ok,
+            err_cat,
+            err_sub,
+        };
+        (
+            res,
+            crate::code_mode::InnerCallV2Outcome {
+                op_pascal,
+                op_call: Some(row),
+                shell_saved_bytes: shell_saved,
+                tip_emitted,
+            },
+        )
     }
 
     pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
@@ -369,6 +647,7 @@ impl Hand {
             default_cwd: None,
             live_tail: None,
             cell_id: None,
+            shell_saved_bytes: None,
         })
         .await
     }
@@ -383,6 +662,7 @@ impl Hand {
             default_cwd,
             live_tail,
             cell_id,
+            shell_saved_bytes,
         } = req;
         let started = std::time::Instant::now();
         let op_name = operation.name();
@@ -427,6 +707,7 @@ impl Hand {
                 default_cwd,
                 live_tail,
                 cell_id,
+                shell_saved_bytes,
             })
             .await;
         let (ok, err_code) = match &res {
@@ -464,4 +745,88 @@ struct DispatchRequest<'a> {
     default_cwd: Option<&'a Path>,
     live_tail: Option<Arc<LiveTail>>,
     cell_id: Option<String>,
+    shell_saved_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+fn classify_reply_failure_v2(
+    kind: crate::operation::OperationKind,
+    reply: &Reply,
+) -> (
+    crate::audit::telemetry_v2::ErrorCategory,
+    crate::audit::telemetry_v2::ErrorSubkind,
+    Option<crate::audit::telemetry_v2::TipEmitted>,
+) {
+    use crate::audit::telemetry_v2::{
+        ErrorCategory, ErrorSubkind, TipEmitted, classify_structured_failure,
+    };
+
+    let from_failure = |f: &Failure, is_nonzero: bool| {
+        classify_structured_failure(Some(kind), f.code, &f.message, &f.recovery, is_nonzero)
+    };
+    let from_mutation = |m: &crate::results::MutationReply| match m {
+        crate::results::MutationReply::Preview(rec) => rec
+            .error
+            .as_ref()
+            .or_else(|| rec.files.iter().find_map(|f| f.error.as_ref()))
+            .map(|f| from_failure(f, false)),
+        crate::results::MutationReply::Task(r) => match &r.phase {
+            crate::jobs::Phase::Failed { error, .. }
+            | crate::jobs::Phase::Interrupted { error }
+            | crate::jobs::Phase::Unknown { error, .. } => Some(from_failure(error, false)),
+            _ => None,
+        },
+    };
+    match reply {
+        Reply::Shell(s) => {
+            let nonzero = s.exit_code.is_some_and(|c| c != 0);
+            if let Some(ref err) = s.error {
+                from_failure(err, nonzero)
+            } else {
+                (
+                    ErrorCategory::ExecAndCapacity,
+                    ErrorSubkind::ShellNonzeroExit,
+                    None,
+                )
+            }
+        }
+        Reply::Write(m)
+        | Reply::Edit(m)
+        | Reply::Delete(m)
+        | Reply::Recover(crate::results::RecoveryReply::Mutation(m)) => {
+            from_mutation(m).unwrap_or((
+                ErrorCategory::EditFailure,
+                ErrorSubkind::OldStringNotFound,
+                Some(TipEmitted::EditClosestSegment),
+            ))
+        }
+        Reply::ProcOpen(r) => r.error.as_ref().map_or(
+            (
+                ErrorCategory::ExecAndCapacity,
+                ErrorSubkind::ShellNonzeroExit,
+                None,
+            ),
+            |e| from_failure(e, false),
+        ),
+        Reply::ProcSend(r) => r.error.as_ref().map_or(
+            (
+                ErrorCategory::ExecAndCapacity,
+                ErrorSubkind::ShellNonzeroExit,
+                None,
+            ),
+            |e| from_failure(e, false),
+        ),
+        Reply::ProcRead(r) => r.error.as_ref().map_or(
+            (
+                ErrorCategory::ExecAndCapacity,
+                ErrorSubkind::ShellNonzeroExit,
+                None,
+            ),
+            |e| from_failure(e, false),
+        ),
+        _ => (
+            ErrorCategory::ExecAndCapacity,
+            ErrorSubkind::FileNotFound,
+            None,
+        ),
+    }
 }

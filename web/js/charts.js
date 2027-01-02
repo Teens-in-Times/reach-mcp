@@ -1,5 +1,5 @@
-// 100% CSP-safe native SVG telemetry visualizations (radial gauges, SVG stacked bar, SVG horizontal bar chart).
-// Zero inline `style` attributes so strict `style-src 'self'` renders every chart proportionally.
+// 100% CSP-safe native SVG telemetry visualizations (trend area chart with release vertical markers,
+// inline ratio/heatmap strips, dual A-vs-B comparison bars, radial gauges, and stacked bars).
 import { el } from "./dom.js";
 import { t } from "./i18n.js";
 import { svgEl } from "./icons.js";
@@ -9,6 +9,300 @@ function clamp01(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(1, n));
+}
+
+function finitePos(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function formatCompactCount(v) {
+  const n = finitePos(v);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function buildInlineRatioBar(ratio, tone = "accent", secondaryErrorRatio = 0) {
+  const w = (clamp01(ratio) * 100).toFixed(1);
+  const errW = (clamp01(secondaryErrorRatio) * 100).toFixed(1);
+  const nodes = [
+    svgEl("rect", { class: "obs-ratio-track", x: "0", y: "0", width: "100", height: "7", rx: "3.5" }),
+  ];
+  if (Number(w) > 0) {
+    nodes.push(
+      svgEl("rect", {
+        class: `obs-ratio-fill ${tone}`,
+        x: "0",
+        y: "0",
+        width: String(Math.max(2, Number(w))),
+        height: "7",
+        rx: "3.5",
+      }),
+    );
+  }
+  if (Number(errW) > 0) {
+    nodes.push(
+      svgEl("rect", {
+        class: "obs-ratio-fill err",
+        x: "0",
+        y: "4.5",
+        width: String(Math.max(2, Number(errW))),
+        height: "2.5",
+        rx: "1.2",
+      }),
+    );
+  }
+  return svgEl(
+    "svg",
+    { class: "obs-ratio-svg", viewBox: "0 0 100 7", preserveAspectRatio: "none", "aria-hidden": "true" },
+    ...nodes,
+  );
+}
+
+export function buildDualCompareBar(valA, valB, maxScale, bTone = "neutral") {
+  const denom = Math.max(1e-6, finitePos(maxScale));
+  const wA = Math.min(100, (finitePos(valA) / denom) * 100).toFixed(1);
+  const wB = Math.min(100, (finitePos(valB) / denom) * 100).toFixed(1);
+  return svgEl(
+    "svg",
+    { class: "obs-dual-svg", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true" },
+    svgEl("rect", { class: "obs-dual-track", x: "0", y: "1", width: "100", height: "4", rx: "2" }),
+    Number(wA) > 0
+      ? svgEl("rect", { class: "obs-dual-a", x: "0", y: "1", width: String(Math.max(1.5, Number(wA))), height: "4", rx: "2" })
+      : null,
+    svgEl("rect", { class: "obs-dual-track", x: "0", y: "7", width: "100", height: "4", rx: "2" }),
+    Number(wB) > 0
+      ? svgEl("rect", { class: `obs-dual-b ${bTone}`, x: "0", y: "7", width: String(Math.max(1.5, Number(wB))), height: "4", rx: "2" })
+      : null,
+  );
+}
+
+export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", onChangeMode) {
+  const pts = Array.isArray(series) ? series : [];
+  const markers = Array.isArray(releaseMarkers) ? releaseMarkers : [];
+  const isTokensMode = mode === "tokens_ops";
+
+  const modeToggle = el(
+    "div",
+    "seg-bar",
+    ...[
+      { id: "calls_err", label: t("调用量 & 错误率") },
+      { id: "tokens_ops", label: t("节省 Token & Ops/Cell") },
+    ].map((opt) =>
+      el(
+        "button",
+        {
+          type: "button",
+          class: "seg-btn",
+          "aria-pressed": String(mode === opt.id),
+          onClick: () => onChangeMode?.(opt.id),
+        },
+        opt.label,
+      ),
+    ),
+  );
+
+  const legend = el(
+    "div",
+    "obs-chart-legend",
+    el(
+      "span",
+      "obs-legend-item",
+      el("span", "obs-legend-swatch"),
+      isTokensMode ? t("省下 Token") : t("调用量"),
+    ),
+    el(
+      "span",
+      "obs-legend-item",
+      el("span", isTokensMode ? "obs-legend-swatch secondary-ops" : "obs-legend-swatch secondary-err"),
+      isTokensMode ? "Ops/Cell" : t("错误率"),
+    ),
+  );
+
+  const head = el(
+    "div",
+    "obs-chart-head",
+    el("div", "obs-cmd-group", el("span", "obs-hero-tag", "TREND · RELEASE MARKERS"), legend),
+    modeToggle,
+  );
+
+  const W = 540;
+  const H = 152;
+  const left = 36;
+  const right = W - 12;
+  const top = 22;
+  const bottom = 128;
+  const plotW = right - left;
+  const plotH = bottom - top;
+
+  const defs = svgEl(
+    "defs",
+    {},
+    svgEl(
+      "linearGradient",
+      { id: "obs-trend-grad", x1: "0", y1: "0", x2: "0", y2: "1" },
+      svgEl("stop", { offset: "0%", "stop-color": "var(--accent)", "stop-opacity": "0.22" }),
+      svgEl("stop", { offset: "100%", "stop-color": "var(--accent)", "stop-opacity": "0.01" }),
+    ),
+  );
+
+  const gridLines = [0, 0.5, 1].map((frac) => {
+    const y = (top + plotH * frac).toFixed(1);
+    return svgEl("line", { class: "obs-grid-line", x1: String(left), y1: y, x2: String(right), y2: y });
+  });
+  const baseLine = svgEl("line", {
+    class: "obs-axis-line",
+    x1: String(left),
+    y1: String(bottom),
+    x2: String(right),
+    y2: String(bottom),
+  });
+
+  if (pts.length === 0) {
+    const emptySvg = svgEl(
+      "svg",
+      { class: "obs-trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": t("遥测趋势面积图") },
+      defs,
+      ...gridLines,
+      baseLine,
+      svgEl(
+        "text",
+        { class: "obs-empty-txt", x: String((left + right) / 2), y: String((top + bottom) / 2 + 4), "text-anchor": "middle" },
+        t("等待本地 SQLite 遥测采样点"),
+      ),
+    );
+    return el("div", "obs-chart-pane", head, emptySvg);
+  }
+
+  const primaryVals = pts.map((p) => (isTokensMode ? finitePos(p.tokens_saved) : finitePos(p.calls)));
+  const secondaryVals = pts.map((p) => (isTokensMode ? finitePos(p.avg_ops_per_cell) : clamp01(p.error_rate)));
+  const maxPrimary = Math.max(1, ...primaryVals);
+  const maxSecondary = isTokensMode ? Math.max(1, ...secondaryVals) : 1;
+
+  const xFor = (idx) => {
+    if (pts.length === 1) return left + plotW / 2;
+    return left + (idx / (pts.length - 1)) * plotW;
+  };
+  const yPrimary = (v) => bottom - (Math.min(maxPrimary, v) / maxPrimary) * plotH;
+  const ySecondary = (v) => bottom - (Math.min(maxSecondary, v) / maxSecondary) * plotH;
+
+  const coords = pts.map((_, i) => [xFor(i), yPrimary(primaryVals[i])]);
+  const secCoords = pts.map((_, i) => [xFor(i), ySecondary(secondaryVals[i])]);
+
+  let lineD = "";
+  let areaD = "";
+  if (coords.length === 1) {
+    const [cx, cy] = coords[0];
+    const x0 = Math.max(left, cx - 28).toFixed(1);
+    const x1 = Math.min(right, cx + 28).toFixed(1);
+    const yStr = cy.toFixed(1);
+    lineD = `M ${x0} ${yStr} L ${x1} ${yStr}`;
+    areaD = `M ${x0} ${bottom} L ${x0} ${yStr} L ${x1} ${yStr} L ${x1} ${bottom} Z`;
+  } else {
+    lineD = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    const firstX = coords[0][0].toFixed(1);
+    const lastX = coords[coords.length - 1][0].toFixed(1);
+    areaD = `${lineD} L ${lastX} ${bottom} L ${firstX} ${bottom} Z`;
+  }
+
+  const secD =
+    secCoords.length === 1
+      ? `M ${Math.max(left, secCoords[0][0] - 28).toFixed(1)} ${secCoords[0][1].toFixed(1)} L ${Math.min(right, secCoords[0][0] + 28).toFixed(1)} ${secCoords[0][1].toFixed(1)}`
+      : secCoords.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+
+  const yLabels = [
+    svgEl("text", { class: "obs-axis-txt", x: String(left - 5), y: String(top + 4), "text-anchor": "end" }, formatCompactCount(maxPrimary)),
+    svgEl("text", { class: "obs-axis-txt", x: String(left - 5), y: String(bottom), "text-anchor": "end" }, "0"),
+  ];
+
+  const xLabelIndices = pts.length <= 6
+    ? pts.map((_, i) => i)
+    : [0, Math.floor((pts.length - 1) / 2), pts.length - 1];
+  const xLabels = [...new Set(xLabelIndices)].map((idx) =>
+    svgEl(
+      "text",
+      {
+        class: "obs-axis-txt",
+        x: xFor(idx).toFixed(1),
+        y: String(bottom + 15),
+        "text-anchor": idx === 0 && pts.length > 1 ? "start" : idx === pts.length - 1 && pts.length > 1 ? "end" : "middle",
+      },
+      String(pts[idx]?.label || ""),
+    ),
+  );
+
+  // Release vertical dashed lines (`▲ v0.5.0`)
+  const markerNodes = [];
+  const usedX = [];
+  for (const mk of markers.slice(-4)) {
+    const bIdx = Math.max(0, Math.min(pts.length - 1, Number(mk.bucket_index || 0)));
+    const mx = xFor(bIdx);
+    const labelText = `\u25B2 v${String(mk.reach_version || "").replace(/^v/, "")}`;
+    const tagW = Math.max(44, labelText.length * 5.8 + 8);
+    const clampedTagX = Math.max(left, Math.min(right - tagW, mx - tagW / 2));
+    const collision = usedX.some((prev) => Math.abs(prev - clampedTagX) < tagW + 4);
+    const tagY = collision ? top + 13 : 3;
+    usedX.push(clampedTagX);
+    markerNodes.push(
+      svgEl("line", {
+        class: "obs-release-line",
+        x1: mx.toFixed(1),
+        y1: String(top - 2),
+        x2: mx.toFixed(1),
+        y2: String(bottom),
+      }),
+      svgEl("rect", {
+        class: "obs-release-tag-bg",
+        x: clampedTagX.toFixed(1),
+        y: String(tagY),
+        width: tagW.toFixed(1),
+        height: "14",
+        rx: "2.5",
+      }),
+      svgEl(
+        "text",
+        {
+          class: "obs-release-tag-txt",
+          x: (clampedTagX + tagW / 2).toFixed(1),
+          y: String(tagY + 10),
+          "text-anchor": "middle",
+        },
+        labelText,
+      ),
+    );
+  }
+
+  const pointDots = coords.length <= 24
+    ? coords.map(([x, y], i) =>
+        svgEl(
+          "circle",
+          { class: "obs-pt-primary", cx: x.toFixed(1), cy: y.toFixed(1), r: "2.4" },
+          svgEl(
+            "title",
+            {},
+            `${pts[i]?.bucket_key || ""}: ${isTokensMode ? `${primaryVals[i]} tok · ${secondaryVals[i].toFixed(2)} ops/cell` : `${primaryVals[i]} calls · ${formatPercent(secondaryVals[i])} err`}`,
+          ),
+        ),
+      )
+    : [];
+
+  const svg = svgEl(
+    "svg",
+    { class: "obs-trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": t("遥测趋势面积图") },
+    defs,
+    ...gridLines,
+    baseLine,
+    svgEl("path", { class: "obs-area-fill", d: areaD }),
+    svgEl("path", { class: isTokensMode ? "obs-line-ops" : "obs-line-err", d: secD }),
+    svgEl("path", { class: "obs-line-primary", d: lineD }),
+    ...markerNodes,
+    ...pointDots,
+    ...yLabels,
+    ...xLabels,
+  );
+
+  return el("div", "obs-chart-pane", head, svg);
 }
 
 function radialGauge({ title, subtitle, ratio, tone = "accent", hasData = true }) {

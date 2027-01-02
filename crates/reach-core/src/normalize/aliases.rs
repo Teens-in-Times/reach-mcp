@@ -206,7 +206,7 @@ fn normalize_grep_head_limit(
     };
     let mapped = if n == 0 || n > 1000 {
         if n > 1000 {
-            stats.bound_clamps += 1;
+            stats.record_clamp("limit");
         }
         1000
     } else {
@@ -290,7 +290,7 @@ pub(super) fn normalize_aliases(
                 && map.get("offset").and_then(Value::as_u64) == Some(0)
             {
                 map.insert("offset".to_owned(), Value::from(1u64));
-                stats.bound_clamps += 1;
+                stats.record_clamp("offset");
             }
             apply_aliases(
                 map,
@@ -378,7 +378,7 @@ pub(super) fn normalize_aliases(
             if map.get("limit").and_then(Value::as_u64) == Some(0) {
                 // Mirror Claude Code `head_limit: 0` ("unlimited") when the model uses `limit: 0`.
                 map.insert("limit".to_owned(), Value::from(1000u64));
-                stats.bound_clamps += 1;
+                stats.record_clamp("limit");
             }
             normalize_grep_output_mode(map, &cc, stats)?;
             normalize_grep_line_numbers_flag(map, stats)?;
@@ -983,7 +983,7 @@ pub(super) fn clamp_upper_bounds(
 
 fn clamp_upper_positive_u64(
     map: &mut Map<String, Value>,
-    key: &str,
+    key: &'static str,
     max: u64,
     stats: &mut NormalizeStats,
 ) {
@@ -992,7 +992,7 @@ fn clamp_upper_positive_u64(
     };
     if val.as_u64().is_some_and(|n| n > max) {
         *val = Value::from(max);
-        stats.bound_clamps += 1;
+        stats.record_clamp(key);
     }
 }
 

@@ -1,6 +1,9 @@
 pub(crate) mod friction_filter;
 pub(crate) mod telemetry;
+pub mod telemetry_db;
 pub(crate) mod telemetry_persist;
+pub mod telemetry_query;
+pub mod telemetry_v2;
 
 pub(crate) use telemetry::Telemetry;
 
@@ -173,12 +176,32 @@ pub struct Audit {
     /// `0` = never warned; `>= 1` = `epoch.elapsed().as_millis() + 1` of last rate-limited drop warning.
     last_drop_warn_ms: AtomicU64,
     telemetry: Arc<Telemetry>,
+    telemetry_db: Arc<telemetry_db::TelemetryDb>,
+    session_ledger: Arc<telemetry_v2::SessionLedger>,
+    telemetry_mode: crate::types::TelemetryMode,
 }
 
 impl Audit {
     pub fn open(state: &Path) -> Result<Self> {
-        Self::open_with_limit(state, ROTATE_BYTES)
+        let mode =
+            crate::types::resolve_effective_telemetry_mode(crate::types::TelemetryMode::Local);
+        Self::open_with_telemetry_mode(state, mode)
     }
+
+    pub fn open_with_telemetry_mode(
+        state: &Path,
+        telemetry_mode: crate::types::TelemetryMode,
+    ) -> Result<Self> {
+        Self::open_with_full_options(
+            state,
+            ROTATE_BYTES,
+            telemetry_persist::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
+            telemetry_mode,
+            telemetry_db::RetentionLimits::default(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_with_limit(state: &Path, limit: u64) -> Result<Self> {
         Self::open_with_options(
             state,
@@ -187,15 +210,47 @@ impl Audit {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_options(
         state: &Path,
         limit: u64,
         telemetry_flush_interval: Duration,
     ) -> Result<Self> {
-        std::fs::create_dir_all(state)?;
+        let mode =
+            crate::types::resolve_effective_telemetry_mode(crate::types::TelemetryMode::Local);
+        Self::open_with_full_options(
+            state,
+            limit,
+            telemetry_flush_interval,
+            mode,
+            telemetry_db::RetentionLimits::default(),
+        )
+    }
+
+    pub(crate) fn open_with_full_options(
+        state: &Path,
+        limit: u64,
+        telemetry_flush_interval: Duration,
+        configured_mode: crate::types::TelemetryMode,
+        retention_limits: telemetry_db::RetentionLimits,
+    ) -> Result<Self> {
+        let effective_mode = crate::types::resolve_effective_telemetry_mode(configured_mode);
+        crate::auth::ensure_private_dir(state)?;
         let mut writer = Writer::open(state.join("audit.jsonl"), limit)?;
         let telemetry_path = state.join("telemetry.json");
-        let telemetry = Arc::new(telemetry_persist::load_or_new(&telemetry_path));
+        let telemetry = Arc::new(if effective_mode.is_enabled() {
+            telemetry_persist::load_or_new(&telemetry_path)
+        } else {
+            Telemetry::new()
+        });
+        let telemetry_db = Arc::new(telemetry_db::TelemetryDb::open(
+            state.join("telemetry.db"),
+            effective_mode,
+            telemetry.reset_epoch_arc(),
+            retention_limits,
+        ));
+        let session_ledger = Arc::new(telemetry_v2::SessionLedger::new());
+        let persist_json = effective_mode.is_enabled();
         let telemetry_for_worker = Arc::clone(&telemetry);
         let flush_period = telemetry_flush_interval.max(Duration::from_millis(5));
         let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_CHANNEL_CAPACITY);
@@ -218,19 +273,25 @@ impl Audit {
                                     }
                                     AuditMsg::Flush(done) => {
                                         writer.flush();
-                                        let _ = telemetry_persist::flush_if_dirty(
-                                            &telemetry_for_worker,
-                                            &telemetry_path,
-                                        );
+                                        if persist_json {
+                                            let _ = telemetry_persist::flush_if_dirty(
+                                                &telemetry_for_worker,
+                                                &telemetry_path,
+                                            );
+                                        }
                                         last_tel_flush = Instant::now();
                                         let _ = done.send(());
                                         false
                                     }
                                     AuditMsg::ResetTelemetry(done) => {
-                                        let _ = telemetry_persist::write_current_snapshot(
-                                            &telemetry_for_worker,
-                                            &telemetry_path,
-                                        );
+                                        if persist_json {
+                                            let _ = telemetry_persist::write_current_snapshot(
+                                                &telemetry_for_worker,
+                                                &telemetry_path,
+                                            );
+                                        } else if telemetry_path.exists() {
+                                            let _ = std::fs::remove_file(&telemetry_path);
+                                        }
                                         last_tel_flush = Instant::now();
                                         let _ = done.send(());
                                         false
@@ -247,7 +308,7 @@ impl Audit {
                                 }
                             }
                             writer.flush();
-                            if !stop && last_tel_flush.elapsed() >= flush_period {
+                            if !stop && persist_json && last_tel_flush.elapsed() >= flush_period {
                                 let _ = telemetry_persist::flush_if_dirty(
                                     &telemetry_for_worker,
                                     &telemetry_path,
@@ -256,17 +317,22 @@ impl Audit {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let _ = telemetry_persist::flush_if_dirty(
-                                &telemetry_for_worker,
-                                &telemetry_path,
-                            );
+                            if persist_json {
+                                let _ = telemetry_persist::flush_if_dirty(
+                                    &telemetry_for_worker,
+                                    &telemetry_path,
+                                );
+                            }
                             last_tel_flush = Instant::now();
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 writer.flush();
-                let _ = telemetry_persist::flush_if_dirty(&telemetry_for_worker, &telemetry_path);
+                if persist_json {
+                    let _ =
+                        telemetry_persist::flush_if_dirty(&telemetry_for_worker, &telemetry_path);
+                }
             })?;
         Ok(Self {
             tx,
@@ -275,14 +341,30 @@ impl Audit {
             epoch: Instant::now(),
             last_drop_warn_ms: AtomicU64::new(0),
             telemetry,
+            telemetry_db,
+            session_ledger,
+            telemetry_mode: effective_mode,
         })
     }
+
     pub(crate) fn telemetry(&self) -> &Telemetry {
         &self.telemetry
     }
 
     pub(crate) fn telemetry_arc(&self) -> Arc<Telemetry> {
         Arc::clone(&self.telemetry)
+    }
+
+    pub fn telemetry_db(&self) -> &telemetry_db::TelemetryDb {
+        &self.telemetry_db
+    }
+
+    pub fn session_ledger(&self) -> &telemetry_v2::SessionLedger {
+        &self.session_ledger
+    }
+
+    pub fn telemetry_mode(&self) -> crate::types::TelemetryMode {
+        self.telemetry_mode
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
         let buf = encode_jsonl_row(&EventRow {
@@ -352,19 +434,22 @@ impl Audit {
             .send(AuditMsg::Line(line))
             .map_err(|_| anyhow::anyhow!("audit writer stopped"))
     }
-    /// Wait until all previously enqueued audit entries and dirty telemetry are flushed to disk.
+    /// Wait until all previously enqueued audit entries, JSON telemetry, and SQLite WAL batches are flushed.
     pub fn flush(&self) {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         if self.tx.send(AuditMsg::Flush(done_tx)).is_ok() {
             let _ = done_rx.recv();
         }
+        self.telemetry_db.flush();
     }
 
-    /// Atomically increment `reset_epoch`, clear in-memory telemetry, and synchronously persist
-    /// the post-reset snapshot via the single `Audit` writer thread so pre-reset snapshots
-    /// can never resurrect on disk.
+    /// Atomically increment `reset_epoch`, clear in-memory telemetry + session ledger,
+    /// wipe `telemetry.db`, and synchronously persist the post-reset `telemetry.json` snapshot.
     pub fn reset_telemetry(&self) {
         self.telemetry.reset();
+        let new_epoch = self.telemetry.reset_epoch();
+        self.session_ledger.reset();
+        self.telemetry_db.reset(new_epoch);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         if self.tx.send(AuditMsg::ResetTelemetry(done_tx)).is_ok() {
             let _ = done_rx.recv();

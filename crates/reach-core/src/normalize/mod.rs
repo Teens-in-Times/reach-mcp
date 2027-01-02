@@ -23,12 +23,20 @@ pub struct NormalizeStats {
     pub alias_rewrites: u64,
     pub bound_clamps: u64,
     pub rewritten_keys: Vec<String>,
+    pub clamped_keys: Vec<&'static str>,
 }
 
 impl NormalizeStats {
     pub(super) fn record_alias(&mut self, key: &str) {
         self.alias_rewrites += 1;
         self.rewritten_keys.push(key.to_owned());
+    }
+
+    pub(super) fn record_clamp(&mut self, key: &'static str) {
+        self.bound_clamps += 1;
+        if !self.clamped_keys.contains(&key) {
+            self.clamped_keys.push(key);
+        }
     }
 }
 
@@ -93,31 +101,39 @@ impl Operation {
         Self::decode_kind_with_stats(kind, args)
     }
 
+    pub fn decode_pre_normalized(kind: OperationKind, normalized_args: Value) -> Result<Self> {
+        let op_name = kind.as_str();
+        macro_rules! dec_pre {
+            ($variant:ident) => {{
+                let v = serde_path_to_error::deserialize(normalized_args)
+                    .map_err(|e| fmt_decode_err(op_name, e))?;
+                Ok(Self::$variant(v))
+            }};
+        }
+        match kind {
+            OperationKind::Read => dec_pre!(Read),
+            OperationKind::Glob => dec_pre!(Glob),
+            OperationKind::Grep => dec_pre!(Grep),
+            OperationKind::Shell => dec_pre!(Shell),
+            OperationKind::ProcOpen => dec_pre!(ProcOpen),
+            OperationKind::ProcRead => dec_pre!(ProcRead),
+            OperationKind::ProcSend => dec_pre!(ProcSend),
+            OperationKind::Recover => dec_pre!(Recover),
+            OperationKind::Info => dec_pre!(Info),
+            OperationKind::Transfer => dec_pre!(Transfer),
+            OperationKind::Write => dec_pre!(Write),
+            OperationKind::Edit => dec_pre!(Edit),
+            OperationKind::Delete => dec_pre!(Delete),
+        }
+    }
+
     pub fn decode_kind_with_stats(
         kind: OperationKind,
         args: Value,
     ) -> Result<(Self, NormalizeStats)> {
-        macro_rules! dec {
-            ($variant:ident) => {{
-                let (v, stats) = decode_value(kind, args)?;
-                Ok((Self::$variant(v), stats))
-            }};
-        }
-        match kind {
-            OperationKind::Read => dec!(Read),
-            OperationKind::Glob => dec!(Glob),
-            OperationKind::Grep => dec!(Grep),
-            OperationKind::Shell => dec!(Shell),
-            OperationKind::ProcOpen => dec!(ProcOpen),
-            OperationKind::ProcRead => dec!(ProcRead),
-            OperationKind::ProcSend => dec!(ProcSend),
-            OperationKind::Recover => dec!(Recover),
-            OperationKind::Info => dec!(Info),
-            OperationKind::Transfer => dec!(Transfer),
-            OperationKind::Write => dec!(Write),
-            OperationKind::Edit => dec!(Edit),
-            OperationKind::Delete => dec!(Delete),
-        }
+        let (norm, stats) = normalize_args_with_stats(kind, args)?;
+        let op = Self::decode_pre_normalized(kind, norm)?;
+        Ok((op, stats))
     }
 
     pub fn decode_str(name: &str, args: &str) -> Result<Self> {

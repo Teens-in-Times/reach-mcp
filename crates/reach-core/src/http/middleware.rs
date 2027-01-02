@@ -13,9 +13,10 @@ use std::{
 };
 
 use super::overrides::{
-    RequestCallLimitMs, RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode,
-    RequestToolSurface, extract_request_call_limit_ms, extract_request_default_cwd,
-    extract_request_max_output_tokens, extract_request_prompt_mode, extract_request_tool_surface,
+    RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestMaxOutputTokens,
+    RequestPromptMode, RequestToolSurface, extract_request_call_limit_ms,
+    extract_request_context_tokens, extract_request_default_cwd, extract_request_max_output_tokens,
+    extract_request_prompt_mode, extract_request_tool_surface,
 };
 
 /// RFC 7235 authentication schemes are case-insensitive.
@@ -547,6 +548,10 @@ pub(super) async fn authenticate(
         Ok(limit) => limit,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let req_context_tokens = match extract_request_context_tokens(request.headers()) {
+        Ok(toks) => toks,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
     let effective_mode = guard.config.resolve_prompt_mode(req_mode, p.prompt_mode);
     let path = request.uri().path();
     let is_mcp_path = path == "/mcp" || path.starts_with("/mcp/");
@@ -565,6 +570,9 @@ pub(super) async fn authenticate(
     request
         .extensions_mut()
         .insert(RequestMaxOutputTokens(req_max_output_tokens));
+    request
+        .extensions_mut()
+        .insert(RequestContextTokens(req_context_tokens));
     request
         .extensions_mut()
         .insert(RequestCallLimitMs(req_call_limit_ms));

@@ -88,12 +88,19 @@ pub(crate) fn cmd_rollback(
             status.core_only = effective_core_only;
             status.transition(UpgradePhase::Verifying, None, None);
             let _ = write_upgrade_status(home, &status);
-            if no_restart {
-                return Ok(());
-            }
             let config_path = config
                 .map(|c| c.config_file.as_path())
                 .filter(|p| !p.as_os_str().is_empty());
+            if let Some(ref target_ver) = status.to_version {
+                reach_core::ops::config_store::strip_v05_optional_keys_for_pre_05_rollback(
+                    home,
+                    config_path,
+                    target_ver,
+                )?;
+            }
+            if no_restart {
+                return Ok(());
+            }
             helpers::verify_and_restart_installed(
                 dir,
                 home,

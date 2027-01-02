@@ -191,6 +191,9 @@ fn router_inner(
             get(service_api::upgrade_status),
         )
         .route("/api/metrics", get(metrics::get_metrics))
+        .route("/api/metrics/query", get(metrics::query_metrics))
+        .route("/api/metrics/compare", get(metrics::compare_metrics))
+        .route("/api/metrics/export", get(metrics::export_metrics))
         .route("/api/metrics/reset", post(metrics::reset_metrics))
         .route("/api/tasks/{id}/cancel", post(state_api::cancel))
         .route("/api/terminals/{id}/close", post(state_api::close_terminal))

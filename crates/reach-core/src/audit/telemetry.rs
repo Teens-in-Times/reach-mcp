@@ -561,6 +561,10 @@ impl Telemetry {
         self.reset_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn reset_epoch_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.reset_epoch)
+    }
+
     pub(crate) fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
     }

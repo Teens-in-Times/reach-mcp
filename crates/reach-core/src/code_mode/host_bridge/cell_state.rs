@@ -32,6 +32,7 @@ pub(in crate::code_mode) struct CellHostState {
     pub(in crate::code_mode) terminated_flag: Arc<AtomicBool>,
     pub(in crate::code_mode) yield_sent_this_turn: bool,
     pub(in crate::code_mode) yield_queued: Option<Arc<AtomicBool>>,
+    pub(in crate::code_mode) next_call_positional: bool,
 }
 
 impl CellHostState {
@@ -85,6 +86,7 @@ impl CellHostState {
             terminated_flag,
             yield_sent_this_turn: false,
             yield_queued,
+            next_call_positional: false,
         }
     }
 
@@ -352,11 +354,13 @@ impl CellHostState {
         input: Box<RawValue>,
         input_bytes: usize,
     ) {
+        let positional = std::mem::take(&mut self.next_call_positional);
         self.event_sink.send(RuntimeEvent::ToolCall {
             id,
             op_name,
             input,
             input_bytes,
+            positional,
         });
     }
 
