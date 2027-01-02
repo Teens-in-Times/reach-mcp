@@ -193,7 +193,8 @@ pub fn load_peer_broker_token(
 mod tests {
     #[test]
     fn load_peer_broker_token_fails_closed_for_unbrokered_read_only() {
-        let dir = std::env::temp_dir().join(format!("reach-gw-auth-ro-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ro_path = dir.join("ro.token");
@@ -252,7 +253,8 @@ mod tests {
 
     #[test]
     fn load_token_file_loads_regular_file_and_rejects_oversized() {
-        let dir = std::env::temp_dir().join(format!("reach-gw-token-file-{}", std::process::id()));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ok_path = dir.join("ok.token");

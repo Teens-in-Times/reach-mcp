@@ -302,17 +302,12 @@ pub fn spawn_status_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn spawn_status_writer_flushes_under_sustained_error_notify_burst() {
-        let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-status-burst-{}-{seq}",
-            std::process::id()
-        ));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let status_path = dir.join("connect-status.json");
@@ -370,11 +365,8 @@ mod tests {
 
     #[test]
     fn atomic_snapshot_write_sanitizes_preserves_metrics_and_supports_dynamic_unregister() {
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-status-file-{}-{}",
-            std::process::id(),
-            STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = fs::remove_dir_all(&dir);
         let status_path = dir.join("connect-status.json");
 
@@ -447,11 +439,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_writer_coalesces_error_bursts_and_flushes_pending_on_shutdown() {
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-status-coalesce-{}-{}",
-            std::process::id(),
-            STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let _tmp_guard_3 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_3.path().to_path_buf();
         let _ = fs::remove_dir_all(&dir);
         let status_path = dir.join("connect-status.json");
 
@@ -484,11 +473,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_status_snapshot_rejects_symlink() {
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-status-symlink-{}-{}",
-            std::process::id(),
-            STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let _tmp_guard_4 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_4.path().to_path_buf();
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("real.json");

@@ -326,7 +326,8 @@ fn path_mode_defaults_and_legacy_json_compatibility() {
 
 #[test]
 fn store_validate_enforces_path_mode_invariants_and_absolute_paths() {
-    let abs = std::env::temp_dir().join("reach-abs");
+    let tmp_abs = tempfile::tempdir().unwrap();
+    let abs = tmp_abs.path().join("reach-abs");
     let make_store = |cred: Credential| {
         let mut s = Store::default();
         s.credentials.insert("c1".into(), cred);
@@ -525,7 +526,8 @@ fn credential_default_cwd_validates_serializes_and_passes_through() {
         "None default_cwd must be omitted from JSON"
     );
 
-    let abs = std::env::temp_dir().join("reach-cred-cwd");
+    let tmp_cwd = tempfile::tempdir().unwrap();
+    let abs = tmp_cwd.path().join("reach-cred-cwd");
     s.set_default_cwd(&id, Some(abs.clone())).unwrap();
     s.validate().unwrap();
     let p = s.authenticate(&token).unwrap();

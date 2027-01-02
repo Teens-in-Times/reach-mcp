@@ -1,9 +1,14 @@
-//! JavaScript cell source wrapping and comment/semicolon stripping helpers.
-pub(super) fn is_js_line_terminator(c: char) -> bool {
+//! JavaScript top-level expression/statement/tail-return auto-wrapping and V8 syntax diagnostics.
+
+#[cfg(test)]
+#[path = "js_wrap_tests.rs"]
+mod tests;
+
+fn is_js_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-pub(super) fn skip_leading_ws_and_comments(mut s: &str) -> &str {
+fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if s.starts_with("//") {
@@ -31,7 +36,7 @@ pub(super) fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     }
 }
 
-pub(super) fn leading_ident(s: &str) -> (&str, &str) {
+fn leading_ident(s: &str) -> (&str, &str) {
     let end = s
         .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
         .unwrap_or(s.len());
@@ -40,7 +45,7 @@ pub(super) fn leading_ident(s: &str) -> (&str, &str) {
 
 /// Strip trailing whitespace, trailing `//` / `/* */` comments, and all
 /// trailing `;`, while respecting strings and template literals.
-pub(super) fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
+fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -407,169 +412,706 @@ pub(crate) fn format_syntax_error_with_location(
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::wrap_cell_expression_fn;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    Normal,
+    StmtHeader,
+    DoWhileHeader,
+}
 
-    #[test]
-    fn wrap_cell_expression_handles_trailing_comments_and_semicolon() {
-        let wrapped = wrap_cell_expression_fn(r#"await tools.read("a.rs"); // check"#)
-            .expect("should wrap expression with trailing line comment");
-        assert!(
-            wrapped.contains("return (\nawait tools.read(\"a.rs\")\n);"),
-            "{wrapped}"
-        );
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Expr,
+    Block,
+    DoBlock,
+    ArrowBody,
+}
 
-        let wrapped_block = wrap_cell_expression_fn(r#"await tools.read("a.rs"); /* check */"#)
-            .expect("should wrap expression with trailing block comment");
-        assert!(
-            wrapped_block.contains("return (\nawait tools.read(\"a.rs\")\n);"),
-            "{wrapped_block}"
-        );
+struct Scanner<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    len: usize,
+    i: usize,
+    paren_depth: usize,
+    bracket_depth: usize,
+    brace_depth: usize,
+    paren_kinds: Vec<ParenKind>,
+    brace_kinds: Vec<BraceKind>,
+    template_brace_depths: Vec<usize>,
+    in_template: bool,
+    can_start_regex: bool,
+    prev_was_dot: bool,
+    prev_ends_stmt_safe: bool,
+    prev_expects_block: bool,
+    prev_was_block_end: bool,
+    do_while_pending: bool,
+    stmt_decl_expects_block: bool,
+    stmt_start_ident: bool,
+    prev_word: Option<&'a str>,
+    prev_was_arrow: bool,
+    saw_newline: bool,
+    expect_new_stmt: bool,
+    last_stmt_start: Option<usize>,
+}
 
-        let wrapped_url = wrap_cell_expression_fn(r#""http://example.com"; // url"#)
-            .expect("should not confuse // inside string literal with comment");
-        assert!(
-            wrapped_url.contains("return (\n\"http://example.com\"\n);"),
-            "{wrapped_url}"
-        );
-
-        let wrapped_tpl = wrap_cell_expression_fn(r#"`a // ${1 + 2};`; // trailing"#)
-            .expect("should preserve template literal with // and ;");
-        assert!(
-            wrapped_tpl.contains("return (\n`a // ${1 + 2};`\n);"),
-            "{wrapped_tpl}"
-        );
-
-        let wrapped_double_semi =
-            wrap_cell_expression_fn("1 + 2;;").expect("strips all trailing semicolons");
-        assert!(
-            wrapped_double_semi.contains("return (\n1 + 2\n);"),
-            "{wrapped_double_semi}"
-        );
-
-        let wrapped_spaced_semi = wrap_cell_expression_fn("a + b; ; /* c */")
-            .expect("strips trailing semicolons separated by whitespace/comments");
-        assert!(
-            wrapped_spaced_semi.contains("return (\na + b\n);"),
-            "{wrapped_spaced_semi}"
-        );
-
-        let wrapped_unicode = wrap_cell_expression_fn("café + π; ; // unicode")
-            .expect("handles Unicode identifiers without UTF-8 slicing panic");
-        assert!(
-            wrapped_unicode.contains("return (\ncafé + π\n);"),
-            "{wrapped_unicode}"
-        );
-    }
-
-    #[test]
-    fn wrap_cell_expression_rejects_declarations_after_leading_comments() {
-        for src in [
-            "// comment\nfunction f() { return 1; }",
-            "/* block */\nasync function f() { return 1; }",
-            "async /* note */ function f() {}",
-            "// note\nclass Foo {}",
-            "/* c */ const x = 1;",
-            "let y = 2;",
-            "var z = 3;",
-            "if (true) { 1 }",
-            "for (let i = 0; i < 1; i++) {}",
-            "try { 1 } catch {}",
-            "return 42;",
-            "// only a comment",
-            "/* unclosed comment",
-            "   ; // empty statement",
-        ] {
-            assert!(
-                wrap_cell_expression_fn(src).is_none(),
-                "expected None for `{src}`"
-            );
+impl<'a> Scanner<'a> {
+    fn new(source: &'a str) -> Self {
+        let bytes = source.as_bytes();
+        Self {
+            source,
+            bytes,
+            len: bytes.len(),
+            i: 0,
+            paren_depth: 0,
+            bracket_depth: 0,
+            brace_depth: 0,
+            paren_kinds: Vec::new(),
+            brace_kinds: Vec::new(),
+            template_brace_depths: Vec::new(),
+            in_template: false,
+            can_start_regex: true,
+            prev_was_dot: false,
+            prev_ends_stmt_safe: false,
+            prev_expects_block: false,
+            prev_was_block_end: false,
+            do_while_pending: false,
+            stmt_decl_expects_block: false,
+            stmt_start_ident: false,
+            prev_word: None,
+            prev_was_arrow: false,
+            saw_newline: false,
+            expect_new_stmt: true,
+            last_stmt_start: None,
         }
     }
 
-    #[test]
-    fn syntax_error_formatter_deducts_wrapper_header_and_truncates_utf8() {
-        let src = "const x = 1;\nconst s = `a${{ a.b }}`;";
-        let formatted = super::format_syntax_error_with_location(
-            "SyntaxError: Unexpected token '{'",
-            src,
-            4,
-            Some(16),
-        );
-        assert!(formatted.contains("at line 2:16"), "{formatted}");
-        assert!(
-            formatted.contains("const s = `a${{ a.b }}`;"),
-            "{formatted}"
-        );
-        assert!(formatted.contains("^"), "{formatted}");
-
-        let long_line = "あ".repeat(120);
-        let long_fmt =
-            super::format_syntax_error_with_location("SyntaxError: bad", &long_line, 3, Some(200));
-        let snippet_line = long_fmt.lines().nth(2).expect("snippet line").trim_start();
-        assert!(snippet_line.len() <= 216, "len={}", snippet_line.len());
+    #[inline]
+    fn is_top(&self) -> bool {
+        self.paren_depth == 0
+            && self.bracket_depth == 0
+            && self.brace_depth == 0
+            && !self.in_template
+            && self.template_brace_depths.is_empty()
     }
 
-    #[test]
-    fn wrap_cell_expression_handles_regex_literals_and_division() {
-        let wrapped_quote = wrap_cell_expression_fn(r#"s.replace(/"/g, "");"#)
-            .expect("should wrap expression containing quote inside regex literal");
-        assert!(
-            wrapped_quote.contains("return (\ns.replace(/\"/g, \"\")\n);"),
-            "{wrapped_quote}"
-        );
-
-        let wrapped_comment_like = wrap_cell_expression_fn(r#"s.match(/\/\*foo/)"#)
-            .expect("should wrap expression containing escaped /* inside regex literal");
-        assert!(
-            wrapped_comment_like.contains("return (\ns.match(/\\/\\*foo/)\n);"),
-            "{wrapped_comment_like}"
-        );
-
-        let wrapped_div = wrap_cell_expression_fn("a / b / c;")
-            .expect("should not misparse division chain as regex literal");
-        assert!(
-            wrapped_div.contains("return (\na / b / c\n);"),
-            "{wrapped_div}"
-        );
+    fn scan_template(&mut self) -> bool {
+        let b = self.bytes[self.i];
+        if b == b'\\' {
+            self.i += 1;
+            if let Some(ch) = self.source[self.i..].chars().next() {
+                self.i += ch.len_utf8();
+            }
+        } else if b == b'`' {
+            self.i += 1;
+            self.in_template = false;
+            self.can_start_regex = false;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = true;
+            self.saw_newline = false;
+        } else if b == b'$' && self.i + 1 < self.len && self.bytes[self.i + 1] == b'{' {
+            self.i += 2;
+            self.in_template = false;
+            self.template_brace_depths.push(1);
+            self.can_start_regex = true;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = false;
+            self.saw_newline = false;
+        } else {
+            let Some(ch) = self.source[self.i..].chars().next() else {
+                return false;
+            };
+            self.i += ch.len_utf8();
+        }
+        true
     }
 
-    #[test]
-    fn wrap_cell_expression_handles_postfix_inc_dec_and_template_object_division() {
-        for expr in [
-            "a++ / b;",
-            "a-- / b + c / d;",
-            "++a / b;",
-            "`${{ a: 1 } / 2}`;",
-        ] {
-            let wrapped = wrap_cell_expression_fn(expr)
-                .unwrap_or_else(|| panic!("expected expression wrap for {expr}"));
-            let stripped = expr.trim_end_matches(';');
-            assert!(
-                wrapped.contains(&format!("return (\n{stripped}\n);")),
-                "expr={expr} wrapped={wrapped}"
+    fn scan_regex(&mut self) -> bool {
+        self.i += 1;
+        let mut in_class = false;
+        let mut closed = false;
+        while self.i < self.len {
+            let rb = self.bytes[self.i];
+            if rb == b'\\' {
+                self.i += 1;
+                if let Some(esc) = self.source[self.i..].chars().next() {
+                    self.i += esc.len_utf8();
+                }
+            } else if rb == b'[' {
+                in_class = true;
+                self.i += 1;
+            } else if rb == b']' {
+                in_class = false;
+                self.i += 1;
+            } else if rb == b'/' && !in_class {
+                self.i += 1;
+                closed = true;
+                break;
+            } else {
+                let Some(rc) = self.source[self.i..].chars().next() else {
+                    break;
+                };
+                if is_js_line_terminator(rc) {
+                    return false;
+                }
+                self.i += rc.len_utf8();
+            }
+        }
+        if !closed {
+            return false;
+        }
+        while self.i < self.len && self.bytes[self.i].is_ascii_alphabetic() {
+            self.i += 1;
+        }
+        self.can_start_regex = false;
+        self.prev_was_dot = false;
+        self.prev_ends_stmt_safe = true;
+        true
+    }
+
+    fn scan_string(&mut self, quote: u8) {
+        self.i += 1;
+        while self.i < self.len {
+            let sb = self.bytes[self.i];
+            if sb == b'\\' {
+                self.i += 1;
+                if let Some(esc) = self.source[self.i..].chars().next() {
+                    self.i += esc.len_utf8();
+                }
+            } else if sb == quote {
+                self.i += 1;
+                break;
+            } else {
+                let Some(sc) = self.source[self.i..].chars().next() else {
+                    break;
+                };
+                self.i += sc.len_utf8();
+            }
+        }
+        self.can_start_regex = false;
+        self.prev_was_dot = false;
+        self.prev_ends_stmt_safe = true;
+    }
+
+    fn scan_ident(&mut self, cur_prev_word: Option<&'a str>, cur_do_while_pending: bool) {
+        let start = self.i;
+        let Some(first) = self.source[self.i..].chars().next() else {
+            return;
+        };
+        self.i += first.len_utf8();
+        while let Some(ch) = self.source[self.i..].chars().next() {
+            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                self.i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let word = &self.source[start..self.i];
+        self.can_start_regex = !self.prev_was_dot
+            && matches!(
+                word,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "default"
+                    | "delete"
+                    | "void"
+                    | "typeof"
+                    | "yield"
+                    | "await"
+                    | "in"
+                    | "instanceof"
+                    | "of"
+                    | "new"
+                    | "do"
+                    | "else"
+                    | "export"
             );
+        self.prev_ends_stmt_safe = self.prev_was_dot
+            || !matches!(
+                word,
+                "return"
+                    | "throw"
+                    | "await"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "in"
+                    | "instanceof"
+                    | "of"
+                    | "case"
+                    | "else"
+                    | "do"
+                    | "try"
+                    | "catch"
+                    | "finally"
+                    | "const"
+                    | "let"
+                    | "var"
+                    | "function"
+                    | "class"
+                    | "async"
+                    | "export"
+                    | "import"
+            );
+        if word == "while" && cur_do_while_pending {
+            self.do_while_pending = true;
+        }
+        self.prev_word = if !self.prev_was_dot && cur_prev_word == Some("for") && word == "await" {
+            Some("for")
+        } else {
+            (!self.prev_was_dot).then_some(word)
+        };
+        self.prev_was_dot = false;
+    }
+
+    fn scan_number(&mut self) {
+        while self.i < self.len
+            && (self.bytes[self.i].is_ascii_alphanumeric()
+                || self.bytes[self.i] == b'_'
+                || self.bytes[self.i] == b'.')
+        {
+            self.i += 1;
+        }
+        self.can_start_regex = false;
+        self.prev_was_dot = false;
+        self.prev_ends_stmt_safe = true;
+    }
+
+    fn run(mut self) -> Option<usize> {
+        while self.i < self.len {
+            if self.in_template {
+                if !self.scan_template() {
+                    break;
+                }
+                continue;
+            }
+            let b = self.bytes[self.i];
+            if b == b'/' && self.i + 1 < self.len && self.bytes[self.i + 1] == b'/' {
+                self.i += 2;
+                while let Some(ch) = self.source[self.i..].chars().next() {
+                    self.i += ch.len_utf8();
+                    if is_js_line_terminator(ch) {
+                        self.saw_newline = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if b == b'/' && self.i + 1 < self.len && self.bytes[self.i + 1] == b'*' {
+                let rest = &self.source[self.i + 2..];
+                let end = rest.find("*/")?;
+                if rest[..end].chars().any(is_js_line_terminator) {
+                    self.saw_newline = true;
+                }
+                self.i = self.i + 2 + end + 2;
+                continue;
+            }
+            let Some(ch) = self.source[self.i..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                if is_js_line_terminator(ch) {
+                    self.saw_newline = true;
+                }
+                self.i += ch.len_utf8();
+                continue;
+            }
+            if b == b';' {
+                self.handle_semicolon();
+                continue;
+            }
+            let snapshot = self.take_token_snapshot();
+            self.maybe_mark_stmt_start(b, snapshot.was_block_end);
+            self.saw_newline = false;
+            if b == b'/' && self.can_start_regex {
+                if !self.scan_regex() {
+                    return None;
+                }
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                self.scan_string(b);
+                continue;
+            }
+            if b == b'`' {
+                self.i += 1;
+                self.in_template = true;
+                self.prev_was_dot = false;
+                self.prev_ends_stmt_safe = false;
+                continue;
+            }
+            if self.handle_template_brace(b) {
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' || ch == '$' {
+                self.scan_ident(snapshot.prev_word, snapshot.do_while_pending);
+                continue;
+            }
+            if b.is_ascii_digit() {
+                self.scan_number();
+                continue;
+            }
+            if self.handle_operator_or_delimiter(b, ch, &snapshot) {
+                continue;
+            }
+            self.can_start_regex = is_regex_after_delimiter(b);
+            self.prev_was_dot = b == b'.';
+            self.i += ch.len_utf8();
+        }
+        self.is_top().then_some(self.last_stmt_start).flatten()
+    }
+}
+
+fn is_non_expr_head(head: &str) -> bool {
+    if head.is_empty() || head.starts_with('{') {
+        return true;
+    }
+    let (first_word, after_first) = leading_ident(head);
+    if matches!(
+        first_word,
+        "function"
+            | "class"
+            | "import"
+            | "export"
+            | "const"
+            | "let"
+            | "var"
+            | "if"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "try"
+            | "throw"
+            | "return"
+            | "break"
+            | "continue"
+            | "debugger"
+            | "with"
+    ) {
+        return true;
+    }
+    if first_word == "async" {
+        let rest = skip_leading_ws_and_comments(after_first);
+        let (next_word, _) = leading_ident(rest);
+        if next_word == "function" {
+            return true;
+        }
+    }
+    !first_word.is_empty() && skip_leading_ws_and_comments(after_first).starts_with(':')
+}
+
+/// Find the byte start of the final top-level statement in a multi-statement script,
+/// tracking strings, template `${}`, regex literals, comments, and `()`/`[]`/`{}` depths.
+fn find_last_top_level_stmt_start(source: &str) -> Option<usize> {
+    Scanner::new(source).run()
+}
+
+/// For multi-statement REPL scripts, implicitly `return` the final top-level expression
+/// statement while preserving preceding statements untouched.
+pub(crate) fn wrap_cell_tail_return_fn(source: &str) -> Option<String> {
+    let start = find_last_top_level_stmt_start(source)?;
+    if start == 0 || skip_leading_ws_and_comments(&source[..start]).is_empty() {
+        return None;
+    }
+    let tail_raw = &source[start..];
+    let tail_head = skip_leading_ws_and_comments(tail_raw);
+    if is_non_expr_head(tail_head) {
+        return None;
+    }
+    let tail_expr = strip_trailing_comments_and_semi(tail_raw)?;
+    let prefix = &source[..start];
+    Some(format!(
+        "(async () => {{\n\"use strict\";\n{prefix}return ({tail_expr}\n);\n}})"
+    ))
+}
+
+struct TokenSnapshot<'a> {
+    was_expecting_new_stmt: bool,
+    was_block_end: bool,
+    prev_word: Option<&'a str>,
+    prev_was_arrow: bool,
+    prev_expects_block: bool,
+    do_while_pending: bool,
+    stmt_start_ident: bool,
+}
+
+impl<'a> Scanner<'a> {
+    fn take_token_snapshot(&mut self) -> TokenSnapshot<'a> {
+        let snapshot = TokenSnapshot {
+            was_expecting_new_stmt: self.expect_new_stmt,
+            was_block_end: self.prev_was_block_end,
+            prev_word: self.prev_word,
+            prev_was_arrow: self.prev_was_arrow,
+            prev_expects_block: self.prev_expects_block,
+            do_while_pending: self.do_while_pending,
+            stmt_start_ident: self.stmt_start_ident,
+        };
+        self.prev_was_block_end = false;
+        self.prev_word = None;
+        self.prev_was_arrow = false;
+        self.prev_expects_block = false;
+        self.do_while_pending = false;
+        self.stmt_start_ident = false;
+        snapshot
+    }
+
+    fn handle_semicolon(&mut self) {
+        self.i += 1;
+        self.can_start_regex = true;
+        self.prev_was_dot = false;
+        self.prev_ends_stmt_safe = false;
+        self.prev_expects_block = false;
+        self.prev_was_block_end = false;
+        self.prev_word = None;
+        self.prev_was_arrow = false;
+        self.saw_newline = false;
+        if self.is_top() {
+            self.expect_new_stmt = true;
+            self.do_while_pending = false;
+            self.stmt_decl_expects_block = false;
+            self.stmt_start_ident = false;
         }
     }
 
-    #[test]
-    fn wrap_cell_expression_allows_division_after_keyword_member_property() {
-        for (expr, expected) in [
-            ("({default: 10}).default / 2", "({default: 10}).default / 2"),
-            (
-                "({return: 10}).return / 2; // comment",
-                "({return: 10}).return / 2",
-            ),
-            ("({of: 10})?.of / 2; /* trailing */", "({of: 10})?.of / 2"),
-            ("({await: 10}) . await / 2;", "({await: 10}) . await / 2"),
-        ] {
-            let wrapped = wrap_cell_expression_fn(expr)
-                .unwrap_or_else(|| panic!("expected expression wrap for {expr}"));
-            assert!(
-                wrapped.contains(&format!("return (\n{expected}\n);")),
-                "expr={expr} wrapped={wrapped}"
-            );
+    fn maybe_mark_stmt_start(&mut self, b: u8, was_block_end: bool) {
+        if !self.is_top() {
+            return;
+        }
+        let is_inc_dec =
+            matches!(b, b'+' | b'-') && self.i + 1 < self.len && self.bytes[self.i + 1] == b;
+        let starts_continuation = (!is_inc_dec
+            && matches!(
+                b,
+                b'.' | b','
+                    | b':'
+                    | b'?'
+                    | b'='
+                    | b'*'
+                    | b'%'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'<'
+                    | b'>'
+                    | b')'
+                    | b']'
+                    | b'}'
+            ))
+            || (!was_block_end
+                && (matches!(b, b'(' | b'[' | b'`' | b'/')
+                    || (!is_inc_dec && matches!(b, b'+' | b'-'))))
+            || (b.is_ascii_alphabetic() && {
+                let (w, _) = leading_ident(&self.source[self.i..]);
+                matches!(w, "else" | "catch" | "finally" | "in" | "of" | "instanceof")
+            });
+        if self.expect_new_stmt
+            || (self.saw_newline && self.prev_ends_stmt_safe && !starts_continuation)
+        {
+            self.last_stmt_start = Some(self.i);
+            self.expect_new_stmt = false;
+            let (w, rest) = leading_ident(&self.source[self.i..]);
+            self.stmt_decl_expects_block = matches!(w, "function" | "class")
+                || (w == "async"
+                    && leading_ident(skip_leading_ws_and_comments(rest)).0 == "function");
+            self.stmt_start_ident = !w.is_empty();
         }
     }
+
+    fn handle_template_brace(&mut self, b: u8) -> bool {
+        let Some(depth) = self.template_brace_depths.last_mut() else {
+            return false;
+        };
+        if b == b'{' {
+            *depth += 1;
+            self.i += 1;
+            self.can_start_regex = true;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = false;
+            return true;
+        }
+        if b == b'}' {
+            *depth -= 1;
+            self.i += 1;
+            if *depth == 0 {
+                self.template_brace_depths.pop();
+                self.in_template = true;
+            } else {
+                self.can_start_regex = false;
+            }
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = false;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when the caller should `continue` immediately without running
+    /// the trailing `can_start_regex`/`prev_was_dot` update.
+    fn handle_operator_or_delimiter(
+        &mut self,
+        b: u8,
+        ch: char,
+        snapshot: &TokenSnapshot<'a>,
+    ) -> bool {
+        if b == b'.'
+            && self.i + 2 < self.len
+            && self.bytes[self.i + 1] == b'.'
+            && self.bytes[self.i + 2] == b'.'
+        {
+            self.i += 3;
+            self.can_start_regex = true;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = false;
+            return true;
+        }
+        if matches!(b, b'+' | b'-') && self.i + 1 < self.len && self.bytes[self.i + 1] == b {
+            self.i += 2;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = true;
+            return true;
+        }
+        if b == b'=' && self.i + 1 < self.len && self.bytes[self.i + 1] == b'>' {
+            self.i += 2;
+            self.can_start_regex = true;
+            self.prev_was_dot = false;
+            self.prev_ends_stmt_safe = false;
+            self.prev_was_arrow = true;
+            return true;
+        }
+        match b {
+            b':' => {
+                if snapshot.stmt_start_ident && self.is_top() {
+                    self.prev_expects_block = true;
+                }
+                self.prev_ends_stmt_safe = false;
+            }
+            b'(' => {
+                let kind = if snapshot.prev_word == Some("while") && snapshot.do_while_pending {
+                    ParenKind::DoWhileHeader
+                } else if matches!(
+                    snapshot.prev_word,
+                    Some("if" | "while" | "for" | "with" | "switch" | "catch")
+                ) {
+                    ParenKind::StmtHeader
+                } else {
+                    ParenKind::Normal
+                };
+                self.paren_kinds.push(kind);
+                self.paren_depth += 1;
+                self.prev_ends_stmt_safe = false;
+            }
+            b')' => {
+                let kind = self.paren_kinds.pop().unwrap_or(ParenKind::Normal);
+                self.paren_depth = self.paren_depth.saturating_sub(1);
+                match kind {
+                    ParenKind::DoWhileHeader => {
+                        self.prev_ends_stmt_safe = true;
+                        self.prev_was_block_end = true;
+                        self.prev_expects_block = false;
+                        self.can_start_regex = true;
+                        self.prev_was_dot = false;
+                        self.i += ch.len_utf8();
+                        return true;
+                    }
+                    ParenKind::StmtHeader => {
+                        self.can_start_regex = true;
+                        self.prev_ends_stmt_safe = false;
+                        self.prev_expects_block = true;
+                        self.prev_was_dot = false;
+                        self.i += ch.len_utf8();
+                        return true;
+                    }
+                    ParenKind::Normal => {
+                        self.prev_ends_stmt_safe = true;
+                    }
+                }
+            }
+            b'[' => {
+                self.bracket_depth += 1;
+                self.prev_ends_stmt_safe = false;
+            }
+            b']' => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                self.prev_ends_stmt_safe = true;
+            }
+            b'{' => {
+                let at_top = self.is_top();
+                let kind = if snapshot.prev_word == Some("do") {
+                    BraceKind::DoBlock
+                } else if snapshot.prev_was_arrow {
+                    BraceKind::ArrowBody
+                } else if snapshot.was_expecting_new_stmt
+                    || snapshot.prev_expects_block
+                    || matches!(
+                        snapshot.prev_word,
+                        Some("else" | "try" | "catch" | "finally")
+                    )
+                    || (self.stmt_decl_expects_block && at_top)
+                {
+                    if at_top {
+                        self.stmt_decl_expects_block = false;
+                    }
+                    BraceKind::Block
+                } else {
+                    BraceKind::Expr
+                };
+                self.brace_kinds.push(kind);
+                self.brace_depth += 1;
+                self.prev_ends_stmt_safe = false;
+            }
+            b'}' => {
+                let kind = self.brace_kinds.pop().unwrap_or(BraceKind::Expr);
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+                self.prev_ends_stmt_safe = true;
+                if self.is_top() {
+                    if matches!(kind, BraceKind::Block | BraceKind::DoBlock) {
+                        if kind == BraceKind::DoBlock {
+                            self.do_while_pending = true;
+                        }
+                        self.prev_was_block_end = true;
+                        self.can_start_regex = true;
+                        self.prev_was_dot = false;
+                        self.i += ch.len_utf8();
+                        return true;
+                    }
+                    if kind == BraceKind::ArrowBody {
+                        self.can_start_regex = true;
+                        self.prev_was_dot = false;
+                        self.i += ch.len_utf8();
+                        return true;
+                    }
+                }
+            }
+            _ => {
+                self.prev_ends_stmt_safe = false;
+            }
+        }
+        false
+    }
+}
+
+fn is_regex_after_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b'['
+            | b'{'
+            | b','
+            | b':'
+            | b'?'
+            | b'='
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'/'
+    )
 }

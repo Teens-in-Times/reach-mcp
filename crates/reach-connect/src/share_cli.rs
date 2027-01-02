@@ -317,7 +317,8 @@ mod tests {
 
     #[test]
     fn share_emits_multi_route_v2_lan_before_relay_and_v1_fallback() {
-        let dir = std::env::temp_dir().join(format!("reach-share-cli-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let certs = dir.join("certs");
         let keys = dir.join("keys");

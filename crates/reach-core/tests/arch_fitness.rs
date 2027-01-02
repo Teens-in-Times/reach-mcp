@@ -931,3 +931,163 @@ fn arch_mid_file_cfg_test_mod_does_not_hide_trailing_prod_code() {
     // Total 9 lines minus 5 lines of #[ cfg ( test ) ] mod mid_tests = 4 prod lines.
     assert_eq!(prod_line_count(synthetic), 4);
 }
+
+fn discover_cargo_integration_test_binaries(tests_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(tests_dir) else {
+        return Vec::new();
+    };
+    let mut bins = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            bins.push(format!("{stem}.rs"));
+        } else if path.is_dir()
+            && path.join("main.rs").is_file()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        {
+            bins.push(format!("{name}/main.rs"));
+        }
+    }
+    bins.sort();
+    bins
+}
+
+#[test]
+fn arch_integration_test_binary_budget() {
+    let ws = workspace_root();
+    let budgets = [
+        ("crates/reach-core/tests", 5usize),
+        ("crates/reach-connect/tests", 2usize),
+    ];
+    for (rel_dir, max_bins) in budgets {
+        let dir = ws.join(rel_dir);
+        let bins = discover_cargo_integration_test_binaries(&dir);
+        assert!(
+            !bins.is_empty(),
+            "expected integration test binaries under {rel_dir}"
+        );
+        assert!(
+            bins.len() <= max_bins,
+            "{rel_dir}: {} integration test binaries exceed budget {max_bins} (add submodules under existing consolidated suites instead of adding top-level binaries that re-link V8): {bins:?}",
+            bins.len()
+        );
+    }
+}
+
+fn scan_tokens_for_env_temp_dir(stream: TokenStream, lines: &mut Vec<usize>) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(id) if id == "temp_dir" => {
+                let preceded_by_colon = i >= 2 && is_double_colon(&tokens, i - 2);
+                let followed_by_call = matches!(
+                    tokens.get(i + 1),
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                );
+                // Catch `std::env::temp_dir()`, `env::temp_dir()`, or imported `use std::env::temp_dir; temp_dir()`
+                let preceded_by_dot =
+                    i > 0 && matches!(&tokens[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                if followed_by_call && !preceded_by_dot {
+                    let is_fn_def =
+                        i > 0 && matches!(&tokens[i - 1], TokenTree::Ident(kw) if kw == "fn");
+                    if preceded_by_colon || !is_fn_def {
+                        // Distinguish zero-arg `temp_dir()` (`std::env::temp_dir()`) from local helpers `temp_dir("tag")`
+                        if let Some(TokenTree::Group(g)) = tokens.get(i + 1)
+                            && (preceded_by_colon || g.stream().is_empty())
+                        {
+                            lines.push(id.span().start().line);
+                        }
+                    }
+                }
+            }
+            TokenTree::Group(g) => scan_tokens_for_env_temp_dir(g.stream(), lines),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn collect_cfg_test_items(items: &[Item], out: &mut TokenStream) {
+    for item in items {
+        if has_cfg_test_attr(item_attrs(item)) {
+            item.to_tokens(out);
+        } else if let Item::Mod(m) = item
+            && let Some((_, inner)) = &m.content
+        {
+            collect_cfg_test_items(inner, out);
+        }
+    }
+}
+
+fn extract_cfg_test_item_tokens(content: &str) -> TokenStream {
+    let ast: File = syn::parse_file(content).expect("valid Rust syntax");
+    let mut out = TokenStream::new();
+    collect_cfg_test_items(&ast.items, &mut out);
+    out
+}
+
+#[test]
+fn arch_no_raw_env_temp_dir_in_tests() {
+    let ws = workspace_root();
+    let mut violations = Vec::new();
+
+    // 1. Scan all integration test files under crates/*/tests/**
+    for rel_tests in ["crates/reach-core/tests", "crates/reach-connect/tests"] {
+        let dir = ws.join(rel_tests);
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        for path in files {
+            let rel = rel_posix(&ws, &path);
+            let content = fs::read_to_string(&path).expect("read integration test file");
+            let ast: File = syn::parse_file(&content).expect("parse integration test file");
+            let mut hits = Vec::new();
+            scan_tokens_for_env_temp_dir(ast.into_token_stream(), &mut hits);
+            for line_no in hits {
+                violations.push(format!("{rel}:{line_no}"));
+            }
+        }
+    }
+
+    // 2. Scan all pure test files and inline #[cfg(test)] items under crates/*/src/**
+    for (label, root) in workspace_crate_src_roots() {
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        for path in files {
+            let rel = rel_posix(&root, &path);
+            let content = fs::read_to_string(&path).expect("read crate source file");
+            let tokens = if is_excluded_from_scan(&rel) {
+                let ast: File = syn::parse_file(&content).expect("parse test source file");
+                ast.into_token_stream()
+            } else {
+                extract_cfg_test_item_tokens(&content)
+            };
+            let mut hits = Vec::new();
+            scan_tokens_for_env_temp_dir(tokens, &mut hits);
+            for line_no in hits {
+                violations.push(format!("{label}/{rel}:{line_no}"));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "raw `std::env::temp_dir()` in tests leaks directories into %TEMP% on panic; use `tempfile::tempdir()` instead:\n{}",
+        violations.join("\n")
+    );
+
+    // Self-check AST scanner catches qualified & imported `temp_dir()` while ignoring comments/strings/fn temp_dir("tag")
+    let synthetic: File = syn::parse_file(concat!(
+        "fn temp_dir(_tag: &str) -> i32 { 0 }\n",
+        "fn ok() { let _ = \"std::env::temp_dir()\"; let _ = temp_dir(\"x\"); }\n",
+        "fn bad1() { let _ = std::env::temp_dir().join(\"leak\"); }\n",
+        "fn bad2() { use std::env::temp_dir; let _ = temp_dir(); }\n",
+    ))
+    .expect("parse synthetic");
+    let mut self_hits = Vec::new();
+    scan_tokens_for_env_temp_dir(synthetic.into_token_stream(), &mut self_hits);
+    assert_eq!(self_hits, vec![3, 4]);
+}

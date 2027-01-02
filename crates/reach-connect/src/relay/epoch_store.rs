@@ -347,17 +347,11 @@ fn load_map(path: &Path) -> Option<BTreeMap<String, u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn epoch_store_persists_monotonically_reloads_and_avoids_key_collisions() {
-        let dir = std::env::temp_dir().join(format!(
-            "reach-epoch-store-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("relay-epochs.json");
 

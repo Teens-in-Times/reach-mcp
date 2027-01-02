@@ -136,9 +136,10 @@ async fn unix_sh_background_grandchild_returns_fast_without_drain_hang() {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
+    let tmp_cwd = tempfile::tempdir().unwrap();
     let start = std::time::Instant::now();
     let req = ShRequest {
-        cwd: std::env::temp_dir(),
+        cwd: tmp_cwd.path().to_path_buf(),
         command: Some("sleep 60 & echo done".to_string()),
         argv: None,
         env: BTreeMap::new(),

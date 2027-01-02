@@ -11,10 +11,10 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use profile::DocProfile;
-pub(crate) use renderers::{render_spilled_section, render_spilled_with_profile};
+pub(in crate::code_mode) use profile::DocProfile;
+pub(in crate::code_mode) use renderers::{render_spilled_section, render_spilled_with_profile};
 
-pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+pub(in crate::code_mode) const CACHED_STRUCTURE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +70,7 @@ pub(crate) struct CachedStructure {
 
 impl CachedStructure {
     #[allow(dead_code)]
-    pub(crate) fn from_profile(profile: &DocProfile) -> Self {
+    pub(in crate::code_mode) fn from_profile(profile: &DocProfile) -> Self {
         Self {
             version: CACHED_STRUCTURE_VERSION,
             doc_kind: profile.kind,

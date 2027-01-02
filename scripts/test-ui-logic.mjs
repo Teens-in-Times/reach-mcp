@@ -240,7 +240,7 @@ async function importWebModule(relPath) {
   return import(pathToFileURL(path.join(dir, relPath)).href);
 }
 
-test("fitness: all web/js/*.js <= 1600 lines, all web/css/*.css <= 1600 lines, zero HTML sinks, zero ssh_mcp/tunnelStateText, all whitelisted", () => {
+test("fitness: all web/js/*.js <= 1800 lines, all web/css/*.css <= 1800 lines, zero HTML sinks, zero ssh_mcp/tunnelStateText, all whitelisted", () => {
   const jsFiles = listFiles(JS_DIR, ".js");
   const cssFiles = listFiles(CSS_DIR, ".css");
   const assetsRs = fs.readFileSync(ASSETS_RS, "utf8");

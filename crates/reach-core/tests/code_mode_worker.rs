@@ -1,103 +1,33 @@
-//! Integration test exercising the real `reach __v8-worker` subprocess backend.
+//! Integration test exercising the real `reach --__code-mode-worker` subprocess backend.
+mod common;
+
 use base64::Engine;
+use common::{HandFixture, PrincipalSpec};
 use reach_core::{
     Config, ShellKind,
-    auth::{Principal, Store},
+    auth::{PathMode, Principal, Store},
     catalog,
     code_mode::{CellStatus, ExecArgs, InputEntry, WaitArgs},
     engine::Hand,
 };
 use std::{path::PathBuf, time::Duration};
 
-fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_file = dir.path().join("auth.json");
-    let mut store = Store::default();
-    let (rw_id, _) = store
-        .issue(
-            "dev",
-            "dev",
-            vec!["read".into(), "exec".into(), "tasks".into()],
-            Some(3600),
-        )
-        .unwrap();
-    let (ro_id, _) = store
-        .issue("reader", "reader", vec!["read".into()], Some(3600))
-        .unwrap();
-    store.credentials.get_mut(&rw_id).unwrap().path_mode = Some(reach_core::auth::PathMode::All);
-    store.credentials.get_mut(&ro_id).unwrap().path_mode = Some(reach_core::auth::PathMode::All);
-    store.save(&auth_file).unwrap();
-
-    let cfg = Config {
-        listen: "127.0.0.1:42373".parse().unwrap(),
-        default_cwd: dir.path().to_path_buf(),
-        shell: ShellKind::Auto,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths: vec![],
-        admin_listen: None,
-        advanced: reach_core::config::AdvancedConfig {
-            requests_per_minute: 240,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..reach_core::config::AdvancedConfig::default()
-        },
-        home_dir: (dir.path().join("state")).clone(),
-        config_file: Default::default(),
-        auth_file,
-        state_dir: dir.path().join("state"),
-        tickets_file: (dir.path().join("state")).join("login-tickets.json"),
-    };
-    let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
-    let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
-    let rw = Principal {
-        credential_id: rw_id,
-        id: "dev".into(),
-        scopes: vec!["read".into(), "exec".into(), "tasks".into()],
-        path_mode: reach_core::auth::PathMode::All,
-        roots: vec![],
-        denied_paths: vec![],
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-        client_max_output_tokens_cap: None,
-        default_cwd: None,
-        request_default_cwd: None,
-        client_kind: reach_core::types::CodingAgentKind::Generic,
-        ..Default::default()
-    };
-    let ro = Principal {
-        credential_id: ro_id,
-        id: "reader".into(),
-        scopes: vec!["read".into()],
-        path_mode: reach_core::auth::PathMode::All,
-        roots: vec![],
-        denied_paths: vec![],
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-        client_max_output_tokens_cap: None,
-        default_cwd: None,
-        request_default_cwd: None,
-        client_kind: reach_core::types::CodingAgentKind::Generic,
-        ..Default::default()
-    };
-    (dir, hand, rw, ro)
+fn open_worker_hand() -> (HandFixture, Principal, Principal) {
+    let fx = HandFixture::new();
+    let mut issued = fx.issue_persisted(&[
+        PrincipalSpec::custom("dev", &["read", "exec", "tasks"]).with_path_mode(PathMode::All),
+        PrincipalSpec::custom("reader", &["read"]).with_path_mode(PathMode::All),
+    ]);
+    let (ro, _) = issued.pop().expect("ro");
+    let (rw, _) = issued.pop().expect("rw");
+    (fx, rw, ro)
 }
 
 #[tokio::test]
 async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates() {
-    let (dir, hand, rw, ro) = open_worker_hand();
+    let (fx, rw, ro) = open_worker_hand();
+    let dir = &fx.workspace;
+    let hand = (*fx.hand).clone();
     std::fs::write(dir.path().join("hello.txt"), "from_disk\n").unwrap();
 
     // A. Read-only guide omits `Exec` and marks shell/terminals scope-gated.

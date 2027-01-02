@@ -1,12 +1,11 @@
+mod cold_ops;
 mod dispatch;
 mod files;
-mod info;
-mod recover;
+mod proc;
 mod schedule;
 mod shell;
 mod shell_helpers;
 pub(crate) mod test_delta;
-mod transfer;
 
 use crate::{
     Config,
