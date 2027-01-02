@@ -1,9 +1,10 @@
 //! Core `BasePolicy` cache and `Policy` path-access enforcement rules.
 use std::{
-    collections::HashMap,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
+
+const MAX_POLICY_CACHE_ENTRIES: usize = 128;
 
 use crate::error::{Code, Failure, Result};
 
@@ -67,7 +68,7 @@ fn path_is_existing_without_symlinks(path: &Path) -> bool {
 #[derive(Clone)]
 pub struct BasePolicy {
     pub(super) denied: Arc<Vec<Prefix>>,
-    root_cache: Arc<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>>,
+    root_cache: Arc<RwLock<hashlink::LruCache<PolicyCacheKey, CachedPolicy>>>,
     protect_sensitive_paths: bool,
     protect_sensitive_reads: bool,
 }
@@ -101,19 +102,21 @@ impl BasePolicy {
         );
         Ok(Self {
             denied: prefixes,
-            root_cache: Arc::new(Mutex::new(HashMap::new())),
+            root_cache: Arc::new(RwLock::new(hashlink::LruCache::new(
+                MAX_POLICY_CACHE_ENTRIES,
+            ))),
             protect_sensitive_paths: config.advanced.protect_sensitive_paths,
             protect_sensitive_reads: config.advanced.protect_sensitive_reads,
         })
     }
 
     pub fn invalidate_roots(&self) {
-        crate::util::lock_reset_on_poison(&self.root_cache).clear();
+        crate::util::rwlock_write_or_recover(&self.root_cache).clear();
     }
 
     #[cfg(test)]
     pub(crate) fn cached_entry_count(&self) -> usize {
-        crate::util::lock_reset_on_poison(&self.root_cache).len()
+        crate::util::rwlock_read_or_recover(&self.root_cache).len()
     }
 }
 
@@ -195,8 +198,8 @@ impl Policy {
                 denied,
                 cached_protect_sensitive,
                 cached_protect_reads,
-            )) = crate::util::lock_reset_on_poison(&base.root_cache)
-                .get(key)
+            )) = crate::util::rwlock_read_or_recover(&base.root_cache)
+                .peek(key)
                 .cloned()
         {
             return Ok(Self {
@@ -229,10 +232,7 @@ impl Policy {
         let roots = Arc::new(roots);
         let display_roots = Arc::new(display_roots);
         if let Some(key) = cache_key {
-            let mut cache = crate::util::lock_reset_on_poison(&base.root_cache);
-            if cache.len() >= 64 {
-                cache.clear();
-            }
+            let mut cache = crate::util::rwlock_write_or_recover(&base.root_cache);
             cache.insert(
                 key,
                 (

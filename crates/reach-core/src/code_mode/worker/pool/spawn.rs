@@ -52,6 +52,10 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
     let reuse_cmd_tx = cmd_tx.clone();
     let reader_stopper = Arc::clone(&stopper);
     let reuse_is_alive = Arc::clone(&is_alive);
+    let synced_revs = Arc::new(Mutex::new(HashMap::new()));
+    let reuse_synced_revs = Arc::clone(&synced_revs);
+    let synced_tools_hash = Arc::new(AtomicU64::new(0));
+    let reuse_synced_tools_hash = Arc::clone(&synced_tools_hash);
 
     thread::Builder::new()
         .name("reach-cm-r".to_string())
@@ -64,6 +68,8 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
                 reuse_cmd_tx,
                 reader_stopper,
                 reuse_is_alive,
+                reuse_synced_revs,
+                reuse_synced_tools_hash,
                 waiter,
                 stderr_handle,
                 pool_weak,
@@ -78,6 +84,8 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
         attach_tx: Some(attach_tx),
         stopper,
         is_alive,
+        synced_revs,
+        synced_tools_hash,
         worker_gen,
         owner: None,
         cells_used: 0,

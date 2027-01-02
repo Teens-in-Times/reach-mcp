@@ -77,6 +77,7 @@ pub struct FileContentEntry {
     pub is_binary: bool,
     pub ref_count: AtomicU8,
     pub text: Arc<str>,
+    pub sha256: OnceLock<Arc<str>>,
     pub orig_path: Option<Arc<Path>>,
     pub cached_at_ns: u128,
 }
@@ -525,6 +526,7 @@ impl ContentLru {
                 entry.content_epoch = spec.content_epoch;
                 entry.is_binary = spec.is_binary;
                 entry.text = payload;
+                entry.sha256 = OnceLock::new();
                 if let Some(p) = spec.orig_path {
                     entry.orig_path = Some(Arc::from(p));
                 }
@@ -568,6 +570,7 @@ impl ContentLru {
             is_binary: spec.is_binary,
             ref_count: AtomicU8::new(0),
             text: payload,
+            sha256: OnceLock::new(),
             orig_path: spec.orig_path.map(Arc::from),
             cached_at_ns: now_ns,
         };
@@ -890,6 +893,144 @@ impl ContentShard {
         let guard = rwlock_read_or_recover(&self.lru);
         let entry = guard.map.get(key)?;
         (!entry.is_binary).then(|| Arc::clone(&entry.text))
+    }
+
+    fn resolve_entry_sha256(
+        &self,
+        key: &str,
+        text: Arc<str>,
+        existing_sha: Option<Arc<str>>,
+        orig_path: Option<Arc<Path>>,
+        gen_num: u64,
+    ) -> super::CachedTextWithSha {
+        if let Some(sha) = existing_sha {
+            return (text, sha, orig_path);
+        }
+        let computed: Arc<str> = Arc::from(crate::util::hash(text.as_bytes()));
+        let guard = rwlock_read_or_recover(&self.lru);
+        if let Some(entry) = guard.map.get(key)
+            && !entry.is_binary
+            && entry.gen_num == gen_num
+        {
+            let sha = Arc::clone(entry.sha256.get_or_init(|| Arc::clone(&computed)));
+            return (text, sha, orig_path);
+        }
+        (text, computed, orig_path)
+    }
+
+    /// Watcher-epoch-validated zero-syscall peek of `(text, lazy_sha256, canonical_orig_path)`
+    /// for post-`grep` enrichment (`T-2`). Enforces the exact `(watcher_id, content_epoch)`
+    /// freshness invariant of `get_watched`.
+    pub(crate) fn peek_text_and_sha256_watched_by_key(
+        &self,
+        key: &str,
+        watcher_id: u64,
+        content_epoch: u64,
+    ) -> Option<super::CachedTextWithSha> {
+        if watcher_id == 0 {
+            return None;
+        }
+        let (text, existing_sha, orig_path, gen_num) = {
+            let guard = rwlock_read_or_recover(&self.lru);
+            let entry = guard.map.get(key)?;
+            if entry.is_binary
+                || entry.watcher_id == 0
+                || entry.watcher_id != watcher_id
+                || entry.content_epoch != content_epoch
+            {
+                return None;
+            }
+            (
+                Arc::clone(&entry.text),
+                entry.sha256.get().cloned(),
+                entry.orig_path.clone(),
+                entry.gen_num,
+            )
+        };
+        Some(self.resolve_entry_sha256(key, text, existing_sha, orig_path, gen_num))
+    }
+
+    /// Metadata-revalidated peek of `(text, lazy_sha256, canonical_orig_path)` for unwatched
+    /// post-`grep` enrichment (`T-2`). Enforces the exact `(size, mtime_ns, file_id)` and
+    /// racy-clock verification of `get_revalidated`, never returning stale content or SHA-256.
+    pub(crate) fn get_revalidated_text_and_sha256(
+        &self,
+        path: &Path,
+        key: &str,
+        stamp: FileMetaStamp,
+    ) -> Option<super::CachedTextWithSha> {
+        let now_ns = now_unix_ns();
+        enum Candidate {
+            Verified {
+                text: Arc<str>,
+                existing_sha: Option<Arc<str>>,
+                orig_path: Option<Arc<Path>>,
+                gen_num: u64,
+            },
+            NeedsDiskCheck {
+                text: Arc<str>,
+                existing_sha: Option<Arc<str>>,
+                orig_path: Option<Arc<Path>>,
+                gen_num: u64,
+            },
+            Miss,
+        }
+        let cand = {
+            let guard = rwlock_read_or_recover(&self.lru);
+            match guard.map.get(key) {
+                Some(entry)
+                    if !entry.is_binary
+                        && entry.size == stamp.size
+                        && entry.mtime_ns == stamp.mtime_ns
+                        && entry.file_id == stamp.file_id =>
+                {
+                    let racy = now_ns.saturating_sub(stamp.mtime_ns) <= RACY_UNWATCHED_NS
+                        || entry.cached_at_ns.abs_diff(stamp.mtime_ns) <= RACY_UNWATCHED_NS;
+                    let text = Arc::clone(&entry.text);
+                    let existing_sha = entry.sha256.get().cloned();
+                    let orig_path = entry.orig_path.clone();
+                    let gen_num = entry.gen_num;
+                    if !racy {
+                        Candidate::Verified {
+                            text,
+                            existing_sha,
+                            orig_path,
+                            gen_num,
+                        }
+                    } else {
+                        Candidate::NeedsDiskCheck {
+                            text,
+                            existing_sha,
+                            orig_path,
+                            gen_num,
+                        }
+                    }
+                }
+                _ => Candidate::Miss,
+            }
+        };
+        match cand {
+            Candidate::Verified {
+                text,
+                existing_sha,
+                orig_path,
+                gen_num,
+            } => Some(self.resolve_entry_sha256(key, text, existing_sha, orig_path, gen_num)),
+            Candidate::NeedsDiskCheck {
+                text,
+                existing_sha,
+                orig_path,
+                gen_num,
+            } => {
+                if disk_matches(path, text.as_bytes()) {
+                    Some(self.resolve_entry_sha256(key, text, existing_sha, orig_path, gen_num))
+                } else {
+                    self.invalidate_key(key);
+                    None
+                }
+            }
+            Candidate::Miss => None,
+        }
     }
 
     /// Deadline-bounded iteration over matching non-binary UTF-8 entries in this shard.

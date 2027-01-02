@@ -499,7 +499,10 @@ impl CachedStore {
 
     #[cfg(not(windows))]
     async fn get_if_fresh(&self) -> Result<Option<Arc<super::Store>>> {
-        let stamp = FileStamp::from_path(&self.path)?;
+        let path = self.path.clone();
+        let stamp = tokio::task::spawn_blocking(move || FileStamp::from_path(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("Credential cache stamp task failed: {e}"))??;
         Ok(self.lookup_stamp(stamp))
     }
 

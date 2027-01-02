@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
 CREATE INDEX IF NOT EXISTS idx_te_ts ON telemetry_events(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_te_ver_agent ON telemetry_events(reach_version, agent_kind, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_te_err ON telemetry_events(err_cat, err_sub) WHERE ok = 0;
+CREATE INDEX IF NOT EXISTS idx_te_sess_turn ON telemetry_events(sess_hash, turn_idx, id);
 
 CREATE TABLE IF NOT EXISTS telemetry_op_calls (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -745,6 +746,11 @@ fn ensure_column_exists(
 
 fn ensure_v1_schema_columns(conn: &Connection) -> Result<(), String> {
     ensure_column_exists(conn, "telemetry_events", "prior_saved_tok", "INTEGER")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_te_null_prior ON telemetry_events(id) WHERE prior_saved_tok IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_te_sess_turn ON telemetry_events(sess_hash, turn_idx, id);",
+    )
+    .map_err(|e| format!("create telemetry_events v1 perf indexes: {e}"))?;
     ensure_column_exists(
         conn,
         "telemetry_daily_rollups",
@@ -869,6 +875,13 @@ fn run_db_worker(
     let mut sidecars_hardened = false;
 
     let _ = archive_and_prune(&mut conn, now_ms(), limits);
+    let mut live_row_count: usize = conn
+        .query_row("SELECT COUNT(*) FROM telemetry_events;", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut last_age_check = Instant::now();
 
     let flush_and_harden = |conn: &mut Connection,
                             pending: &mut Vec<(u64, Box<TelemetryEventInsert>)>,
@@ -900,6 +913,8 @@ fn run_db_worker(
                                    batch_deadline: &mut Option<Instant>,
                                    active_epoch: &mut u64,
                                    inserts_since_maint: &mut usize,
+                                   live_row_count: &mut usize,
+                                   last_age_check: &mut Instant,
                                    sidecars_hardened: &mut bool|
                  -> bool {
                     match msg {
@@ -913,17 +928,23 @@ fn run_db_worker(
                             false
                         }
                         DbMsg::Flush(done) => {
-                            *inserts_since_maint +=
+                            let flushed =
                                 flush_and_harden(conn, pending, *active_epoch, sidecars_hardened);
+                            *inserts_since_maint += flushed;
+                            *live_row_count = live_row_count.saturating_add(flushed);
                             *batch_deadline = None;
                             let _ = done.send(());
                             false
                         }
                         DbMsg::Maintain(done) => {
-                            *inserts_since_maint +=
+                            let flushed =
                                 flush_and_harden(conn, pending, *active_epoch, sidecars_hardened);
+                            *live_row_count = live_row_count.saturating_add(flushed);
                             *batch_deadline = None;
-                            let _ = archive_and_prune(conn, now_ms(), limits);
+                            if let Ok(archived) = archive_and_prune(conn, now_ms(), limits) {
+                                *live_row_count = live_row_count.saturating_sub(archived);
+                            }
+                            *last_age_check = Instant::now();
                             *inserts_since_maint = 0;
                             let _ = done.send(());
                             false
@@ -935,9 +956,19 @@ fn run_db_worker(
                             pending.clear();
                             *batch_deadline = None;
                             *inserts_since_maint = 0;
+                            *last_age_check = Instant::now();
                             *sidecars_hardened = false;
                             dropped.store(0, Ordering::Relaxed);
                             let res = wipe_all_tables(conn);
+                            if res.is_ok() {
+                                *live_row_count = 0;
+                            } else {
+                                *live_row_count = conn
+                                    .query_row("SELECT COUNT(*) FROM telemetry_events", [], |r| {
+                                        r.get::<_, i64>(0)
+                                    })
+                                    .map_or(0, |n| usize::try_from(n.max(0)).unwrap_or(0));
+                            }
                             let _ = secure_wal_sidecars_post_open(&db_path);
                             let _ = done.send(res);
                             false
@@ -953,6 +984,8 @@ fn run_db_worker(
                     &mut batch_deadline,
                     &mut active_epoch,
                     &mut inserts_since_maint,
+                    &mut live_row_count,
+                    &mut last_age_check,
                     &mut sidecars_hardened,
                 ) {
                     stop = true;
@@ -968,6 +1001,8 @@ fn run_db_worker(
                         &mut batch_deadline,
                         &mut active_epoch,
                         &mut inserts_since_maint,
+                        &mut live_row_count,
+                        &mut last_age_check,
                         &mut sidecars_hardened,
                     ) {
                         stop = true;
@@ -976,23 +1011,27 @@ fn run_db_worker(
 
                 let deadline_due = batch_deadline.is_some_and(|d| Instant::now() >= d);
                 if !pending.is_empty() && (pending.len() >= batch_cap || deadline_due || stop) {
-                    inserts_since_maint += flush_and_harden(
+                    let flushed = flush_and_harden(
                         &mut conn,
                         &mut pending,
                         active_epoch,
                         &mut sidecars_hardened,
                     );
+                    inserts_since_maint += flushed;
+                    live_row_count = live_row_count.saturating_add(flushed);
                     batch_deadline = None;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if !pending.is_empty() {
-                    inserts_since_maint += flush_and_harden(
+                    let flushed = flush_and_harden(
                         &mut conn,
                         &mut pending,
                         active_epoch,
                         &mut sidecars_hardened,
                     );
+                    inserts_since_maint += flushed;
+                    live_row_count = live_row_count.saturating_add(flushed);
                 }
                 batch_deadline = None;
             }
@@ -1009,10 +1048,14 @@ fn run_db_worker(
             }
         }
 
-        if inserts_since_maint >= MAINTENANCE_INSERT_INTERVAL
-            || inserts_since_maint >= limits.max_event_rows.max(1)
-        {
-            let _ = archive_and_prune(&mut conn, now_ms(), limits);
+        let over_row_cap = live_row_count > limits.max_event_rows.max(1);
+        let age_check_due = inserts_since_maint >= MAINTENANCE_INSERT_INTERVAL
+            && last_age_check.elapsed() >= Duration::from_secs(600);
+        if over_row_cap || age_check_due {
+            if let Ok(archived) = archive_and_prune(&mut conn, now_ms(), limits) {
+                live_row_count = live_row_count.saturating_sub(archived);
+            }
+            last_age_check = Instant::now();
             inserts_since_maint = 0;
         }
     }

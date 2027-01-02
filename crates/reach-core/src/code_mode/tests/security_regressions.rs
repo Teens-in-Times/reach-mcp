@@ -672,6 +672,7 @@ async fn in_process_spawn_runtime_drop_cancels_spinning_isolate() {
         source: "while (true) {}".to_string(),
         enabled_tools: Arc::new(Vec::new()),
         stored_values: std::collections::HashMap::new(),
+        store_revs: std::collections::HashMap::new(),
         spill_caches: std::collections::HashMap::new(),
         inputs: Vec::new(),
         tool_surface: crate::config::ToolSurface::Split,

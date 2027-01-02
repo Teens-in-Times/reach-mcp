@@ -3,6 +3,8 @@
 //! and Win32 `ReadDirectoryChangesW` (`DirectoryId` + `Ping` barrier) / Unix metadata validator.
 
 pub mod clock_lru;
+
+pub(crate) type CachedTextWithSha = (Arc<str>, Arc<str>, Option<Arc<Path>>);
 mod paths;
 pub mod tree;
 #[cfg(not(windows))]
@@ -600,9 +602,11 @@ impl WorkspaceCache {
             .map(|dw| (dw.id(), dw.snapshot_epochs()));
 
         let Ok(mut file) = crate::changes::open_regular_read(path, true) else {
+            shard.invalidate_key(&key);
             return SearchReadResult::SkipUnreadable;
         };
         let Some((stamp, links)) = watcher::stamp_and_links_from_file(&file) else {
+            shard.invalidate_key(&key);
             return SearchReadResult::SkipUnreadable;
         };
         if stamp.size > max_file_bytes {
@@ -616,6 +620,7 @@ impl WorkspaceCache {
             .max(1);
         let mut buf = Vec::with_capacity(probe_target);
         let Some(hit_eof) = read_into_vec(&mut file, &mut buf, probe_target) else {
+            shard.invalidate_key(&key);
             return SearchReadResult::SkipUnreadable;
         };
 
@@ -629,9 +634,10 @@ impl WorkspaceCache {
                 None => Some((0, 0)),
             };
             let Some((wid, c_epoch)) = tag else {
+                shard.invalidate_key(&key);
                 return;
             };
-            if shard.upsert_guarded(
+            if !shard.upsert_guarded(
                 pre_inv_seq,
                 UpsertSpec {
                     key: &key,
@@ -642,7 +648,12 @@ impl WorkspaceCache {
                     text,
                     orig_path: Some(path),
                 },
-            ) && let Some((wid_chk, (pre_reset, pre_mut))) = pre_dw
+            ) {
+                // Evict any prior stale entry if a concurrent shard invalidation rejected this upsert.
+                shard.invalidate_key(&key);
+                return;
+            }
+            if let Some((wid_chk, (pre_reset, pre_mut))) = pre_dw
                 && trust
                     .verified_watcher
                     .as_ref()
@@ -669,9 +680,12 @@ impl WorkspaceCache {
                 {
                     if links == 1 {
                         upsert_watched_verified(true, None);
+                    } else {
+                        shard.invalidate_key(&key);
                     }
                     return SearchReadResult::SkipBinary;
                 }
+                shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             }
             if !hit_eof {
@@ -679,6 +693,7 @@ impl WorkspaceCache {
                     .saturating_add(1)
                     .min(max_file_bytes as usize + 1);
                 if read_into_vec(&mut file, &mut buf, full_target).is_none() {
+                    shard.invalidate_key(&key);
                     return SearchReadResult::SkipUnreadable;
                 }
                 if buf.len() == full_target
@@ -687,6 +702,7 @@ impl WorkspaceCache {
                         .read_to_end(&mut buf)
                         .is_err()
                 {
+                    shard.invalidate_key(&key);
                     return SearchReadResult::SkipUnreadable;
                 }
             }
@@ -694,6 +710,7 @@ impl WorkspaceCache {
                 shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             }
+            shard.invalidate_key(&key);
             return SearchReadResult::Uncached(buf);
         }
 
@@ -703,6 +720,7 @@ impl WorkspaceCache {
                 .saturating_add(1)
                 .min(max_file_bytes as usize + 1);
             if read_into_vec(&mut file, &mut buf, full_target).is_none() {
+                shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             }
             if buf.len() == full_target
@@ -711,6 +729,7 @@ impl WorkspaceCache {
                     .read_to_end(&mut buf)
                     .is_err()
             {
+                shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             }
             if (buf.len() as u64) > max_file_bytes {
@@ -720,19 +739,25 @@ impl WorkspaceCache {
             if memchr::memchr(0, &buf[probe_len..]).is_some() {
                 if links == 1 {
                     upsert_watched_verified(true, None);
+                } else {
+                    shard.invalidate_key(&key);
                 }
                 return SearchReadResult::SkipBinary;
             }
             if std::str::from_utf8(&buf[probe_utf8_len..]).is_err() {
                 if crate::util::encoding::is_non_utf8_search_candidate(&buf) {
+                    shard.invalidate_key(&key);
                     return SearchReadResult::Uncached(buf);
                 }
                 if crate::util::encoding::has_forbidden_binary_control(&buf) {
                     if links == 1 {
                         upsert_watched_verified(true, None);
+                    } else {
+                        shard.invalidate_key(&key);
                     }
                     return SearchReadResult::SkipBinary;
                 }
+                shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             }
         } else if (buf.len() as u64) > max_file_bytes {
@@ -742,6 +767,7 @@ impl WorkspaceCache {
 
         if links == 1 && buf.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
             let Ok(text_str) = String::from_utf8(buf) else {
+                shard.invalidate_key(&key);
                 return SearchReadResult::SkipUnreadable;
             };
             let shared: Arc<str> = Arc::from(text_str);
@@ -853,6 +879,37 @@ impl WorkspaceCache {
         with_lru_key(path, cs, |key| {
             self.inner.shards[shard_index(key)].peek_text_by_key(key)
         })
+    }
+
+    /// Freshness-validated peek of `(text, lazy_sha256, canonical_orig_path)` for `grep` post-processing (`T-2`).
+    /// Uses zero-syscall `(watcher_id, content_epoch)` validation when a barrier-verified watcher
+    /// is active, and `FileMetaStamp` revalidation otherwise — never serving stale text or SHA-256.
+    pub(crate) fn peek_cached_text_and_sha256(
+        &self,
+        path: &Path,
+        trust: &SearchTrust,
+    ) -> Option<CachedTextWithSha> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let effective_cs = trust.case_sensitive || self.inner.watchers.is_case_sensitive_file(path);
+        if let Some(ref dw) = trust.verified_watcher {
+            let wid = dw.id();
+            let epoch = dw.reset_epoch();
+            with_lru_key(path, effective_cs, |key| {
+                self.inner.shards[shard_index(key)]
+                    .peek_text_and_sha256_watched_by_key(key, wid, epoch)
+            })
+        } else if let Some((stamp, links)) = watcher::stamp_and_links_from_path(path)
+            && links == 1
+        {
+            with_lru_key(path, effective_cs, |key| {
+                self.inner.shards[shard_index(key)]
+                    .get_revalidated_text_and_sha256(path, key, stamp)
+            })
+        } else {
+            None
+        }
     }
 
     /// Zero-syscall peek of a cached non-dirty `TreeRecord` covering `root` without watcher I/O.

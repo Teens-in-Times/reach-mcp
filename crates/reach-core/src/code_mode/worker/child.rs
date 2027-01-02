@@ -12,6 +12,7 @@ use crate::code_mode::{
         SharedRawJson, validate_inputs,
     },
     runtime,
+    schema::ToolSpecEntry,
 };
 use crate::util::lock_or_recover;
 use anyhow::Result;
@@ -550,13 +551,15 @@ fn make_worker_event_sink(
     }))
 }
 
-type WorkerSpillCacheMap = HashMap<
-    String,
-    (
-        SharedRawJson,
-        Arc<crate::code_mode::output::SpillDecodedCache>,
-    ),
->;
+struct WorkerCachedStoreEntry {
+    rev: u64,
+    raw: SharedRawJson,
+    bytes: usize,
+    spill_cache: Option<Arc<crate::code_mode::output::SpillDecodedCache>>,
+}
+
+type WorkerStoreBank = HashMap<String, WorkerCachedStoreEntry>;
+type WorkerToolsBank = Option<(u64, Vec<ToolSpecEntry>)>;
 
 #[allow(clippy::too_many_arguments)]
 fn await_cell_init(
@@ -566,7 +569,8 @@ fn await_cell_init(
     isolate_handle: v8::IsolateHandle,
     init_rx: &std_mpsc::Receiver<ParentMsg>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
-    spill_cache_bank: &Mutex<WorkerSpillCacheMap>,
+    store_bank: &Mutex<WorkerStoreBank>,
+    tools_bank: &Mutex<WorkerToolsBank>,
 ) -> std::result::Result<Option<RuntimeSpec>, String> {
     {
         let mut c = lock_or_recover(ctrl);
@@ -597,30 +601,50 @@ fn await_cell_init(
         Ok(msg) => msg,
         Err(_) => return Ok(None),
     };
-    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs, tool_surface) =
-        match first {
-            ParentMsg::Init {
-                protocol,
-                version,
-                cell_seq,
-                source,
-                enabled_tools,
-                stored_values,
-                inputs,
-                tool_surface,
-            } => (
-                protocol,
-                version,
-                cell_seq,
-                source,
-                enabled_tools,
-                stored_values,
-                inputs,
-                tool_surface,
-            ),
-            ParentMsg::Terminate { .. } => return Ok(None),
-            _ => return Err("expected Init frame".to_string()),
-        };
+    let (
+        protocol,
+        version,
+        cell_seq,
+        source,
+        enabled_tools,
+        tools_hash,
+        stored_values,
+        store_upserts,
+        store_keep,
+        delta_store,
+        inputs,
+        tool_surface,
+    ) = match first {
+        ParentMsg::Init {
+            protocol,
+            version,
+            cell_seq,
+            source,
+            enabled_tools,
+            tools_hash,
+            stored_values,
+            store_upserts,
+            store_keep,
+            delta_store,
+            inputs,
+            tool_surface,
+        } => (
+            protocol,
+            version,
+            cell_seq,
+            source,
+            enabled_tools,
+            tools_hash,
+            stored_values,
+            store_upserts,
+            store_keep,
+            delta_store,
+            inputs,
+            tool_surface,
+        ),
+        ParentMsg::Terminate { .. } => return Ok(None),
+        _ => return Err("expected Init frame".to_string()),
+    };
 
     if !is_compatible_protocol(protocol, &version) {
         return Err(format!(
@@ -628,9 +652,27 @@ fn await_cell_init(
             env!("CARGO_PKG_VERSION")
         ));
     }
-    if enabled_tools.len() > MAX_WORKER_TOOLS {
-        return Err("too many enabled tools in Init frame".to_string());
-    }
+    let enabled_tools = match enabled_tools {
+        Some(tools) => {
+            if tools.len() > MAX_WORKER_TOOLS {
+                return Err("too many enabled tools in Init frame".to_string());
+            }
+            if let Some(h) = tools_hash.filter(|&h| h != 0) {
+                *lock_or_recover(tools_bank) = Some((h, tools.clone()));
+            }
+            tools
+        }
+        None => {
+            let req_hash = tools_hash
+                .filter(|&h| h != 0)
+                .ok_or_else(|| "missing enabled_tools in Init frame".to_string())?;
+            let guard = lock_or_recover(tools_bank);
+            match guard.as_ref() {
+                Some((cached_hash, tools)) if *cached_hash == req_hash => tools.clone(),
+                _ => return Err("worker tools cache miss for delta Init frame".to_string()),
+            }
+        }
+    };
     if source.len() > MAX_INPUT_TOTAL_BYTES {
         return Err(format!("code exceeds {MAX_INPUT_TOTAL_BYTES}-byte limit"));
     }
@@ -646,36 +688,83 @@ fn await_cell_init(
         c.command_tx = Some((cell_seq, command_tx));
     }
 
-    let stored_map: HashMap<String, (SharedRawJson, usize)> = stored_values
-        .into_iter()
-        .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
-        .collect();
-
-    let spill_caches = {
-        let mut bank = lock_or_recover(spill_cache_bank);
-        bank.retain(|k, _| stored_map.contains_key(k));
-        let mut out = HashMap::new();
-        for (k, (raw, _)) in &stored_map {
-            if crate::code_mode::store::is_spill_key(k) {
-                let cache = match bank.get(k) {
-                    Some((prev_raw, c)) if prev_raw.get() == raw.get() => Arc::clone(c),
-                    _ => {
-                        let fresh =
-                            Arc::new(crate::code_mode::output::SpillDecodedCache::default());
-                        bank.insert(k.clone(), (Arc::clone(raw), Arc::clone(&fresh)));
-                        fresh
-                    }
-                };
-                out.insert(k.clone(), cache);
+    let (stored_map, spill_caches) = {
+        let mut bank = lock_or_recover(store_bank);
+        if delta_store {
+            let keep_map: HashMap<&str, u64> =
+                store_keep.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+            bank.retain(|k, entry| keep_map.get(k.as_str()).copied() == Some(entry.rev));
+            for (k, rev, v, bytes) in store_upserts {
+                let raw: SharedRawJson = Arc::new(v);
+                let spill_cache = crate::code_mode::store::is_spill_key(&k)
+                    .then(|| Arc::new(crate::code_mode::output::SpillDecodedCache::default()));
+                bank.insert(
+                    k,
+                    WorkerCachedStoreEntry {
+                        rev,
+                        raw,
+                        bytes,
+                        spill_cache,
+                    },
+                );
             }
+            for (k, exp_rev) in &store_keep {
+                if *exp_rev != 0 && !bank.contains_key(k) {
+                    return Err(format!(
+                        "worker delta store missing retained key {k}@{exp_rev}"
+                    ));
+                }
+            }
+            let mut sm = HashMap::with_capacity(bank.len());
+            let mut sc = HashMap::new();
+            for (k, entry) in bank.iter() {
+                sm.insert(k.clone(), (Arc::clone(&entry.raw), entry.bytes));
+                if let Some(ref c) = entry.spill_cache {
+                    sc.insert(k.clone(), Arc::clone(c));
+                }
+            }
+            (sm, sc)
+        } else {
+            let sm: HashMap<String, (SharedRawJson, usize)> = stored_values
+                .into_iter()
+                .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
+                .collect();
+            bank.retain(|k, _| sm.contains_key(k));
+            let mut sc = HashMap::new();
+            for (k, (raw, bytes)) in &sm {
+                let spill_cache = if crate::code_mode::store::is_spill_key(k) {
+                    let c = match bank.get(k) {
+                        Some(WorkerCachedStoreEntry {
+                            raw: prev_raw,
+                            spill_cache: Some(prev_cache),
+                            ..
+                        }) if prev_raw.get() == raw.get() => Arc::clone(prev_cache),
+                        _ => Arc::new(crate::code_mode::output::SpillDecodedCache::default()),
+                    };
+                    sc.insert(k.clone(), Arc::clone(&c));
+                    Some(c)
+                } else {
+                    None
+                };
+                bank.insert(
+                    k.clone(),
+                    WorkerCachedStoreEntry {
+                        rev: 0,
+                        raw: Arc::clone(raw),
+                        bytes: *bytes,
+                        spill_cache,
+                    },
+                );
+            }
+            (sm, sc)
         }
-        out
     };
 
     Ok(Some(RuntimeSpec {
         source,
         enabled_tools: Arc::new(enabled_tools),
         stored_values: stored_map,
+        store_revs: HashMap::new(),
         spill_caches,
         inputs,
         tool_surface,
@@ -692,7 +781,8 @@ pub fn run_worker() -> Result<()> {
 
     let mut out_sink = io::stdout();
     let mut out_buf = Vec::with_capacity(4096);
-    let spill_cache_bank = Arc::new(Mutex::new(WorkerSpillCacheMap::new()));
+    let spill_cache_bank = Arc::new(Mutex::new(WorkerStoreBank::new()));
+    let tools_bank: Arc<Mutex<WorkerToolsBank>> = Arc::new(Mutex::new(None));
 
     for cell_idx in 0..MAX_WORKER_REUSE_CELLS {
         let terminated_flag = Arc::new(AtomicBool::new(false));
@@ -703,6 +793,7 @@ pub fn run_worker() -> Result<()> {
         let ctrl_for_cell = Arc::clone(&ctrl);
         let term_for_cell = Arc::clone(&terminated_flag);
         let bank_for_cell = Arc::clone(&spill_cache_bank);
+        let tools_for_cell = Arc::clone(&tools_bank);
         let init_rx_ref = &init_rx;
 
         let run_res = catch_unwind(AssertUnwindSafe(move || {
@@ -719,6 +810,7 @@ pub fn run_worker() -> Result<()> {
                         init_rx_ref,
                         command_tx,
                         &bank_for_cell,
+                        &tools_for_cell,
                     )
                 },
                 event_sink,

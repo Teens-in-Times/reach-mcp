@@ -716,6 +716,17 @@ pub(super) fn load_versions_and_profiles(
     (versions, profiles)
 }
 
+/// O(1) partial-index probe checking whether any row in `telemetry_events` has `prior_saved_tok IS NULL`.
+pub(super) fn has_any_null_prior_saved_tok(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM telemetry_events WHERE prior_saved_tok IS NULL LIMIT 1);",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true)
+}
+
 pub(super) fn query_hero_for_range(
     conn: &Connection,
     min_ts_ms: Option<i64>,
@@ -736,45 +747,74 @@ pub(super) fn query_hero_for_range(
     );
 
     let mut hero = HeroMetrics::default();
+    let has_null_prior = has_any_null_prior_saved_tok(conn);
 
-    let ev_sql = format!(
-        "WITH sess_ranked AS (
-            SELECT
-                id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
-                inner_ops_count, turns_saved, raw_bytes, out_bytes, shell_saved_bytes,
-                ok, err_cat, recovered_prev,
-                COALESCE(
-                    prior_saved_tok,
-                    SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
-                        PARTITION BY sess_hash
-                        ORDER BY turn_idx ASC, id ASC
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                    ),
-                    0
-                ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+    // Index-direct fast path (`T-3`): when every row has `prior_saved_tok` populated (99.99%
+    // steady state), skip the full-table `WITH sess_ranked` window sort so SQLite scans only the
+    // matching `idx_te_ts` / `idx_te_ver_agent` range.
+    let ev_sql = if !has_null_prior {
+        format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
+                    WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
+                         AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'js_runtime')) THEN -1
+                    ELSE 0
+                END), 0),
+                COALESCE(SUM(inner_ops_count), 0),
+                COALESCE(SUM(turns_saved), 0),
+                COALESCE(SUM(raw_bytes), 0),
+                COALESCE(SUM(out_bytes), 0),
+                COALESCE(SUM(shell_saved_bytes), 0),
+                COALESCE(SUM(COALESCE(prior_saved_tok, 0) + (turns_saved * ctx_floor_tokens)), 0),
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN recovered_prev = 1 THEN 1 ELSE 0 END), 0)
             FROM telemetry_events
+            {};",
+            ev_clause.where_sql
         )
-        SELECT
-            COUNT(*),
-            COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE
-                WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
-                WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
-                     AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'js_runtime')) THEN -1
-                ELSE 0
-            END), 0),
-            COALESCE(SUM(inner_ops_count), 0),
-            COALESCE(SUM(turns_saved), 0),
-            COALESCE(SUM(raw_bytes), 0),
-            COALESCE(SUM(out_bytes), 0),
-            COALESCE(SUM(shell_saved_bytes), 0),
-            COALESCE(SUM(marginal_replay_tok), 0),
-            COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN recovered_prev = 1 THEN 1 ELSE 0 END), 0)
-        FROM sess_ranked
-        {};",
-        ev_clause.where_sql
-    );
+    } else {
+        format!(
+            "WITH sess_ranked AS (
+                SELECT
+                    id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
+                    inner_ops_count, turns_saved, raw_bytes, out_bytes, shell_saved_bytes,
+                    ok, err_cat, recovered_prev,
+                    COALESCE(
+                        prior_saved_tok,
+                        SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
+                            PARTITION BY sess_hash
+                            ORDER BY turn_idx ASC, id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ),
+                        0
+                    ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+                FROM telemetry_events
+            )
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE
+                    WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
+                    WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
+                         AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'js_runtime')) THEN -1
+                    ELSE 0
+                END), 0),
+                COALESCE(SUM(inner_ops_count), 0),
+                COALESCE(SUM(turns_saved), 0),
+                COALESCE(SUM(raw_bytes), 0),
+                COALESCE(SUM(out_bytes), 0),
+                COALESCE(SUM(shell_saved_bytes), 0),
+                COALESCE(SUM(marginal_replay_tok), 0),
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN recovered_prev = 1 THEN 1 ELSE 0 END), 0)
+            FROM sess_ranked
+            {};",
+            ev_clause.where_sql
+        )
+    };
 
     let mut shell_saved_bytes_total = 0u64;
     let mut signed_cells_ok: i64 = 0;

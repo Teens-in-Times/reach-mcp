@@ -45,9 +45,9 @@ impl<'a> WalkCtx<'a> {
         Self {
             src,
             lang,
-            symbols: Vec::new(),
-            qualified: Vec::new(),
-            def_lines: Vec::new(),
+            symbols: Vec::with_capacity((src.len() / 256).clamp(8, 256)),
+            qualified: Vec::with_capacity(8),
+            def_lines: Vec::with_capacity(8),
             truncated: false,
         }
     }

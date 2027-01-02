@@ -10,7 +10,7 @@ mod bucket;
 mod registry;
 
 pub(crate) use bucket::{MAX_SPILL_BYTES, MAX_SPILL_SLOTS, SpillCommit};
-use bucket::{SpillCacheMap, StoreValueMap};
+use bucket::{SpillCacheMap, StoreRevMap, StoreValueMap};
 pub use registry::StoreRegistry;
 
 use crate::code_mode::{common, output::SpillDecodedCache};
@@ -90,7 +90,7 @@ pub(crate) fn get_spill_with_cache(
 pub(super) fn snapshot_store_with_caches(
     stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
-) -> (StoreValueMap, SpillCacheMap) {
+) -> (StoreValueMap, StoreRevMap, SpillCacheMap) {
     registry::with_shard_touch_existing(stores, store_key, |b, gseq, gb| {
         b.snapshot_with_caches(gseq, gb)
     })
@@ -147,5 +147,69 @@ mod spill_tests {
         for i in 2..=total {
             assert!(snap.contains_key(&format!("_out_{i}")));
         }
+    }
+
+    #[test]
+    fn store_entry_revisions_stay_monotonic_across_principal_bucket_eviction() {
+        use crate::code_mode::types::MAX_STORE_BUCKETS_GLOBAL;
+
+        let stores = Arc::new(RwLock::new(StoreRegistry::default()));
+        let mk_raw = |s: &str| {
+            let raw = Arc::new(RawValue::from_string(s.to_owned()).expect("valid json"));
+            let len = raw.get().len();
+            (raw, len)
+        };
+
+        // 1. Seed a manual entry + a spill entry for "cred-aba" and capture their initial revs.
+        merge_store(
+            &stores,
+            "cred-aba",
+            vec![("k".into(), Some(mk_raw("\"v1\"")))],
+        );
+        let spill1_key = spill_text(&stores, "cred-aba", "spill-payload-1").expect("spill 1");
+        let (_, revs1, _) = snapshot_store_with_caches(&stores, "cred-aba");
+        let key_rev1 = *revs1.get("k").expect("k rev1");
+        let spill_rev1 = *revs1.get(&spill1_key).expect("spill rev1");
+        assert!(key_rev1 > 0 && spill_rev1 > 0);
+
+        // 2. Evict "cred-aba"'s PrincipalBucket by saturating StoreRegistry with other principals.
+        for i in 0..=(MAX_STORE_BUCKETS_GLOBAL + 2) {
+            merge_store(
+                &stores,
+                &format!("other-cred-{i}"),
+                vec![("x".into(), Some(mk_raw("1")))],
+            );
+        }
+        assert!(
+            !stores
+                .read()
+                .expect("read stores")
+                .contains_shard("cred-aba"),
+            "cred-aba shard must be evicted to exercise bucket recreation"
+        );
+
+        // 3. Re-create "cred-aba"'s bucket with the same key name and spill slot name (`_out_1`).
+        merge_store(
+            &stores,
+            "cred-aba",
+            vec![("k".into(), Some(mk_raw("\"v2\"")))],
+        );
+        let spill2_key = spill_text(&stores, "cred-aba", "spill-payload-2").expect("spill 2");
+        assert_eq!(
+            spill2_key, spill1_key,
+            "recreated bucket reuses _out_1 slot name, so monotonic rev is essential against ABA"
+        );
+        let (_, revs2, _) = snapshot_store_with_caches(&stores, "cred-aba");
+        let key_rev2 = *revs2.get("k").expect("k rev2");
+        let spill_rev2 = *revs2.get(&spill2_key).expect("spill rev2");
+
+        assert!(
+            key_rev2 > key_rev1,
+            "manual key revision must remain strictly monotonic after bucket eviction: {key_rev2} <= {key_rev1}"
+        );
+        assert!(
+            spill_rev2 > spill_rev1,
+            "spill revision must remain strictly monotonic after bucket eviction: {spill_rev2} <= {spill_rev1}"
+        );
     }
 }

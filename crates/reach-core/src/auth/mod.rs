@@ -436,7 +436,7 @@ impl Store {
         // even when `id` is absent so timing does not leak whether a credential ID exists.
         const DUMMY_SHA256: [u8; 64] = [b'0'; 64];
         let current_ts = now();
-        let digest = std::hint::black_box(crate::util::hash(token.as_bytes()));
+        let digest = std::hint::black_box(crate::util::hash_hex_stack(token.as_bytes()));
         let (expected_sha256, active, cred) = match self.credentials.get(id) {
             Some(c) => (
                 c.sha256.as_bytes(),
@@ -446,7 +446,7 @@ impl Store {
             None => (DUMMY_SHA256.as_slice(), false, None),
         };
         let hash_ok = bool::from(
-            std::hint::black_box(digest.as_bytes()).ct_eq(std::hint::black_box(expected_sha256)),
+            std::hint::black_box(digest.as_slice()).ct_eq(std::hint::black_box(expected_sha256)),
         );
         if !(std::hint::black_box(hash_ok) & std::hint::black_box(active)) {
             return None;

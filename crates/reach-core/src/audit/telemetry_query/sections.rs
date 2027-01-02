@@ -4,7 +4,8 @@
 use super::{
     AgentV2Rollup, ErrorBreakdownRow, IdiomAdoptionSummary, IdiomBarRow, ParamMatrixRow,
     SequenceMotifRow, TelemetryQueryFilter, TipRecoveryRow, TrendPoint, build_events_where,
-    build_rollups_where, empty_param_matrix, format_day_utc_ms, query_hero_for_range,
+    build_rollups_where, empty_param_matrix, format_day_utc_ms, has_any_null_prior_saved_tok,
+    query_hero_for_range,
 };
 use crate::audit::telemetry_v2::{
     IDIOM_CD, IDIOM_FENCE, IDIOM_HELP, IDIOM_INPUTS, IDIOM_LOAD, IDIOM_LOAD_SPILL,
@@ -47,37 +48,57 @@ pub(super) fn query_trend_series(
         };
 
         let mut by_hour: BTreeMap<i64, HourAcc> = BTreeMap::new();
-        let sql = format!(
-            "WITH sess_ranked AS (
-                SELECT
-                    id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
-                    inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
-                    COALESCE(
-                        prior_saved_tok,
-                        SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
-                            PARTITION BY sess_hash
-                            ORDER BY turn_idx ASC, id ASC
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                        ),
-                        0
-                    ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+        let has_null_prior = has_any_null_prior_saved_tok(conn);
+        let sql = if !has_null_prior {
+            format!(
+                "SELECT
+                    (ts_ms / 3600000) * 3600000 AS bucket_ts,
+                    strftime('%H:00', MAX(0, ts_ms) / 1000, 'unixepoch') AS lbl,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(inner_ops_count), 0),
+                    COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
+                    COALESCE(SUM(COALESCE(prior_saved_tok, 0) + (turns_saved * ctx_floor_tokens)), 0)
                 FROM telemetry_events
+                {}
+                GROUP BY bucket_ts
+                ORDER BY bucket_ts ASC;",
+                ev_clause.where_sql
             )
-            SELECT
-                (ts_ms / 3600000) * 3600000 AS bucket_ts,
-                strftime('%H:00', MAX(0, ts_ms) / 1000, 'unixepoch') AS lbl,
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(inner_ops_count), 0),
-                COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
-                COALESCE(SUM(marginal_replay_tok), 0)
-            FROM sess_ranked
-            {}
-            GROUP BY bucket_ts
-            ORDER BY bucket_ts ASC;",
-            ev_clause.where_sql
-        );
+        } else {
+            format!(
+                "WITH sess_ranked AS (
+                    SELECT
+                        id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
+                        inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
+                        COALESCE(
+                            prior_saved_tok,
+                            SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
+                                PARTITION BY sess_hash
+                                ORDER BY turn_idx ASC, id ASC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                            ),
+                            0
+                        ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+                    FROM telemetry_events
+                )
+                SELECT
+                    (ts_ms / 3600000) * 3600000 AS bucket_ts,
+                    strftime('%H:00', MAX(0, ts_ms) / 1000, 'unixepoch') AS lbl,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(inner_ops_count), 0),
+                    COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
+                    COALESCE(SUM(marginal_replay_tok), 0)
+                FROM sess_ranked
+                {}
+                GROUP BY bucket_ts
+                ORDER BY bucket_ts ASC;",
+                ev_clause.where_sql
+            )
+        };
         if let Ok(mut stmt) = conn.prepare(&sql)
             && let Ok(rows) = stmt.query_map(params_from_iter(ev_clause.params.iter()), |r| {
                 Ok((
@@ -204,36 +225,55 @@ pub(super) fn query_trend_series(
 
     // Daily buckets merging `telemetry_daily_rollups` + live `telemetry_events`.
     let mut by_day: BTreeMap<String, DayAcc> = BTreeMap::new();
-    let ev_sql = format!(
-        "WITH sess_ranked AS (
-            SELECT
-                id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
-                inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
-                COALESCE(
-                    prior_saved_tok,
-                    SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
-                        PARTITION BY sess_hash
-                        ORDER BY turn_idx ASC, id ASC
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                    ),
-                    0
-                ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+    let has_null_prior = has_any_null_prior_saved_tok(conn);
+    let ev_sql = if !has_null_prior {
+        format!(
+            "SELECT
+                strftime('%Y-%m-%d', MAX(0, ts_ms) / 1000, 'unixepoch') AS day_key,
+                MIN(ts_ms),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(inner_ops_count), 0),
+                COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
+                COALESCE(SUM(COALESCE(prior_saved_tok, 0) + (turns_saved * ctx_floor_tokens)), 0)
             FROM telemetry_events
+            {}
+            GROUP BY day_key;",
+            ev_clause.where_sql
         )
-        SELECT
-            strftime('%Y-%m-%d', MAX(0, ts_ms) / 1000, 'unixepoch') AS day_key,
-            MIN(ts_ms),
-            COUNT(*),
-            COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(inner_ops_count), 0),
-            COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
-            COALESCE(SUM(marginal_replay_tok), 0)
-        FROM sess_ranked
-        {}
-        GROUP BY day_key;",
-        ev_clause.where_sql
-    );
+    } else {
+        format!(
+            "WITH sess_ranked AS (
+                SELECT
+                    id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
+                    inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
+                    COALESCE(
+                        prior_saved_tok,
+                        SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
+                            PARTITION BY sess_hash
+                            ORDER BY turn_idx ASC, id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ),
+                        0
+                    ) + (turns_saved * ctx_floor_tokens) AS marginal_replay_tok
+                FROM telemetry_events
+            )
+            SELECT
+                strftime('%Y-%m-%d', MAX(0, ts_ms) / 1000, 'unixepoch') AS day_key,
+                MIN(ts_ms),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(inner_ops_count), 0),
+                COALESCE(SUM(MAX(0, raw_bytes - out_bytes) / 4), 0),
+                COALESCE(SUM(marginal_replay_tok), 0)
+            FROM sess_ranked
+            {}
+            GROUP BY day_key;",
+            ev_clause.where_sql
+        )
+    };
     if let Ok(mut stmt) = conn.prepare(&ev_sql)
         && let Ok(rows) = stmt.query_map(params_from_iter(ev_clause.params.iter()), |r| {
             Ok((
@@ -348,7 +388,7 @@ pub(super) fn query_errors_and_tips(
     min_ts: Option<i64>,
 ) -> (Vec<ErrorBreakdownRow>, Vec<TipRecoveryRow>) {
     let clause = build_events_where(
-        "",
+        "e.",
         min_ts,
         None,
         filter.version.as_deref(),
@@ -356,26 +396,28 @@ pub(super) fn query_errors_and_tips(
         filter.profile.as_deref(),
     );
     let extra_fail = if clause.where_sql.is_empty() {
-        "WHERE ok = 0 AND err_cat IS NOT NULL".to_owned()
+        "WHERE e.ok = 0 AND e.err_cat IS NOT NULL".to_owned()
     } else {
-        format!("{} AND ok = 0 AND err_cat IS NOT NULL", clause.where_sql)
+        format!(
+            "{} AND e.ok = 0 AND e.err_cat IS NOT NULL",
+            clause.where_sql
+        )
     };
     let err_sql = format!(
-        "WITH with_next AS (
+        "WITH filtered AS (
             SELECT
-                ts_ms, reach_version, profile_tag, agent_kind, ok,
-                err_cat, COALESCE(err_sub, 'other') AS err_sub, tip_emitted,
-                COALESCE(
-                    LEAD(recovered_prev) OVER (
-                        PARTITION BY sess_hash ORDER BY turn_idx ASC, id ASC
-                    ),
-                    0
-                ) AS next_rec
-            FROM telemetry_events
-        ),
-        filtered AS (
-            SELECT err_cat, err_sub, tip_emitted, next_rec
-            FROM with_next
+                e.err_cat AS err_cat,
+                COALESCE(e.err_sub, 'other') AS err_sub,
+                e.tip_emitted AS tip_emitted,
+                COALESCE((
+                    SELECT n.recovered_prev
+                    FROM telemetry_events n
+                    WHERE n.sess_hash = e.sess_hash
+                      AND (n.turn_idx, n.id) > (e.turn_idx, e.id)
+                    ORDER BY n.turn_idx ASC, n.id ASC
+                    LIMIT 1
+                ), 0) AS next_rec
+            FROM telemetry_events e
             {extra_fail}
         ),
         tip_ranked AS (
@@ -442,28 +484,30 @@ pub(super) fn query_errors_and_tips(
     }
 
     let extra_tip = if clause.where_sql.is_empty() {
-        "WHERE tip_emitted IS NOT NULL".to_owned()
+        "WHERE e.tip_emitted IS NOT NULL".to_owned()
     } else {
-        format!("{} AND tip_emitted IS NOT NULL", clause.where_sql)
+        format!("{} AND e.tip_emitted IS NOT NULL", clause.where_sql)
     };
     let tip_sql = format!(
-        "WITH with_next AS (
+        "WITH filtered_tips AS (
             SELECT
-                ts_ms, reach_version, profile_tag, agent_kind, tip_emitted,
-                COALESCE(
-                    LEAD(recovered_prev) OVER (
-                        PARTITION BY sess_hash ORDER BY turn_idx ASC, id ASC
-                    ),
-                    0
-                ) AS next_rec
-            FROM telemetry_events
+                e.tip_emitted AS tip_emitted,
+                COALESCE((
+                    SELECT n.recovered_prev
+                    FROM telemetry_events n
+                    WHERE n.sess_hash = e.sess_hash
+                      AND (n.turn_idx, n.id) > (e.turn_idx, e.id)
+                    ORDER BY n.turn_idx ASC, n.id ASC
+                    LIMIT 1
+                ), 0) AS next_rec
+            FROM telemetry_events e
+            {extra_tip}
         )
         SELECT
             tip_emitted,
             COUNT(*) AS cnt,
             COALESCE(SUM(CASE WHEN next_rec = 1 THEN 1 ELSE 0 END), 0) AS rec_cnt
-        FROM with_next
-        {extra_tip}
+        FROM filtered_tips
         GROUP BY tip_emitted
         ORDER BY cnt DESC, tip_emitted ASC;"
     );

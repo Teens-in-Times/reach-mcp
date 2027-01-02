@@ -177,8 +177,74 @@ pub(crate) fn compute_compression_ratio(raw_bytes: u64, out_bytes: u64) -> f64 {
     }
 }
 
+const KNOWN_INNER_OPS: [&str; 13] = [
+    "Read", "Glob", "Grep", "Shell", "ProcOpen", "ProcRead", "ProcSend", "Recover", "Info",
+    "Transfer", "Write", "Edit", "Delete",
+];
+
+#[inline]
+fn known_inner_op_index(op: &str) -> Option<usize> {
+    match op {
+        "Read" => Some(0),
+        "Glob" => Some(1),
+        "Grep" => Some(2),
+        "Shell" => Some(3),
+        "ProcOpen" => Some(4),
+        "ProcRead" => Some(5),
+        "ProcSend" => Some(6),
+        "Recover" => Some(7),
+        "Info" => Some(8),
+        "Transfer" => Some(9),
+        "Write" => Some(10),
+        "Edit" => Some(11),
+        "Delete" => Some(12),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn agent_index(agent: CodingAgentKind) -> usize {
+    match agent {
+        CodingAgentKind::Antigravity => 0,
+        CodingAgentKind::Codex => 1,
+        CodingAgentKind::ClaudeCode => 2,
+        CodingAgentKind::GeminiCli => 3,
+        CodingAgentKind::Cursor => 4,
+        CodingAgentKind::IdeAgent => 5,
+        CodingAgentKind::Generic => 6,
+    }
+}
+
+#[derive(Default)]
+struct AtomicInnerOpSlot {
+    ok_calls: AtomicU64,
+    ok_duration_ms: AtomicU64,
+    ok_max_duration_ms: AtomicU64,
+}
+
+impl AtomicInnerOpSlot {
+    #[inline]
+    fn record_ok(&self, duration_ms: u64) {
+        self.ok_calls.fetch_add(1, Ordering::Relaxed);
+        if duration_ms > 0 {
+            self.ok_duration_ms
+                .fetch_add(duration_ms, Ordering::Relaxed);
+            self.ok_max_duration_ms
+                .fetch_max(duration_ms, Ordering::Relaxed);
+        }
+    }
+
+    fn reset(&self) {
+        self.ok_calls.store(0, Ordering::Relaxed);
+        self.ok_duration_ms.store(0, Ordering::Relaxed);
+        self.ok_max_duration_ms.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct AtomicCounters {
+    fast_inner_ops: [AtomicInnerOpSlot; 13],
+    fast_agent_ok_ops: [AtomicU64; 7],
     cells_total: AtomicU64,
     cells_completed: AtomicU64,
     cells_failed: AtomicU64,
@@ -212,6 +278,8 @@ struct AtomicCounters {
 impl AtomicCounters {
     fn from_persisted(cm: &CodeModeStats, erg: &ErgonomicsStats, cell_saved: u64) -> Self {
         Self {
+            fast_inner_ops: std::array::from_fn(|_| AtomicInnerOpSlot::default()),
+            fast_agent_ok_ops: std::array::from_fn(|_| AtomicU64::new(0)),
             cells_total: AtomicU64::new(cm.cells_total),
             cells_completed: AtomicU64::new(cm.cells_completed),
             cells_failed: AtomicU64::new(cm.cells_failed),
@@ -314,6 +382,44 @@ impl AtomicCounters {
         self.proc_cursor_gap_events.store(0, Ordering::Relaxed);
         self.progress_notifications_sent.store(0, Ordering::Relaxed);
         self.policy_hook_denials.store(0, Ordering::Relaxed);
+        for slot in &self.fast_inner_ops {
+            slot.reset();
+        }
+        for c in &self.fast_agent_ok_ops {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn merged_inner_ops_and_agents(
+        &self,
+        base_ops: &BTreeMap<String, InnerOpStats>,
+        base_agents: &BTreeMap<CodingAgentKind, AgentTelemetryStats>,
+    ) -> (
+        BTreeMap<String, InnerOpStats>,
+        BTreeMap<CodingAgentKind, AgentTelemetryStats>,
+    ) {
+        let mut ops = base_ops.clone();
+        for (idx, &name) in KNOWN_INNER_OPS.iter().enumerate() {
+            let slot = &self.fast_inner_ops[idx];
+            let ok_calls = slot.ok_calls.load(Ordering::Relaxed);
+            if ok_calls > 0 {
+                let dur = slot.ok_duration_ms.load(Ordering::Relaxed);
+                let max_d = slot.ok_max_duration_ms.load(Ordering::Relaxed);
+                let entry = ops.entry(name.to_owned()).or_default();
+                entry.calls = entry.calls.saturating_add(ok_calls);
+                entry.total_duration_ms = entry.total_duration_ms.saturating_add(dur);
+                entry.max_duration_ms = entry.max_duration_ms.max(max_d);
+            }
+        }
+        let mut agents = base_agents.clone();
+        for kind in CodingAgentKind::ALL {
+            let ok_ops = self.fast_agent_ok_ops[agent_index(kind)].load(Ordering::Relaxed);
+            if ok_ops > 0 {
+                let entry = agents.entry(kind).or_default();
+                entry.inner_ops_total = entry.inner_ops_total.saturating_add(ok_ops);
+            }
+        }
+        (ops, agents)
     }
 }
 
@@ -395,12 +501,14 @@ impl TelemetryState {
         });
     }
 
-    fn snapshot(
+    fn snapshot_with_merged(
         &self,
         now: u64,
         code_mode: CodeModeStats,
         ergonomics: ErgonomicsStats,
         cell_saved_bytes: u64,
+        merged_inner_ops: BTreeMap<String, InnerOpStats>,
+        merged_by_agent: BTreeMap<CodingAgentKind, AgentTelemetryStats>,
     ) -> TelemetrySnapshot {
         let uptime_ms = now.saturating_sub(self.started_at_ms);
 
@@ -421,7 +529,7 @@ impl TelemetryState {
             total_calls = total_calls.saturating_add(s.calls);
             total_errors = total_errors.saturating_add(s.errors);
         }
-        for s in self.inner_ops.values() {
+        for s in merged_inner_ops.values() {
             total_calls = total_calls.saturating_add(s.calls);
             total_errors = total_errors.saturating_add(s.errors);
         }
@@ -441,7 +549,7 @@ impl TelemetryState {
         };
 
         let mut code_totals: BTreeMap<String, u64> = BTreeMap::new();
-        for op_stats in self.inner_ops.values() {
+        for op_stats in merged_inner_ops.values() {
             for (code, count) in &op_stats.error_codes {
                 let entry = code_totals.entry(code.clone()).or_insert(0);
                 *entry = entry.saturating_add(*count);
@@ -460,8 +568,7 @@ impl TelemetryState {
         let compression_savings_ratio =
             compute_compression_ratio(raw_output_bytes_total, output_bytes_total);
 
-        let by_agent = self
-            .by_agent
+        let by_agent = merged_by_agent
             .iter()
             .map(|(&kind, stats)| (kind, stats.to_snapshot()))
             .collect();
@@ -481,7 +588,7 @@ impl TelemetryState {
             started_at_ms: self.started_at_ms,
             uptime_ms,
             outer_tools: self.outer_tools.clone(),
-            inner_ops: self.inner_ops.clone(),
+            inner_ops: merged_inner_ops,
             code_mode,
             ergonomics,
             by_agent,
@@ -585,15 +692,18 @@ impl Telemetry {
         let e1 = self.reset_epoch.load(Ordering::Acquire);
         let state = lock_or_recover(&self.state);
         let (code_mode, ergonomics, cell_saved) = self.counters.snapshot_with_saved();
+        let (inner_ops, by_agent) = self
+            .counters
+            .merged_inner_ops_and_agents(&state.inner_ops, &state.by_agent);
         let snap = PersistedTelemetry {
             version: TELEMETRY_FILE_VERSION,
             updated_at_ms: now_ms(),
             outer_tools: state.outer_tools.clone(),
-            inner_ops: state.inner_ops.clone(),
+            inner_ops,
             code_mode,
             ergonomics,
             cell_digest_or_trunc_saved_bytes: cell_saved,
-            by_agent: state.by_agent.clone(),
+            by_agent,
             alias_rewrites_by_key: state.alias_rewrites_by_key.entries().to_vec(),
             unknown_fields_by_key: state.unknown_fields_by_key.entries().to_vec(),
         };
@@ -656,15 +766,29 @@ impl Telemetry {
         duration_ms: u64,
         error_code: Option<&str>,
     ) {
+        // Lock-free zero-allocation fast path for known inner primitives on success (`L-4`).
+        if ok && let Some(op_idx) = known_inner_op_index(op) {
+            self.counters
+                .inner_ops_total
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters.fast_inner_ops[op_idx].record_ok(duration_ms);
+            self.counters.fast_agent_ok_ops[agent_index(agent)].fetch_add(1, Ordering::Relaxed);
+            self.mark_dirty();
+            return;
+        }
         let mut state = lock_or_recover(&self.state);
         self.counters
             .inner_ops_total
             .fetch_add(1, Ordering::Relaxed);
-        state
-            .inner_ops
-            .entry(op.to_owned())
-            .or_default()
-            .record(ok, duration_ms, error_code);
+        if let Some(existing) = state.inner_ops.get_mut(op) {
+            existing.record(ok, duration_ms, error_code);
+        } else {
+            state
+                .inner_ops
+                .entry(op.to_owned())
+                .or_default()
+                .record(ok, duration_ms, error_code);
+        }
         let agent_entry = state.by_agent.entry(agent).or_default();
         agent_entry.inner_ops_total = agent_entry.inner_ops_total.saturating_add(1);
         if !ok {
@@ -998,7 +1122,17 @@ impl Telemetry {
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
         let state = lock_or_recover(&self.state);
         let (code_mode, ergonomics, cell_saved) = self.counters.snapshot_with_saved();
-        state.snapshot(now_ms(), code_mode, ergonomics, cell_saved)
+        let (inner_ops, by_agent) = self
+            .counters
+            .merged_inner_ops_and_agents(&state.inner_ops, &state.by_agent);
+        state.snapshot_with_merged(
+            now_ms(),
+            code_mode,
+            ergonomics,
+            cell_saved,
+            inner_ops,
+            by_agent,
+        )
     }
 
     pub(crate) fn reset(&self) {
