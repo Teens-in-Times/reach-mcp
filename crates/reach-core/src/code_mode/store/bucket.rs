@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(in crate::code_mode) type StoreValueMap = HashMap<String, (common::SharedRawJson, usize)>;
+pub(in crate::code_mode) type StoreRevMap = HashMap<String, u64>;
 pub(in crate::code_mode) type SpillCacheMap = HashMap<String, Arc<SpillDecodedCache>>;
 
 pub(crate) const MAX_SPILL_SLOTS: usize = 12;
@@ -18,6 +19,7 @@ pub(crate) const SPILL_TTL: Duration = Duration::from_secs(1800);
 
 #[derive(Clone)]
 pub(in crate::code_mode) struct SpillEntry {
+    pub(in crate::code_mode) rev: u64,
     pub(in crate::code_mode) key: String,
     pub(super) value: common::SharedRawJson,
     pub(super) bytes: usize,
@@ -27,6 +29,7 @@ pub(in crate::code_mode) struct SpillEntry {
 
 #[derive(Clone)]
 pub(in crate::code_mode) struct StoredEntry {
+    pub(in crate::code_mode) rev: u64,
     pub(super) value: common::SharedRawJson,
     pub(super) bytes: usize,
     pub(in crate::code_mode) seq: u64,
@@ -52,13 +55,15 @@ pub(in crate::code_mode) struct StoreBucket {
     pub(in crate::code_mode) spill_seq: u64,
 }
 
-/// Deterministic LRU bucket for `store()` / `load()` plus an isolated 4-slot `_out_N` spill ring.
+/// Deterministic LRU bucket for `store()` / `load()` plus an isolated 12-slot `_out_N` spill ring.
 #[derive(Default)]
 pub(in crate::code_mode) struct PrincipalBucket {
     pub(in crate::code_mode) entries: HashMap<String, StoredEntry>,
     pub(in crate::code_mode) total_bytes: usize,
     pub(in crate::code_mode) spill_bytes: usize,
     pub(in crate::code_mode) seq: u64,
+    /// Strictly monotonic entry revision generator (NEVER decremented on rollback, preventing ABA).
+    pub(in crate::code_mode) next_rev: u64,
     pub(super) last_touched: u64,
     pub(in crate::code_mode) spills: VecDeque<SpillEntry>,
     pub(in crate::code_mode) spill_seq: u64,
@@ -196,10 +201,13 @@ impl PrincipalBucket {
             }
         }
         self.spill_seq += 1;
+        self.next_rev += 1;
+        let rev = self.next_rev;
         let key = format!("_out_{}", self.spill_seq);
         self.spill_bytes = self.spill_bytes.saturating_add(bytes);
         self.add_global(global_bytes, bytes);
         self.spills.push_back(SpillEntry {
+            rev,
             key: key.clone(),
             value: Arc::clone(&raw),
             bytes,
@@ -294,21 +302,24 @@ impl PrincipalBucket {
         &mut self,
         gseq: u64,
         global_bytes: &AtomicUsize,
-    ) -> (StoreValueMap, SpillCacheMap) {
+    ) -> (StoreValueMap, StoreRevMap, SpillCacheMap) {
         self.last_touched = gseq;
         let _ = self.prune_expired_spills(global_bytes);
-        let mut out: HashMap<String, (common::SharedRawJson, usize)> = self
-            .entries
-            .iter()
-            .map(|(k, e)| (k.clone(), (Arc::clone(&e.value), e.bytes)))
-            .collect();
+        let cap = self.entries.len() + self.spills.len();
+        let mut out: HashMap<String, (common::SharedRawJson, usize)> = HashMap::with_capacity(cap);
+        let mut revs: HashMap<String, u64> = HashMap::with_capacity(cap);
+        for (k, e) in &self.entries {
+            out.insert(k.clone(), (Arc::clone(&e.value), e.bytes));
+            revs.insert(k.clone(), e.rev);
+        }
         let mut caches: HashMap<String, Arc<SpillDecodedCache>> =
             HashMap::with_capacity(self.spills.len());
         for sp in &self.spills {
             out.insert(sp.key.clone(), (Arc::clone(&sp.value), sp.bytes));
+            revs.insert(sp.key.clone(), sp.rev);
             caches.insert(sp.key.clone(), Arc::clone(&sp.cache));
         }
-        (out, caches)
+        (out, revs, caches)
     }
 
     pub(super) fn apply_deletes_only(
@@ -365,11 +376,14 @@ impl PrincipalBucket {
                     self.sub_global(global_bytes, delta);
                 }
             }
+            self.next_rev += 1;
+            let erev = self.next_rev;
             self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
             self.add_global(global_bytes, entry_bytes);
             self.entries.insert(
                 k,
                 StoredEntry {
+                    rev: erev,
                     value: v,
                     bytes: v_bytes,
                     seq: eseq,

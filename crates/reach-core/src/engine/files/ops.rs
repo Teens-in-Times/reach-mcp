@@ -1,15 +1,9 @@
-use super::{
-    delete_dir::delete_empty_dir_blocking,
-    occ::{implicit_occ_target, lookup_implicit_occ},
-};
+use super::{delete_dir::delete_empty_dir_blocking, occ::implicit_occ_target};
 use crate::{
-    engine::{
-        Context, Hand, WorkspaceCache, blocking, cancelled_failure, is_cancel_set, schedule::Work,
-    },
+    engine::{Context, WorkspaceCache, blocking, cancelled_failure, is_cancel_set, schedule::Work},
     error::{Code, Failure, Result},
     files as file_ops,
     operation::{DeleteArgs, GlobArgs, GrepArgs, Mutation, ReadArgs},
-    policy::Policy,
     results::{MutationReply, TaskOutput},
 };
 use std::path::Path;
@@ -119,14 +113,21 @@ impl Context<'_> {
         let req_cwd = a.cwd.clone();
         self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
             let res = if workspace_cache.is_enabled() {
-                file_ops::Search::Grep(&a).execute_with_cache(
+                file_ops::Search::Grep(&a).execute_with_caches(
                     cwd,
                     policy,
                     Some(&workspace_cache),
+                    Some(&snapshots),
                     cancel.as_deref(),
                 )?
             } else {
-                file_ops::search(cwd, file_ops::Search::Grep(&a), policy)?
+                file_ops::Search::Grep(&a).execute_with_caches(
+                    cwd,
+                    policy,
+                    None,
+                    Some(&snapshots),
+                    cancel.as_deref(),
+                )?
             };
             for (canon_path, full_sha) in &res.observed_hashes {
                 snapshots.record_observed_sha256_canonical(&principal.id, canon_path, full_sha);
@@ -144,41 +145,9 @@ impl Context<'_> {
         }
         let inv_kind = MutationInvalidationKind::of(&m);
         let is_edit = matches!(&m, Mutation::Edit(_));
-        let is_write = matches!(&m, Mutation::Write(_));
-        let implicit_occ_hit = if let Some((req_cwd, raw_path)) = implicit_occ_target(&m) {
-            let config = self.hand.config.clone();
-            let base_policy = self.hand.base_policy.clone();
-            let principal = self.principal.clone();
-            let default_cwd = self.default_cwd.map(Path::to_path_buf);
-            let snapshots = self.hand.snapshots.clone();
-            let req_cwd = req_cwd.map(Path::to_path_buf);
-            let raw_path = raw_path.to_owned();
-            blocking(move || {
-                let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                let cwd = Hand::resolve_cwd_blocking_with_mode(
-                    &config,
-                    &base_policy,
-                    req_cwd.as_deref(),
-                    default_cwd.as_deref(),
-                    &principal,
-                    Some(&policy),
-                    is_write,
-                )?;
-                Ok(lookup_implicit_occ(
-                    &raw_path,
-                    &cwd,
-                    &policy,
-                    &principal.id,
-                    &snapshots,
-                    is_write,
-                )
-                .is_some())
-            })
-            .await
-            .ok()
-        } else {
-            None
-        };
+        let occ_probe = implicit_occ_target(&m)
+            .is_some()
+            .then(|| std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)));
         let telemetry = self.hand.audit.telemetry().clone();
         let workspace_cache = self.hand.workspace_cache.clone();
         let res = self
@@ -191,6 +160,7 @@ impl Context<'_> {
                 internal_task_id: self.internal_task_id,
                 default_cwd: self.default_cwd.map(Path::to_path_buf),
                 cell_id: self.cell_id.clone(),
+                occ_probe: occ_probe.clone(),
             })
             .await;
         if let Ok(ref reply) = res {
@@ -202,9 +172,12 @@ impl Context<'_> {
                 Ok(MutationReply::Task(report))
                     if matches!(report.phase, crate::jobs::Phase::Failed { .. })
             );
-        match implicit_occ_hit {
-            Some(true) => telemetry.record_occ_cache_hit(),
-            Some(false) if failed => telemetry.record_occ_cache_miss(),
+        match occ_probe
+            .as_ref()
+            .map(|p| p.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            Some(2) => telemetry.record_occ_cache_hit(),
+            Some(1) if failed => telemetry.record_occ_cache_miss(),
             _ => {}
         }
         if let Err(ref e) = res

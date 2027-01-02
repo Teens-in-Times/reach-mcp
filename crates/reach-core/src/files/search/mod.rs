@@ -76,7 +76,19 @@ impl Search<'_> {
         workspace_cache: Option<&WorkspaceCache>,
         cancel: Option<&AtomicBool>,
     ) -> Result<SearchResult> {
-        search_with_cache(cwd, self, policy, workspace_cache, cancel)
+        search_with_caches(cwd, self, policy, workspace_cache, None, cancel)
+    }
+
+    /// Execute a `Glob` or `Grep` search sharing both `WorkspaceCache` and `SnapshotCache` (`OutlineLru`).
+    pub fn execute_with_caches(
+        self,
+        cwd: &Path,
+        policy: &Policy,
+        workspace_cache: Option<&WorkspaceCache>,
+        snapshot_cache: Option<&super::cache::SnapshotCache>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<SearchResult> {
+        search_with_caches(cwd, self, policy, workspace_cache, snapshot_cache, cancel)
     }
 }
 
@@ -117,6 +129,17 @@ pub fn search_with_cache(
     query: Search<'_>,
     policy: &Policy,
     workspace_cache: Option<&WorkspaceCache>,
+    cancel: Option<&AtomicBool>,
+) -> Result<SearchResult> {
+    search_with_caches(cwd, query, policy, workspace_cache, None, cancel)
+}
+
+pub fn search_with_caches(
+    cwd: &Path,
+    query: Search<'_>,
+    policy: &Policy,
+    workspace_cache: Option<&WorkspaceCache>,
+    snapshot_cache: Option<&super::cache::SnapshotCache>,
     cancel: Option<&AtomicBool>,
 ) -> Result<SearchResult> {
     let (pattern, path, filter, max, grep) = match query {
@@ -163,7 +186,16 @@ pub fn search_with_cache(
         }
         Some(a) => {
             let spec = compile_grep_spec(a, glob, max)?;
-            search_grep(cwd, &root, spec, policy, no_denied, active_cache, cancel)
+            search_grep(
+                cwd,
+                &root,
+                spec,
+                policy,
+                no_denied,
+                active_cache,
+                snapshot_cache,
+                cancel,
+            )
         }
     }
 }

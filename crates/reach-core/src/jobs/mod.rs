@@ -9,7 +9,7 @@ mod streams;
 mod tests;
 
 pub(crate) use crate::util::trim_incomplete_utf8_tail;
-pub use output::{clean_terminal_noise, decode_text_bytes};
+pub use output::{clean_terminal_noise, decode_text_bytes, decode_text_vec};
 #[cfg(test)]
 pub use record::State;
 pub use record::{

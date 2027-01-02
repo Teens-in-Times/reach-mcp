@@ -28,8 +28,18 @@ pub(super) enum ParentInitOut<'a> {
         version: &'static str,
         cell_seq: u64,
         source: &'a str,
-        enabled_tools: &'a RawValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enabled_tools: Option<&'a RawValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools_hash: Option<u64>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
         stored_values: Vec<(&'a str, &'a RawValue, usize)>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        store_upserts: Vec<(&'a str, u64, &'a RawValue, usize)>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        store_keep: Vec<(&'a str, u64)>,
+        #[serde(default)]
+        delta_store: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<(&'a str, &'a str)>,
         #[serde(default)]
@@ -46,8 +56,18 @@ pub(crate) enum ParentMsg {
         version: String,
         cell_seq: u64,
         source: String,
-        enabled_tools: Vec<ToolSpecEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled_tools: Option<Vec<ToolSpecEntry>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools_hash: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         stored_values: Vec<(String, Box<RawValue>, usize)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        store_upserts: Vec<(String, u64, Box<RawValue>, usize)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        store_keep: Vec<(String, u64)>,
+        #[serde(default)]
+        delta_store: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<(String, String)>,
         #[serde(default)]

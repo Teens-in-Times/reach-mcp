@@ -364,3 +364,94 @@ async fn perf13_small_http_json_skips_gzip_overhead() {
         "[PR-B bench] http_small_gzip_500 (500x GET /health with Accept-Encoding: gzip): {http_500_ms:.2} ms"
     );
 }
+
+#[tokio::test]
+async fn m1_worker_warm_spill_delta_sync_eliminates_multi_mib_retransmit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth_path = dir.path().join("credentials.json");
+    let mut store = Store::default();
+    let (_id, token) = store
+        .issue("delta-user", "ReadWriteAll", vec!["*".into()], Some(3600))
+        .expect("issue delta-user");
+    store.save(&auth_path).expect("save auth");
+    let principal = store.authenticate(&token).expect("auth");
+    let hand = Arc::new(Hand::open(test_config(dir.path(), auth_path)).expect("open hand"));
+    let cm = CodeMode::with_worker_exe(PathBuf::from(env!("CARGO_BIN_EXE_reach")));
+
+    // Populate 6 x 256 KiB spills (`_out_1`..`_out_6` = ~1.5 MiB) + 1 manual `store("k1", ...)` key.
+    for idx in 1..=6 {
+        let payload = format!("line-{idx}-{}", "x".repeat(250_000));
+        let key = cm
+            .spill_text(&principal.credential_id, &payload)
+            .expect("spill_text");
+        assert_eq!(key, format!("_out_{idx}"));
+    }
+
+    let first = cm
+        .execute(
+            hand.clone() as Arc<dyn CodeModeHost>,
+            principal.clone(),
+            false,
+            ExecArgs {
+                code: r#"store("k1", { v: 1 }); return load("_out_1").length + load("_out_6").length;"#
+                    .into(),
+                cwd: None,
+                yield_ms: Some(15_000),
+                max_output_tokens: Some(1_000),
+                inputs: InputsArg::default(),
+            },
+        )
+        .await
+        .expect("first cell");
+    let first_frame_bytes = cm.last_worker_init_frame_bytes();
+    assert!(
+        first_frame_bytes > 1_400_000,
+        "initial attach to fresh worker must transmit full 1.5 MiB spill ring (got {first_frame_bytes})"
+    );
+    assert!(
+        first
+            .items
+            .iter()
+            .any(|i| matches!(i, OutputItem::Text { text } if text.contains("500014"))),
+        "first cell must decode spilled entries: {:?}",
+        first.items
+    );
+
+    // Subsequent cell on the same warm worker must delta-sync ONLY `k1` (< 4 KiB frame) while
+    // retaining `_out_1`..`_out_6` in the worker store bank!
+    let t_warm = Instant::now();
+    for round in 0..10 {
+        let out = cm
+            .execute(
+                hand.clone() as Arc<dyn CodeModeHost>,
+                principal.clone(),
+                false,
+                ExecArgs {
+                    code: r#"return `${load("k1").v}:${load("_out_2").length}:${load("_out_5").length}`;"#
+                        .into(),
+                    cwd: None,
+                    yield_ms: Some(15_000),
+                    max_output_tokens: Some(1_000),
+                    inputs: InputsArg::default(),
+                },
+            )
+            .await
+            .expect("warm delta cell");
+        let frame_bytes = cm.last_worker_init_frame_bytes();
+        if round >= 1 {
+            assert!(
+                frame_bytes < 8_192,
+                "warm delta Init frame must stay < 8 KiB when no store/spill changed (round {round} got {frame_bytes} B)"
+            );
+        }
+        assert!(
+            out.items
+                .iter()
+                .any(|i| matches!(i, OutputItem::Text { text } if text.contains("1:250007:250007"))),
+            "warm worker must retain all prior spills and manual store keys across cells: {:?}",
+            out.items
+        );
+    }
+    let warm_10_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("[M-1 bench] 10 warm delta-synced cells with 1.5 MiB spill ring: {warm_10_ms:.2} ms");
+}

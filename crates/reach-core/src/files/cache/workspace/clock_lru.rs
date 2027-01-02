@@ -77,6 +77,7 @@ pub struct FileContentEntry {
     pub is_binary: bool,
     pub ref_count: AtomicU8,
     pub text: Arc<str>,
+    pub sha256: OnceLock<Arc<str>>,
     pub orig_path: Option<Arc<Path>>,
     pub cached_at_ns: u128,
 }
@@ -525,6 +526,7 @@ impl ContentLru {
                 entry.content_epoch = spec.content_epoch;
                 entry.is_binary = spec.is_binary;
                 entry.text = payload;
+                entry.sha256 = OnceLock::new();
                 if let Some(p) = spec.orig_path {
                     entry.orig_path = Some(Arc::from(p));
                 }
@@ -568,6 +570,7 @@ impl ContentLru {
             is_binary: spec.is_binary,
             ref_count: AtomicU8::new(0),
             text: payload,
+            sha256: OnceLock::new(),
             orig_path: spec.orig_path.map(Arc::from),
             cached_at_ns: now_ns,
         };
@@ -890,6 +893,40 @@ impl ContentShard {
         let guard = rwlock_read_or_recover(&self.lru);
         let entry = guard.map.get(key)?;
         (!entry.is_binary).then(|| Arc::clone(&entry.text))
+    }
+
+    /// Zero-syscall peek of `(text, lazy_sha256, canonical_orig_path)` for post-`grep` enrichment (`T-2`).
+    /// Computes SHA-256 outside the shard read lock on first observation and caches it in `OnceLock`.
+    pub(crate) fn peek_text_and_sha256_by_key(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<str>, Arc<str>, Option<Arc<Path>>)> {
+        let (text, existing_sha, orig_path, gen_num) = {
+            let guard = rwlock_read_or_recover(&self.lru);
+            let entry = guard.map.get(key)?;
+            if entry.is_binary {
+                return None;
+            }
+            (
+                Arc::clone(&entry.text),
+                entry.sha256.get().cloned(),
+                entry.orig_path.clone(),
+                entry.gen_num,
+            )
+        };
+        if let Some(sha) = existing_sha {
+            return Some((text, sha, orig_path));
+        }
+        let computed: Arc<str> = Arc::from(crate::util::hash(text.as_bytes()));
+        let guard = rwlock_read_or_recover(&self.lru);
+        if let Some(entry) = guard.map.get(key)
+            && !entry.is_binary
+            && entry.gen_num == gen_num
+        {
+            let sha = Arc::clone(entry.sha256.get_or_init(|| Arc::clone(&computed)));
+            return Some((text, sha, orig_path));
+        }
+        Some((text, computed, orig_path))
     }
 
     /// Deadline-bounded iteration over matching non-binary UTF-8 entries in this shard.

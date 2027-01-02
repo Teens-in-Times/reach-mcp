@@ -857,6 +857,21 @@ impl WorkspaceCache {
         })
     }
 
+    /// Zero-syscall peek of `(text, lazy_sha256, canonical_orig_path)` for `grep` post-processing (`T-2`).
+    pub(crate) fn peek_cached_text_and_sha256(
+        &self,
+        path: &Path,
+        trust: &SearchTrust,
+    ) -> Option<(Arc<str>, Arc<str>, Option<Arc<Path>>)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let effective_cs = trust.case_sensitive || self.inner.watchers.is_case_sensitive_file(path);
+        with_lru_key(path, effective_cs, |key| {
+            self.inner.shards[shard_index(key)].peek_text_and_sha256_by_key(key)
+        })
+    }
+
     /// Zero-syscall peek of a cached non-dirty `TreeRecord` covering `root` without watcher I/O.
     pub(crate) fn peek_cached_tree_entries(
         &self,

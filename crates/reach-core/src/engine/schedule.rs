@@ -2,7 +2,7 @@ use super::{
     Hand, blocking, cancelled_failure, cancelled_not_started,
     files::{
         MutationExecCtx, delete_if_exists_missing_receipt, execute_mutation_blocking,
-        plan_work_checked, scrub_write_only_receipt, validate_mutation_targets,
+        plan_work_checked, scrub_write_only_receipt, validate_and_probe_implicit_occ,
     },
     is_cancel_set,
     recover::ended_task,
@@ -87,6 +87,7 @@ impl Hand {
         work: Work,
         req_cwd: Option<PathBuf>,
         default_cwd: Option<PathBuf>,
+        occ_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
     ) -> Result<MutationReply> {
         let config = self.config.clone();
         let base_policy = self.base_policy.clone();
@@ -104,7 +105,15 @@ impl Hand {
                 Some(&policy),
                 matches!(work, Work::Mutation(Mutation::Write(_))),
             )?;
-            validate_mutation_targets(&work, &cwd, &policy)?;
+            if let Some(hit) =
+                validate_and_probe_implicit_occ(&work, &cwd, &policy, &principal.id, &snapshots)?
+                && let Some(ref slot) = occ_probe
+            {
+                slot.store(
+                    if hit { 2 } else { 1 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let can_read = principal.allows("Read");
             let plan = match &work {
                 Work::Mutation(Mutation::Edit(args))
@@ -174,11 +183,12 @@ impl Hand {
             internal_task_id,
             default_cwd,
             cell_id,
+            occ_probe,
         } = args;
         let (req_cwd, id, preview, wait) = work.options();
         if preview {
             return self
-                .preview_work(p.clone(), work, req_cwd, default_cwd)
+                .preview_work(p.clone(), work, req_cwd, default_cwd, occ_probe)
                 .await;
         }
         let config = Arc::clone(&self.config);
@@ -207,7 +217,15 @@ impl Hand {
                 Some(&policy),
                 matches!(work, Work::Mutation(Mutation::Write(_))),
             )?;
-            validate_mutation_targets(&work, &cwd, &policy)?;
+            if let Some(hit) =
+                validate_and_probe_implicit_occ(&work, &cwd, &policy, &principal.id, &snapshots)?
+                && let Some(ref slot) = occ_probe
+            {
+                slot.store(
+                    if hit { 2 } else { 1 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             if let Work::Recover { group_ids, .. } = &work {
                 for &gid in group_ids {
                     ended_task(&jobs, &principal.id, gid)?;
@@ -434,4 +452,5 @@ pub(super) struct SubmitWorkArgs<'a> {
     pub(super) internal_task_id: Option<Uuid>,
     pub(super) default_cwd: Option<PathBuf>,
     pub(super) cell_id: Option<String>,
+    pub(super) occ_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
 }

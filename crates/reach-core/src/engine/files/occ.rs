@@ -10,19 +10,6 @@ use crate::{
 };
 use std::path::Path;
 
-pub(in crate::engine) fn validate_mutation_targets(
-    work: &Work,
-    cwd: &Path,
-    policy: &Policy,
-) -> Result<()> {
-    if let Work::Mutation(m) = work {
-        for path in m.targets() {
-            policy.check_canonical_no_follow_leaf(&file_ops::resolve(cwd, path))?;
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn implicit_occ_target(m: &Mutation) -> Option<(Option<&Path>, &str)> {
     match m {
         Mutation::Edit(a) if a.expected_sha256.is_none() => {
@@ -45,7 +32,19 @@ pub(super) fn implicit_occ_target(m: &Mutation) -> Option<(Option<&Path>, &str)>
     }
 }
 
-pub(super) fn lookup_implicit_occ(
+pub(in crate::engine) fn lookup_implicit_occ_from_canon(
+    canon: &Path,
+    owner: &str,
+    snapshots: &file_ops::SnapshotCache,
+    require_exists: bool,
+) -> Option<String> {
+    if require_exists && std::fs::symlink_metadata(canon).is_err() {
+        return None;
+    }
+    snapshots.latest_sha256_canonical(owner, canon)
+}
+
+pub(in crate::engine) fn lookup_implicit_occ(
     raw_path: &str,
     cwd: &Path,
     policy: &Policy,
@@ -55,10 +54,42 @@ pub(super) fn lookup_implicit_occ(
 ) -> Option<String> {
     let resolved = file_ops::resolve(cwd, raw_path);
     let canon = policy.check_canonical_no_follow_leaf(&resolved).ok()?;
-    if require_exists && std::fs::symlink_metadata(&canon).is_err() {
-        return None;
+    lookup_implicit_occ_from_canon(&canon, owner, snapshots, require_exists)
+}
+
+/// Validate all mutation targets against `policy` while probing implicit OCC in the same pass (`T-1`).
+pub(in crate::engine) fn validate_and_probe_implicit_occ(
+    work: &Work,
+    cwd: &Path,
+    policy: &Policy,
+    owner: &str,
+    snapshots: &file_ops::SnapshotCache,
+) -> Result<Option<bool>> {
+    let Work::Mutation(m) = work else {
+        return Ok(None);
+    };
+    let probe_raw = implicit_occ_target(m).map(|(_, p)| p);
+    let is_write = matches!(m, Mutation::Write(_));
+    let mut probed_canon: Option<std::path::PathBuf> = None;
+    for path in m.targets() {
+        let canon = policy.check_canonical_no_follow_leaf(&file_ops::resolve(cwd, path))?;
+        if probed_canon.is_none()
+            && let Some(target_raw) = probe_raw
+            && Path::new(target_raw) == path
+        {
+            probed_canon = Some(canon);
+        }
     }
-    snapshots.latest_sha256_canonical(owner, &canon)
+    let Some(target_raw) = probe_raw else {
+        return Ok(None);
+    };
+    let hit = match probed_canon {
+        Some(ref canon) => {
+            lookup_implicit_occ_from_canon(canon, owner, snapshots, is_write).is_some()
+        }
+        None => lookup_implicit_occ(target_raw, cwd, policy, owner, snapshots, is_write).is_some(),
+    };
+    Ok(Some(hit))
 }
 
 fn with_implicit_occ<'a>(

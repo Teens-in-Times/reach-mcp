@@ -10,7 +10,7 @@ mod bucket;
 mod registry;
 
 pub(crate) use bucket::{MAX_SPILL_BYTES, MAX_SPILL_SLOTS, SpillCommit};
-use bucket::{SpillCacheMap, StoreValueMap};
+use bucket::{SpillCacheMap, StoreRevMap, StoreValueMap};
 pub use registry::StoreRegistry;
 
 use crate::code_mode::{common, output::SpillDecodedCache};
@@ -90,7 +90,7 @@ pub(crate) fn get_spill_with_cache(
 pub(super) fn snapshot_store_with_caches(
     stores: &Arc<RwLock<StoreRegistry>>,
     store_key: &str,
-) -> (StoreValueMap, SpillCacheMap) {
+) -> (StoreValueMap, StoreRevMap, SpillCacheMap) {
     registry::with_shard_touch_existing(stores, store_key, |b, gseq, gb| {
         b.snapshot_with_caches(gseq, gb)
     })

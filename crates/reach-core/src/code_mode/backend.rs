@@ -31,6 +31,14 @@ impl RuntimeBackend {
         "v8"
     }
 
+    pub(super) fn last_worker_init_frame_bytes(&self) -> usize {
+        match self {
+            Self::V8Worker(pool) => pool.last_init_frame_bytes(),
+            #[cfg(test)]
+            Self::V8InProcess => 0,
+        }
+    }
+
     pub(super) fn evict_idle(&self) {
         match self {
             Self::V8Worker(pool) => pool.evict_idle(),

@@ -705,7 +705,10 @@ impl ServerHandler for McpServer {
                 });
         }
         let text = if self.hand.config.advanced.redact_secrets {
-            crate::util::redact::redact_secrets(&text).into_owned()
+            match crate::util::redact::redact_secrets(&text) {
+                std::borrow::Cow::Borrowed(_) => text,
+                std::borrow::Cow::Owned(clean) => clean,
+            }
         } else {
             text
         };

@@ -151,6 +151,19 @@ pub fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Format a SHA-256 digest into a 64-byte lowercase ASCII hex buffer on the stack (zero heap allocation).
+#[inline]
+pub fn hash_hex_stack(bytes: &[u8]) -> [u8; 64] {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+    out
+}
+
 pub const SHORT_HASH_LEN: usize = 8;
 pub const WIRE_HASH_LEN: usize = 16;
 

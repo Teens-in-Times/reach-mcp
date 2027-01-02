@@ -1,10 +1,11 @@
 //! Output-stream secret redaction (PEM keys, JWTs, API tokens, URL/header credentials, and
 //! bounded high-entropy secret detection with false-positive guards for hex/SHA-256/UUID/paths).
 
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexSet};
 use std::{borrow::Cow, sync::LazyLock};
 
 struct RedactionPatterns {
+    any_known_set: RegexSet,
     pem_key: Regex,
     pem_key_truncated: Regex,
     jwt: Regex,
@@ -20,47 +21,98 @@ struct RedactionPatterns {
     auth_header: Regex,
     header_secret: Regex,
     kv_assign_secret: Regex,
-    high_entropy_candidate: Regex,
 }
 
 fn compile_static(pat: &str) -> Option<Regex> {
     Regex::new(pat).ok()
 }
 
+const fn build_high_entropy_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        t[b] = c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'_' | b'-');
+        b += 1;
+    }
+    t
+}
+
+const HIGH_ENTROPY_BYTE: [bool; 256] = build_high_entropy_table();
+
+#[inline]
+fn is_high_entropy_lead_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'\'' | b'"' | b'`' | b'=' | b':' | b',' | b'(' | b'{' | b'['
+        )
+}
+
+#[inline]
+fn is_high_entropy_trail_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']'
+        )
+}
+
 static PATTERNS: LazyLock<Option<RedactionPatterns>> = LazyLock::new(|| {
+    const P_PEM: &str =
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----";
+    const P_PEM_TRUNC: &str = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*";
+    const P_JWT: &str =
+        r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b";
+    const P_REACH: &str = r"\breach_[0-9a-fA-F]{32}\.[0-9a-fA-F]{64}\b";
+    const P_GITHUB: &str = r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{12,}\b";
+    const P_SK: &str = r"\bsk[-_](?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}\b";
+    const P_NPM: &str = r"\bnpm_[A-Za-z0-9_-]{12,}\b";
+    const P_SLACK: &str = r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b";
+    const P_GOOGLE: &str = r"\bAIza[0-9A-Za-z_-]{20,}\b";
+    const P_AWS: &str = r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b";
+    const P_URL: &str = r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|smtps?|ftps?)://)([^/\s@]*:[^/\s@]+|[^/\s@:]{6,})@";
+    const P_QUERY: &str = r#"(?i)([?&](?:token|access_token|api_key|apikey|secret|password|csrf|auth)=)([^&\s#'"]+)"#;
+    const P_AUTH: &str = r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{8,})";
+    const P_HEADER: &str = r#"(?i)(["']?(?:x-(?:antigravity|codeium)-csrf-token|authorization|x-api-key)["']?\s*[:=]\s*)("(?:\\.|[^"\\\n]){4,}"|'(?:\\.|[^'\\\n]){4,}'|(?:[A-Za-z][A-Za-z0-9_-]{1,20}[ \t]+)?[^\s,;'"}\]]{4,})"#;
+    const P_KV: &str = r##"(?i)(["']?\b([A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|CSRF[_-]?TOKEN)[A-Za-z0-9_-]*)\b["']?\s*[:=]\s*)((?:b|r#*)?"(?:\\.|[^"\\\n]){4,}"#*|(?:b)?'(?:\\.|[^'\\\n]){4,}'|[^\s'"`;,}{)\]]{6,})"##;
+
+    let any_known_set = RegexSet::new([
+        P_PEM,
+        P_PEM_TRUNC,
+        P_JWT,
+        P_REACH,
+        P_GITHUB,
+        P_SK,
+        P_NPM,
+        P_SLACK,
+        P_GOOGLE,
+        P_AWS,
+        P_URL,
+        P_QUERY,
+        P_AUTH,
+        P_HEADER,
+        P_KV,
+    ])
+    .ok()?;
+
     Some(RedactionPatterns {
-        pem_key: compile_static(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        )?,
-        pem_key_truncated: compile_static(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*")?,
-        jwt: compile_static(
-            r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b",
-        )?,
-        reach_token: compile_static(r"\breach_[0-9a-fA-F]{32}\.[0-9a-fA-F]{64}\b")?,
-        github_token: compile_static(r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{12,}\b")?,
-        sk_key: compile_static(
-            r"\bsk[-_](?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}\b",
-        )?,
-        npm_token: compile_static(r"\bnpm_[A-Za-z0-9_-]{12,}\b")?,
-        slack_token: compile_static(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")?,
-        google_api_key: compile_static(r"\bAIza[0-9A-Za-z_-]{20,}\b")?,
-        aws_key: compile_static(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")?,
-        url_creds: compile_static(
-            r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|smtps?|ftps?)://)([^/\s@]*:[^/\s@]+|[^/\s@:]{6,})@",
-        )?,
-        query_secret: compile_static(
-            r#"(?i)([?&](?:token|access_token|api_key|apikey|secret|password|csrf|auth)=)([^&\s#'"]+)"#,
-        )?,
-        auth_header: compile_static(
-            r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{8,})",
-        )?,
-        header_secret: compile_static(
-            r#"(?i)(["']?(?:x-(?:antigravity|codeium)-csrf-token|authorization|x-api-key)["']?\s*[:=]\s*)("(?:\\.|[^"\\\n]){4,}"|'(?:\\.|[^'\\\n]){4,}'|(?:[A-Za-z][A-Za-z0-9_-]{1,20}[ \t]+)?[^\s,;'"}\]]{4,})"#,
-        )?,
-        kv_assign_secret: compile_static(
-            r##"(?i)(["']?\b([A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|CSRF[_-]?TOKEN)[A-Za-z0-9_-]*)\b["']?\s*[:=]\s*)((?:b|r#*)?"(?:\\.|[^"\\\n]){4,}"#*|(?:b)?'(?:\\.|[^'\\\n]){4,}'|[^\s'"`;,}{)\]]{6,})"##,
-        )?,
-        high_entropy_candidate: compile_static(r#"(^|[\s'"`=:,({\[])([A-Za-z0-9+/=_-]{32,})"#)?,
+        any_known_set,
+        pem_key: compile_static(P_PEM)?,
+        pem_key_truncated: compile_static(P_PEM_TRUNC)?,
+        jwt: compile_static(P_JWT)?,
+        reach_token: compile_static(P_REACH)?,
+        github_token: compile_static(P_GITHUB)?,
+        sk_key: compile_static(P_SK)?,
+        npm_token: compile_static(P_NPM)?,
+        slack_token: compile_static(P_SLACK)?,
+        google_api_key: compile_static(P_GOOGLE)?,
+        aws_key: compile_static(P_AWS)?,
+        url_creds: compile_static(P_URL)?,
+        query_secret: compile_static(P_QUERY)?,
+        auth_header: compile_static(P_AUTH)?,
+        header_secret: compile_static(P_HEADER)?,
+        kv_assign_secret: compile_static(P_KV)?,
     })
 });
 
@@ -360,117 +412,139 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
 
     let mut cur: Cow<'_, str> = Cow::Borrowed(input);
 
-    macro_rules! apply_replace {
-        ($re:expr, $rep:expr) => {
-            if let Cow::Owned(next) = $re.replace_all(&cur, $rep) {
-                cur = Cow::Owned(next);
-            }
-        };
-    }
-
-    apply_replace!(pats.pem_key, "[REDACTED:PRIVATE_KEY]");
-    apply_replace!(pats.pem_key_truncated, "[REDACTED:PRIVATE_KEY]");
-    apply_replace!(pats.jwt, "[REDACTED:JWT]");
-    apply_replace!(pats.reach_token, "[REDACTED:REACH_TOKEN]");
-    apply_replace!(pats.github_token, "[REDACTED:GITHUB_TOKEN]");
-    apply_replace!(pats.sk_key, "[REDACTED:SK_KEY]");
-    apply_replace!(pats.npm_token, "[REDACTED:NPM_TOKEN]");
-    apply_replace!(pats.slack_token, "[REDACTED:SLACK_TOKEN]");
-    apply_replace!(pats.google_api_key, "[REDACTED:GOOGLE_API_KEY]");
-    apply_replace!(pats.aws_key, "[REDACTED:AWS_KEY]");
-    apply_replace!(pats.url_creds, "${1}[REDACTED]@");
-
-    if let Some(next) = replace_if_changed(&cur, &pats.query_secret, |caps| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let val = caps.get(2).map_or("", |m| m.as_str());
-        if val.starts_with("[REDACTED") {
-            None
-        } else {
-            Some(format!("{prefix}[REDACTED]"))
+    // Single-pass RegexSet pre-screen: 99.9% of plain code/JSON/log lines match none of the 15
+    // credential patterns and skip straight to the byte-table high-entropy scan. When any rule
+    // matches, run the exact ordered cascade on the matched rules so earlier replacements (e.g.
+    // JWT inside an Authorization header) mark `[REDACTED:...]` before generic header/KV rules.
+    let matched = pats.any_known_set.matches(input);
+    if matched.matched_any() {
+        macro_rules! apply_if {
+            ($idx:literal, $re:expr, $rep:expr) => {
+                if matched.matched($idx)
+                    && let Cow::Owned(next) = $re.replace_all(&cur, $rep)
+                {
+                    cur = Cow::Owned(next);
+                }
+            };
         }
-    }) {
-        cur = Cow::Owned(next);
-    }
 
-    if let Some(next) = replace_if_changed(&cur, &pats.auth_header, |caps| {
-        let scheme = caps.get(1).map_or("", |m| m.as_str());
-        let cred = caps.get(2).map_or("", |m| m.as_str());
-        if cred.starts_with("[REDACTED") || is_non_secret_auth_token(scheme, cred) {
-            None
-        } else {
-            Some(format!("{scheme} [REDACTED]"))
-        }
-    }) {
-        cur = Cow::Owned(next);
-    }
+        apply_if!(0, pats.pem_key, "[REDACTED:PRIVATE_KEY]");
+        apply_if!(1, pats.pem_key_truncated, "[REDACTED:PRIVATE_KEY]");
+        apply_if!(2, pats.jwt, "[REDACTED:JWT]");
+        apply_if!(3, pats.reach_token, "[REDACTED:REACH_TOKEN]");
+        apply_if!(4, pats.github_token, "[REDACTED:GITHUB_TOKEN]");
+        apply_if!(5, pats.sk_key, "[REDACTED:SK_KEY]");
+        apply_if!(6, pats.npm_token, "[REDACTED:NPM_TOKEN]");
+        apply_if!(7, pats.slack_token, "[REDACTED:SLACK_TOKEN]");
+        apply_if!(8, pats.google_api_key, "[REDACTED:GOOGLE_API_KEY]");
+        apply_if!(9, pats.aws_key, "[REDACTED:AWS_KEY]");
+        apply_if!(10, pats.url_creds, "${1}[REDACTED]@");
 
-    if let Some(next) = replace_if_changed(&cur, &pats.header_secret, |caps| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let val = caps.get(2).map_or("", |m| m.as_str());
-        let inner = strip_matching_quotes(val);
-        if inner.starts_with("[REDACTED")
-            || inner.contains("[REDACTED")
-            || inner.eq_ignore_ascii_case("bearer")
-            || inner.eq_ignore_ascii_case("basic")
-            || inner.eq_ignore_ascii_case("token")
-            || is_non_secret_code_value(val)
+        if matched.matched(11)
+            && let Some(next) = replace_if_changed(&cur, &pats.query_secret, |caps| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                let val = caps.get(2).map_or("", |m| m.as_str());
+                if val.starts_with("[REDACTED") {
+                    None
+                } else {
+                    Some(format!("{prefix}[REDACTED]"))
+                }
+            })
         {
-            None
-        } else {
-            Some(format!("{prefix}{}", redacted_preserving_quotes(val)))
+            cur = Cow::Owned(next);
         }
-    }) {
-        cur = Cow::Owned(next);
-    }
 
-    if let Some(next) = replace_if_changed(&cur, &pats.kv_assign_secret, |caps| {
-        let prefix = caps.get(1).map_or("", |m| m.as_str());
-        let key_name = caps.get(2).map_or("", |m| m.as_str());
-        let val = caps.get(3).map_or("", |m| m.as_str());
-        let inner = strip_matching_quotes(val);
-        let quoted = is_quoted_literal(val);
-        if inner.starts_with("[REDACTED")
-            || is_non_secret_key_name(key_name, quoted)
-            || is_non_secret_code_value(val)
+        if matched.matched(12)
+            && let Some(next) = replace_if_changed(&cur, &pats.auth_header, |caps| {
+                let scheme = caps.get(1).map_or("", |m| m.as_str());
+                let cred = caps.get(2).map_or("", |m| m.as_str());
+                if cred.starts_with("[REDACTED") || is_non_secret_auth_token(scheme, cred) {
+                    None
+                } else {
+                    Some(format!("{scheme} [REDACTED]"))
+                }
+            })
         {
-            None
-        } else {
-            Some(format!("{prefix}{}", redacted_preserving_quotes(val)))
+            cur = Cow::Owned(next);
         }
-    }) {
-        cur = Cow::Owned(next);
+
+        if matched.matched(13)
+            && let Some(next) = replace_if_changed(&cur, &pats.header_secret, |caps| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                let val = caps.get(2).map_or("", |m| m.as_str());
+                let inner = strip_matching_quotes(val);
+                if inner.starts_with("[REDACTED")
+                    || inner.contains("[REDACTED")
+                    || inner.eq_ignore_ascii_case("bearer")
+                    || inner.eq_ignore_ascii_case("basic")
+                    || inner.eq_ignore_ascii_case("token")
+                    || is_non_secret_code_value(val)
+                {
+                    None
+                } else {
+                    Some(format!("{prefix}{}", redacted_preserving_quotes(val)))
+                }
+            })
+        {
+            cur = Cow::Owned(next);
+        }
+
+        if matched.matched(14)
+            && let Some(next) = replace_if_changed(&cur, &pats.kv_assign_secret, |caps| {
+                let prefix = caps.get(1).map_or("", |m| m.as_str());
+                let key_name = caps.get(2).map_or("", |m| m.as_str());
+                let val = caps.get(3).map_or("", |m| m.as_str());
+                let inner = strip_matching_quotes(val);
+                let quoted = is_quoted_literal(val);
+                if inner.starts_with("[REDACTED")
+                    || is_non_secret_key_name(key_name, quoted)
+                    || is_non_secret_code_value(val)
+                {
+                    None
+                } else {
+                    Some(format!("{prefix}{}", redacted_preserving_quotes(val)))
+                }
+            })
+        {
+            cur = Cow::Owned(next);
+        }
     }
 
-    // High-entropy token pass (avoiding lookahead by checking trailing delimiter explicitly).
+    // Fast 256-byte lookup-table high-entropy token scan (replaces 16th regex DFA pass).
     let snapshot = cur.as_ref();
+    let bytes = snapshot.as_bytes();
+    let len = bytes.len();
     let mut out: Option<String> = None;
     let mut last_copied = 0usize;
-    for caps in pats.high_entropy_candidate.captures_iter(snapshot) {
-        let Some(tok_m) = caps.get(2) else {
-            continue;
-        };
-        let end = tok_m.end();
-        let next_ok = snapshot.as_bytes().get(end).is_none_or(|&b| {
-            b.is_ascii_whitespace()
-                || matches!(b, b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']')
-        });
-        if !next_ok {
-            continue;
-        }
-        let ctx_start = tok_m.start().saturating_sub(12);
-        let ctx_start = {
-            let mut s = ctx_start;
-            while s < tok_m.start() && !snapshot.is_char_boundary(s) {
-                s += 1;
+    let mut i = 0usize;
+    while i < len {
+        if HIGH_ENTROPY_BYTE[bytes[i] as usize] {
+            let lead_ok = i == 0 || is_high_entropy_lead_delim(bytes[i - 1]);
+            let start = i;
+            i += 1;
+            while i < len && HIGH_ENTROPY_BYTE[bytes[i] as usize] {
+                i += 1;
             }
-            s
-        };
-        let prefix_ctx = &snapshot[ctx_start..tok_m.start()];
-        if is_likely_high_entropy_secret(tok_m.as_str(), prefix_ctx) {
-            let buf = out.get_or_insert_with(|| String::with_capacity(snapshot.len()));
-            buf.push_str(&snapshot[last_copied..tok_m.start()]);
-            buf.push_str("[REDACTED:HIGH_ENTROPY]");
-            last_copied = end;
+            let end = i;
+            if lead_ok && end - start >= 32 {
+                let next_ok = end == len || is_high_entropy_trail_delim(bytes[end]);
+                if next_ok {
+                    let mut ctx_start = start.saturating_sub(12);
+                    while ctx_start < start && !snapshot.is_char_boundary(ctx_start) {
+                        ctx_start += 1;
+                    }
+                    let prefix_ctx = &snapshot[ctx_start..start];
+                    let tok = &snapshot[start..end];
+                    if is_likely_high_entropy_secret(tok, prefix_ctx) {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(snapshot.len()));
+                        buf.push_str(&snapshot[last_copied..start]);
+                        buf.push_str("[REDACTED:HIGH_ENTROPY]");
+                        last_copied = end;
+                    }
+                }
+            }
+        } else {
+            i += 1;
         }
     }
     if let Some(mut buf) = out {
@@ -608,5 +682,26 @@ mod tests {
         let bare = format!("printed token: reach_{}.{}", "a".repeat(32), "b".repeat(64));
         let scrubbed_bare = redact_secrets(&bare);
         assert_eq!(scrubbed_bare, "printed token: [REDACTED:REACH_TOKEN]");
+    }
+
+    #[test]
+    fn fast_regexset_and_byte_table_scan_borrows_512kib_clean_text_rapidly() {
+        let mut chunk = String::with_capacity(512 * 1024 + 256);
+        for i in 0..8_000 {
+            chunk.push_str(&format!(
+                "pub fn compute_metric_{i}(input: &str) -> usize {{ input.len() + {i} }} // sha=a3f5c8e90123456789abcdef01234567\n"
+            ));
+        }
+        assert!(chunk.len() >= 512 * 1024);
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            let out = redact_secrets(&chunk);
+            assert!(
+                matches!(out, Cow::Borrowed(_)),
+                "clean 512 KiB code corpus must borrow with zero allocation"
+            );
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        eprintln!("[C-1 bench] redact_secrets(512 KiB clean Rust corpus) avg: {avg_ms:.3} ms");
     }
 }

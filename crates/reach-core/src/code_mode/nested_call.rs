@@ -219,42 +219,13 @@ fn encode_image_reply(img: &crate::image::Image) -> serde_json::Result<String> {
 }
 
 async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply) {
-    let encoded_json = match &reply {
-        crate::results::Reply::Read(crate::files::ReadEntry::Image(img)) => encode_image_reply(img),
-        _ => serde_json::to_string(&reply),
-    };
-    let json_str = match encoded_json {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = call
-                .tx
-                .send_error(
-                    call.id.clone(),
-                    format!("Failed to serialize tool reply: {err}"),
-                    Some("internal".to_string()),
-                    None,
-                )
-                .await;
-            return;
+    let raw_res = match &reply {
+        crate::results::Reply::Read(crate::files::ReadEntry::Image(img)) => {
+            encode_image_reply(img).and_then(RawValue::from_string)
         }
+        _ => serde_json::value::to_raw_value(&reply),
     };
-    let reply_bytes = json_str.len();
-    if reply_bytes > common::MAX_TOOL_REPLY_BYTES {
-        let _ = call
-            .tx
-            .send_error(
-                call.id.clone(),
-                format!(
-                    "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
-                    common::MAX_TOOL_REPLY_BYTES
-                ),
-                Some("capacity_exceeded".to_string()),
-                None,
-            )
-            .await;
-        return;
-    }
-    let raw_val = match RawValue::from_string(json_str) {
+    let raw_val = match raw_res {
         Ok(v) => v,
         Err(err) => {
             let _ = call
@@ -269,6 +240,23 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
             return;
         }
     };
+    let reply_bytes = raw_val.get().len();
+    if reply_bytes > common::MAX_TOOL_REPLY_BYTES {
+        drop(raw_val);
+        let _ = call
+            .tx
+            .send_error(
+                call.id.clone(),
+                format!(
+                    "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
+                    common::MAX_TOOL_REPLY_BYTES
+                ),
+                Some("capacity_exceeded".to_string()),
+                None,
+            )
+            .await;
+        return;
+    }
     let kib = reply_bytes.div_ceil(1024).clamp(1, call.reply_budget_kib);
     lock_or_recover(&call.recorded_calls).push(crate::code_mode::telemetry::InnerToolCallStat {
         tool: call.op_name.clone(),

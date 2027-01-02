@@ -210,6 +210,7 @@ pub(crate) struct RuntimeSpec {
     pub source: String,
     pub enabled_tools: Arc<Vec<ToolSpecEntry>>,
     pub stored_values: HashMap<String, (SharedRawJson, usize)>,
+    pub store_revs: HashMap<String, u64>,
     pub spill_caches: HashMap<String, Arc<super::output::SpillDecodedCache>>,
     pub inputs: Vec<(String, String)>,
     pub tool_surface: crate::types::ToolSurface,

@@ -32,6 +32,21 @@ pub fn decode_text_bytes(bytes: &[u8]) -> (String, bool) {
     (String::from_utf8_lossy(bytes).into_owned(), true)
 }
 
+/// Zero-copy UTF-8 ownership transfer variant of `decode_text_bytes`.
+pub fn decode_text_vec(bytes: Vec<u8>) -> (String, bool) {
+    match String::from_utf8(bytes) {
+        Ok(s) => (s, false),
+        Err(err) => {
+            let raw = err.into_bytes();
+            #[cfg(windows)]
+            if let Some(decoded) = decode_windows_codepage(&raw) {
+                return (decoded, true);
+            }
+            (String::from_utf8_lossy(&raw).into_owned(), true)
+        }
+    }
+}
+
 #[cfg(windows)]
 fn decode_windows_codepage(bytes: &[u8]) -> Option<String> {
     const CP_ACP: u32 = 0;

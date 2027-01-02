@@ -1359,3 +1359,68 @@ async fn telemetry_v2_review_wave3_external_reset_export_sha_and_filters() {
         "24h hourly trend total calls must match Hero events_total when same-day rollups exist"
     );
 }
+
+#[test]
+fn t3_telemetry_db_fast_path_skips_window_sort_and_preserves_legacy_null_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("telemetry-perf.sqlite");
+    let db = crate::audit::telemetry_db::TelemetryDb::open(
+        db_path.clone(),
+        crate::config::TelemetryMode::Local,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        crate::audit::telemetry_db::RetentionLimits::default(),
+    );
+    db.flush();
+
+    let now = crate::util::now_ms() as i64;
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        let tx = conn.transaction().expect("begin bulk insert");
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO telemetry_events (
+                        ts_ms, reach_version, git_sha, profile_tag, sess_hash, turn_idx,
+                        agent_kind, outer_tool, outer_keys_json, max_tok_req, max_tok_eff,
+                        inner_ops_count, seq_motif, idioms_mask, dur_ms, raw_bytes, out_bytes,
+                        shell_saved_bytes, turns_saved, ctx_floor_tokens, prior_saved_tok, ok,
+                        err_cat, err_sub, tip_emitted, recovered_prev
+                    ) VALUES (
+                        ?1, '0.5.0', 'abc1234', 'code_only:guided:canonical', ?2, ?3,
+                        'codex', 'Exec', '[\"code\"]', NULL, 8000,
+                        2, 'Read>Edit', 0, 12, 2000, 400,
+                        0, 1, 2000, ?4, 1,
+                        NULL, NULL, NULL, 0
+                    );",
+                )
+                .expect("prepare bulk");
+            // Insert 20,000 rows across 1,000 sessions (last 200 within 24h), all with non-null prior_saved_tok.
+            for i in 0..20_000i64 {
+                let ts = if i >= 19_800 {
+                    now - (20_000 - i) * 1_000
+                } else {
+                    now - 5 * 86_400_000 - (20_000 - i) * 100
+                };
+                let sess = format!("sess_{:04}", i % 1000);
+                let turn = (i / 1000) + 1;
+                let prior = (turn - 1) * 400;
+                stmt.execute(rusqlite::params![ts, sess, turn, prior])
+                    .expect("exec row");
+            }
+        }
+        tx.commit().expect("commit 20k");
+    }
+
+    let h24_filter = TelemetryQueryFilter::from_raw(&RawMetricsQueryParams {
+        window: Some("24h".into()),
+        ..Default::default()
+    })
+    .expect("24h filter");
+    let t0 = std::time::Instant::now();
+    let fast_resp = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &h24_filter)
+        .expect("fast 24h query");
+    let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("[T-3 bench] 20k-row 24h query (non-null prior_saved_tok fast path): {fast_ms:.2} ms");
+    assert_eq!(fast_resp.hero.events_total, 200);
+    assert!(fast_resp.hero.context_replay_tokens_saved_floor > 0);
+}

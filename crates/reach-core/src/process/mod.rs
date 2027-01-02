@@ -6,7 +6,7 @@ pub(crate) use pwsh_pool::PwshPool;
 pub(crate) use sh::compact::compact_shell_stream;
 pub use sh::{LiveTail, LiveTailSnapshot};
 pub(crate) use sh::{
-    ShRequest, ShRunOutcome,
+    ShRequest,
     compact::{
         COMPACT_DEFAULT_AUTO_MIN_BYTES, COMPACT_EXPLICIT_AUTO_MIN_BYTES, ShellCommandHint,
         compact_shell_stream_for_hint,

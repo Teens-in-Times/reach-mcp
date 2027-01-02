@@ -122,6 +122,11 @@ impl CodeMode {
         )))
     }
 
+    #[doc(hidden)]
+    pub fn last_worker_init_frame_bytes(&self) -> usize {
+        self.backend.last_worker_init_frame_bytes()
+    }
+
     pub fn engine_name(&self) -> &'static str {
         self.backend.engine_name()
     }
@@ -494,6 +499,7 @@ impl CodeMode {
         let stage = CellStageTracker::new();
         let mut req_tx = Some(req_tx);
         let mut cell_id = String::new();
+        let mut live_active_ids = std::collections::HashSet::new();
         for attempt in 0..=64 {
             let cand = if attempt < 64 {
                 format!("c_{}", &Uuid::new_v4().simple().to_string()[..6])
@@ -533,6 +539,12 @@ impl CodeMode {
                     "Wait briefly for concurrent cells to finish, or call Wait({}) / Cancel({ id }) on unneeded cells.",
                 ));
             }
+            live_active_ids.extend(
+                cells
+                    .iter()
+                    .filter(|(_, h)| h.status() == CellStatus::Yielded)
+                    .map(|(id, _)| id.clone()),
+            );
             if let Some(tx) = req_tx.take() {
                 cell_id = cand;
                 cells.insert(
@@ -563,13 +575,6 @@ impl CodeMode {
             .or(principal.default_cwd.as_deref());
         let cwd_hash = twin::cwd_fingerprint(effective_cwd);
         let inputs_hash = twin::inputs_fingerprint(&inputs);
-        let live_active_ids: std::collections::HashSet<String> = {
-            let map = lock_or_recover(&self.cells);
-            map.iter()
-                .filter(|(_, h)| !h.req_tx.is_closed() && h.status() == CellStatus::Yielded)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
         let twin_id = {
             let mut idx = lock_or_recover(&self.twin_index);
             twin::check_and_register(
@@ -585,7 +590,7 @@ impl CodeMode {
             )
         };
 
-        let (initial_store, initial_spill_caches) =
+        let (initial_store, initial_store_revs, initial_spill_caches) =
             snapshot_store_with_caches(&self.stores, &store_key);
 
         let tool_surface = hand.resolve_tool_surface(&principal);
@@ -601,6 +606,7 @@ impl CodeMode {
                     source: parsed.code,
                     enabled_tools: specs,
                     stored_values: initial_store,
+                    store_revs: initial_store_revs,
                     spill_caches: initial_spill_caches,
                     inputs,
                     tool_surface,

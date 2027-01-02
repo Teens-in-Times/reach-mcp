@@ -20,7 +20,7 @@ use crate::util::lock_or_recover;
 use anyhow::{Context, Result, anyhow};
 use serde_json::value::RawValue;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
     sync::{
@@ -42,11 +42,15 @@ const WORKER_IDLE_TTL: Duration = Duration::from_secs(120);
 const MAX_WORKER_REUSE_AGE: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_WARM_SPAWNS: usize = 2;
 
+
+
 pub(super) struct WarmWorker {
     cmd_tx: tokio_mpsc::Sender<WriterCmd>,
     attach_tx: Option<std_mpsc::SyncSender<Option<AttachPayload>>>,
     stopper: Arc<dyn Fn() + Send + Sync>,
     is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    synced_revs: Arc<Mutex<HashMap<String, u64>>>,
+    synced_tools_hash: Arc<AtomicU64>,
     worker_gen: u64,
     owner: Option<String>,
     cells_used: usize,
@@ -207,6 +211,7 @@ pub(crate) struct WorkerPool {
     max_idle: usize,
     state: Mutex<PoolState>,
     ready_notify: tokio::sync::Notify,
+    last_init_bytes: AtomicU64,
 }
 
 impl WorkerPool {
@@ -223,7 +228,12 @@ impl WorkerPool {
                 last_acquire: None,
             }),
             ready_notify: tokio::sync::Notify::new(),
+            last_init_bytes: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn last_init_frame_bytes(&self) -> usize {
+        self.last_init_bytes.load(Ordering::Relaxed) as usize
     }
 
     fn is_closed(&self) -> bool {
@@ -443,7 +453,16 @@ impl Drop for WorkerPool {
     }
 }
 
-pub(super) fn internal_failure(msg: impl Into<String>) -> Failure {
+pub(super) fn nonzero_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn internal_failure(msg: impl Into<String>) -> Failure {
     Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
 }
 
@@ -458,41 +477,140 @@ pub(crate) async fn spawn_worker(
     inflight_output_bytes: Arc<std::sync::atomic::AtomicUsize>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
 ) -> std::result::Result<RuntimeSender, Failure> {
+    // Acquire the bound/fresh `WarmWorker` BEFORE encoding `Init` so we can delta-sync only
+    // new or modified `store()` / `_out_N` entries against this physical worker's `synced_revs` (`M-1`).
+    let warm = pool.acquire(&owner).await?;
     let cell_seq = NEXT_CELL_SEQ.fetch_add(1, Ordering::Relaxed);
     let inputs: Vec<(&str, &str)> = spec
         .inputs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let stored_values: Vec<(&str, &RawValue, usize)> = spec
-        .stored_values
+    let inputs_payload_bytes: usize = spec
+        .inputs
         .iter()
-        .map(|(k, (v, bytes))| (k.as_str(), v.as_ref().as_ref(), *bytes))
-        .collect();
-    let init_msg = ParentInitOut::Init {
-        protocol: PROTOCOL_VERSION,
-        version: env!("CARGO_PKG_VERSION"),
-        cell_seq,
-        source: &spec.source,
-        enabled_tools: enabled_tools_raw,
-        stored_values,
-        inputs,
-        tool_surface: spec.tool_surface,
-    };
-    let mut init_bytes = Vec::with_capacity(
-        256 + spec.source.len() + enabled_tools_raw.get().len() + spec.inputs.len() * 64,
-    );
-    encode_frame_into(&mut init_bytes, &init_msg, MAX_INIT_FRAME_BYTES).map_err(|e| {
-        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
-            Failure::invalid(format!(
-                "Encoded worker init payload is too large ({e}); reduce `code`, `inputs`, or persisted `store` size."
-            ))
-        } else {
-            internal_failure(format!("serialize worker init frame: {e}"))
-        }
-    })?;
+        .map(|(k, v)| k.len() + v.len() + 16)
+        .sum();
 
-    let warm = pool.acquire(&owner).await?;
+    let use_delta = spec.store_revs.len() == spec.stored_values.len();
+    let tools_hash = nonzero_fnv1a64(enabled_tools_raw.get().as_bytes());
+    let send_enabled_tools =
+        (warm.synced_tools_hash.load(Ordering::Relaxed) != tools_hash).then_some(enabled_tools_raw);
+    let tools_wire_len = send_enabled_tools.map_or(0, |raw| raw.get().len());
+    let init_bytes = if use_delta {
+        let mut store_upserts: Vec<(&str, u64, &RawValue, usize)> = Vec::new();
+        let mut store_keep: Vec<(&str, u64)> = Vec::with_capacity(spec.stored_values.len());
+        let mut upsert_payload_bytes = 0usize;
+        {
+            let known = lock_or_recover(&warm.synced_revs);
+            for (k, (v, bytes)) in &spec.stored_values {
+                let rev = spec.store_revs.get(k).copied().unwrap_or(0);
+                store_keep.push((k.as_str(), rev));
+                if rev == 0 || known.get(k.as_str()).copied() != Some(rev) {
+                    upsert_payload_bytes = upsert_payload_bytes
+                        .saturating_add(k.len())
+                        .saturating_add(v.get().len())
+                        .saturating_add(48);
+                    store_upserts.push((k.as_str(), rev, v.as_ref().as_ref(), *bytes));
+                }
+            }
+        }
+        let init_msg = ParentInitOut::Init {
+            protocol: PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION"),
+            cell_seq,
+            source: &spec.source,
+            enabled_tools: send_enabled_tools,
+            tools_hash: Some(tools_hash),
+            stored_values: Vec::new(),
+            store_upserts: store_upserts.clone(),
+            store_keep: store_keep.clone(),
+            delta_store: true,
+            inputs,
+            tool_surface: spec.tool_surface,
+        };
+        let est_cap = 320usize
+            .saturating_add(spec.source.len())
+            .saturating_add(tools_wire_len)
+            .saturating_add(inputs_payload_bytes)
+            .saturating_add(store_keep.len() * 32)
+            .saturating_add(upsert_payload_bytes);
+        let mut buf = Vec::with_capacity(est_cap.min(MAX_INIT_FRAME_BYTES + 8));
+        if let Err(e) = encode_frame_into(&mut buf, &init_msg, MAX_INIT_FRAME_BYTES) {
+            // Return the untouched `warm` worker to the pool on validation failure (e.g. oversized `code`).
+            let _ = pool.return_reusable(warm);
+            return Err(
+                if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
+                    Failure::invalid(format!(
+                        "Encoded worker init payload is too large ({e}); reduce `code`, `inputs`, or persisted `store` size."
+                    ))
+                } else {
+                    internal_failure(format!("serialize worker init frame: {e}"))
+                },
+            );
+        }
+        {
+            let mut known = lock_or_recover(&warm.synced_revs);
+            known.retain(|k, _| spec.store_revs.contains_key(k));
+            for (k, rev, _, _) in &store_upserts {
+                if *rev != 0 {
+                    known.insert((*k).to_owned(), *rev);
+                }
+            }
+        }
+        buf
+    } else {
+        let mut full_bytes = 0usize;
+        let stored_values: Vec<(&str, &RawValue, usize)> = spec
+            .stored_values
+            .iter()
+            .map(|(k, (v, bytes))| {
+                full_bytes = full_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.get().len())
+                    .saturating_add(32);
+                (k.as_str(), v.as_ref().as_ref(), *bytes)
+            })
+            .collect();
+        let init_msg = ParentInitOut::Init {
+            protocol: PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION"),
+            cell_seq,
+            source: &spec.source,
+            enabled_tools: send_enabled_tools,
+            tools_hash: Some(tools_hash),
+            stored_values,
+            store_upserts: Vec::new(),
+            store_keep: Vec::new(),
+            delta_store: false,
+            inputs,
+            tool_surface: spec.tool_surface,
+        };
+        let est_cap = 320usize
+            .saturating_add(spec.source.len())
+            .saturating_add(tools_wire_len)
+            .saturating_add(inputs_payload_bytes)
+            .saturating_add(full_bytes);
+        let mut buf = Vec::with_capacity(est_cap.min(MAX_INIT_FRAME_BYTES + 8));
+        if let Err(e) = encode_frame_into(&mut buf, &init_msg, MAX_INIT_FRAME_BYTES) {
+            let _ = pool.return_reusable(warm);
+            return Err(
+                if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
+                    Failure::invalid(format!(
+                        "Encoded worker init payload is too large ({e}); reduce `code`, `inputs`, or persisted `store` size."
+                    ))
+                } else {
+                    internal_failure(format!("serialize worker init frame: {e}"))
+                },
+            );
+        }
+        lock_or_recover(&warm.synced_revs).clear();
+        buf
+    };
+
+    warm.synced_tools_hash.store(tools_hash, Ordering::Relaxed);
+    pool.last_init_bytes
+        .store(init_bytes.len() as u64, Ordering::Relaxed);
     warm.attach(
         owner,
         cell_seq,

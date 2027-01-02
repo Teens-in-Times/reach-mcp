@@ -264,6 +264,9 @@ pub(crate) fn clean_piped_output(raw: &str) -> String {
         return stripped;
     }
     let normalized = stripped.replace("\r\n", "\n");
+    if !normalized.contains('\r') {
+        return normalized;
+    }
     let mut out = String::with_capacity(normalized.len());
     for chunk in normalized.split_inclusive('\n') {
         let (line, nl) = match chunk.strip_suffix('\n') {

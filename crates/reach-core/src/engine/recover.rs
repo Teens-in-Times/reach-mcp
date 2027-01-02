@@ -157,6 +157,7 @@ impl Context<'_> {
                     internal_task_id: self.internal_task_id,
                     default_cwd: self.default_cwd.map(Path::to_path_buf),
                     cell_id: self.cell_id.clone(),
+                    occ_probe: None,
                 })
                 .await?;
             invalidate_after_recovery(&workspace_cache, &reply);

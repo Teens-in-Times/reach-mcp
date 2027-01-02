@@ -381,6 +381,7 @@ fn scan_cached_tree_entries(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::files::search) fn search_grep(
     cwd: &Path,
     root: &Path,
@@ -388,6 +389,7 @@ pub(in crate::files::search) fn search_grep(
     policy: &Policy,
     no_denied: bool,
     workspace_cache: Option<&WorkspaceCache>,
+    snapshot_cache: Option<&crate::files::cache::SnapshotCache>,
     cancel: Option<&AtomicBool>,
 ) -> Result<SearchResult> {
     let max = spec.max;
@@ -479,6 +481,9 @@ pub(in crate::files::search) fn search_grep(
         overflow,
         !job.files_only && !job.include_symbols,
         !job.files_only && context_omitted,
+        workspace_cache,
+        &job.search_trust,
+        snapshot_cache,
     );
     Ok(SearchResult {
         root: crate::util::clean_path(root),
