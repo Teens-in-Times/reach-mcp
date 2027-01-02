@@ -227,7 +227,7 @@ impl AliasNeeds {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
         }
         if self.file_res && !skip.file_res {
-            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];seam_preview?:string;error?:Err};\n");
+            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];seam_preview?:string;impact_hint?:string;error?:Err};\n");
         }
         if self.shell_res && !skip.shell_res {
             out.push_str("type ShellRes={exit_code?:number;ok?:boolean;json?:()=>any;stdout?:string;raw_stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");

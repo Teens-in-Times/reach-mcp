@@ -397,6 +397,7 @@ mod tests {
                 content_epoch: epoch,
                 is_binary: false,
                 text: Some(Arc::from("test")),
+                orig_path: None,
             },
         );
     }

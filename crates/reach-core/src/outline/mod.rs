@@ -20,6 +20,7 @@ pub(crate) mod ast_kind;
 mod ast_walk;
 mod heuristic;
 mod resolve;
+pub mod sig_diff;
 
 use crate::{
     error::{Failure, Result},
@@ -35,6 +36,7 @@ pub use resolve::{enclosing_symbol_at_line, resolve_symbol_in};
 pub use resolve::{enclosing_symbol_with_span, upcoming_symbols_after_bounded};
 #[cfg(test)]
 use resolve::{expand_leading_docs, resolve_symbol};
+pub use sig_diff::{ChangedSymbol, detect_changed_signatures_until};
 
 pub(crate) const MAX_EXTRACTED_SYMBOLS: usize = 4096;
 

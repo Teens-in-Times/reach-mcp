@@ -98,6 +98,34 @@ impl SnapshotCache {
             .clear_prev(owner, &normalize_cache_path(canon_path));
     }
 
+    /// Deadline-bounded zero-syscall snapshot of current owned in-memory files.
+    pub(crate) fn collect_current_owner_snapshots_until(
+        &self,
+        owner: &str,
+        deadline: std::time::Instant,
+    ) -> Vec<(PathBuf, Arc<CachedSnapshot>)> {
+        let raw = self.entries.collect_owner_snapshots_until(owner, deadline);
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut out = Vec::new();
+        for (idx, (path, snap, has_stamp)) in raw.into_iter().enumerate() {
+            if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
+                break;
+            }
+            if seen.contains(&path) {
+                continue;
+            }
+            let is_latest = match self.latest.get_latest(owner, &path) {
+                Some(lat) => lat == snap.sha256,
+                None => has_stamp,
+            };
+            if is_latest {
+                seen.insert(path.clone());
+                out.push((path, snap));
+            }
+        }
+        out
+    }
+
     pub fn invalidate_owner_path(&self, owner: &str, canon_path: &Path) {
         self.check_test_poison();
         let key_path = normalize_cache_path(&canonicalize_best_effort(canon_path));

@@ -391,6 +391,22 @@ impl TreeStore {
         rwlock_read_or_recover(&self.map).records.len()
     }
 
+    /// Zero-syscall peek of a non-dirty cached `TreeRecord` whose root equals or encloses `root_key`.
+    pub(crate) fn peek_covering_tree(&self, root_key: &str) -> Option<Arc<TreeRecord>> {
+        let guard = rwlock_read_or_recover(&self.map);
+        guard
+            .records
+            .values()
+            .rev()
+            .find(|rec| {
+                !rec.dirty.load(Ordering::Acquire)
+                    && !rec.key.no_ignore
+                    && rec.key.max_depth.is_none()
+                    && super::key_matches_or_inside(&rec.key.root, root_key)
+            })
+            .cloned()
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn has_no_ignore_tree(&self) -> bool {
         rwlock_read_or_recover(&self.map)

@@ -302,6 +302,8 @@ pub struct FileReceipt {
     pub edit_spans: Option<Vec<EditSpan>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -582,6 +584,7 @@ impl Change {
             line_delta,
             edit_spans,
             seam_preview,
+            impact_hint: None,
         })
     }
 }

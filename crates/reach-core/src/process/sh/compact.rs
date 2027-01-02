@@ -16,6 +16,8 @@ pub struct CompactOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputProfile {
     Cargo,
+    Tsc,
+    Go,
     NodeTest,
     Pytest,
     Git,
@@ -107,15 +109,23 @@ pub fn compact_shell_stream_for_hint(
 
     let preserve_warnings = is_linter_hint(hint);
     let profile = detect_profile_hint(hint, text);
-    let candidate = match profile {
+    let (candidate, did_diag_fold) = match profile {
         OutputProfile::Cargo => compact_cargo(text, exit_code),
-        OutputProfile::NodeTest => compact_node_test(text, exit_code),
-        OutputProfile::Pytest => compact_pytest(text, exit_code),
-        OutputProfile::Git => compact_git(text, preserve_warnings),
-        OutputProfile::Generic => compact_generic(text, preserve_warnings),
+        OutputProfile::Tsc => {
+            if exit_code.is_some_and(|c| c != 0) {
+                super::diag_fold::fold_tsc_output(text)
+            } else {
+                (compact_generic(text, preserve_warnings), false)
+            }
+        }
+        OutputProfile::Go => compact_go(text, exit_code, preserve_warnings),
+        OutputProfile::NodeTest => (compact_node_test(text, exit_code), false),
+        OutputProfile::Pytest => (compact_pytest(text, exit_code), false),
+        OutputProfile::Git => (compact_git(text, preserve_warnings), false),
+        OutputProfile::Generic => (compact_generic(text, preserve_warnings), false),
     };
 
-    if candidate.len() + 64 < orig_len {
+    if did_diag_fold || candidate.len() + 64 < orig_len {
         let saved = orig_len.saturating_sub(candidate.len());
         CompactOutcome {
             text: candidate,
@@ -319,7 +329,7 @@ fn normalize_cmd_name(tok: &str) -> String {
 }
 
 #[inline]
-fn contains_ascii_ci(hb: &[u8], nb_lower: &[u8]) -> bool {
+pub(super) fn contains_ascii_ci(hb: &[u8], nb_lower: &[u8]) -> bool {
     let Some(&b0) = nb_lower.first() else {
         return true;
     };
@@ -503,8 +513,24 @@ fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile 
                 .first()
                 .map(|s| normalize_cmd_name(s))
                 .unwrap_or_default();
-            if exe == "cargo" || text.contains("   Compiling ") || text.contains("test result: ") {
+            if matches!(exe.as_str(), "cargo" | "rustc")
+                || text.contains("   Compiling ")
+                || text.contains("test result: ")
+                || super::diag_fold::looks_like_rustc_diagnostics(text)
+            {
                 return OutputProfile::Cargo;
+            }
+            if matches!(exe.as_str(), "tsc" | "vue-tsc")
+                || (matches!(exe.as_str(), "npx" | "pnpm" | "yarn" | "bun")
+                    && argv[1..]
+                        .iter()
+                        .any(|a| matches!(normalize_cmd_name(a).as_str(), "tsc" | "vue-tsc")))
+                || super::diag_fold::looks_like_tsc_diagnostics(text)
+            {
+                return OutputProfile::Tsc;
+            }
+            if exe == "go" || super::diag_fold::looks_like_go_diagnostics(text) {
+                return OutputProfile::Go;
             }
             if exe == "pytest" || text.contains("==== test session starts ====") {
                 return OutputProfile::Pytest;
@@ -524,33 +550,174 @@ fn detect_profile_hint(hint: ShellCommandHint<'_>, text: &str) -> OutputProfile 
     }
 }
 
+fn any_command_stage(cmd: &str, mut pred: impl FnMut(&str, &[&str]) -> bool) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut stage_start = 0usize;
+    let mut i = 0usize;
+
+    let mut check_slice = |raw_stage: &str| -> bool {
+        let trimmed = raw_stage.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let raw_toks: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < raw_toks.len() {
+            let tok = raw_toks[idx];
+            if is_env_assignment(tok) || tok.starts_with("$env:") || matches!(tok, "&" | ".") {
+                idx += 1;
+                continue;
+            }
+            let exe = normalize_cmd_name(tok);
+            if matches!(
+                exe.as_str(),
+                "env"
+                    | "nohup"
+                    | "time"
+                    | "nice"
+                    | "timeout"
+                    | "sudo"
+                    | "npx"
+                    | "pnpx"
+                    | "bunx"
+                    | "uvx"
+            ) {
+                idx += 1;
+                while idx < raw_toks.len() && raw_toks[idx].starts_with('-') {
+                    let flag = raw_toks[idx];
+                    idx += 1;
+                    let takes_value = (exe == "timeout"
+                        && matches!(flag, "-k" | "-s" | "--kill-after" | "--signal"))
+                        || (exe == "nice" && matches!(flag, "-n" | "--adjustment"))
+                        || (exe == "sudo"
+                            && matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t"))
+                        || (exe == "env"
+                            && matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir"));
+                    if takes_value && idx < raw_toks.len() {
+                        idx += 1;
+                    }
+                }
+                if exe == "timeout"
+                    && idx < raw_toks.len()
+                    && raw_toks[idx]
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if matches!(exe.as_str(), "npm" | "pnpm" | "yarn" | "bun")
+                && let Some(&sub) = raw_toks.get(idx + 1)
+                && matches!(sub, "exec" | "dlx" | "x" | "run")
+                && let Some(&inner) = raw_toks.get(idx + 2)
+                && !inner.starts_with('-')
+            {
+                let inner_exe = normalize_cmd_name(inner);
+                if pred(&inner_exe, &raw_toks[idx + 3..]) {
+                    return true;
+                }
+            }
+            return pred(&exe, &raw_toks[idx + 1..]);
+        }
+        false
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'|' => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    if bytes.get(i + 1) == Some(&b'|') {
+                        i += 1;
+                    }
+                    stage_start = i + 1;
+                }
+                b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    i += 1;
+                    stage_start = i + 1;
+                }
+                b';' | b'\n' => {
+                    if check_slice(&cmd[stage_start..i]) {
+                        return true;
+                    }
+                    stage_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    check_slice(&cmd[stage_start..])
+}
+
+fn has_stage_exe(command_hint: &str, targets: &[&str]) -> bool {
+    any_command_stage(command_hint, |exe, _args| targets.contains(&exe))
+}
+
 fn detect_profile(command_hint: &str, text: &str) -> OutputProfile {
-    let cmd = command_hint.to_ascii_lowercase();
-    if cmd.contains("cargo ")
-        || cmd.starts_with("cargo")
+    if has_stage_exe(command_hint, &["cargo", "rustc"])
         || text.contains("   Compiling ")
         || text.contains("test result: ")
+        || super::diag_fold::looks_like_rustc_diagnostics(text)
     {
         return OutputProfile::Cargo;
     }
-    if cmd.contains("pytest") || text.contains("==== test session starts ====") {
+    if has_stage_exe(command_hint, &["tsc", "vue-tsc"])
+        || super::diag_fold::looks_like_tsc_diagnostics(text)
+    {
+        return OutputProfile::Tsc;
+    }
+    if has_stage_exe(command_hint, &["go"]) || super::diag_fold::looks_like_go_diagnostics(text) {
+        return OutputProfile::Go;
+    }
+    if any_command_stage(command_hint, |exe, args| {
+        matches!(exe, "pytest" | "py.test")
+            || ((exe.starts_with("python") || exe == "uv")
+                && args.iter().any(|a| normalize_cmd_name(a) == "pytest"))
+    }) || text.contains("==== test session starts ====")
+    {
         return OutputProfile::Pytest;
     }
-    if cmd.contains("vitest")
-        || cmd.contains("jest")
-        || cmd.contains("npm test")
-        || cmd.contains("node --test")
-        || text.contains("TAP version ")
+    if any_command_stage(command_hint, |exe, args| {
+        matches!(exe, "vitest" | "jest")
+            || (exe == "node" && args.contains(&"--test"))
+            || (matches!(exe, "npm" | "pnpm" | "yarn" | "bun")
+                && args.first().copied() == Some("test"))
+    }) || text.contains("TAP version ")
     {
         return OutputProfile::NodeTest;
     }
-    if cmd.starts_with("git ") || cmd.contains(" git ") {
+    if has_stage_exe(command_hint, &["git"]) {
         return OutputProfile::Git;
     }
     OutputProfile::Generic
 }
 
-fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
+fn compact_cargo(text: &str, exit_code: Option<i32>) -> (String, bool) {
     let mut kept: Vec<&str> = Vec::new();
     let mut compiled = 0usize;
     let mut passed_tests = 0usize;
@@ -586,7 +753,7 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
 
     // Never silently drop linker/build-script errors when cargo failed without a standard error line.
     if exit_code != Some(0) && !seen_first_error && kept.is_empty() {
-        return text.to_owned();
+        return (text.to_owned(), false);
     }
 
     let mut headers = Vec::with_capacity(2);
@@ -598,7 +765,64 @@ fn compact_cargo(text: &str, exit_code: Option<i32>) -> String {
             "[cargo: {passed_tests} passing test lines omitted]"
         ));
     }
-    join_headers_and_kept(&headers, &kept)
+
+    if exit_code.is_some_and(|c| c != 0) {
+        let (folded_body, did_fold) = super::diag_fold::fold_rustc_lines(&kept);
+        if did_fold {
+            if headers.is_empty() {
+                return (folded_body, true);
+            }
+            let mut out = headers.join("\n");
+            if !folded_body.is_empty() {
+                out.push('\n');
+                out.push_str(&folded_body);
+            }
+            return (out, true);
+        }
+    }
+    (join_headers_and_kept(&headers, &kept), false)
+}
+
+fn compact_go(text: &str, exit_code: Option<i32>, preserve_warnings: bool) -> (String, bool) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut passed_pkgs = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !is_real_error_line(trimmed)
+            && ((trimmed.starts_with("ok  \t") || trimmed.starts_with("ok \t"))
+                || (exit_code == Some(0) && trimmed.starts_with("?   \t")))
+        {
+            passed_pkgs += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    if exit_code != Some(0) && kept.is_empty() {
+        return (text.to_owned(), false);
+    }
+    let mut headers = Vec::with_capacity(1);
+    if passed_pkgs > 0 {
+        headers.push(format!("[go: {passed_pkgs} passing package lines omitted]"));
+    }
+    if exit_code.is_some_and(|c| c != 0) {
+        let (folded_body, did_fold) = super::diag_fold::fold_go_lines(&kept);
+        if did_fold {
+            if headers.is_empty() {
+                return (folded_body, true);
+            }
+            let mut out = headers.join("\n");
+            if !folded_body.is_empty() {
+                out.push('\n');
+                out.push_str(&folded_body);
+            }
+            return (out, true);
+        }
+    }
+    if passed_pkgs > 0 {
+        (join_headers_and_kept(&headers, &kept), false)
+    } else {
+        (compact_generic(text, preserve_warnings), false)
+    }
 }
 
 fn compact_node_test(text: &str, exit_code: Option<i32>) -> String {
@@ -861,6 +1085,15 @@ mod tests {
         assert!(is_exact_read_command("type README.md"));
         assert!(is_exact_read_command("findstr /n foo bar.txt"));
         assert!(!is_exact_read_command("echo \"a | cat b\""));
+        assert_eq!(
+            detect_profile("echo go", "hello world\n"),
+            OutputProfile::Generic
+        );
+        assert_eq!(
+            detect_profile("cd /srv/cargo && pytest -q", "1 passed in 0.1s\n"),
+            OutputProfile::Pytest
+        );
+        assert_eq!(detect_profile("npx tsc --noEmit", ""), OutputProfile::Tsc);
         assert!(!is_exact_read_command("git status"));
 
         // Structured argv preserves pipe characters inside regex args and spaces inside exe paths.

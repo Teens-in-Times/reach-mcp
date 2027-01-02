@@ -642,6 +642,7 @@ impl WorkspaceCache {
                     content_epoch: c_epoch,
                     is_binary,
                     text,
+                    orig_path: Some(path),
                 },
             ) && let Some((wid_chk, (pre_reset, pre_mut))) = pre_dw
                 && trust
@@ -843,6 +844,52 @@ impl WorkspaceCache {
         self.inner.trees.clear();
         self.inner.watchers.clear_case_cache();
         rwlock_write_or_recover(&self.inner.outside_ignore_sigs).clear();
+    }
+
+    /// Zero-syscall peek of an already-cached UTF-8 text entry for passive `edit` impact scanning.
+    pub(crate) fn peek_cached_text(&self, path: &Path) -> Option<Arc<str>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let cs = !cfg!(any(windows, target_os = "macos"));
+        with_lru_key(path, cs, |key| {
+            self.inner.shards[shard_index(key)].peek_text_by_key(key)
+        })
+    }
+
+    /// Zero-syscall peek of a cached non-dirty `TreeRecord` covering `root` without watcher I/O.
+    pub(crate) fn peek_cached_tree_entries(
+        &self,
+        root: &Path,
+    ) -> Option<Arc<Vec<CachedFileEntry>>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let cs = !cfg!(any(windows, target_os = "macos"));
+        let root_key = normalize_path_key(root, cs);
+        self.inner
+            .trees
+            .peek_covering_tree(&root_key)
+            .map(|rec| Arc::clone(&rec.entries))
+    }
+
+    /// Iterate cached non-binary UTF-8 text entries across all 16 shards within `deadline`
+    /// (releasing each shard read lock before invoking `visit`). Stops early when `deadline`
+    /// expires or `visit` returns `false`.
+    pub(crate) fn for_each_cached_text_until(
+        &self,
+        deadline: std::time::Instant,
+        mut accept_path: impl FnMut(&Path) -> bool,
+        mut visit: impl FnMut(Option<&Path>, &str, &Arc<str>) -> bool,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        for shard in self.inner.shards.iter() {
+            if !shard.for_each_text_until(deadline, &mut accept_path, &mut visit) {
+                return;
+            }
+        }
     }
 
     /// Return aggregated hit/miss/byte/entry metrics across all 16 shards, trees, and watchers.

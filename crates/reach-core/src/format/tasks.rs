@@ -109,6 +109,11 @@ fn render_file_receipt(out: &mut String, f: &FileReceipt) {
             out.push_str("[diff truncated]\n");
         }
     }
+    if let Some(ref impact) = f.impact_hint
+        && !impact.is_empty()
+    {
+        let _ = writeln!(out, "[impact] {impact}");
+    }
 }
 
 pub(super) fn render_receipt(out: &mut String, r: &Receipt) {
