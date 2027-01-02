@@ -604,19 +604,28 @@ fn rewrite_diag_fold_spill_placeholder(
     spill_key: Option<&str>,
     is_stderr: bool,
 ) {
-    if !stream.contains("load(\"_out_N\")") {
+    if !stream.contains("[compact: omitted ") || !stream.contains("load(\"_out_N\")") {
         return;
     }
-    *stream = match (spill_key, is_stderr) {
-        (Some(key), true) => {
-            stream.replace("raw_stdout / load(\"_out_N\")", &format!("load(\"{key}\")"))
+    let mut out = String::with_capacity(stream.len() + 32);
+    for seg in stream.split_inclusive('\n') {
+        if seg.starts_with("[compact: omitted ") && seg.contains("load(\"_out_N\")") {
+            let rewritten = match (spill_key, is_stderr) {
+                (Some(key), true) => {
+                    seg.replace("raw_stdout / load(\"_out_N\")", &format!("load(\"{key}\")"))
+                }
+                (Some(key), false) => seg.replace("load(\"_out_N\")", &format!("load(\"{key}\")")),
+                (None, _) => seg.replace(
+                    "; full output in raw_stdout / load(\"_out_N\")",
+                    "; full output truncated",
+                ),
+            };
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(seg);
         }
-        (Some(key), false) => stream.replace("load(\"_out_N\")", &format!("load(\"{key}\")")),
-        (None, _) => stream.replace(
-            "; full output in raw_stdout / load(\"_out_N\")",
-            "; full output truncated",
-        ),
-    };
+    }
+    *stream = out;
 }
 
 fn apply_inline_stream_limit(
@@ -720,4 +729,27 @@ fn validate_sh_args(a: &ShellArgs) -> Result<()> {
         return Err(Failure::invalid("stdin exceeds 256 KiB"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod diag_fold_rewrite_tests {
+    use super::rewrite_diag_fold_spill_placeholder;
+
+    #[test]
+    fn rewrite_only_mutates_compact_omitted_lines() {
+        let mut s = concat!(
+            "448 | let msg = \"load(\\\"_out_N\\\")\";\n",
+            "[compact: omitted 2 cascading error(s) in src/a.rs; full output in raw_stdout / load(\"_out_N\")]\n",
+        )
+        .to_owned();
+        rewrite_diag_fold_spill_placeholder(&mut s, Some("_out_7"), true);
+        assert!(
+            s.contains("448 | let msg = \"load(\\\"_out_N\\\")\";\n"),
+            "{s}"
+        );
+        assert!(
+            s.contains("[compact: omitted 2 cascading error(s) in src/a.rs; full output in load(\"_out_7\")]\n"),
+            "{s}"
+        );
+    }
 }

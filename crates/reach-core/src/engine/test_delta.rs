@@ -345,6 +345,25 @@ fn stage_tokens_invoke_test_runner(raw_toks: &[&str]) -> bool {
         ) {
             idx += 1;
             while idx < raw_toks.len() && raw_toks[idx].starts_with('-') {
+                let flag = raw_toks[idx];
+                idx += 1;
+                let takes_value = (exe == "timeout"
+                    && matches!(flag, "-k" | "-s" | "--kill-after" | "--signal"))
+                    || (exe == "nice" && matches!(flag, "-n" | "--adjustment"))
+                    || (exe == "sudo"
+                        && matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t"))
+                    || (exe == "env" && matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir"));
+                if takes_value && idx < raw_toks.len() {
+                    idx += 1;
+                }
+            }
+            if exe == "timeout"
+                && idx < raw_toks.len()
+                && raw_toks[idx]
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+            {
                 idx += 1;
             }
             continue;
@@ -706,7 +725,8 @@ fn extract_pytest_counts(s: &str) -> Option<(u32, u32)> {
 
 fn try_parse_vitest(out_lines: &[String], err_lines: &[String]) -> Option<ParsedTestRun> {
     let mut summary: Option<(u32, u32)> = None;
-    let mut failed_names: Vec<String> = Vec::new();
+    let mut primary_names: Vec<String> = Vec::new();
+    let mut fallback_names: Vec<String> = Vec::new();
 
     for lines in [out_lines, err_lines] {
         for line in lines {
@@ -716,14 +736,15 @@ fn try_parse_vitest(out_lines: &[String], err_lines: &[String]) -> Option<Parsed
                 let rest = rest.trim();
                 if let Some((_, rhs)) = rest.split_once(" > ") {
                     let leaf = rhs.rsplit(" > ").next().unwrap_or(rhs).trim();
-                    push_unique_failed(&mut failed_names, leaf);
+                    push_unique_failed(&mut primary_names, leaf);
                 }
                 continue;
             }
             if let Some(rest) = t.strip_prefix("× ").or_else(|| t.strip_prefix("✕ ")) {
                 let clean_name = strip_trailing_duration_parens(rest);
                 if !clean_name.eq_ignore_ascii_case("failing tests:") {
-                    push_unique_failed(&mut failed_names, clean_name);
+                    let leaf = clean_name.rsplit(" > ").next().unwrap_or(clean_name).trim();
+                    push_unique_failed(&mut fallback_names, leaf);
                 }
                 continue;
             }
@@ -740,6 +761,11 @@ fn try_parse_vitest(out_lines: &[String], err_lines: &[String]) -> Option<Parsed
     }
 
     let (passed, failed) = summary?;
+    let failed_names = if !primary_names.is_empty() {
+        primary_names
+    } else {
+        fallback_names
+    };
     Some(ParsedTestRun {
         passed,
         failed,
@@ -749,7 +775,8 @@ fn try_parse_vitest(out_lines: &[String], err_lines: &[String]) -> Option<Parsed
 
 fn try_parse_jest(out_lines: &[String], err_lines: &[String]) -> Option<ParsedTestRun> {
     let mut summary: Option<(u32, u32)> = None;
-    let mut failed_names: Vec<String> = Vec::new();
+    let mut primary_names: Vec<String> = Vec::new();
+    let mut fallback_names: Vec<String> = Vec::new();
 
     for lines in [err_lines, out_lines] {
         for line in lines {
@@ -757,14 +784,14 @@ fn try_parse_jest(out_lines: &[String], err_lines: &[String]) -> Option<ParsedTe
             if let Some(rest) = t.strip_prefix("● ") {
                 let name = rest.trim();
                 if !name.eq_ignore_ascii_case("console") {
-                    push_unique_failed(&mut failed_names, name);
+                    push_unique_failed(&mut primary_names, name);
                 }
                 continue;
             }
             if let Some(rest) = t.strip_prefix("✕ ").or_else(|| t.strip_prefix("× ")) {
                 let clean_name = strip_trailing_duration_parens(rest);
                 if !clean_name.eq_ignore_ascii_case("failing tests:") {
-                    push_unique_failed(&mut failed_names, clean_name);
+                    push_unique_failed(&mut fallback_names, clean_name);
                 }
                 continue;
             }
@@ -779,6 +806,11 @@ fn try_parse_jest(out_lines: &[String], err_lines: &[String]) -> Option<ParsedTe
     }
 
     let (passed, failed) = summary?;
+    let failed_names = if !primary_names.is_empty() {
+        primary_names
+    } else {
+        fallback_names
+    };
     Some(ParsedTestRun {
         passed,
         failed,
@@ -790,9 +822,11 @@ fn try_parse_node_test(out_lines: &[String], err_lines: &[String]) -> Option<Par
     let mut pass_count: Option<u32> = None;
     let mut fail_count: Option<u32> = None;
     let mut saw_tests_header = false;
-    let mut failed_names: Vec<String> = Vec::new();
+    let mut primary_names: Vec<String> = Vec::new();
+    let mut fallback_names: Vec<String> = Vec::new();
 
     for lines in [out_lines, err_lines] {
+        let mut in_failing_section = false;
         for line in lines {
             let t = line.trim();
             // TAP: `not ok 2 - rejects expired token`
@@ -801,15 +835,19 @@ fn try_parse_node_test(out_lines: &[String], err_lines: &[String]) -> Option<Par
                 let name = after_num.strip_prefix('-').unwrap_or(after_num).trim();
                 let name = name.split(" # ").next().unwrap_or(name).trim();
                 if !name.is_empty() {
-                    push_unique_failed(&mut failed_names, name);
+                    push_unique_failed(&mut primary_names, name);
                 }
                 continue;
             }
-            // Spec reporter: `✖ rejects expired token (1.23ms)`
+            // Spec reporter: `✖ failing tests:` footer lists only leaf failing tests (not parent `describe` suites).
             if let Some(rest) = t.strip_prefix("✖ ").or_else(|| t.strip_prefix("× ")) {
                 let clean_name = strip_trailing_duration_parens(rest);
-                if !clean_name.eq_ignore_ascii_case("failing tests:") {
-                    push_unique_failed(&mut failed_names, clean_name);
+                if clean_name.eq_ignore_ascii_case("failing tests:") {
+                    in_failing_section = true;
+                } else if in_failing_section {
+                    push_unique_failed(&mut primary_names, clean_name);
+                } else {
+                    push_unique_failed(&mut fallback_names, clean_name);
                 }
                 continue;
             }
@@ -840,6 +878,11 @@ fn try_parse_node_test(out_lines: &[String], err_lines: &[String]) -> Option<Par
         }
     }
 
+    let failed_names = if !primary_names.is_empty() {
+        primary_names
+    } else {
+        fallback_names
+    };
     match (saw_tests_header, pass_count, fail_count) {
         (_, Some(p), Some(f)) => Some(ParsedTestRun {
             passed: p,
@@ -928,8 +971,8 @@ fn format_test_delta_hint(prev: &TestDeltaEntry, curr: &ParsedTestRun) -> String
 
     let names_complete = !prev.failed_names.is_empty()
         && !curr.failed_names.is_empty()
-        && (prev.failed as usize) <= prev.failed_names.len()
-        && (curr.failed as usize) <= curr.failed_names.len();
+        && (prev.failed as usize) == prev.failed_names.len()
+        && (curr.failed as usize) == curr.failed_names.len();
 
     let (fixed_count, regressed_count) = if names_complete {
         let fixed_by_name = prev
@@ -990,9 +1033,14 @@ fn build_capped_paren_list(
         return out;
     }
 
-    let eff_total = total_failed.max(names.len());
+    let capped_names = if total_failed > 0 && names.len() > total_failed {
+        &names[..total_failed]
+    } else {
+        names
+    };
+    let eff_total = total_failed.max(capped_names.len());
     let mut shown = 0usize;
-    for (idx, name) in names.iter().enumerate() {
+    for (idx, name) in capped_names.iter().enumerate() {
         let sep = if idx == 0 { "" } else { ", " };
         let remaining_after = eff_total.saturating_sub(idx + 1);
         let reserve = if remaining_after > 0 {
@@ -1341,14 +1389,16 @@ fn fingerprint_from_git_dirs(git_dir: &Path, common_dir: &Path) -> HeadFingerpri
         if !is_safe_git_ref_rel(ref_rel) {
             return HeadFingerprint::Invalid;
         }
-        let loose =
-            read_tiny_regular_file(&git_dir.join(ref_rel), MAX_GIT_REF_READ_BYTES).or_else(|| {
-                (common_dir != git_dir)
-                    .then(|| {
-                        read_tiny_regular_file(&common_dir.join(ref_rel), MAX_GIT_REF_READ_BYTES)
-                    })
-                    .flatten()
-            });
+        let loose = match try_read_safe_loose_ref(git_dir, ref_rel) {
+            Ok(Some(oid)) => Some(oid),
+            Ok(None) if common_dir != git_dir => match try_read_safe_loose_ref(common_dir, ref_rel)
+            {
+                Ok(oid_opt) => oid_opt,
+                Err(()) => return HeadFingerprint::Invalid,
+            },
+            Ok(None) => None,
+            Err(()) => return HeadFingerprint::Invalid,
+        };
         if let Some(oid) = loose {
             h.write(b"|oid:");
             h.write(oid.trim().as_bytes());
@@ -1363,6 +1413,34 @@ fn fingerprint_from_git_dirs(git_dir: &Path, common_dir: &Path) -> HeadFingerpri
     }
 
     HeadFingerprint::Repo(h.finish())
+}
+
+/// Read a loose ref under `base_dir/ref_rel` while rejecting any symlink/reparse-point
+/// intermediate directory segment (e.g. `.git/refs/heads`) or symlink leaf.
+fn try_read_safe_loose_ref(base_dir: &Path, ref_rel: &str) -> Result<Option<String>, ()> {
+    let mut segments = ref_rel.split('/').peekable();
+    let mut cur = base_dir.to_path_buf();
+    while let Some(seg) = segments.next() {
+        cur.push(seg);
+        if segments.peek().is_some() {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                        return Err(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    match changes::open_regular_read(&cur, true) {
+        Ok(f) => read_tiny_from_handle(f, MAX_GIT_REF_READ_BYTES)
+            .map(Some)
+            .ok_or(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 fn hash_packed_refs_meta(packed_path: &Path, h: &mut FnvHasher) {

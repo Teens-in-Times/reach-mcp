@@ -220,7 +220,7 @@ pub(crate) fn populate_edit_impact_hints_until(
 
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut uncached_from_tree: Vec<PathBuf> = Vec::new();
-    let mut had_covering_tree = false;
+    let mut uncovered_roots: Vec<PathBuf> = scan_roots.clone();
 
     // === Pass 1A: Pure-memory `SnapshotCache` first (so `TreeRecord` never wastes Pass 2 disk
     //              slots on files already resident in the caller's session snapshots) ===
@@ -263,13 +263,13 @@ pub(crate) fn populate_edit_impact_hints_until(
         && Instant::now() < deadline
         && !all_overflowed(&targets)
     {
-        let mut all_roots_covered_by_tree = !scan_roots.is_empty();
+        uncovered_roots.clear();
         for root in &scan_roots {
             if Instant::now() >= deadline || all_overflowed(&targets) {
-                break;
+                uncovered_roots.push(root.clone());
+                continue;
             }
             if let Some(entries) = ws.peek_cached_tree_entries(root) {
-                had_covering_tree = true;
                 for (idx, entry) in entries.iter().enumerate() {
                     if all_overflowed(&targets) || ((idx & 31) == 0 && Instant::now() >= deadline) {
                         break;
@@ -302,13 +302,13 @@ pub(crate) fn populate_edit_impact_hints_until(
                     }
                 }
             } else {
-                all_roots_covered_by_tree = false;
+                uncovered_roots.push(root.clone());
             }
         }
 
         // Only sweep `ContentShard`s when at least one `scan_root` lacked a covering `TreeRecord`;
         // pre-filter by ecosystem, root subpath, and policy BEFORE cloning `Arc`s under shard lock.
-        if !all_roots_covered_by_tree && Instant::now() < deadline && !all_overflowed(&targets) {
+        if !uncovered_roots.is_empty() && Instant::now() < deadline && !all_overflowed(&targets) {
             ws.for_each_cached_text_until(
                 deadline,
                 |candidate| {
@@ -344,34 +344,48 @@ pub(crate) fn populate_edit_impact_hints_until(
         && !all_overflowed(&targets)
         && deadline.saturating_duration_since(Instant::now()) > PASS2_MIN_REMAINING
     {
-        if had_covering_tree {
-            for path in uncached_from_tree {
-                if stats.uncached_opens >= MAX_UNCACHED_DISK_READS
-                    || Instant::now() >= deadline
-                    || all_overflowed(&targets)
-                {
-                    break;
-                }
-                let Some(eco) = Ecosystem::from_path(&path) else {
-                    continue;
-                };
-                // Re-verify canonical target against policy to block intermediate junction/symlink escapes.
-                let Ok(canon) = fs::canonicalize(&path) else {
-                    continue;
-                };
-                let canon_key = normalize_target_key(&canon);
-                if excluded_batch_keys.contains(&canon_key) || !policy.allows_walk(&canon) {
-                    continue;
-                }
-                stats.uncached_opens += 1;
-                if let Some(body) = read_bounded_utf8_no_follow(&path) {
-                    stats.scanned_files += 1;
-                    scan_buffer_for_targets(&path, eco, &body, &mut targets);
-                }
+        for path in uncached_from_tree {
+            if stats.uncached_opens >= MAX_UNCACHED_DISK_READS
+                || Instant::now() >= deadline
+                || all_overflowed(&targets)
+            {
+                break;
             }
-        } else {
+            // Pre-check leaf symlink/reparse point before canonicalization or slot accounting.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_meta(&meta) || !meta.is_file() {
+                continue;
+            }
+            let Some(eco) = Ecosystem::from_path(&path) else {
+                continue;
+            };
+            // Re-verify canonical target against policy to block intermediate junction/symlink escapes.
+            let Ok(canon) = fs::canonicalize(&path) else {
+                continue;
+            };
+            let norm_key = normalize_target_key(&path);
+            let canon_key = normalize_target_key(&canon);
+            if excluded_batch_keys.contains(&canon_key) || !policy.allows_walk(&canon) {
+                continue;
+            }
+            if canon_key != norm_key && !seen_keys.insert(canon_key) {
+                continue;
+            }
+            stats.uncached_opens += 1;
+            if let Some(body) = read_bounded_utf8_no_follow(&canon) {
+                stats.scanned_files += 1;
+                scan_buffer_for_targets(&path, eco, &body, &mut targets);
+            }
+        }
+        if !uncovered_roots.is_empty()
+            && stats.uncached_opens < MAX_UNCACHED_DISK_READS
+            && Instant::now() < deadline
+            && !all_overflowed(&targets)
+        {
             cold_bfs_scan(
-                &scan_roots,
+                &uncovered_roots,
                 policy,
                 &excluded_batch_keys,
                 &mut seen_keys,
@@ -478,7 +492,7 @@ fn cold_bfs_scan(
                 return;
             }
             let norm_key = normalize_target_key(&path);
-            if !seen_keys.insert(norm_key) {
+            if !seen_keys.insert(norm_key.clone()) {
                 continue;
             }
             let Ok(canon) = fs::canonicalize(&path) else {
@@ -488,9 +502,11 @@ fn cold_bfs_scan(
             if excluded_batch_keys.contains(&canon_key) || !policy.allows_walk(&canon) {
                 continue;
             }
-            let _ = seen_keys.insert(canon_key);
+            if canon_key != norm_key && !seen_keys.insert(canon_key) {
+                continue;
+            }
             stats.uncached_opens += 1;
-            if let Some(body) = read_bounded_utf8_no_follow(&path) {
+            if let Some(body) = read_bounded_utf8_no_follow(&canon) {
                 stats.scanned_files += 1;
                 scan_buffer_for_targets(&path, eco, &body, targets);
             }
@@ -812,7 +828,13 @@ impl<'a> LexScanner<'a> {
                     self.mode = LexMode::BlockComment { depth: 1 };
                     self.idx += 2;
                 }
-                b'/' if self.ts_can_start_regex => {
+                b'/' if self.ts_can_start_regex
+                    && !(i > 0
+                        && bytes[i - 1] == b'<'
+                        && bytes
+                            .get(i + 1)
+                            .is_some_and(|&n| is_ascii_ident_byte(n) || n == b'>')) =>
+                {
                     self.mode = LexMode::JsRegex { in_class: false };
                     self.idx += 1;
                 }
@@ -932,8 +954,12 @@ fn try_skip_rust_char_literal(text: &str, bytes: &[u8], quote_idx: usize) -> Opt
         return None;
     }
     if next == b'\\' {
+        let escaped = *bytes.get(quote_idx + 2)?;
+        if escaped == b'\n' || escaped == b'\r' {
+            return None;
+        }
         let max_end = (quote_idx + 14).min(bytes.len());
-        let mut k = quote_idx + 2;
+        let mut k = quote_idx + 3;
         while k < max_end {
             if bytes[k] == b'\n' || bytes[k] == b'\r' {
                 return None;

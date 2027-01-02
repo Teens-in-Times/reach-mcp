@@ -228,7 +228,7 @@ pub(super) fn fold_rustc_lines<'a>(lines: &[&'a str]) -> (String, bool) {
             if active == ActiveKind::Error
                 && cur_file.is_none()
                 && !seen_subdiag
-                && cur_lines.len() <= 6
+                && cur_lines.len() < 6
                 && let Some(file) = parse_rustc_arrow_file(trimmed)
             {
                 cur_file = Some(file.to_owned());
@@ -890,5 +890,42 @@ mod tests {
             folded_rs.contains("error: pkg-config could not find libssl"),
             "{folded_rs}"
         );
+
+        // Issue #23 #3: primary `-->` on line 6 IS attributed to the file, whereas line 7 is NOT.
+        let mut line7_blocks: Vec<String> = Vec::new();
+        for idx in 1..=4 {
+            line7_blocks.push(format!("error[E0308]: wrapped header #{idx}"));
+            line7_blocks.push("  wrapped line 2".into());
+            line7_blocks.push("  wrapped line 3".into());
+            line7_blocks.push("  wrapped line 4".into());
+            line7_blocks.push("  wrapped line 5".into());
+            line7_blocks.push("  wrapped line 6".into());
+            line7_blocks.push(format!("  --> src/late.rs:{idx}:1"));
+            line7_blocks.push(String::new());
+        }
+        let refs7: Vec<&str> = line7_blocks.iter().map(String::as_str).collect();
+        let (_, folded7) = fold_rustc_lines(&refs7);
+        assert!(
+            !folded7,
+            "arrow pointer on line 7 (beyond 2..=6) must not trigger per-file folding"
+        );
+
+        let mut line6_blocks: Vec<String> = Vec::new();
+        for idx in 1..=4 {
+            line6_blocks.push(format!("error[E0308]: wrapped header #{idx}"));
+            line6_blocks.push("  wrapped line 2".into());
+            line6_blocks.push("  wrapped line 3".into());
+            line6_blocks.push("  wrapped line 4".into());
+            line6_blocks.push("  wrapped line 5".into());
+            line6_blocks.push(format!("  --> src/sixth.rs:{idx}:1"));
+            line6_blocks.push(String::new());
+        }
+        let refs6: Vec<&str> = line6_blocks.iter().map(String::as_str).collect();
+        let (out6, folded6) = fold_rustc_lines(&refs6);
+        assert!(
+            folded6,
+            "arrow pointer on line 6 must be attributed and fold 4th block"
+        );
+        assert!(out6.contains("omitted 1 cascading error(s) in src/sixth.rs"));
     }
 }

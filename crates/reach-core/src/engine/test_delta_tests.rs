@@ -404,3 +404,181 @@ fn wave2_regressions_over_16_sliding_window_and_outside_gitdir_guard() {
     fs::write(sub.join(".git"), sys_probe).unwrap();
     assert_eq!(probe_git_head_fingerprint(&sub), HeadFingerprint::Invalid);
 }
+
+#[test]
+fn wave3_regressions_deduped_runner_names_wrapper_args_and_refs_symlink_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let store = TestDeltaStore::new();
+    let t0 = Instant::now();
+
+    // 1. Vitest emitting BOTH checklist `× ...` and `FAIL  ...` lines for 1 failing test
+    //    must deduplicate to 1 name and produce exact `1 fixed, 1 new` math (never `2 fixed, 2 new`).
+    let vitest_r1 = concat!(
+        " × src/auth.test.ts > AuthSuite > rejects_expired 12ms\n",
+        " FAIL  src/auth.test.ts > AuthSuite > rejects_expired\n",
+        " Tests  1 failed | 10 passed (11)\n",
+    );
+    let vitest_r2 = concat!(
+        " × src/auth.test.ts > AuthSuite > rejects_revoked 9ms\n",
+        " FAIL  src/auth.test.ts > AuthSuite > rejects_revoked\n",
+        " Tests  1 failed | 10 passed (11)\n",
+    );
+    let (_, vp1) = parse_test_run_tail(
+        ShellCommandHint::Shell("vitest run"),
+        Some(1),
+        vitest_r1,
+        "",
+    )
+    .expect("vitest r1");
+    assert_eq!(vp1.failed_names, vec!["rejects_expired"]);
+    assert!(
+        store
+            .observe_and_diff_at(
+                "u1",
+                &dir,
+                ShellCommandHint::Shell("vitest run"),
+                Some(1),
+                vitest_r1,
+                "",
+                t0,
+            )
+            .is_none()
+    );
+    let v_hint = store
+        .observe_and_diff_at(
+            "u1",
+            &dir,
+            ShellCommandHint::Shell("vitest run"),
+            Some(1),
+            vitest_r2,
+            "",
+            t0 + Duration::from_secs(2),
+        )
+        .expect("vitest swap delta");
+    assert_eq!(
+        v_hint,
+        "test delta: 1 failed -> 1 failed (1 fixed, 1 new; remaining: rejects_revoked)"
+    );
+
+    // 2. Jest emitting BOTH `✕ leaf (12 ms)` and `● Suite › leaf` must produce exact `1 fixed, 1 new`.
+    let jest_r1 = concat!(
+        "  ✕ blocks revoked session (12 ms)\n",
+        "  ● Auth › blocks revoked session\n",
+        "Tests:       1 failed, 7 passed, 8 total\n",
+    );
+    let jest_r2 = concat!(
+        "  ✕ rejects bad signature (8 ms)\n",
+        "  ● Auth › rejects bad signature\n",
+        "Tests:       1 failed, 7 passed, 8 total\n",
+    );
+    assert!(
+        store
+            .observe_and_diff_at(
+                "u1",
+                &dir,
+                ShellCommandHint::Shell("npx jest"),
+                Some(1),
+                "",
+                jest_r1,
+                t0,
+            )
+            .is_none()
+    );
+    let j_hint = store
+        .observe_and_diff_at(
+            "u1",
+            &dir,
+            ShellCommandHint::Shell("npx jest"),
+            Some(1),
+            "",
+            jest_r2,
+            t0 + Duration::from_secs(2),
+        )
+        .expect("jest swap delta");
+    assert_eq!(
+        j_hint,
+        "test delta: 1 failed -> 1 failed (1 fixed, 1 new; remaining: Auth › rejects bad signature)"
+    );
+
+    // 3. `node --test` nested `describe` emits parent `✖ Auth suite (2.0ms)` before `✖ failing tests:`.
+    let node_nested = concat!(
+        "▶ Auth suite\n",
+        "  ✔ health (0.5ms)\n",
+        "  ✖ rejects expired token (1.2ms)\n",
+        "✖ Auth suite (2.0ms)\n",
+        "ℹ tests 2\n",
+        "ℹ suites 1\n",
+        "ℹ pass 1\n",
+        "ℹ fail 1\n",
+        "✖ failing tests:\n",
+        "test at suite.mjs:4:3\n",
+        "✖ rejects expired token (1.2ms)\n",
+    );
+    let (_, np) = parse_test_run_tail(
+        ShellCommandHint::Shell("node --test suite.mjs"),
+        Some(1),
+        node_nested,
+        "",
+    )
+    .expect("node --test nested describe");
+    assert_eq!((np.passed, np.failed), (1, 1));
+    assert_eq!(np.failed_names, vec!["rejects expired token"]);
+
+    // 4. Wrapper commands with positional/flag args (`timeout 60 cargo test`, `nice -n 10 pytest`).
+    assert!(
+        parse_test_run_tail(
+            ShellCommandHint::Shell("timeout 60 cargo test"),
+            Some(101),
+            "test a ... FAILED\ntest result: FAILED. 1 passed; 1 failed\n",
+            "",
+        )
+        .is_some()
+    );
+    assert!(
+        parse_test_run_tail(
+            ShellCommandHint::Shell("nice -n 10 pytest -q"),
+            Some(1),
+            "FAILED tests/t.py::test_x\n=== 1 failed, 2 passed in 0.10s ===\n",
+            "",
+        )
+        .is_some()
+    );
+
+    // 5. Issue #23 #2: intermediate `refs/heads` replaced by symlink/junction must yield `Invalid`.
+    let repo = dir.join("symlink_refs_repo");
+    let git_refs = repo.join(".git").join("refs");
+    let external_heads = dir.join("external_heads");
+    fs::create_dir_all(&git_refs).unwrap();
+    fs::create_dir_all(&external_heads).unwrap();
+    fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        external_heads.join("main"),
+        "cccccccccccccccccccccccccccccccccccccccc\n",
+    )
+    .unwrap();
+    let heads_link = git_refs.join("heads");
+    let linked = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_heads, &heads_link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            let clean_link = normalize_verbatim_disk(&heads_link);
+            let clean_target = normalize_verbatim_disk(&external_heads);
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &clean_link.to_string_lossy(),
+                    &clean_target.to_string_lossy(),
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    assert!(linked, "expected symlink/junction creation to succeed");
+    assert_eq!(probe_git_head_fingerprint(&repo), HeadFingerprint::Invalid);
+}

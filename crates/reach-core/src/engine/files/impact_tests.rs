@@ -442,3 +442,170 @@ fn wave2_regressions_build_ancestor_dir_ts_regex_py_backslash_and_single_pass_mu
         Some("impact: def verify_bearer_claim sig changed; callers(1): src/handler.py:4")
     );
 }
+
+#[test]
+fn wave3_regressions_rust_escaped_quote_tsx_closing_tag_snapshot_freshness_and_multi_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_a = tmp.path().join("repo_a");
+    let ws_b = tmp.path().join("repo_b");
+    fs::create_dir_all(ws_a.join("src")).unwrap();
+    fs::create_dir_all(ws_b.join("src")).unwrap();
+    let ws_a = fs::canonicalize(&ws_a).unwrap();
+    let ws_b = fs::canonicalize(&ws_b).unwrap();
+    let root_canon = fs::canonicalize(tmp.path()).unwrap();
+
+    // 1. Rust escaped single-quote char literal `['\'', '"']` / `'\''|'"'` must NOT desync into RustString!
+    let rs_api = ws_a.join("src").join("lexer_api.rs");
+    let rs_b = b"pub fn decode_escape_token(ch: char) -> bool { ch == 'a' }\n".to_vec();
+    let rs_a =
+        b"pub fn decode_escape_token(ch: char, strict: bool) -> bool { strict && ch == 'a' }\n"
+            .to_vec();
+    fs::write(&rs_api, &rs_a).unwrap();
+    fs::write(
+        ws_a.join("src").join("consumer.rs"),
+        concat!(
+            "pub fn run(c: char) -> bool {\n",
+            "    let pair = ['\\'','\"'];\n",
+            "    let _ = match c { '\\''|'\"' => pair[0], _ => c };\n",
+            "    decode_escape_token(c)\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let policy = Policy::unrestricted_for_test(&root_canon);
+    let snaps = SnapshotCache::default();
+    let rs_changes = vec![Change {
+        path: rs_api,
+        before: Some(rs_b),
+        after: Some(rs_a),
+        matched_by: Some("exact".into()),
+    }];
+    let mut rs_rec = make_receipt_for_changes(&rs_changes);
+    populate_edit_impact_hints(&mut rs_rec, &rs_changes, &ws_a, &policy, "u1", &snaps);
+    assert_eq!(
+        rs_rec.files[0].impact_hint.as_deref(),
+        Some("impact: fn decode_escape_token sig changed; callers(1): src/consumer.rs:4")
+    );
+
+    // 2. TSX closing tags `</div>` and fragments `</>` must NOT enter `JsRegex` and swallow callsites!
+    let tsx_api = ws_a.join("src").join("badge.tsx");
+    let tsx_b =
+        b"export function renderBadgeLabel(text: string): string { return text; }\n".to_vec();
+    let tsx_a =
+        b"export function renderBadgeLabel(text: string, tone: string): string { return text + tone; }\n"
+            .to_vec();
+    fs::write(&tsx_api, &tsx_a).unwrap();
+    fs::write(
+        ws_a.join("src").join("panel.tsx"),
+        concat!(
+            "export function Panel() {\n",
+            "  return <div>hi</div><span>{renderBadgeLabel('a')}</span>;\n",
+            "}\n",
+            "export function Frag() {\n",
+            "  return <>x</><Tag label={renderBadgeLabel('b')} />;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let tsx_changes = vec![Change {
+        path: tsx_api,
+        before: Some(tsx_b),
+        after: Some(tsx_a),
+        matched_by: Some("exact".into()),
+    }];
+    let mut tsx_rec = make_receipt_for_changes(&tsx_changes);
+    populate_edit_impact_hints(&mut tsx_rec, &tsx_changes, &ws_a, &policy, "u1", &snaps);
+    assert_eq!(
+        tsx_rec.files[0].impact_hint.as_deref(),
+        Some(
+            "impact: fn renderBadgeLabel sig changed; callers(2): src/panel.tsx:2, src/panel.tsx:5"
+        )
+    );
+
+    // 3. SnapshotCache stale `has_stamp` overridden by `record_observed_sha256_canonical` must NOT
+    //    scan stale v1 bytes or mask v2 on disk!
+    let fresh_api = ws_a.join("src").join("fresh_api.rs");
+    let fa_b = b"pub fn validate_fresh_claim(id: u64) -> bool { id > 0 }\n".to_vec();
+    let fa_a =
+        b"pub fn validate_fresh_claim(id: u64, force: bool) -> bool { force && id > 0 }\n".to_vec();
+    fs::write(&fresh_api, &fa_a).unwrap();
+    let stale_caller = ws_a.join("src").join("stale_caller.rs");
+    let v1_bytes = b"pub fn old_only() { let _ = validate_fresh_claim(1); }\n";
+    let v2_bytes = b"pub fn removed_call() { let _ = 42; }\n";
+    fs::write(&stale_caller, v2_bytes).unwrap();
+    let v1_sha = file_ops::hash(v1_bytes);
+    let v2_sha = file_ops::hash(v2_bytes);
+    let mut stamp =
+        file_ops::FileStamp::from_metadata(&fs::metadata(&stale_caller).unwrap()).unwrap();
+    // Ensure stamp is outside the 2s racy-mtime window so `insert_with_stamp` retains `entry.stamp = Some(...)`.
+    stamp.modified = std::time::SystemTime::now() - Duration::from_secs(10);
+    let snaps_fresh = SnapshotCache::default();
+    snaps_fresh.insert_with_stamp("u1", &stale_caller, &v1_sha, v1_bytes.to_vec(), Some(stamp));
+    // Simulate grep/auto-OCC observing v2 on disk without clearing the old entry's stamp.
+    snaps_fresh.record_observed_sha256_canonical("u1", &stale_caller, &v2_sha);
+    let fa_changes = vec![Change {
+        path: fresh_api,
+        before: Some(fa_b),
+        after: Some(fa_a),
+        matched_by: Some("exact".into()),
+    }];
+    let mut fa_rec = make_receipt_for_changes(&fa_changes);
+    populate_edit_impact_hints(&mut fa_rec, &fa_changes, &ws_a, &policy, "u1", &snaps_fresh);
+    assert!(
+        fa_rec.files[0].impact_hint.is_none(),
+        "stale SnapshotCache entry superseded by latest sha256 must not emit ghost caller: {:?}",
+        fa_rec.files[0].impact_hint
+    );
+
+    // 4. Multi-root partial TreeRecord coverage: ws_a has a warm TreeRecord while ws_b does not;
+    //    Pass 2 must still cold-BFS ws_b instead of skipping it!
+    let ws_cache = SnapshotCache::new_workspace_cache();
+    let glob_args: crate::operation::GlobArgs =
+        serde_json::from_value(serde_json::json!({ "pattern": "**/*.rs" })).unwrap();
+    let _ = file_ops::Search::Glob(&glob_args)
+        .execute_with_cache(&ws_a, &policy, Some(&ws_cache), None)
+        .unwrap();
+    assert!(
+        ws_cache.peek_cached_tree_entries(&ws_a).is_some(),
+        "ws_a TreeRecord must be warmed for partial-coverage test"
+    );
+    assert!(ws_cache.peek_cached_tree_entries(&ws_b).is_none());
+    let snaps_multi = SnapshotCache::default();
+    snaps_multi.bind_workspace_cache(ws_cache);
+
+    let b_api = ws_b.join("src").join("cross_root.rs");
+    let b_b = b"pub fn dispatch_remote_job(id: u32) -> u32 { id }\n".to_vec();
+    let b_a =
+        b"pub fn dispatch_remote_job(id: u32, retry: bool) -> u32 { if retry { id } else { 0 } }\n"
+            .to_vec();
+    fs::write(&b_api, &b_a).unwrap();
+    fs::write(
+        ws_b.join("src").join("worker.rs"),
+        "pub fn exec() -> u32 {\n    dispatch_remote_job(7)\n}\n",
+    )
+    .unwrap();
+    let multi_changes = vec![Change {
+        path: b_api,
+        before: Some(b_b),
+        after: Some(b_a),
+        matched_by: Some("exact".into()),
+    }];
+    let mut multi_rec = make_receipt_for_changes(&multi_changes);
+    populate_edit_impact_hints(
+        &mut multi_rec,
+        &multi_changes,
+        &ws_a,
+        &policy,
+        "u1",
+        &snaps_multi,
+    );
+    let multi_hint = multi_rec.files[0]
+        .impact_hint
+        .as_deref()
+        .expect("uncovered root ws_b must still be cold-scanned in Pass 2");
+    assert!(
+        multi_hint.contains("fn dispatch_remote_job sig changed; callers(1): worker.rs:2"),
+        "{multi_hint}"
+    );
+}

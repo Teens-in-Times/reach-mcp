@@ -586,6 +586,26 @@ fn any_command_stage(cmd: &str, mut pred: impl FnMut(&str, &[&str]) -> bool) -> 
             ) {
                 idx += 1;
                 while idx < raw_toks.len() && raw_toks[idx].starts_with('-') {
+                    let flag = raw_toks[idx];
+                    idx += 1;
+                    let takes_value = (exe == "timeout"
+                        && matches!(flag, "-k" | "-s" | "--kill-after" | "--signal"))
+                        || (exe == "nice" && matches!(flag, "-n" | "--adjustment"))
+                        || (exe == "sudo"
+                            && matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t"))
+                        || (exe == "env"
+                            && matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir"));
+                    if takes_value && idx < raw_toks.len() {
+                        idx += 1;
+                    }
+                }
+                if exe == "timeout"
+                    && idx < raw_toks.len()
+                    && raw_toks[idx]
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                {
                     idx += 1;
                 }
                 continue;

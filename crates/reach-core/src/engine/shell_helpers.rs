@@ -382,7 +382,10 @@ pub(super) fn last_n_lines(s: &str, n: usize) -> String {
     if n == 0 || s.is_empty() {
         return String::new();
     }
-    let body = s.strip_suffix('\n').unwrap_or(s);
+    let body = s
+        .strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s);
     if body.is_empty() {
         return String::new();
     }
@@ -663,5 +666,15 @@ mod tests {
     fn strip_ansi_preserves_multibyte_utf8() {
         let s = "héllo \x1b[32m世界\x1b[0m \x1b]8;;https://ex.com/🚀\x07日本語\x1b]8;;\x07!";
         assert_eq!(strip_ansi_sgr(s), "héllo 世界 日本語!");
+    }
+
+    #[test]
+    fn last_n_lines_normalizes_trailing_crlf_and_preserves_intraline_cr() {
+        assert_eq!(last_n_lines("a\r\nb\r\nc\r\n", 2), "b\nc\n");
+        assert_eq!(last_n_lines("\r\n", 1), "");
+        assert_eq!(
+            last_n_lines("Running...\rtest result: ok\r\n", 1),
+            "Running...\rtest result: ok\n"
+        );
     }
 }

@@ -111,15 +111,15 @@ impl SnapshotCache {
             if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
                 break;
             }
-            if !seen.insert(path.clone()) {
+            if seen.contains(&path) {
                 continue;
             }
-            let is_latest = has_stamp
-                || self
-                    .latest
-                    .get_latest(owner, &path)
-                    .is_some_and(|lat| lat == snap.sha256);
+            let is_latest = match self.latest.get_latest(owner, &path) {
+                Some(lat) => lat == snap.sha256,
+                None => has_stamp,
+            };
             if is_latest {
+                seen.insert(path.clone());
                 out.push((path, snap));
             }
         }
