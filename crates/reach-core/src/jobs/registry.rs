@@ -508,101 +508,6 @@ impl Jobs {
     }
 }
 
-#[cfg(test)]
-mod open_tests {
-    use super::*;
-    use crate::jobs::record::Record;
-
-    #[test]
-    fn open_reclaims_expired_ephemeral_records_before_ledger_cap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tasks_dir = dir.path().join("tasks");
-        fs::create_dir_all(&tasks_dir).expect("create tasks dir");
-        let limits = Limits {
-            ledger: 1,
-            ..Default::default()
-        };
-        for i in 0..2u8 {
-            let id = Uuid::new_v4();
-            let rec = Record {
-                version: 3,
-                owner: "a".into(),
-                task_id: id,
-                tool: Kind::Shell,
-                cwd: dir.path().to_path_buf(),
-                phase: Phase::Expired {},
-                submitted_ms: 1 + u64::from(i),
-                finished_ms: Some(2 + u64::from(i)),
-                finished_seq: 0,
-                fingerprint: format!("fp-{i}"),
-                caller_id: false,
-                cell_id: None,
-            };
-            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
-            bytes.push(b'\n');
-            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
-        }
-        let jobs = Jobs::with_limits(dir.path(), limits).expect("Jobs::open must reclaim expired");
-        assert_eq!(jobs.ledger_stats().0, 0);
-    }
-
-    #[test]
-    fn open_preserves_same_millisecond_recovery_order_across_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tasks_dir = dir.path().join("tasks");
-        let rec_dir = tasks_dir.join("recovery");
-        fs::create_dir_all(&rec_dir).expect("create recovery dir");
-
-        // Earlier commit has a numerically larger UUID than the later commit, and both share the
-        // exact same submitted_ms / finished_ms timestamp.
-        let older_id = Uuid::parse_str("ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap();
-        let newer_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
-        let ts = crate::jobs::record::now();
-        for (id, seq) in [(older_id, 1u64), (newer_id, 2u64)] {
-            let rec = Record {
-                version: 3,
-                owner: "wo".into(),
-                task_id: id,
-                tool: Kind::Write,
-                cwd: dir.path().to_path_buf(),
-                phase: Phase::Completed {
-                    result: crate::results::TaskOutput::Files(crate::changes::Receipt {
-                        preview: false,
-                        success: true,
-                        crash_atomic: true,
-                        files: Vec::new(),
-                        error: None,
-                        not_found: false,
-                        cwd: None,
-                    }),
-                },
-                submitted_ms: ts,
-                finished_ms: Some(ts),
-                finished_seq: seq,
-                fingerprint: format!("fp-{seq}"),
-                caller_id: false,
-                cell_id: None,
-            };
-            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
-            bytes.push(b'\n');
-            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
-            // Create journal artifact marker so `journal::exists` returns true.
-            fs::write(rec_dir.join(format!("{id}.json")), b"{}").expect("write journal");
-        }
-
-        let jobs = Jobs::open(dir.path()).expect("reopen jobs");
-        let (latest_id, _, _) = jobs
-            .latest_recovery_group("wo")
-            .expect("latest recovery group");
-        assert_eq!(
-            latest_id, newer_id,
-            "persisted finished_seq must order same-ms commits across restart"
-        );
-        assert_eq!(jobs.latest_recovery_task("wo"), Some(newer_id));
-        assert!(jobs.completion_seq.load(Ordering::Acquire) >= 2);
-    }
-}
-
 fn decrement_active(reg: &mut Registry, owner: &str) {
     reg.active_total = reg.active_total.saturating_sub(1);
     if let Some(cnt) = reg.active_by_owner.get_mut(owner) {
@@ -1009,26 +914,6 @@ impl Jobs {
     }
 }
 
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-    use crate::jobs::registry::Limits;
-
-    #[test]
-    fn running_returns_false_when_cancelled_before_start() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let jobs = Jobs::with_limits(dir.path(), Limits::default()).expect("open jobs");
-        let (t, is_new) = jobs
-            .start_owned("a", Kind::Write, dir.path(), &("k", 1), None)
-            .expect("start task");
-        assert!(is_new);
-        jobs.cancel(&t).expect("cancel queued file write");
-        let started = jobs.running(&t).expect("running check");
-        assert!(!started);
-        assert!(matches!(lock_or_recover(&t.record).phase, Phase::Queued));
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct RecoveryGroupSummary {
     pub group_id: String,
@@ -1341,6 +1226,121 @@ impl Jobs {
             Some(n) => iter.take(n).collect(),
             None => iter.collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use crate::jobs::record::Record;
+
+    #[test]
+    fn open_reclaims_expired_ephemeral_records_before_ledger_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tasks_dir = dir.path().join("tasks");
+        fs::create_dir_all(&tasks_dir).expect("create tasks dir");
+        let limits = Limits {
+            ledger: 1,
+            ..Default::default()
+        };
+        for i in 0..2u8 {
+            let id = Uuid::new_v4();
+            let rec = Record {
+                version: 3,
+                owner: "a".into(),
+                task_id: id,
+                tool: Kind::Shell,
+                cwd: dir.path().to_path_buf(),
+                phase: Phase::Expired {},
+                submitted_ms: 1 + u64::from(i),
+                finished_ms: Some(2 + u64::from(i)),
+                finished_seq: 0,
+                fingerprint: format!("fp-{i}"),
+                caller_id: false,
+                cell_id: None,
+            };
+            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
+            bytes.push(b'\n');
+            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
+        }
+        let jobs = Jobs::with_limits(dir.path(), limits).expect("Jobs::open must reclaim expired");
+        assert_eq!(jobs.ledger_stats().0, 0);
+    }
+
+    #[test]
+    fn open_preserves_same_millisecond_recovery_order_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tasks_dir = dir.path().join("tasks");
+        let rec_dir = tasks_dir.join("recovery");
+        fs::create_dir_all(&rec_dir).expect("create recovery dir");
+
+        // Earlier commit has a numerically larger UUID than the later commit, and both share the
+        // exact same submitted_ms / finished_ms timestamp.
+        let older_id = Uuid::parse_str("ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap();
+        let newer_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let ts = crate::jobs::record::now();
+        for (id, seq) in [(older_id, 1u64), (newer_id, 2u64)] {
+            let rec = Record {
+                version: 3,
+                owner: "wo".into(),
+                task_id: id,
+                tool: Kind::Write,
+                cwd: dir.path().to_path_buf(),
+                phase: Phase::Completed {
+                    result: crate::results::TaskOutput::Files(crate::changes::Receipt {
+                        preview: false,
+                        success: true,
+                        crash_atomic: true,
+                        files: Vec::new(),
+                        error: None,
+                        not_found: false,
+                        cwd: None,
+                    }),
+                },
+                submitted_ms: ts,
+                finished_ms: Some(ts),
+                finished_seq: seq,
+                fingerprint: format!("fp-{seq}"),
+                caller_id: false,
+                cell_id: None,
+            };
+            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
+            bytes.push(b'\n');
+            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
+            // Create journal artifact marker so `journal::exists` returns true.
+            fs::write(rec_dir.join(format!("{id}.json")), b"{}").expect("write journal");
+        }
+
+        let jobs = Jobs::open(dir.path()).expect("reopen jobs");
+        let (latest_id, _, _) = jobs
+            .latest_recovery_group("wo")
+            .expect("latest recovery group");
+        assert_eq!(
+            latest_id, newer_id,
+            "persisted finished_seq must order same-ms commits across restart"
+        );
+        assert_eq!(jobs.latest_recovery_task("wo"), Some(newer_id));
+        assert!(jobs.completion_seq.load(Ordering::Acquire) >= 2);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::jobs::registry::Limits;
+
+    #[test]
+    fn running_returns_false_when_cancelled_before_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Jobs::with_limits(dir.path(), Limits::default()).expect("open jobs");
+        let (t, is_new) = jobs
+            .start_owned("a", Kind::Write, dir.path(), &("k", 1), None)
+            .expect("start task");
+        assert!(is_new);
+        jobs.cancel(&t).expect("cancel queued file write");
+        let started = jobs.running(&t).expect("running check");
+        assert!(!started);
+        assert!(matches!(lock_or_recover(&t.record).phase, Phase::Queued));
     }
 }
 

@@ -327,7 +327,6 @@ async fn proxy_protocol_v2_enforces_per_real_client_ip_limits_behind_l4_proxy() 
     crate::common::CachedPkiPool::global()
         .server
         .write_pem_pair(&dir, "relay.crt", "relay.key");
-    let _ = (&cert, &key);
     fs::write(&nodes, r#"{"nodes":[]}"#).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -717,7 +716,6 @@ async fn untrusted_proxy_protocol_peer_is_rejected_immediately() {
     crate::common::CachedPkiPool::global()
         .server
         .write_pem_pair(&dir, "relay.crt", "relay.key");
-    let _ = (&cert, &key);
     fs::write(&nodes, r#"{"nodes":[]}"#).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

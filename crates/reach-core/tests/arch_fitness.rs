@@ -8,7 +8,7 @@ use syn::punctuated::Punctuated;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Expr, File, Item, Meta, Stmt, Token};
 
-const PROD_LINE_BUDGET: usize = 1800;
+const PROD_LINE_BUDGET: usize = 1600;
 const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
@@ -1011,22 +1011,22 @@ fn scan_tokens_for_env_temp_dir(stream: TokenStream, lines: &mut Vec<usize>) {
     }
 }
 
-fn extract_cfg_test_item_tokens(content: &str) -> TokenStream {
-    let ast: File = syn::parse_file(content).expect("valid Rust syntax");
-    let mut out = TokenStream::new();
-    for item in &ast.items {
+fn collect_cfg_test_items(items: &[Item], out: &mut TokenStream) {
+    for item in items {
         if has_cfg_test_attr(item_attrs(item)) {
-            item.to_tokens(&mut out);
+            item.to_tokens(out);
         } else if let Item::Mod(m) = item
             && let Some((_, inner)) = &m.content
         {
-            for sub in inner {
-                if has_cfg_test_attr(item_attrs(sub)) {
-                    sub.to_tokens(&mut out);
-                }
-            }
+            collect_cfg_test_items(inner, out);
         }
     }
+}
+
+fn extract_cfg_test_item_tokens(content: &str) -> TokenStream {
+    let ast: File = syn::parse_file(content).expect("valid Rust syntax");
+    let mut out = TokenStream::new();
+    collect_cfg_test_items(&ast.items, &mut out);
     out
 }
 

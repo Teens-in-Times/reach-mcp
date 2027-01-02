@@ -201,8 +201,8 @@ pub(in crate::code_mode) fn looks_like_code_symbol(line: &str) -> Option<&'stati
     }
     let tr = &line[indent..];
     let stripped = tr
-        .strip_prefix("pub(in crate::code_mode) ")
-        .or_else(|| tr.strip_prefix("pub(in crate::code_mode) "))
+        .strip_prefix("pub(crate) ")
+        .or_else(|| tr.strip_prefix("pub(super) "))
         .or_else(|| tr.strip_prefix("pub "))
         .or_else(|| tr.strip_prefix("export default "))
         .or_else(|| tr.strip_prefix("export "))
@@ -747,5 +747,27 @@ impl DocProfile {
             parsed_json: None,
             ndjson_bookends: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_code_symbol;
+
+    #[test]
+    fn looks_like_code_symbol_recognizes_rust_scoped_visibility_prefixes() {
+        assert_eq!(
+            looks_like_code_symbol("pub(crate) fn helper() {}"),
+            Some("fn")
+        );
+        assert_eq!(
+            looks_like_code_symbol("pub(super) struct Guard;"),
+            Some("struct")
+        );
+        assert_eq!(looks_like_code_symbol("pub enum Mode { A }"), Some("enum"));
+        assert_eq!(
+            looks_like_code_symbol("    pub(crate) async fn run() {}"),
+            Some("fn")
+        );
     }
 }

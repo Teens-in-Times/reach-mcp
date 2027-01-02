@@ -442,40 +442,6 @@ fn build_content_disposition(path: &Path) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{pct}")
 }
 
-#[cfg(test)]
-mod get_tests {
-    use super::*;
-
-    #[test]
-    fn parse_byte_range_strict_digits() {
-        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
-        assert_eq!(parse_byte_range("bytes=90-", 100), Some((90, 99)));
-        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
-        assert_eq!(parse_byte_range("bytes=+0-5", 100), None);
-        assert_eq!(parse_byte_range("bytes=0-+5", 100), None);
-        assert_eq!(parse_byte_range("bytes=100-120", 100), None);
-        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
-    }
-
-    #[test]
-    fn content_disposition_handles_utf8_and_strips_controls() {
-        let h = build_content_disposition(Path::new("/tmp/语音\"test\r\n.mp3"));
-        assert!(h.starts_with("attachment; filename=\""));
-        assert!(h.contains("filename*=UTF-8''"));
-        assert!(!h.contains('\r') && !h.contains('\n'));
-    }
-
-    #[test]
-    fn forbidden_token_query_decodes_percent_encoding() {
-        let u: axum::http::Uri = "/transfer/rt_abc?%74oken=secret".parse().unwrap();
-        assert!(has_forbidden_token_query(&u));
-        let u2: axum::http::Uri = "/files?path=a.txt&access_token=xyz".parse().unwrap();
-        assert!(has_forbidden_token_query(&u2));
-        let u3: axum::http::Uri = "/files?path=a.txt".parse().unwrap();
-        assert!(!has_forbidden_token_query(&u3));
-    }
-}
-
 pub(super) const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const UPLOAD_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_UPLOAD_TOTAL_DURATION: Duration = Duration::from_secs(1800);
@@ -1018,6 +984,40 @@ async fn stream_upload_frames_to_file(
         }
     }
     Ok((written, hasher))
+}
+
+#[cfg(test)]
+mod get_tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_range_strict_digits() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=+0-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-+5", 100), None);
+        assert_eq!(parse_byte_range("bytes=100-120", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+    }
+
+    #[test]
+    fn content_disposition_handles_utf8_and_strips_controls() {
+        let h = build_content_disposition(Path::new("/tmp/语音\"test\r\n.mp3"));
+        assert!(h.starts_with("attachment; filename=\""));
+        assert!(h.contains("filename*=UTF-8''"));
+        assert!(!h.contains('\r') && !h.contains('\n'));
+    }
+
+    #[test]
+    fn forbidden_token_query_decodes_percent_encoding() {
+        let u: axum::http::Uri = "/transfer/rt_abc?%74oken=secret".parse().unwrap();
+        assert!(has_forbidden_token_query(&u));
+        let u2: axum::http::Uri = "/files?path=a.txt&access_token=xyz".parse().unwrap();
+        assert!(has_forbidden_token_query(&u2));
+        let u3: axum::http::Uri = "/files?path=a.txt".parse().unwrap();
+        assert!(!has_forbidden_token_query(&u3));
+    }
 }
 
 #[cfg(test)]

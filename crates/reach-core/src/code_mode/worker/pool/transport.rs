@@ -413,36 +413,6 @@ fn join_stderr_bounded(handle: thread::JoinHandle<Vec<u8>>, timeout: Duration) -
     }
 }
 
-#[cfg(test)]
-mod reader_tests {
-    use super::*;
-
-    #[test]
-    fn bug13_join_stderr_bounded_returns_promptly_when_grandchild_holds_pipe_open() {
-        // Fast path: finished stderr handle returns full bytes without timeout.
-        let fast = thread::spawn(|| b"fatal oom".to_vec());
-        std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(
-            join_stderr_bounded(fast, Duration::from_millis(50)),
-            b"fatal oom".to_vec()
-        );
-
-        // Stuck path: thread blocked on channel simulating leaked grandchild stderr pipe handle.
-        let (_hold_tx, hold_rx) = std_mpsc::channel::<()>();
-        let stuck = thread::spawn(move || {
-            let _ = hold_rx.recv();
-            b"never".to_vec()
-        });
-        let started = Instant::now();
-        let out = join_stderr_bounded(stuck, Duration::from_millis(30));
-        assert!(out.is_empty());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "join_stderr_bounded must not block indefinitely"
-        );
-    }
-}
-
 pub(in crate::code_mode::worker::pool) struct CellFrameOutcome {
     pub(in crate::code_mode::worker::pool) saw_terminal: bool,
     pub(in crate::code_mode::worker::pool) protocol_err: Option<String>,
@@ -768,6 +738,36 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
         saw_terminal,
         protocol_err,
         want_reuse,
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    #[test]
+    fn bug13_join_stderr_bounded_returns_promptly_when_grandchild_holds_pipe_open() {
+        // Fast path: finished stderr handle returns full bytes without timeout.
+        let fast = thread::spawn(|| b"fatal oom".to_vec());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            join_stderr_bounded(fast, Duration::from_millis(50)),
+            b"fatal oom".to_vec()
+        );
+
+        // Stuck path: thread blocked on channel simulating leaked grandchild stderr pipe handle.
+        let (_hold_tx, hold_rx) = std_mpsc::channel::<()>();
+        let stuck = thread::spawn(move || {
+            let _ = hold_rx.recv();
+            b"never".to_vec()
+        });
+        let started = Instant::now();
+        let out = join_stderr_bounded(stuck, Duration::from_millis(30));
+        assert!(out.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "join_stderr_bounded must not block indefinitely"
+        );
     }
 }
 

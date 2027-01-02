@@ -774,174 +774,6 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod serve_tests {
-    use super::*;
-
-    #[cfg(not(windows))]
-    #[test]
-    fn is_reach_process_name_requires_exact_match() {
-        assert!(is_reach_process_name("reach", "reach"));
-        assert!(is_reach_process_name("reach-custom", "reach-custom"));
-        assert!(is_reach_process_name("reach", "reach-custom"));
-        assert!(!is_reach_process_name("reach-other", "reach"));
-        assert!(!is_reach_process_name("reach-helper", "reach-custom"));
-        assert!(!is_reach_process_name("python3", "reach"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn proc_stat_starttime_and_pid_start_token_protect_against_pid_reuse() {
-        // Comm containing spaces and parentheses must still extract field 22 (starttime = 987654).
-        let sample_stat = "12345 (reach (worker) 1) S 1 12345 12345 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 12345678 1024 18446744073709551615";
-        assert_eq!(
-            parse_linux_proc_stat_starttime(sample_stat).as_deref(),
-            Some("linux_ticks:987654")
-        );
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state_dir = tmp.path().join("home").join("state");
-        std::fs::create_dir_all(&state_dir).expect("mkdir state");
-        let pid_file = state_dir.join("core.pid");
-        let my_pid = std::process::id();
-        write_pid_file_atomic(&state_dir, &pid_file, my_pid).expect("write pid");
-        assert_eq!(read_pid_file(&pid_file), Some(my_pid));
-        let (parsed_pid, tok) = read_pid_file_with_start_token(&pid_file).expect("read with tok");
-        assert_eq!(parsed_pid, my_pid);
-        assert!(tok.is_some(), "expected start token in core.pid");
-
-        // Cmdline check rejects non-serve subcommands and mismatched --home directories.
-        let home_a = tmp.path().join("home");
-        let home_b = tmp.path().join("other_home");
-        std::fs::create_dir_all(&home_b).expect("mkdir home_b");
-        let ok_cmd = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_a.display());
-        assert!(cmdline_is_reach_serve_for_state(
-            ok_cmd.as_bytes(),
-            "reach",
-            &state_dir
-        ));
-        let wrong_subcmd = format!("/usr/bin/reach\0--home\0{}\0status\0", home_a.display());
-        assert!(!cmdline_is_reach_serve_for_state(
-            wrong_subcmd.as_bytes(),
-            "reach",
-            &state_dir
-        ));
-        let wrong_home = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_b.display());
-        assert!(!cmdline_is_reach_serve_for_state(
-            wrong_home.as_bytes(),
-            "reach",
-            &state_dir
-        ));
-        let wrong_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_b.display());
-        assert!(!cmdline_is_reach_serve_for_state(
-            wrong_home_eq.as_bytes(),
-            "reach",
-            &state_dir
-        ));
-        let ok_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_a.display());
-        assert!(cmdline_is_reach_serve_for_state(
-            ok_home_eq.as_bytes(),
-            "reach",
-            &state_dir
-        ));
-
-        // Mismatched start token on a live PID must be refused before signaling.
-        std::fs::write(&pid_file, format!("{my_pid} linux_ticks:1\n")).expect("tamper token");
-        let err = stop_daemon_process(&state_dir, my_pid).expect_err("must reject start mismatch");
-        assert!(
-            err.to_string().contains("start time")
-                || err.to_string().contains("belongs to another"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn is_core_lock_held_returns_false_for_symlink_and_fifo_without_blocking() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let home = ReachHome::new(tmp.path().join("home"));
-        std::fs::create_dir_all(home.state_dir()).expect("mkdir state");
-
-        let real = tmp.path().join("real.lock");
-        std::fs::write(&real, b"").expect("write real");
-        std::os::unix::fs::symlink(&real, home.core_lock_file()).expect("symlink lock");
-        assert!(!is_core_lock_held(&home));
-        std::fs::remove_file(home.core_lock_file()).expect("rm symlink");
-
-        let status = std::process::Command::new("mkfifo")
-            .arg(home.core_lock_file())
-            .status()
-            .expect("mkfifo");
-        assert!(status.success());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let home_clone = home.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(is_core_lock_held(&home_clone));
-        });
-        let held = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("FIFO lock check must not block");
-        assert!(!held);
-    }
-
-    #[tokio::test]
-    async fn serve_router_times_out_partial_header_and_preserves_connect_info() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let router = axum::Router::new().route(
-            "/whoami",
-            axum::routing::get(
-                |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
-                    std::net::SocketAddr,
-                >| async move { peer.ip().to_string() },
-            ),
-        );
-        let stop = CancellationToken::new();
-        let srv = tokio::spawn(serve_router_with_limits(
-            listener,
-            router,
-            stop.clone(),
-            std::time::Duration::from_millis(250),
-            8,
-        ));
-
-        // 1. Normal request succeeds and extracts ConnectInfo<SocketAddr>.
-        let mut ok_stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        ok_stream
-            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write ok");
-        let mut resp = String::new();
-        ok_stream.read_to_string(&mut resp).await.expect("read ok");
-        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp: {resp}");
-        assert!(resp.contains("127.0.0.1"), "resp: {resp}");
-
-        // 2. Partial slow header times out and server closes the connection.
-        let mut slow_stream = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("connect slow");
-        slow_stream
-            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\n")
-            .await
-            .expect("write partial");
-        let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            slow_stream.read(&mut buf),
-        )
-        .await
-        .expect("partial header must close within timeout")
-        .expect("read slow");
-        assert_eq!(n, 0, "expected EOF on header read timeout");
-
-        stop.cancel();
-        let _ = srv.await.expect("join server");
-    }
-}
-
 #[cfg(any(windows, test))]
 pub(crate) const SHUTDOWN_REQ_FILE: &str = "core.shutdown.req";
 
@@ -1172,6 +1004,174 @@ pub(crate) fn spawn_shutdown_req_watcher(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn is_reach_process_name_requires_exact_match() {
+        assert!(is_reach_process_name("reach", "reach"));
+        assert!(is_reach_process_name("reach-custom", "reach-custom"));
+        assert!(is_reach_process_name("reach", "reach-custom"));
+        assert!(!is_reach_process_name("reach-other", "reach"));
+        assert!(!is_reach_process_name("reach-helper", "reach-custom"));
+        assert!(!is_reach_process_name("python3", "reach"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn proc_stat_starttime_and_pid_start_token_protect_against_pid_reuse() {
+        // Comm containing spaces and parentheses must still extract field 22 (starttime = 987654).
+        let sample_stat = "12345 (reach (worker) 1) S 1 12345 12345 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 12345678 1024 18446744073709551615";
+        assert_eq!(
+            parse_linux_proc_stat_starttime(sample_stat).as_deref(),
+            Some("linux_ticks:987654")
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("home").join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+        let pid_file = state_dir.join("core.pid");
+        let my_pid = std::process::id();
+        write_pid_file_atomic(&state_dir, &pid_file, my_pid).expect("write pid");
+        assert_eq!(read_pid_file(&pid_file), Some(my_pid));
+        let (parsed_pid, tok) = read_pid_file_with_start_token(&pid_file).expect("read with tok");
+        assert_eq!(parsed_pid, my_pid);
+        assert!(tok.is_some(), "expected start token in core.pid");
+
+        // Cmdline check rejects non-serve subcommands and mismatched --home directories.
+        let home_a = tmp.path().join("home");
+        let home_b = tmp.path().join("other_home");
+        std::fs::create_dir_all(&home_b).expect("mkdir home_b");
+        let ok_cmd = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_a.display());
+        assert!(cmdline_is_reach_serve_for_state(
+            ok_cmd.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_subcmd = format!("/usr/bin/reach\0--home\0{}\0status\0", home_a.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_subcmd.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_home = format!("/usr/bin/reach\0--home\0{}\0serve\0", home_b.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_home.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let wrong_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_b.display());
+        assert!(!cmdline_is_reach_serve_for_state(
+            wrong_home_eq.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+        let ok_home_eq = format!("/usr/bin/reach\0--home={}\0serve\0", home_a.display());
+        assert!(cmdline_is_reach_serve_for_state(
+            ok_home_eq.as_bytes(),
+            "reach",
+            &state_dir
+        ));
+
+        // Mismatched start token on a live PID must be refused before signaling.
+        std::fs::write(&pid_file, format!("{my_pid} linux_ticks:1\n")).expect("tamper token");
+        let err = stop_daemon_process(&state_dir, my_pid).expect_err("must reject start mismatch");
+        assert!(
+            err.to_string().contains("start time")
+                || err.to_string().contains("belongs to another"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_core_lock_held_returns_false_for_symlink_and_fifo_without_blocking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        std::fs::create_dir_all(home.state_dir()).expect("mkdir state");
+
+        let real = tmp.path().join("real.lock");
+        std::fs::write(&real, b"").expect("write real");
+        std::os::unix::fs::symlink(&real, home.core_lock_file()).expect("symlink lock");
+        assert!(!is_core_lock_held(&home));
+        std::fs::remove_file(home.core_lock_file()).expect("rm symlink");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(home.core_lock_file())
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home_clone = home.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(is_core_lock_held(&home_clone));
+        });
+        let held = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO lock check must not block");
+        assert!(!held);
+    }
+
+    #[tokio::test]
+    async fn serve_router_times_out_partial_header_and_preserves_connect_info() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = axum::Router::new().route(
+            "/whoami",
+            axum::routing::get(
+                |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                    std::net::SocketAddr,
+                >| async move { peer.ip().to_string() },
+            ),
+        );
+        let stop = CancellationToken::new();
+        let srv = tokio::spawn(serve_router_with_limits(
+            listener,
+            router,
+            stop.clone(),
+            std::time::Duration::from_millis(250),
+            8,
+        ));
+
+        // 1. Normal request succeeds and extracts ConnectInfo<SocketAddr>.
+        let mut ok_stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        ok_stream
+            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write ok");
+        let mut resp = String::new();
+        ok_stream.read_to_string(&mut resp).await.expect("read ok");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp: {resp}");
+        assert!(resp.contains("127.0.0.1"), "resp: {resp}");
+
+        // 2. Partial slow header times out and server closes the connection.
+        let mut slow_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect slow");
+        slow_stream
+            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial");
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            slow_stream.read(&mut buf),
+        )
+        .await
+        .expect("partial header must close within timeout")
+        .expect("read slow");
+        assert_eq!(n, 0, "expected EOF on header read timeout");
+
+        stop.cancel();
+        let _ = srv.await.expect("join server");
+    }
 }
 
 #[cfg(test)]

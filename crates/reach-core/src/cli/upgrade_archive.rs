@@ -372,53 +372,6 @@ fn find_managed_in(root: &Path) -> Vec<String> {
     found
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::{Compression, write::GzEncoder};
-
-    fn build_tar_gz_with_pax_global(size: usize) -> Vec<u8> {
-        let mut header = tar::Header::new_ustar();
-        header.set_entry_type(tar::EntryType::XGlobalHeader);
-        header.set_size(size as u64);
-        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-        builder
-            .append_data(
-                &mut header,
-                "pax_global_header",
-                io::repeat(b'a').take(size as u64),
-            )
-            .expect("append pax global");
-        builder
-            .into_inner()
-            .expect("finish tar")
-            .finish()
-            .expect("finish gzip")
-    }
-
-    #[test]
-    fn extract_tar_gz_rejects_oversized_pax_global_and_accepts_64b() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-
-        let ok_archive = tmp.path().join("ok.tar.gz");
-        fs::write(&ok_archive, build_tar_gz_with_pax_global(64)).expect("write ok");
-        let ok_dir = tmp.path().join("ok_out");
-        fs::create_dir_all(&ok_dir).expect("mkdir ok");
-        assert!(extract_tar_gz(&ok_archive, &ok_dir).is_ok());
-
-        let bad_archive = tmp.path().join("bad.tar.gz");
-        let oversized = (MAX_TAR_META_BYTES as usize) + 1;
-        fs::write(&bad_archive, build_tar_gz_with_pax_global(oversized)).expect("write bad");
-        let bad_dir = tmp.path().join("bad_out");
-        fs::create_dir_all(&bad_dir).expect("mkdir bad");
-        let err = extract_tar_gz(&bad_archive, &bad_dir).expect_err("must reject oversized b'g'");
-        assert!(
-            err.to_string().contains("PAX global header exceeds"),
-            "unexpected err: {err}"
-        );
-    }
-}
-
 const MAX_META_DOWNLOAD_BYTES: &str = "2097152";
 const MAX_ASSET_DOWNLOAD_BYTES: &str = "268435456";
 
@@ -606,4 +559,51 @@ fn curl_download_to(url: &str, dest: &Path, max_filesize: &str) -> Result<()> {
     ensure!(len > 0, "Downloaded empty file from {url}");
     let _ = Write::flush(&mut io::stdout());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+
+    fn build_tar_gz_with_pax_global(size: usize) -> Vec<u8> {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(size as u64);
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        builder
+            .append_data(
+                &mut header,
+                "pax_global_header",
+                io::repeat(b'a').take(size as u64),
+            )
+            .expect("append pax global");
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip")
+    }
+
+    #[test]
+    fn extract_tar_gz_rejects_oversized_pax_global_and_accepts_64b() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let ok_archive = tmp.path().join("ok.tar.gz");
+        fs::write(&ok_archive, build_tar_gz_with_pax_global(64)).expect("write ok");
+        let ok_dir = tmp.path().join("ok_out");
+        fs::create_dir_all(&ok_dir).expect("mkdir ok");
+        assert!(extract_tar_gz(&ok_archive, &ok_dir).is_ok());
+
+        let bad_archive = tmp.path().join("bad.tar.gz");
+        let oversized = (MAX_TAR_META_BYTES as usize) + 1;
+        fs::write(&bad_archive, build_tar_gz_with_pax_global(oversized)).expect("write bad");
+        let bad_dir = tmp.path().join("bad_out");
+        fs::create_dir_all(&bad_dir).expect("mkdir bad");
+        let err = extract_tar_gz(&bad_archive, &bad_dir).expect_err("must reject oversized b'g'");
+        assert!(
+            err.to_string().contains("PAX global header exceeds"),
+            "unexpected err: {err}"
+        );
+    }
 }

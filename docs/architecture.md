@@ -373,17 +373,20 @@ Enforced statically via `syn` AST inspection in
     `web/css/*.css` file.
   - Zero production `.unwrap()`, `.unwrap_unchecked(`, `panic!`, `panic_any(`,
     `todo!`, or `unimplemented!` across both crates.
-  - Monotonic `PROD_EXPECT_RATCHET`: `crates/reach-core/src <= 29`,
+  - Monotonic `PROD_EXPECT_RATCHET`: `crates/reach-core/src == 0`,
     `crates/reach-connect/src == 0`.
   - Acyclic module DAGs, clean `windows_pty` boundary, strict crate decoupling
     and `reach-connect` `ring`-only dependency bans (`axum`, `aws-lc-*`,
     `native-tls`, `rustls-pemfile`, `ed25519-dalek`, `hmac`, `sha2`, `sha1`),
-    and JS SSOT injection check on `03_tools.js`.
+    integration test binary budget (`<= 6`), zero raw `std::env::temp_dir()`
+    in tests, and JS SSOT injection check on `03_tools.js`.
 - **Contract & behavioral suites**: `code_mode/wire_ts_contract_tests.rs`,
-  `catalog::tests`, `tests/v2_core_contract.rs`, `tests/code_mode_worker.rs`
-  (including `REACH_V8_JITLESS=1`), `tests/w2_*`, `tests/s2_*`, `tests/s3_*`,
-  `tests/perf_*`, `src/http_tests/`, `src/admin_tests/`, `src/chaos_tests/`,
-  plus `node --test scripts/test-ui-logic.mjs scripts/test-helpers.mjs scripts/test-helpers-chaos.mjs`.
+  `catalog::tests`, `tests/arch_fitness.rs`, `tests/core_integration/`,
+  `tests/cli_e2e/`, `tests/code_mode_worker.rs` (including
+  `REACH_V8_JITLESS=1`), `tests/w2_terminal_encoding.rs`,
+  `crates/reach-connect/tests/connect_integration/`, `src/http_tests/`,
+  `src/admin_tests/`, `src/chaos_tests/`, plus
+  `node --test scripts/test-ui-logic.mjs scripts/test-helpers.mjs scripts/test-helpers-chaos.mjs`.
 - **Workflows**: `.github/workflows/ci.yml` (`Format & JS Tests`, Linux + V8
   with default & `--no-default-features` + `reach-connect` `ring`-only tree
   purity check, Windows + ConPTY + V8) and `.github/workflows/release.yml`

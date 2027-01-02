@@ -669,80 +669,6 @@ pub(super) async fn upgrade_status(State(admin): State<Admin>) -> ApiResult {
     })))
 }
 
-#[cfg(test)]
-mod service_api_tests {
-    use super::*;
-
-    #[test]
-    fn service_op_gate_enforces_in_flight_and_detached_lease_and_recovery() {
-        let gate = Arc::new(ServiceOpGate::default());
-        assert!(!gate.is_busy(1_000));
-
-        // 1. In-flight guard blocks concurrent acquisitions and releases cleanly on drop.
-        let g1 = gate.try_begin(1_000).expect("acquire g1");
-        assert!(gate.is_busy(1_000));
-        assert!(gate.try_begin(1_000).is_none());
-        drop(g1);
-        assert!(!gate.is_busy(1_000));
-
-        // 2. Armed detached lease blocks until expiration and allows retry after timeout.
-        let g2 = gate.try_begin(2_000).expect("acquire g2");
-        let until = g2.arm_detached_lease(2_000, RESTART_LEASE_MS);
-        assert_eq!(until, 2_000 + RESTART_LEASE_MS);
-        assert!(gate.is_busy(2_000 + RESTART_LEASE_MS - 1));
-        assert!(gate.try_begin(2_000 + RESTART_LEASE_MS - 1).is_none());
-        assert!(!gate.is_busy(2_000 + RESTART_LEASE_MS));
-        let g3 = gate
-            .try_begin(2_000 + RESTART_LEASE_MS)
-            .expect("retry after lease expiry");
-        drop(g3);
-
-        // 3. Explicit release clears matching detached lease token.
-        let g4 = gate.try_begin(50_000).expect("acquire g4");
-        let token = g4.arm_detached_lease(50_000, UPGRADE_LEASE_MS);
-        assert!(gate.is_busy(50_001));
-        gate.release_detached_lease(token);
-        assert!(!gate.is_busy(50_001));
-    }
-
-    #[test]
-    fn validate_upgrade_request_defaults_core_only_true_and_rejects_bad_inputs() {
-        let ok = validate_upgrade_request(UpgradeRequest::default()).expect("default valid");
-        assert!(ok.core_only);
-        assert!(!ok.no_restart);
-        assert_eq!(ok.repo, DEFAULT_UPGRADE_REPO);
-
-        assert!(
-            validate_upgrade_request(UpgradeRequest {
-                version: Some("../evil".to_owned()),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_upgrade_request(UpgradeRequest {
-                repo: Some("bad/repo/extra".to_owned()),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_upgrade_request(UpgradeRequest {
-                sha256: Some("xyz".to_owned()),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_upgrade_request(UpgradeRequest {
-                file: Some("relative/pkg.zip".to_owned()),
-                ..Default::default()
-            })
-            .is_err()
-        );
-    }
-}
-
 const STAGE_UPGRADE_TIMEOUT: Duration = Duration::from_secs(180);
 const STAGE_CMD_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -1052,6 +978,80 @@ fn stage_rollback_runner(home: &ReachHome) -> Result<(PathBuf, PathBuf)> {
             .context("Failed to mark staged rollback runner executable")?;
     }
     Ok((install_dir, runner))
+}
+
+#[cfg(test)]
+mod service_api_tests {
+    use super::*;
+
+    #[test]
+    fn service_op_gate_enforces_in_flight_and_detached_lease_and_recovery() {
+        let gate = Arc::new(ServiceOpGate::default());
+        assert!(!gate.is_busy(1_000));
+
+        // 1. In-flight guard blocks concurrent acquisitions and releases cleanly on drop.
+        let g1 = gate.try_begin(1_000).expect("acquire g1");
+        assert!(gate.is_busy(1_000));
+        assert!(gate.try_begin(1_000).is_none());
+        drop(g1);
+        assert!(!gate.is_busy(1_000));
+
+        // 2. Armed detached lease blocks until expiration and allows retry after timeout.
+        let g2 = gate.try_begin(2_000).expect("acquire g2");
+        let until = g2.arm_detached_lease(2_000, RESTART_LEASE_MS);
+        assert_eq!(until, 2_000 + RESTART_LEASE_MS);
+        assert!(gate.is_busy(2_000 + RESTART_LEASE_MS - 1));
+        assert!(gate.try_begin(2_000 + RESTART_LEASE_MS - 1).is_none());
+        assert!(!gate.is_busy(2_000 + RESTART_LEASE_MS));
+        let g3 = gate
+            .try_begin(2_000 + RESTART_LEASE_MS)
+            .expect("retry after lease expiry");
+        drop(g3);
+
+        // 3. Explicit release clears matching detached lease token.
+        let g4 = gate.try_begin(50_000).expect("acquire g4");
+        let token = g4.arm_detached_lease(50_000, UPGRADE_LEASE_MS);
+        assert!(gate.is_busy(50_001));
+        gate.release_detached_lease(token);
+        assert!(!gate.is_busy(50_001));
+    }
+
+    #[test]
+    fn validate_upgrade_request_defaults_core_only_true_and_rejects_bad_inputs() {
+        let ok = validate_upgrade_request(UpgradeRequest::default()).expect("default valid");
+        assert!(ok.core_only);
+        assert!(!ok.no_restart);
+        assert_eq!(ok.repo, DEFAULT_UPGRADE_REPO);
+
+        assert!(
+            validate_upgrade_request(UpgradeRequest {
+                version: Some("../evil".to_owned()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_upgrade_request(UpgradeRequest {
+                repo: Some("bad/repo/extra".to_owned()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_upgrade_request(UpgradeRequest {
+                sha256: Some("xyz".to_owned()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_upgrade_request(UpgradeRequest {
+                file: Some("relative/pkg.zip".to_owned()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

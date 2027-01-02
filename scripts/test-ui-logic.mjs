@@ -12,8 +12,8 @@ const JS_DIR = path.join(WEB_DIR, "js");
 const CSS_DIR = path.join(WEB_DIR, "css");
 const ASSETS_RS = path.join(ROOT_DIR, "crates", "reach-core", "src", "admin", "assets.rs");
 
-const JS_LINE_BUDGET = 1800;
-const CSS_LINE_BUDGET = 1800;
+const JS_LINE_BUDGET = 1600;
+const CSS_LINE_BUDGET = 1600;
 
 function listFiles(dir, ext) {
   return fs

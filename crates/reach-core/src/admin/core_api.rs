@@ -324,38 +324,6 @@ pub(super) async fn put_config(
     })))
 }
 
-#[cfg(test)]
-mod config_api_tests {
-    use super::*;
-
-    #[test]
-    fn disk_load_warnings_do_not_leak_paths() {
-        for msg in [CONFIG_PARSE_WARNING, CONFIG_READ_WARNING] {
-            assert!(!msg.contains('/'));
-            assert!(!msg.contains('\\'));
-        }
-    }
-
-    #[test]
-    fn map_save_config_error_classifies_lock_busy_and_sanitizes_internal() {
-        let busy = anyhow::anyhow!("config.json is locked by another update");
-        let (status, body) = map_save_config_error(busy);
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(!body.0["error"].as_str().unwrap().contains('/'));
-
-        let timeout = anyhow::anyhow!("lock acquisition timed out");
-        assert_eq!(map_save_config_error(timeout).0, StatusCode::CONFLICT);
-
-        let would_block = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-        assert_eq!(map_save_config_error(would_block).0, StatusCode::CONFLICT);
-
-        let io_err = anyhow::anyhow!("os error 13: /secret/home/config.json");
-        let (status, body) = map_save_config_error(io_err);
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!body.0["error"].as_str().unwrap().contains("/secret/home"));
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RollbackReq {
@@ -605,4 +573,36 @@ pub(super) async fn get_logs(
         "max_lines": lines_limit,
         "query": filter,
     })))
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+
+    #[test]
+    fn disk_load_warnings_do_not_leak_paths() {
+        for msg in [CONFIG_PARSE_WARNING, CONFIG_READ_WARNING] {
+            assert!(!msg.contains('/'));
+            assert!(!msg.contains('\\'));
+        }
+    }
+
+    #[test]
+    fn map_save_config_error_classifies_lock_busy_and_sanitizes_internal() {
+        let busy = anyhow::anyhow!("config.json is locked by another update");
+        let (status, body) = map_save_config_error(busy);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!body.0["error"].as_str().unwrap().contains('/'));
+
+        let timeout = anyhow::anyhow!("lock acquisition timed out");
+        assert_eq!(map_save_config_error(timeout).0, StatusCode::CONFLICT);
+
+        let would_block = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert_eq!(map_save_config_error(would_block).0, StatusCode::CONFLICT);
+
+        let io_err = anyhow::anyhow!("os error 13: /secret/home/config.json");
+        let (status, body) = map_save_config_error(io_err);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.0["error"].as_str().unwrap().contains("/secret/home"));
+    }
 }

@@ -160,39 +160,6 @@ pub fn is_lock_file_held(lock_path: &Path) -> bool {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::is_lock_file_held;
-    use std::ffi::CString;
-
-    #[test]
-    fn is_lock_file_held_checks_without_creating_and_rejects_symlink_and_fifo() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("missing.lock");
-        assert!(!is_lock_file_held(&missing));
-        assert!(!missing.exists());
-
-        let lock_path = dir.path().join("held.lock");
-        let f = super::try_acquire_lock_file(&lock_path, "busy").expect("acquire lock");
-        assert!(is_lock_file_held(&lock_path));
-        drop(f);
-        assert!(!is_lock_file_held(&lock_path));
-
-        let sym = dir.path().join("sym.lock");
-        std::os::unix::fs::symlink(&lock_path, &sym).expect("symlink");
-        assert!(!is_lock_file_held(&sym));
-
-        let fifo = dir.path().join("fifo.lock");
-        let c_fifo = CString::new(fifo.to_str().expect("utf8 path")).expect("cstr");
-        unsafe extern "C" {
-            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
-        }
-        let rc = unsafe { mkfifo(c_fifo.as_ptr(), 0o600) };
-        assert_eq!(rc, 0);
-        assert!(!is_lock_file_held(&fifo));
-    }
-}
-
 /// Ensure `path` exists as a private directory restricted to the current user (Unix `0o700`;
 /// Windows native `CreateDirectoryW` / `SetSecurityInfo` protected DACL for user + SYSTEM).
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
@@ -981,5 +948,38 @@ mod windows {
             SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
         })?;
         Ok(sd_ptr)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::is_lock_file_held;
+    use std::ffi::CString;
+
+    #[test]
+    fn is_lock_file_held_checks_without_creating_and_rejects_symlink_and_fifo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.lock");
+        assert!(!is_lock_file_held(&missing));
+        assert!(!missing.exists());
+
+        let lock_path = dir.path().join("held.lock");
+        let f = super::try_acquire_lock_file(&lock_path, "busy").expect("acquire lock");
+        assert!(is_lock_file_held(&lock_path));
+        drop(f);
+        assert!(!is_lock_file_held(&lock_path));
+
+        let sym = dir.path().join("sym.lock");
+        std::os::unix::fs::symlink(&lock_path, &sym).expect("symlink");
+        assert!(!is_lock_file_held(&sym));
+
+        let fifo = dir.path().join("fifo.lock");
+        let c_fifo = CString::new(fifo.to_str().expect("utf8 path")).expect("cstr");
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
+        }
+        let rc = unsafe { mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert!(!is_lock_file_held(&fifo));
     }
 }

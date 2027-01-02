@@ -289,9 +289,35 @@ mod tests {
         w.write_line("line-2-bbbbbbbbbbbbbbbbbbbb").unwrap();
         w.write_line("line-3-cccccccc").unwrap();
         w.flush().unwrap();
-        assert!(dir.path().join("connect.log.1").is_file());
+        let backup = fs::read_to_string(dir.path().join("connect.log.1")).unwrap();
         let active = fs::read_to_string(&log).unwrap();
-        assert!(active.contains("line-3-cccccccc"));
+        assert!(backup.contains("line-1-aaaaaaaaaaaaaaaaaaaa"), "{backup}");
+        assert!(
+            active.contains("line-3-cccccccc") && !active.contains("line-1-aaaaaaaaaaaaaaaaaaaa"),
+            "{active}"
+        );
+    }
+
+    #[test]
+    fn rotating_log_writer_rotates_in_process_at_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("connect.log");
+        let mut writer = RotatingLogWriter::open(&log, 40).unwrap();
+        writer.write_line("first-entry-1234567890").unwrap();
+        writer.write_line("second-entry-abcdefghij").unwrap();
+        writer.write_line("third-entry").unwrap();
+        writer.flush().unwrap();
+
+        let backup = fs::read_to_string(dir.path().join("connect.log.1")).unwrap();
+        let active = fs::read_to_string(&log).unwrap();
+        assert!(
+            backup.contains("first-entry-1234567890"),
+            "backup should hold rotated content: {backup}"
+        );
+        assert!(
+            active.contains("third-entry") && !active.contains("first-entry"),
+            "active log should contain only post-rotation content: {active}"
+        );
     }
 
     #[test]

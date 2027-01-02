@@ -620,9 +620,6 @@ pub(in crate::terminal::session) fn spawn_piped(
     Ok(())
 }
 
-#[cfg(unix)]
-use crate::process::tree::wait_leader_exited_sync;
-
 #[cfg(windows)]
 fn cancel_pipe_io(raw_handle: usize) {
     #[link(name = "kernel32")]
@@ -1200,8 +1197,7 @@ fn spawn_exit_thread(
             #[cfg(unix)]
             let controls = {
                 let leader_pid = child.process_id();
-                let pinned =
-                    leader_pid.is_some_and(|pid| spawn::wait_leader_exited_sync(pid).is_ok());
+                let pinned = leader_pid.is_some_and(|pid| wait_leader_exited_sync(pid).is_ok());
                 let controls = lock_or_recover(&exit_session.controls).take();
                 if let Some(ref c) = controls {
                     c.refresh_fg_pgid();
