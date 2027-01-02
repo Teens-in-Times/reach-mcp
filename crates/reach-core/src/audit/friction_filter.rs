@@ -43,6 +43,7 @@ pub(crate) const KNOWN_HARNESS_PROBE_FIELDS: &[&str] = &[
     "excludes",
     "extensions",
     "max_depth",
+    "allow_large",
 ];
 
 /// Case-insensitive sensitive substrings unconditionally blocked at Tier-2 (never appear in benign tool args).
@@ -750,6 +751,8 @@ mod tests {
     fn token_aware_filter_allows_benign_reach_and_probe_fields_while_blocking_secrets() {
         let benign = [
             ("Shell", "bypass_sandbox", "bypass_sandbox"),
+            ("Read", "allow_large", "allow_large"),
+            ("Read", "allowLarge", "allow_large"),
             ("Shell", "pwd", "pwd"),
             ("Explore", "max_tokens", "max_tokens"),
             ("Exec", "maxOutputTokens", "maxOutputTokens"),

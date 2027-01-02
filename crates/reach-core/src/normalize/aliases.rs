@@ -433,6 +433,8 @@ pub(super) fn normalize_aliases_for_dialect(
             normalize_grep_line_numbers_flag(map, stats)?;
         }
         OperationKind::Shell => {
+            let command_was_explicit =
+                map.get("command").is_some_and(Value::is_array) && !cc.contains("command");
             apply_aliases(
                 kind,
                 dialect,
@@ -442,10 +444,13 @@ pub(super) fn normalize_aliases_for_dialect(
                 &cc,
                 stats,
             )?;
+            promote_command_array_to_argv(map, command_was_explicit, stats)?;
             normalize_shell_timeout(dialect, map, &cc, stats)?;
             normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcOpen => {
+            let command_was_explicit =
+                map.get("command").is_some_and(Value::is_array) && !cc.contains("command");
             apply_aliases(
                 kind,
                 dialect,
@@ -455,6 +460,7 @@ pub(super) fn normalize_aliases_for_dialect(
                 &cc,
                 stats,
             )?;
+            promote_command_array_to_argv(map, command_was_explicit, stats)?;
             normalize_proc_open_program(map, &cc, stats)?;
         }
         OperationKind::ProcRead => {
@@ -762,6 +768,31 @@ fn apply_aliases(
             if !camel_rewritten.contains(alias) {
                 stats.record_key_for_dialect(kind, dialect, alias);
             }
+        }
+    }
+    Ok(())
+}
+
+fn promote_command_array_to_argv(
+    map: &mut Map<String, Value>,
+    command_was_explicit: bool,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("command") else {
+        return Ok(());
+    };
+    if !raw.is_array() {
+        return Ok(());
+    }
+    if map.get("argv").is_some_and(|v| !v.is_null()) {
+        return Err(Failure::invalid(
+            "Conflicting arguments: both `command` and `argv` were provided",
+        ));
+    }
+    if let Some(arr) = map.remove("command") {
+        map.insert("argv".to_owned(), arr);
+        if command_was_explicit {
+            stats.record_alias("command");
         }
     }
     Ok(())

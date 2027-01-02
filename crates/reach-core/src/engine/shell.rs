@@ -691,8 +691,10 @@ fn validate_sh_args(a: &ShellArgs) -> Result<()> {
                 return Err(Failure::invalid("argv[0] executable must not be blank"));
             }
             if a.shell.is_some() {
-                return Err(Failure::invalid(
+                return Err(Failure::new(
+                    Code::InvalidArguments,
                     "`shell` override cannot be combined with direct `argv` execution",
+                    "Omit `shell` for direct `argv` execution, or pass a string `command` when selecting `shell` (e.g. \"bash\"/\"pwsh\").",
                 ));
             }
         }
@@ -751,5 +753,40 @@ mod diag_fold_rewrite_tests {
             s.contains("[compact: omitted 2 cascading error(s) in src/a.rs; full output in load(\"_out_7\")]\n"),
             "{s}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_sh_args;
+    use crate::error::Code;
+    use crate::operation::Operation;
+    use serde_json::json;
+
+    #[test]
+    fn shell_argv_plus_shell_override_fails_closed_with_actionable_hint() {
+        for payload in [
+            json!({ "argv": ["git", "status"], "shell": "bash" }),
+            json!({ "command": ["git", "status"], "shell": "bash" }),
+        ] {
+            let Operation::Shell(args) = Operation::decode("Shell", payload).unwrap() else {
+                panic!("expected Shell");
+            };
+            let err = validate_sh_args(&args).unwrap_err();
+            assert_eq!(err.code, Code::InvalidArguments);
+            assert!(
+                err.message
+                    .contains("cannot be combined with direct `argv` execution"),
+                "msg={}",
+                err.message
+            );
+            assert!(
+                err.recovery
+                    .contains("Omit `shell` for direct `argv` execution")
+                    && err.recovery.contains("string `command`"),
+                "recovery={}",
+                err.recovery
+            );
+        }
     }
 }

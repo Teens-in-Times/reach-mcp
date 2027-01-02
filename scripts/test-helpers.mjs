@@ -3246,3 +3246,100 @@ test("v0.5 M0 review fixes: PascalCase Workdir under cd(), null offset fallback 
   assert.equal(seen[3].args.query, undefined);
   assert.equal(seen[4].args.codeContent, undefined);
 });
+
+test("Buffer.prototype.equals compares Buffer/Uint8Array slices accurately and validates inputs", () => {
+  const { context } = createSandbox();
+  const res = vm.runInContext(
+    `(() => {
+      const b1 = Buffer.from("hello world", "utf8");
+      const b2 = Buffer.from("hello world", "utf8");
+      const bDiffFirst = Buffer.from("Hello world", "utf8");
+      const bDiffLast = Buffer.from("hello worlD", "utf8");
+      const bShort = Buffer.from("hello", "utf8");
+      const bEmpty = Buffer.alloc(0);
+      const u8Match = new Uint8Array([104, 101, 108, 108, 111]);
+      const u8Sub = new Uint8Array([0, 104, 101, 108, 108, 111, 255]).subarray(1, 6);
+      const u8Diff = new Uint8Array([104, 101, 108, 108, 112]);
+      const bSub = b1.subarray(0, 5);
+      const bSlice = b1.slice(6, 11);
+      const b64A = Buffer.from("aGVsbG8=", "base64");
+      const b64B = Buffer.from("hello", "utf8");
+
+      // Spoofed byteLength/byteOffset getters on a real Uint8Array must not break native getter reads.
+      const spoofedU8 = new Uint8Array([104, 101, 108, 108, 111]);
+      Object.defineProperty(spoofedU8, "byteLength", { get: () => 999 });
+      Object.defineProperty(spoofedU8, "byteOffset", { get: () => 999 });
+
+      const desc = Object.getOwnPropertyDescriptor(Buffer.prototype, "equals");
+      return {
+        descLocked: desc && desc.writable === false && desc.enumerable === false && desc.configurable === false,
+        sameRef: b1.equals(b1),
+        equalBuf: b1.equals(b2),
+        diffFirst: b1.equals(bDiffFirst),
+        diffLast: b1.equals(bDiffLast),
+        diffLen: b1.equals(bShort),
+        emptyBuf: bEmpty.equals(Buffer.from("")),
+        emptyU8: bEmpty.equals(new Uint8Array(0)),
+        emptyVsNonEmpty: bEmpty.equals(Buffer.from([0])),
+        bufVsU8: bShort.equals(u8Match),
+        bufVsU8Sub: bShort.equals(u8Sub),
+        bufVsU8Diff: bShort.equals(u8Diff),
+        subVsU8Sub: bSub.equals(u8Sub),
+        sliceVsBuf: bSlice.equals(Buffer.from("world")),
+        b64Eq: b64A.equals(b64B),
+        spoofedGetterEq: bShort.equals(spoofedU8),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(res.descLocked, true);
+  assert.equal(res.sameRef, true);
+  assert.equal(res.equalBuf, true);
+  assert.equal(res.diffFirst, false);
+  assert.equal(res.diffLast, false);
+  assert.equal(res.diffLen, false);
+  assert.equal(res.emptyBuf, true);
+  assert.equal(res.emptyU8, true);
+  assert.equal(res.emptyVsNonEmpty, false);
+  assert.equal(res.bufVsU8, true);
+  assert.equal(res.bufVsU8Sub, true);
+  assert.equal(res.bufVsU8Diff, false);
+  assert.equal(res.subVsU8Sub, true);
+  assert.equal(res.sliceVsBuf, true);
+  assert.equal(res.b64Eq, true);
+  assert.equal(res.spoofedGetterEq, true);
+
+  // Invalid `other` arguments must throw TypeError (matching Node.js Buffer.prototype.equals).
+  for (const expr of [
+    "new Int8Array([1, 2])",
+    "new Uint16Array([1, 2])",
+    "new Uint8ClampedArray([1, 2])",
+    "new DataView(new ArrayBuffer(2))",
+    "[1, 2]",
+    '"ab"',
+    "null",
+    "undefined",
+    "{ length: 2, 0: 1, 1: 2 }",
+    "Object.setPrototypeOf({}, Uint8Array.prototype)",
+    'Object.defineProperty(new Int8Array([1, 2]), Symbol.toStringTag, { value: "Uint8Array" })',
+  ]) {
+    assert.throws(
+      () => vm.runInContext(`Buffer.from([1, 2]).equals(${expr})`, context),
+      (err) => err.name === "TypeError",
+      `expected TypeError for equals(${expr})`,
+    );
+  }
+
+  // Incompatible/spoofed receivers must throw TypeError.
+  for (const recv of [
+    "new Uint8Array([1, 2])",
+    "Object.create(Buffer.prototype)",
+    "Object.setPrototypeOf(new Uint8Array([1, 2]), Buffer.prototype)",
+  ]) {
+    assert.throws(
+      () => vm.runInContext(`Buffer.prototype.equals.call(${recv}, Buffer.from([1, 2]))`, context),
+      (err) => err.name === "TypeError",
+      `expected TypeError for receiver ${recv}`,
+    );
+  }
+});

@@ -1,6 +1,7 @@
   const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
   const NativeUint8Array = globalThis.Uint8Array;
   const NativeArrayBufferIsView = NativeArrayBuffer.isView;
+  const typedArrayTagGetter = getNativeGetter(typedArrayProto, Symbol.toStringTag);
   const NativeWeakSet = globalThis.WeakSet;
   const weakSetAdd = NativeWeakSet.prototype.add;
   const weakSetHas = NativeWeakSet.prototype.has;
@@ -302,6 +303,15 @@
     return obj !== null && typeof obj === "object" && apply(weakSetHas, BUFFER_INSTANCES, [obj]);
   }
 
+  function isRealUint8Array(obj) {
+    return (
+      obj !== null &&
+      typeof obj === "object" &&
+      typedArrayTagGetter !== undefined &&
+      apply(typedArrayTagGetter, obj, []) === "Uint8Array"
+    );
+  }
+
   function assertRealBuffer(self, method) {
     if (!isRealBuffer(self)) {
       throw new NativeTypeError(`Buffer.prototype.${method} called on incompatible receiver`);
@@ -372,6 +382,30 @@
   defineProperty(BufferProto, "slice", {
     value: function slice(start, end) {
       return bufferSubView(this, "slice", start, end);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  defineProperty(BufferProto, "equals", {
+    value: function equals(other) {
+      const info = assertRealBuffer(this, "equals");
+      if (!isRealUint8Array(other)) {
+        throw new NativeTypeError(
+          'The "otherBuffer" argument must be an instance of Buffer or Uint8Array',
+        );
+      }
+      const otherLen = apply(typedArrayByteLengthGetter, other, []);
+      if (info.byteLength !== otherLen) return false;
+      if (info.byteLength === 0 || this === other) return true;
+      const otherBuf = apply(typedArrayBufferGetter, other, []);
+      const otherOff = apply(typedArrayByteOffsetGetter, other, []);
+      const a = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
+      const b = new NativeUint8Array(otherBuf, otherOff, otherLen);
+      for (let i = 0; i < info.byteLength; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
     },
     writable: false,
     enumerable: false,
