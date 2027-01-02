@@ -582,3 +582,196 @@ fn local_harness_gcd_audit_antigravity_codex_and_claudecode_inbound_aliases() {
         read_zero_err.recovery
     );
 }
+
+#[test]
+fn shell_and_proc_open_promote_array_command_to_argv_and_reject_conflicts() {
+    // Shell: `command: string[]` promotes to `argv` and records `command` alias rewrite.
+    let (sh_op, sh_stats) = Operation::decode_with_stats(
+        "Shell",
+        json!({ "command": ["python", "-c", "print(1)"], "timeout_ms": 5000 }),
+    )
+    .unwrap();
+    let Operation::Shell(sh) = sh_op else {
+        panic!("expected Shell");
+    };
+    assert!(sh.command.is_none());
+    assert_eq!(
+        sh.argv.as_deref(),
+        Some(&["python".to_owned(), "-c".to_owned(), "print(1)".to_owned()][..])
+    );
+    assert_eq!(sh.timeout_ms.unwrap().get(), 5000);
+    assert_eq!(sh_stats.alias_rewrites, 1);
+    assert_eq!(sh_stats.rewritten_keys, vec!["command".to_owned()]);
+
+    // Shell: `argv: null` allows promotion cleanly.
+    let (sh_null_op, sh_null_stats) = Operation::decode_with_stats(
+        "Shell",
+        json!({ "command": ["git", "status"], "argv": null }),
+    )
+    .unwrap();
+    let Operation::Shell(sh_null) = sh_null_op else {
+        panic!("expected Shell");
+    };
+    assert!(sh_null.command.is_none());
+    assert_eq!(
+        sh_null.argv.as_deref(),
+        Some(&["git".to_owned(), "status".to_owned()][..])
+    );
+    assert_eq!(sh_null_stats.alias_rewrites, 1);
+    assert_eq!(sh_null_stats.rewritten_keys, vec!["command".to_owned()]);
+
+    // Shell: alias `cmd` / PascalCase `Command` with array counts as a single rewrite.
+    let (sh_cmd_op, sh_cmd_stats) =
+        Operation::decode_with_stats("Shell", json!({ "cmd": ["git", "status"] })).unwrap();
+    let Operation::Shell(sh_cmd) = sh_cmd_op else {
+        panic!("expected Shell");
+    };
+    assert_eq!(
+        sh_cmd.argv.as_deref(),
+        Some(&["git".to_owned(), "status".to_owned()][..])
+    );
+    assert_eq!(sh_cmd_stats.alias_rewrites, 1);
+    assert_eq!(sh_cmd_stats.rewritten_keys, vec!["cmd".to_owned()]);
+
+    let (sh_pascal_op, sh_pascal_stats) =
+        Operation::decode_with_stats("Shell", json!({ "Command": ["git", "status"] })).unwrap();
+    let Operation::Shell(sh_pascal) = sh_pascal_op else {
+        panic!("expected Shell");
+    };
+    assert_eq!(
+        sh_pascal.argv.as_deref(),
+        Some(&["git".to_owned(), "status".to_owned()][..])
+    );
+    assert_eq!(sh_pascal_stats.alias_rewrites, 1);
+    assert_eq!(sh_pascal_stats.rewritten_keys, vec!["Command".to_owned()]);
+
+    // Null canonical `command` + array `cmd` alias does not double-count rewrites.
+    let (sh_null_cmd_op, sh_null_cmd_stats) = Operation::decode_with_stats(
+        "Shell",
+        json!({ "command": null, "cmd": ["git", "status"] }),
+    )
+    .unwrap();
+    let Operation::Shell(sh_null_cmd) = sh_null_cmd_op else {
+        panic!("expected Shell");
+    };
+    assert_eq!(
+        sh_null_cmd.argv.as_deref(),
+        Some(&["git".to_owned(), "status".to_owned()][..])
+    );
+    assert_eq!(sh_null_cmd_stats.alias_rewrites, 1);
+    assert_eq!(sh_null_cmd_stats.rewritten_keys, vec!["cmd".to_owned()]);
+
+    // Shell: both `command: [...]` and non-null `argv` fail closed.
+    let sh_conflict = Operation::decode(
+        "Shell",
+        json!({ "command": ["git", "status"], "argv": ["git", "diff"] }),
+    )
+    .unwrap_err();
+    assert_eq!(sh_conflict.code, Code::InvalidArguments);
+    assert!(
+        sh_conflict.message.contains("command") && sh_conflict.message.contains("argv"),
+        "msg={}",
+        sh_conflict.message
+    );
+    assert!(
+        Operation::decode("Shell", json!({ "command": ["git", "status"], "argv": [] })).is_err()
+    );
+    // Empty command array fails closed against Sequence<String, 1, 128>.
+    assert!(Operation::decode("Shell", json!({ "command": [] })).is_err());
+
+    // ProcOpen: `command: string[]` promotes to `argv` and records `command` alias rewrite.
+    let (po_op, po_stats) = Operation::decode_with_stats(
+        "ProcOpen",
+        json!({ "command": ["python", "-i"], "pty": false }),
+    )
+    .unwrap();
+    let Operation::ProcOpen(po) = po_op else {
+        panic!("expected ProcOpen");
+    };
+    assert!(po.command.is_none());
+    assert_eq!(
+        po.argv.as_deref(),
+        Some(&["python".to_owned(), "-i".to_owned()][..])
+    );
+    assert_eq!(po_stats.alias_rewrites, 1);
+    assert_eq!(po_stats.rewritten_keys, vec!["command".to_owned()]);
+
+    // ProcOpen: `argv: null` allows promotion cleanly.
+    let Operation::ProcOpen(po_null) = Operation::decode(
+        "ProcOpen",
+        json!({ "command": ["python", "-i"], "argv": null }),
+    )
+    .unwrap() else {
+        panic!("expected ProcOpen");
+    };
+    assert_eq!(
+        po_null.argv.as_deref(),
+        Some(&["python".to_owned(), "-i".to_owned()][..])
+    );
+
+    // ProcOpen: `command: [...]` conflicts with both `argv` and `program`.
+    let po_conflict = Operation::decode(
+        "ProcOpen",
+        json!({ "command": ["python", "-i"], "argv": ["bash"] }),
+    )
+    .unwrap_err();
+    assert_eq!(po_conflict.code, Code::InvalidArguments);
+    assert!(
+        po_conflict.message.contains("command") && po_conflict.message.contains("argv"),
+        "msg={}",
+        po_conflict.message
+    );
+    let po_prog_conflict = Operation::decode(
+        "ProcOpen",
+        json!({ "command": ["python", "-i"], "program": "node" }),
+    )
+    .unwrap_err();
+    assert_eq!(po_prog_conflict.code, Code::InvalidArguments);
+}
+
+#[test]
+fn read_allow_large_returns_targeted_raw_and_max_bytes_recovery_hint() {
+    for key in ["allow_large", "allowLarge"] {
+        let err = Operation::decode("Read", json!({ "path": "big.json", key: true })).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert!(
+            err.message.contains("unknown field `allow_large`"),
+            "key={key} msg={}",
+            err.message
+        );
+        assert!(
+            err.recovery.contains("raw: true")
+                && err.recovery.contains("512 KiB")
+                && err.recovery.contains("max_bytes")
+                && err.recovery.contains("Signature: tools.read("),
+            "key={key} recovery={}",
+            err.recovery
+        );
+    }
+
+    // Antigravity dialect projects `start_line`/`end_line` in the targeted recovery hint.
+    let ag_err = Operation::decode_with_stats_for_dialect(
+        "Read",
+        crate::operation::dialect::DialectKind::Antigravity,
+        json!({ "path": "big.json", "allow_large": true }),
+    )
+    .unwrap_err();
+    assert_eq!(ag_err.code, Code::InvalidArguments);
+    assert!(
+        ag_err.recovery.contains("raw: true")
+            && ag_err.recovery.contains("`start_line`/`end_line`")
+            && ag_err.recovery.contains("Signature: tools.read("),
+        "ag_recovery={}",
+        ag_err.recovery
+    );
+
+    // Non-Read ops keep the generic unknown-field recovery hint.
+    let glob_err =
+        Operation::decode("Glob", json!({ "pattern": "*.rs", "allow_large": true })).unwrap_err();
+    assert_eq!(glob_err.code, Code::InvalidArguments);
+    assert!(
+        glob_err.recovery.contains("Expected fields:") && !glob_err.recovery.contains("raw: true"),
+        "recovery={}",
+        glob_err.recovery
+    );
+}

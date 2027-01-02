@@ -34,6 +34,23 @@ pub fn enrich_decode_failure_for_dialect(
         return failure;
     };
 
+    if kind == Some(OperationKind::Read) && bad.eq_ignore_ascii_case("allow_large") {
+        let range_hint = if dialect.overlay().has_read_line_range() {
+            "`start_line`/`end_line`"
+        } else {
+            "`offset`/`limit`"
+        };
+        let hint = format!(
+            "tools.read has no `allow_large` flag: pass `raw: true` for large verbatim text reads (up to 512 KiB without line truncation), {range_hint} for paged ranges, or `binary: true` with `byte_offset`/`max_bytes` for chunked reads."
+        );
+        if let Some(sig) = lookup_full_ts_signature(op_name, dialect) {
+            failure.recovery = format!("{hint} Signature: tools.{sig}");
+        } else {
+            failure.recovery = hint;
+        }
+        return failure;
+    }
+
     let overlay = dialect.overlay();
     let mut projected: Vec<&str> = Vec::with_capacity(raw_candidates.len());
     for cand in raw_candidates {
