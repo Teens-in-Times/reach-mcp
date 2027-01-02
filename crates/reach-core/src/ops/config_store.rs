@@ -72,6 +72,12 @@ pub fn diff_config_fields(old: &Config, new: &Config) -> (Vec<String>, bool) {
     if old.advanced.redact_secrets != new.advanced.redact_secrets {
         changed.push("advanced.redact_secrets".to_owned());
     }
+    if old.advanced.dialect != new.advanced.dialect {
+        changed.push("advanced.dialect".to_owned());
+    }
+    if old.advanced.prompt_style != new.advanced.prompt_style {
+        changed.push("advanced.prompt_style".to_owned());
+    }
     let restart_required = !changed.is_empty();
     (changed, restart_required)
 }

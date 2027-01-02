@@ -405,6 +405,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             default_cwd: None,
             request_default_cwd: None,
             client_kind: crate::types::CodingAgentKind::Generic,
+            ..Default::default()
         }
     };
     let out_default = hand

@@ -1,7 +1,15 @@
 use super::deadline::HostDeadlinePolicy;
-use super::overrides::{attach_signature, reject_duplicate_aliases};
+use super::overrides::{attach_signature_for_dialect, reject_duplicate_aliases_for_dialect};
 use super::progress::ProgressStageSlot;
-use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
+use crate::{
+    auth::Principal,
+    catalog,
+    engine::Hand,
+    operation::{
+        CancelArgs,
+        dialect::{DialectKind, OuterToolKind},
+    },
+};
 use rmcp::model::{ContentBlock, ResourceContents};
 use serde_json::Value;
 use std::{sync::Arc, time::Instant};
@@ -30,11 +38,12 @@ pub(super) enum OuterOp {
     CancelProc(String),
 }
 
-pub(super) fn render_cell_outcome(
+pub(super) fn render_cell_outcome_for_dialect(
     cell: crate::code_mode::CellOutput,
     telemetry: &crate::audit::Telemetry,
+    dialect: DialectKind,
 ) -> (String, bool, Vec<ContentBlock>) {
-    let (text, _) = cell.render();
+    let (text, _) = cell.render_for_dialect(dialect);
     let mut media = Vec::new();
     for item in &cell.items {
         match item {
@@ -222,8 +231,9 @@ fn append_deadline_notice_bounded(text: String, max_tokens: usize, notice: &str)
 
 fn normalize_outer_timeout_s(
     arguments: &mut Value,
-    ms_key: &str,
+    ms_key: &'static str,
     tool_name: &str,
+    dialect: DialectKind,
 ) -> crate::error::Result<()> {
     let Some(map) = arguments.as_object_mut() else {
         return Ok(());
@@ -234,12 +244,16 @@ fn normalize_outer_timeout_s(
     if raw.is_null() {
         return Ok(());
     }
+    let display_ms_key = OuterToolKind::from_name(tool_name)
+        .map(|k| dialect.overlay().outer_param(k, ms_key))
+        .unwrap_or(ms_key);
     let Some(secs) = raw.as_u64().filter(|&n| (1..=86_400).contains(&n)) else {
-        return Err(attach_signature(
+        return Err(attach_signature_for_dialect(
             crate::error::Failure::invalid(format!(
-                "`timeout_s` must be an integer 1..=86400 seconds (pass milliseconds via `{ms_key}`)."
+                "`timeout_s` must be an integer 1..=86400 seconds (pass milliseconds via `{display_ms_key}`)."
             )),
             tool_name,
+            dialect,
         ));
     };
     let ms = secs
@@ -260,6 +274,23 @@ fn collect_present_outer_aliases<'a>(arguments: &Value, candidates: &[&'a str]) 
         .collect()
 }
 
+fn record_outer_param_keys(
+    telemetry: &crate::audit::Telemetry,
+    p: &Principal,
+    tool_name: &str,
+    used_aliases: &[&str],
+) {
+    let outer_kind = OuterToolKind::from_name(tool_name);
+    let overlay = p.dialect.overlay();
+    for &alias in used_aliases {
+        if outer_kind.is_some_and(|k| overlay.is_active_outer_native(k, alias)) {
+            telemetry.record_dialect_hits_for_agent(p.client_kind, 1);
+        } else {
+            telemetry.record_alias_rewrite_key(p.client_kind, tool_name, alias);
+        }
+    }
+}
+
 impl Hand {
     pub(super) fn decode_outer_op(
         &self,
@@ -273,19 +304,20 @@ impl Hand {
             self.audit
                 .telemetry()
                 .record_unknown_field_from_error(p.client_kind, name, &msg);
-            attach_signature(crate::error::Failure::invalid(msg), name)
+            attach_signature_for_dialect(crate::error::Failure::invalid(msg), name, p.dialect)
         };
         let invalid_id = |id: &str| {
-            attach_signature(
+            attach_signature_for_dialect(
                 crate::error::Failure::invalid(format!(
                     "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<hex>` (proc)"
                 )),
                 name,
+                p.dialect,
             )
         };
         match name {
             "Explore" | "Exec" => {
-                reject_duplicate_aliases(
+                reject_duplicate_aliases_for_dialect(
                     &mut arguments,
                     &[
                         ("cwd", "workdir"),
@@ -297,19 +329,16 @@ impl Hand {
                         ("timeout_ms", "timeout_s"),
                     ],
                     name,
+                    p.dialect,
                 )?;
                 let used_aliases = collect_present_outer_aliases(
                     &arguments,
                     &["workdir", "yield_time_ms", "timeout_ms", "timeout_s"],
                 );
-                normalize_outer_timeout_s(&mut arguments, "yield_ms", name)?;
+                normalize_outer_timeout_s(&mut arguments, "yield_ms", name, p.dialect)?;
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                for alias in used_aliases {
-                    self.audit
-                        .telemetry()
-                        .record_alias_rewrite_key(p.client_kind, name, alias);
-                }
+                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
                 let read_only = if name == "Explore" {
                     true
                 } else if surface == crate::types::ToolSurface::Unified {
@@ -320,7 +349,7 @@ impl Hand {
                 Ok(OuterOp::Exec { read_only, args })
             }
             "Wait" => {
-                reject_duplicate_aliases(
+                reject_duplicate_aliases_for_dialect(
                     &mut arguments,
                     &[
                         ("id", "cell_id"),
@@ -337,6 +366,7 @@ impl Hand {
                         ("timeout_ms", "timeout_s"),
                     ],
                     name,
+                    p.dialect,
                 )?;
                 let used_aliases = collect_present_outer_aliases(
                     &arguments,
@@ -349,21 +379,18 @@ impl Hand {
                         "timeout_s",
                     ],
                 );
-                normalize_outer_timeout_s(&mut arguments, "wait_ms", name)?;
+                normalize_outer_timeout_s(&mut arguments, "wait_ms", name, p.dialect)?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                for alias in used_aliases {
-                    self.audit
-                        .telemetry()
-                        .record_alias_rewrite_key(p.client_kind, name, alias);
-                }
+                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
                 let target = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let bad_wf = || {
-                    attach_signature(
+                    attach_signature_for_dialect(
                         crate::error::Failure::invalid(
                             "`wait_for` is only supported for `p_*` processes",
                         ),
                         name,
+                        p.dialect,
                     )
                 };
                 match target {
@@ -389,7 +416,7 @@ impl Hand {
                 }
             }
             "Cancel" => {
-                reject_duplicate_aliases(
+                reject_duplicate_aliases_for_dialect(
                     &mut arguments,
                     &[
                         ("id", "cell_id"),
@@ -400,17 +427,14 @@ impl Hand {
                         ("proc_id", "session_id"),
                     ],
                     name,
+                    p.dialect,
                 )?;
                 let used_aliases = collect_present_outer_aliases(
                     &arguments,
                     &["cell_id", "proc_id", "session_id"],
                 );
                 let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
-                for alias in used_aliases {
-                    self.audit
-                        .telemetry()
-                        .record_alias_rewrite_key(p.client_kind, name, alias);
-                }
+                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
                 let id = args.id.trim();
                 if crate::types::is_cell_id(id) {
                     Ok(OuterOp::CancelCell(id.to_owned()))
@@ -481,19 +505,27 @@ impl Hand {
                                         && c.wall_time_ms.saturating_add(25) >= cap
                             );
                             let cell_id = c.cell_id.clone();
-                            let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
+                            let (mut text, is_err, media) =
+                                render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect);
                             if hit_host_deadline && let Some(policy) = host_deadline {
-                                let notice = policy.format_not_finished_notice(&cell_id);
+                                let notice =
+                                    policy.format_not_finished_notice_for_dialect(&cell_id, p.dialect);
                                 text = append_deadline_notice_bounded(text, exec_effective_tokens, &notice);
                             }
                             (text, is_err, media)
                         })
                     }
-                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
-                        crate::error::Code::Interrupted,
-                        "Request cancelled by client",
-                        "Use Wait({ id }) if the started cell is still running.",
-                    )),
+                    _ = request_ct.cancelled() => {
+                        let wait_id = p
+                            .dialect
+                            .overlay()
+                            .outer_param(OuterToolKind::Wait, "id");
+                        Err(crate::error::Failure::new(
+                            crate::error::Code::Interrupted,
+                            "Request cancelled by client",
+                            format!("Use Wait({{ {wait_id} }}) if the started cell is still running."),
+                        ))
+                    }
                 }
             }
             OuterOp::WaitList { include_closed } => {
@@ -557,9 +589,11 @@ impl Hand {
                                         && c.wall_time_ms.saturating_add(25) >= cap
                             );
                             let cell_id = c.cell_id.clone();
-                            let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
+                            let (mut text, is_err, media) =
+                                render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect);
                             if hit_host_deadline && let Some(policy) = host_deadline {
-                                let notice = policy.format_not_finished_notice(&cell_id);
+                                let notice =
+                                    policy.format_not_finished_notice_for_dialect(&cell_id, p.dialect);
                                 text = append_deadline_notice_bounded(text, wait_effective_tokens, &notice);
                             }
                             (text, is_err, media)
@@ -636,7 +670,9 @@ impl Hand {
                                 && still_active
                                 && waited_ms.saturating_add(25) >= cap
                             {
-                                Some(policy.format_proc_not_finished_notice(&proc_id))
+                                Some(policy.format_proc_not_finished_notice_for_dialect(
+                                    &proc_id, p.dialect,
+                                ))
                             } else {
                                 None
                             };
@@ -654,7 +690,7 @@ impl Hand {
                 .code_mode
                 .cancel_cell(p, &cell_id)
                 .await
-                .map(|c| render_cell_outcome(c, self.audit.telemetry())),
+                .map(|c| render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect)),
             OuterOp::CancelProc(raw_id) => {
                 if !p.allows("ProcSend") {
                     Err(crate::error::Failure::new(

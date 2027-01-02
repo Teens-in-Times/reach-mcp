@@ -1,6 +1,6 @@
 use super::NormalizeStats;
 use crate::error::{Failure, Result};
-use crate::operation::OperationKind;
+use crate::operation::{OperationKind, dialect::DialectKind};
 use serde_json::{Map, Value};
 
 fn camel_to_snake(key: &str) -> Option<String> {
@@ -76,6 +76,7 @@ fn normalize_camel_case_keys(
 fn normalize_edit_items(
     edits: &mut [Value],
     prefix: &str,
+    dialect: DialectKind,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     for (idx, item) in edits.iter_mut().enumerate() {
@@ -85,6 +86,8 @@ fn normalize_edit_items(
         let ctx = format!("{prefix}[{idx}]");
         let cc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
         apply_aliases(
+            OperationKind::Edit,
+            dialect,
             obj,
             &[
                 (
@@ -278,8 +281,18 @@ fn normalize_grep_line_numbers_flag(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn normalize_aliases(
     kind: OperationKind,
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    normalize_aliases_for_dialect(kind, DialectKind::Canonical, map, stats)
+}
+
+pub(super) fn normalize_aliases_for_dialect(
+    kind: OperationKind,
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
@@ -293,6 +306,8 @@ pub(super) fn normalize_aliases(
                 stats.bound_clamps += 1;
             }
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -323,10 +338,12 @@ pub(super) fn normalize_aliases(
                 map.insert("tail".to_owned(), Value::Bool(true));
                 map.insert("limit".to_owned(), Value::Number(n.into()));
             }
-            normalize_end_line(map, &cc, stats)?;
+            normalize_end_line(dialect, map, &cc, stats)?;
             normalize_read_encoding(map, &cc, stats)?;
         }
         OperationKind::Glob => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 ("pattern", &["glob"]),
@@ -349,6 +366,8 @@ pub(super) fn normalize_aliases(
         )?,
         OperationKind::Grep => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     ("pattern", &["query", "regex"]),
@@ -385,17 +404,21 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::Shell => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
                 None,
                 &cc,
                 stats,
             )?;
-            normalize_shell_timeout(map, &cc, stats)?;
+            normalize_shell_timeout(dialect, map, &cc, stats)?;
             normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcOpen => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
                 None,
@@ -406,6 +429,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::ProcRead => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -427,6 +452,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::ProcSend => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -449,6 +476,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::Edit => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -479,7 +508,7 @@ pub(super) fn normalize_aliases(
                 stats,
             )?;
             if let Some(Value::Array(edits)) = map.get_mut("edits") {
-                normalize_edit_items(edits, "edits", stats)?;
+                normalize_edit_items(edits, "edits", dialect, stats)?;
             }
             if let Some(Value::Array(files)) = map.get_mut("files") {
                 for (fidx, item) in files.iter_mut().enumerate() {
@@ -489,6 +518,8 @@ pub(super) fn normalize_aliases(
                     let ctx = format!("files[{fidx}]");
                     let fcc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
                     apply_aliases(
+                        kind,
+                        dialect,
                         obj,
                         &[
                             (
@@ -519,13 +550,15 @@ pub(super) fn normalize_aliases(
                     )?;
                     if let Some(Value::Array(edits)) = obj.get_mut("edits") {
                         let ectx = format!("files[{fidx}].edits");
-                        normalize_edit_items(edits, &ectx, stats)?;
+                        normalize_edit_items(edits, &ectx, dialect, stats)?;
                     }
                 }
             }
         }
         OperationKind::Write => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -543,6 +576,8 @@ pub(super) fn normalize_aliases(
             normalize_write_overwrite(map, &cc, stats)?;
         }
         OperationKind::Delete => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 (
@@ -558,6 +593,8 @@ pub(super) fn normalize_aliases(
         )?,
         OperationKind::Recover => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     ("id", &["source_task_id", "task_id"]),
@@ -569,6 +606,8 @@ pub(super) fn normalize_aliases(
             )?;
         }
         OperationKind::Transfer => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 (
@@ -618,6 +657,8 @@ fn normalize_write_overwrite(
 }
 
 fn apply_aliases(
+    kind: OperationKind,
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     groups: &[(&str, &[&str])],
     context: Option<&str>,
@@ -654,7 +695,7 @@ fn apply_aliases(
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
             if !camel_rewritten.contains(alias) {
-                stats.record_alias(alias);
+                stats.record_key_for_dialect(kind, dialect, alias);
             }
         }
     }
@@ -662,6 +703,7 @@ fn apply_aliases(
 }
 
 fn normalize_shell_timeout(
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
@@ -725,7 +767,7 @@ fn normalize_shell_timeout(
             map.remove(ms_key);
             map.insert("timeout_ms".to_owned(), Value::from(ms));
             if !camel_rewritten.contains(ms_key) {
-                stats.record_alias(ms_key);
+                stats.record_key_for_dialect(OperationKind::Shell, dialect, ms_key);
             }
         }
         return Ok(());
@@ -791,6 +833,7 @@ fn normalize_shell_compact(
 }
 
 fn normalize_end_line(
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
@@ -832,7 +875,7 @@ fn normalize_end_line(
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
     if !camel_rewritten.contains("end_line") {
-        stats.record_alias("end_line");
+        stats.record_key_for_dialect(OperationKind::Read, dialect, "end_line");
     }
     Ok(())
 }

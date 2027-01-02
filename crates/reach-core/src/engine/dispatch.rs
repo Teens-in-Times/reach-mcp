@@ -296,7 +296,7 @@ impl Hand {
     }
 
     pub async fn execute_for(&self, p: &Principal, name: &str, args: Value) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)
+        let (op, stats) = Operation::decode_for_principal(p, name, args)
             .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
         self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation(p, op).await
@@ -312,7 +312,7 @@ impl Hand {
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
     ) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)
+        let (op, stats) = Operation::decode_for_principal(p, name, args)
             .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
         self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
@@ -333,9 +333,10 @@ impl Hand {
         call: crate::code_mode::CancellableRawCall<'_>,
     ) -> Result<Reply> {
         let (op, stats) =
-            Operation::decode_str_with_stats(call.name, call.args_json).inspect_err(|e| {
-                self.record_decode_failure(call.principal.client_kind, call.name, e)
-            })?;
+            Operation::decode_str_for_principal(call.principal, call.name, call.args_json)
+                .inspect_err(|e| {
+                    self.record_decode_failure(call.principal.client_kind, call.name, e)
+                })?;
         self.record_normalize_stats(call.principal.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
             principal: call.principal,

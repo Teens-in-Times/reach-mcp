@@ -82,19 +82,53 @@ impl HostDeadlinePolicy {
             .max(1_000)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn format_not_finished_notice(self, cell_id: &str) -> String {
-        let limit_label = self.limit_label();
-        let wait_hint = self.wait_hint_ms();
-        format!(
-            "NOT FINISHED (paused before host {limit_label} call deadline): cell {cell_id} is still running. Do not re-run it; call Wait({{ id: \"{cell_id}\", wait_ms: {wait_hint} }}) or Cancel({{ id: \"{cell_id}\" }})."
+        self.format_not_finished_notice_for_dialect(
+            cell_id,
+            crate::operation::DialectKind::Canonical,
         )
     }
 
-    pub(crate) fn format_proc_not_finished_notice(self, proc_id: &str) -> String {
+    pub(crate) fn format_not_finished_notice_for_dialect(
+        self,
+        cell_id: &str,
+        dialect: crate::operation::DialectKind,
+    ) -> String {
+        use crate::operation::OuterToolKind;
         let limit_label = self.limit_label();
         let wait_hint = self.wait_hint_ms();
+        let overlay = dialect.overlay();
+        let wait_id = overlay.outer_param(OuterToolKind::Wait, "id");
+        let wait_ms = overlay.outer_param(OuterToolKind::Wait, "wait_ms");
+        let cancel_id = overlay.outer_param(OuterToolKind::Cancel, "id");
         format!(
-            "NOT FINISHED (paused before host {limit_label} call deadline): process {proc_id} is still running. Do not re-run it; call Wait({{ id: \"{proc_id}\", wait_ms: {wait_hint} }}) or Cancel({{ id: \"{proc_id}\" }})."
+            "NOT FINISHED (paused before host {limit_label} call deadline): cell {cell_id} is still running. Do not re-run it; call Wait({{ {wait_id}: \"{cell_id}\", {wait_ms}: {wait_hint} }}) or Cancel({{ {cancel_id}: \"{cell_id}\" }})."
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn format_proc_not_finished_notice(self, proc_id: &str) -> String {
+        self.format_proc_not_finished_notice_for_dialect(
+            proc_id,
+            crate::operation::DialectKind::Canonical,
+        )
+    }
+
+    pub(crate) fn format_proc_not_finished_notice_for_dialect(
+        self,
+        proc_id: &str,
+        dialect: crate::operation::DialectKind,
+    ) -> String {
+        use crate::operation::OuterToolKind;
+        let limit_label = self.limit_label();
+        let wait_hint = self.wait_hint_ms();
+        let overlay = dialect.overlay();
+        let wait_id = overlay.outer_param(OuterToolKind::Wait, "id");
+        let wait_ms = overlay.outer_param(OuterToolKind::Wait, "wait_ms");
+        let cancel_id = overlay.outer_param(OuterToolKind::Cancel, "id");
+        format!(
+            "NOT FINISHED (paused before host {limit_label} call deadline): process {proc_id} is still running. Do not re-run it; call Wait({{ {wait_id}: \"{proc_id}\", {wait_ms}: {wait_hint} }}) or Cancel({{ {cancel_id}: \"{proc_id}\" }})."
         )
     }
 }

@@ -346,7 +346,13 @@
         }
       }
     }
-    const example = typeof name === "string" ? own(TOOL_EXAMPLES, name) : undefined;
+    const specExample = own(t, "example");
+    const example =
+      typeof specExample === "string" && specExample.length > 0
+        ? specExample
+        : typeof name === "string"
+          ? own(TOOL_EXAMPLES, name)
+          : undefined;
     if (typeof example === "string") {
       out += `\n  Example: ${example}`;
     }

@@ -125,7 +125,7 @@ fn full_offline_upgrade_and_explicit_rollback_and_cleanup() {
             assert!(!core_only);
             Ok(())
         },
-        |_, core_only| {
+        |_, core_only, _| {
             assert!(!core_only);
             Ok(())
         },
@@ -401,7 +401,7 @@ fn core_only_upgrade_and_rollback_preserve_reach_connect() {
             stop_saw_core_only = core_only;
             Ok(())
         },
-        |_, core_only| {
+        |_, core_only, _| {
             post_saw_core_only = core_only;
             Ok(())
         },
@@ -456,7 +456,7 @@ fn core_only_rollback_on_full_backup_preserves_connect_and_auto_rollback_preserv
             assert!(core_only);
             Ok(())
         },
-        |_, core_only| {
+        |_, core_only, _| {
             assert!(core_only);
             Ok(())
         },
@@ -633,7 +633,7 @@ fn rollback_refuses_symlinked_live_binary_before_stopping_services() {
             stop_called = true;
             Ok(())
         },
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     ) else {
         panic!("rollback must reject symlinked live target");
     };

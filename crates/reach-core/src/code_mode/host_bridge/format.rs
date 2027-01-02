@@ -178,6 +178,8 @@ pub(in crate::code_mode) fn serialize_all_tools(
         signature: &'a str,
         read_only: bool,
         cold: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        example: Option<&'a str>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         params: &'a Vec<(String, String)>,
     }
@@ -193,6 +195,7 @@ pub(in crate::code_mode) fn serialize_all_tools(
             },
             read_only: t.read_only,
             cold: t.cold,
+            example: t.example.as_deref(),
             params: &t.params,
         })
         .collect();

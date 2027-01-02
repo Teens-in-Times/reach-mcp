@@ -84,16 +84,23 @@ pub(crate) fn cmd_rollback(
             signal_tray_exit(home);
             Ok(())
         },
-        |dir, effective_core_only| {
+        |dir, effective_core_only, meta| {
             status.core_only = effective_core_only;
             status.transition(UpgradePhase::Verifying, None, None);
             let _ = write_upgrade_status(home, &status);
-            if no_restart {
-                return Ok(());
-            }
             let config_path = config
                 .map(|c| c.config_file.as_path())
                 .filter(|p| !p.as_os_str().is_empty());
+            let target_pre_v05 = reach_core::ops::upgrade::is_version_pre_v05(&meta.from_version)
+                || (reach_core::ops::upgrade::parse_major_minor(&meta.from_version).is_none()
+                    && helpers::query_binary_version(&dir.join(archive::primary_bin_rel()))
+                        .is_some_and(|v| reach_core::ops::upgrade::is_version_pre_v05(&v)));
+            if target_pre_v05 {
+                reach_core::ops::upgrade::strip_v05_optional_keys_for_rollback(home, config_path)?;
+            }
+            if no_restart {
+                return Ok(());
+            }
             helpers::verify_and_restart_installed(
                 dir,
                 home,

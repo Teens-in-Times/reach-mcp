@@ -1,0 +1,583 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use reach_core::{
+    Config, DialectKind, DialectSetting, PromptMode, PromptStyle, ReachHome, ShellKind,
+    ToolSurface,
+    auth::{Principal, Store},
+    catalog,
+    code_mode::CodeMode,
+    engine::Hand,
+    operation::{Operation, OperationKind},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path, sync::Arc};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+#[test]
+fn worst_case_windows_cwd_and_64char_host_label_fits_budgets() {
+    // 101-char Windows deep path + 64-char host_label + 64-char principal id + PowerShell + 50000 tokens
+    let win_cwd_101 = r"C:\Users\enterprise_developer_account\workspaces\monorepo_services\packages\core_runtime_engine_v0500";
+    assert_eq!(win_cwd_101.len(), 101);
+    let host_64 = "prod-win11-workstation-cluster-eastasia-node-0042-highmem-runner";
+    assert_eq!(host_64.len(), 64);
+    let principal_64 = "enterprise_principal_identifier_with_64_characters_padding_00001";
+    assert_eq!(principal_64.len(), 64);
+
+    let mut rows = Vec::new();
+    for surface in [ToolSurface::Unified, ToolSurface::Split] {
+        for mode in [PromptMode::Code, PromptMode::Remote] {
+            for style in [PromptStyle::Guided, PromptStyle::Lean] {
+                for dialect in DialectKind::ALL {
+                    let p = Principal {
+                        id: principal_64.to_string(),
+                        credential_id: "cred-budget".to_string(),
+                        scopes: vec!["*".to_string()],
+                        prompt_mode: Some(mode),
+                        tool_surface: Some(surface),
+                        max_output_tokens: Some(50_000),
+                        client_default_max_output_tokens: Some(10_000),
+                        client_max_output_tokens_cap: Some(10_000),
+                        dialect,
+                        configured_prompt_style: Some(style),
+                        prompt_style: style,
+                        ..Principal::default()
+                    };
+                    let host = (mode == PromptMode::Remote).then_some(host_64);
+                    let cwd_path = Path::new(win_cwd_101);
+                    let guide = catalog::guide_with_mode_and_surface(
+                        &p,
+                        cwd_path,
+                        ShellKind::Powershell,
+                        mode,
+                        host,
+                        surface,
+                    );
+                    let rendered = catalog::exposed_catalog(
+                        &p,
+                        Some(cwd_path),
+                        ShellKind::Powershell,
+                        mode,
+                        host,
+                        surface,
+                        50_000,
+                    );
+                    assert!(
+                        !rendered.downgraded_to_lean,
+                        "normal worst-case 32-combo must NOT require emergency Lean downgrade ({surface:?}/{mode:?}/{style:?}/{dialect:?})"
+                    );
+                    assert_eq!(rendered.effective_style, style);
+                    let tools_json = serde_json::to_string(&rendered.tools).unwrap();
+                    // Verify flat 0-$defs / 0-$ref / 0-$schema / 0-nullable outer schemas for every dialect
+                    assert!(!tools_json.contains("\"$defs\""), "{tools_json}");
+                    assert!(!tools_json.contains("\"$ref\""), "{tools_json}");
+                    assert!(!tools_json.contains("\"$schema\""), "{tools_json}");
+                    assert!(!tools_json.contains("\"nullable\""), "{tools_json}");
+
+                    let total = guide.len() + tools_json.len();
+                    let cap = catalog::prompt_byte_budget(surface);
+                    assert!(
+                        total <= cap,
+                        "{surface:?}/{mode:?}/{style:?}/{dialect:?} exceeded {cap} B: {total} B (guide={} + tools={})",
+                        guide.len(),
+                        tools_json.len()
+                    );
+                    rows.push(format!(
+                        "{surface:?} | {mode:?} | {style:?} | {dialect:?} => {total} B <= {cap} B"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(rows.len(), 32);
+    println!(
+        "=== M1 32-COMBINATION WORST-CASE BYTE TABLE ===\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn dialect_roundtrip_and_duplicate_conflict_fail_closed() {
+    for dialect in DialectKind::ALL {
+        let overlay = dialect.overlay();
+        assert!(overlay.rules.len() <= reach_core::operation::MAX_DELTAS_PER_HARNESS);
+        for &op_kind in OperationKind::ALL {
+            let sample = match op_kind {
+                OperationKind::Read => {
+                    json!({ "path": "src/lib.rs", "offset": 10, "limit": 20, "cwd": "sub" })
+                }
+                OperationKind::Glob => json!({ "pattern": "*.rs", "path": "src", "cwd": "sub" }),
+                OperationKind::Grep => json!({ "pattern": "fn main", "path": "src", "cwd": "sub" }),
+                OperationKind::Shell => {
+                    json!({ "command": "cargo check", "timeout_ms": 120_000, "cwd": "sub" })
+                }
+                OperationKind::ProcOpen => json!({ "command": "pwsh", "cwd": "sub" }),
+                OperationKind::ProcRead => json!({ "id": "p_123456", "wait_ms": 500 }),
+                OperationKind::ProcSend => {
+                    json!({ "id": "p_123456", "text": "exit\n", "wait_ms": 500 })
+                }
+                OperationKind::Write => json!({ "path": "a.txt", "content": "hi", "cwd": "sub" }),
+                OperationKind::Edit => {
+                    json!({ "path": "a.txt", "old_string": "a", "new_string": "b", "cwd": "sub" })
+                }
+                OperationKind::Delete => json!({ "path": "a.txt", "cwd": "sub" }),
+                OperationKind::Transfer => {
+                    json!({ "action": "export_url", "path": "a.txt", "cwd": "sub" })
+                }
+                OperationKind::Recover => json!({ "last": true, "cwd": "sub" }),
+                OperationKind::Info => json!({}),
+            };
+            // Project canonical keys to active dialect native keys, then decode back
+            let mut projected = serde_json::Map::new();
+            let obj = sample.as_object().unwrap();
+            if op_kind == OperationKind::Read && overlay.has_read_line_range() {
+                for (k, v) in obj {
+                    match k.as_str() {
+                        "offset" => {
+                            projected.insert("start_line".into(), v.clone());
+                        }
+                        "limit" => {
+                            projected.insert("end_line".into(), json!(10 + 20 - 1));
+                        }
+                        other => {
+                            let nk = overlay.inner_param(op_kind, other);
+                            projected.insert(nk.into(), v.clone());
+                        }
+                    }
+                }
+            } else {
+                for (k, v) in obj {
+                    let nk = overlay.inner_param(op_kind, k);
+                    projected.insert(nk.into(), v.clone());
+                }
+            }
+            let (decoded_canonical, _) = Operation::decode_with_stats_for_dialect(
+                op_kind.as_str(),
+                DialectKind::Canonical,
+                sample.clone(),
+            )
+            .unwrap();
+            let (decoded_projected, stats) = Operation::decode_with_stats_for_dialect(
+                op_kind.as_str(),
+                dialect,
+                Value::Object(projected),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded_canonical).unwrap(),
+                serde_json::to_value(&decoded_projected).unwrap(),
+                "roundtrip mismatch on {dialect:?} / {op_kind:?}"
+            );
+            assert_eq!(
+                stats.alias_rewrites, 0,
+                "active native fields on {dialect:?} / {op_kind:?} must count as dialect_hits ({}), never alias_rewrites",
+                stats.dialect_hits
+            );
+        }
+    }
+
+    // ClaudeCode timeout: 120000 -> 120_000 ms (0 alias rewrites, 1 dialect hit)
+    let (sh_op, sh_stats) = Operation::decode_with_stats_for_dialect(
+        "Shell",
+        DialectKind::ClaudeCode,
+        json!({ "command": "echo 1", "timeout": 120_000 }),
+    )
+    .unwrap();
+    match sh_op {
+        Operation::Shell(sh) => assert_eq!(
+            serde_json::to_value(&sh).unwrap()["timeout_ms"],
+            json!(120_000)
+        ),
+        other => panic!("expected Shell, got {other:?}"),
+    }
+    assert_eq!(sh_stats.dialect_hits, 1);
+    assert_eq!(sh_stats.alias_rewrites, 0);
+
+    // Codex proc_open({ cmd, workdir }) -> 2 dialect hits, 0 alias rewrites
+    let (po_op, po_stats) = Operation::decode_with_stats_for_dialect(
+        "ProcOpen",
+        DialectKind::Codex,
+        json!({ "cmd": "pwsh", "workdir": "crates" }),
+    )
+    .unwrap();
+    match po_op {
+        Operation::ProcOpen(po) => {
+            assert_eq!(po.cwd.as_deref(), Some(std::path::Path::new("crates")))
+        }
+        other => panic!("expected ProcOpen, got {other:?}"),
+    }
+    assert_eq!(po_stats.dialect_hits, 2);
+    assert_eq!(po_stats.alias_rewrites, 0);
+
+    // Conflicting duplicate canonical + dialect native keys fail closed
+    assert!(
+        Operation::decode_with_stats_for_dialect(
+            "Read",
+            DialectKind::ClaudeCode,
+            json!({ "path": "a.rs", "file_path": "a.rs" }),
+        )
+        .is_err()
+    );
+    assert!(
+        Operation::decode_with_stats_for_dialect(
+            "Shell",
+            DialectKind::Codex,
+            json!({ "command": "echo 1", "cmd": "echo 1" }),
+        )
+        .is_err()
+    );
+
+    // Dialect-projected Did you mean suggestions (zero half-translated split)
+    let err = Operation::decode_with_stats_for_dialect(
+        "Edit",
+        DialectKind::Antigravity,
+        json!({ "file_path": "a.rs", "targt": "old", "replacement": "new" }),
+    )
+    .unwrap_err();
+    assert!(
+        err.recovery.contains("Did you mean 'target'?"),
+        "expected Antigravity native `target` suggestion, got: {}",
+        err.recovery
+    );
+    assert!(
+        err.recovery.contains("path")
+            && err.recovery.contains("replacement")
+            && !err.recovery.contains("old_string"),
+        "expected Antigravity projected signature in recovery, got: {}",
+        err.recovery
+    );
+    let cc_err = Operation::decode_with_stats_for_dialect(
+        "Edit",
+        DialectKind::ClaudeCode,
+        json!({ "file_paht": "a.rs", "old_string": "old", "new_string": "new" }),
+    )
+    .unwrap_err();
+    assert!(
+        cc_err.recovery.contains("Did you mean 'file_path'?")
+            && cc_err.recovery.contains("file_path"),
+        "expected ClaudeCode projected `file_path` suggestion, got: {}",
+        cc_err.recovery
+    );
+}
+
+async fn mcp_call(
+    app: &axum::Router,
+    uri: &str,
+    token: &str,
+    extra_headers: &[(&str, &str)],
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {token}"));
+    for &(k, v) in extra_headers {
+        req = req.header(k, v);
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            req.body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn v8_cd_workdir_and_positional_file_path_harmony() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("sub").join("child")).unwrap();
+    fs::write(dir.path().join("a.rs"), "pub fn alpha() -> i32 { 42 }\n").unwrap();
+    fs::write(
+        dir.path().join("sub").join("child").join("here.txt"),
+        "ok\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("secret_wo.txt"),
+        "TOP_SECRET_LINE_CONTENT\n",
+    )
+    .unwrap();
+
+    let home = ReachHome::new(dir.path().join(".reach_home"));
+    fs::create_dir_all(home.root()).unwrap();
+    let mut store = Store::default();
+    let (_, shared_tok) = store
+        .issue("shared", "Shared", vec!["*".into()], Some(600))
+        .unwrap();
+    let (wo_cred, wo_tok) = store
+        .issue("wo", "WriteOnly", vec!["write".into()], Some(600))
+        .unwrap();
+    let _ = wo_cred;
+    store.save(&home.credentials_file()).unwrap();
+
+    let mut cfg = Config::for_home(&home, dir.path().to_path_buf());
+    cfg.listen = "127.0.0.1:1".parse().unwrap();
+    cfg.admin_listen = None;
+    cfg.advanced.requests_per_minute = 600;
+    cfg.advanced.dialect = DialectSetting::Auto;
+    let mut hand = Hand::open(cfg).unwrap();
+    hand.code_mode = Arc::new(CodeMode::with_worker_exe(std::path::PathBuf::from(env!(
+        "CARGO_BIN_EXE_reach"
+    ))));
+    let app = reach_core::http::router(hand.clone(), CancellationToken::new());
+
+    // 1. Fail-closed HTTP 400 on invalid/duplicate/conflicting X-Reach-Dialect & X-Reach-Prompt-Style
+    for (bad_uri, bad_hdrs) in [
+        ("/mcp", &[("X-Reach-Dialect", "unknown_harness")][..]),
+        (
+            "/mcp?dialect=codex",
+            &[("X-Reach-Dialect", "claude_code")][..],
+        ),
+        ("/mcp", &[("X-Reach-Prompt-Style", "auto")][..]),
+        (
+            "/mcp?prompt_style=lean",
+            &[("X-Reach-Prompt-Style", "guided")][..],
+        ),
+    ] {
+        let (st, _) = mcp_call(
+            &app,
+            bad_uri,
+            &shared_tok,
+            bad_hdrs,
+            "tools/list",
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "uri={bad_uri}");
+    }
+
+    // 2. SessionDialectMap anti-cross-talk: ClaudeCode initializes session-A on shared_tok, then Codex
+    //    initializes session-B (overwriting client-profiles.json with Codex). Session-A stays locked to ClaudeCode!
+    let (st_a, _) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-claude-a")],
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "claude-code", "version": "2.1.358" }
+        }),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+
+    let (st_b, _) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-codex-b")],
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "openai-codex", "version": "0.180.0" }
+        }),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK);
+
+    // Session-A tools/list (even with generic UA) still projects ClaudeCode (`timeout?:number/*ms*/`, outer `cwd`)
+    let (_, list_a) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-claude-a")],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    let explore_a = list_a["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    let exec_a_props = &list_a["result"]["tools"][1]["inputSchema"]["properties"];
+    assert!(
+        explore_a.contains("file_path:string") && explore_a.contains("// 1) Fan-out"),
+        "{explore_a}"
+    );
+    assert!(exec_a_props.get("cwd").is_some() && exec_a_props.get("workdir").is_none());
+
+    // Session-B tools/list projects Codex (`cmd?`, `workdir?`, outer `workdir` & `yield_time_ms`, Wait `cell_id`)
+    let (_, list_b) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-codex-b")],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    let exec_b_desc = list_b["result"]["tools"][1]["description"]
+        .as_str()
+        .unwrap();
+    let exec_b_props = &list_b["result"]["tools"][1]["inputSchema"]["properties"];
+    let wait_b_props = &list_b["result"]["tools"][2]["inputSchema"]["properties"];
+    assert!(
+        exec_b_desc.contains("cmd?:string") && exec_b_desc.contains("// All: workdir?."),
+        "{exec_b_desc}"
+    );
+    assert!(exec_b_props.get("workdir").is_some() && exec_b_props.get("yield_time_ms").is_some());
+    assert!(wait_b_props.get("cell_id").is_some() && wait_b_props.get("id").is_none());
+
+    // X-Reach-Prompt-Style: lean omits Guided 1-shot examples while keeping TS input types
+    let (_, list_lean) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[
+            ("Mcp-Session-Id", "sess-codex-b"),
+            ("X-Reach-Prompt-Style", "lean"),
+        ],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    let explore_lean = list_lean["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    assert!(!explore_lean.contains("// 1) Fan-out"), "{explore_lean}");
+    assert!(
+        explore_lean.contains("declare const tools:"),
+        "{explore_lean}"
+    );
+
+    // 3. V8 `cd("sub"); await tools.shell({ cmd, workdir: "child" })`, `tools.read("a.rs", { file_path: "a.rs" })`
+    //    with alias_rewrites == 0, conflicting `{ file_path: "b.rs" }` rejected, and multi-dialect `help("edit")` isolated!
+    hand.audit.reset_telemetry();
+    #[cfg(windows)]
+    let pwd_cmd = "Get-ChildItem -Name";
+    #[cfg(not(windows))]
+    let pwd_cmd = "ls";
+
+    let (_, codex_exec) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-codex-b")],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {
+                "code": format!(
+                    r#"
+                    const rSame = await tools.read("a.rs", {{ file_path: "a.rs" }});
+                    let diffRejected = false;
+                    try {{
+                        await tools.read("a.rs", {{ file_path: "b.rs" }});
+                    }} catch (_) {{
+                        diffRejected = true;
+                    }}
+                    cd("sub");
+                    const sh = await tools.shell({{ cmd: {}, workdir: "child" }});
+                    const helpEdit = help("edit");
+                    return {{ ok: rSame.ok, diffRejected, out: sh.stdout, helpEdit }};
+                    "#,
+                    serde_json::to_string(pwd_cmd).unwrap()
+                )
+            }
+        }),
+    )
+    .await;
+    assert_ne!(codex_exec["result"]["isError"], true, "{codex_exec}");
+    let codex_txt = codex_exec["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(codex_txt.contains("here.txt"), "{codex_txt}");
+    assert!(
+        codex_txt.contains("workdir")
+            && codex_txt.contains("old_string")
+            && !codex_txt.contains("file_path"),
+        "{codex_txt}"
+    );
+    hand.audit.flush();
+    let snap_after_codex: Value =
+        serde_json::from_str(&fs::read_to_string(home.telemetry_file()).unwrap()).unwrap();
+    assert_eq!(
+        snap_after_codex["ergonomics"]["alias_rewrites"],
+        json!(0),
+        "Codex native cmd/workdir + deduplicated positional file_path must yield 0 alias_rewrites: {snap_after_codex}"
+    );
+    assert!(
+        snap_after_codex["ergonomics"]["dialect_hits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{snap_after_codex}"
+    );
+
+    // Antigravity `help("edit")` on the same shared V8 CodeMode worker pool sees `target` & `replacement` (zero specs_cache bleed!)
+    let (_, agy_exec) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("X-Reach-Dialect", "antigravity")],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": { "code": "return help('edit');" }
+        }),
+    )
+    .await;
+    let agy_help = agy_exec["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        agy_help.contains("target")
+            && agy_help.contains("replacement")
+            && !agy_help.contains("old_string"),
+        "Antigravity help('edit') must be isolated from Codex specs_cache: {agy_help}"
+    );
+
+    // 4. Write-only (!can_read) scrubbing across all 4 dialects never leaks file content or SHA-256!
+    for dialect_hdr in ["canonical", "claude_code", "codex", "antigravity"] {
+        let (_, wo_res) = mcp_call(
+            &app,
+            "/mcp?surface=unified",
+            &wo_tok,
+            &[("X-Reach-Dialect", dialect_hdr)],
+            "tools/call",
+            json!({
+                "name": "Exec",
+                "arguments": {
+                    "code": r#"
+                        let errMsg = "";
+                        try {
+                            await tools.edit({ path: "secret_wo.txt", expected_sha256: "00000000", old_string: "TOP_SECRET_LINE_CONTENT", new_string: "X" });
+                        } catch (e) {
+                            errMsg = String(e && e.message ? e.message : e);
+                        }
+                        return errMsg;
+                    "#
+                }
+            }),
+        )
+        .await;
+        let wo_txt = wo_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        // sha256("TOP_SECRET_LINE_CONTENT\n") starts with d2f09c3b
+        assert!(
+            !wo_txt.contains("TOP_SECRET_LINE_CONTENT")
+                && !wo_txt.contains("d2f09c3b")
+                && !wo_txt.contains("seam_preview"),
+            "write-only leaked under dialect={dialect_hdr}: {wo_txt}"
+        );
+    }
+}

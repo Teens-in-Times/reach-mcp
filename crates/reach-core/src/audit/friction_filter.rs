@@ -182,7 +182,12 @@ impl BoundedFrictionBuckets {
         let mut cands: Vec<FrictionKeyCount> = self
             .entries
             .iter()
-            .filter(|e| e.count >= MICRO_DELTA_MIN_REWRITES)
+            .filter(|e| {
+                e.count >= MICRO_DELTA_MIN_REWRITES
+                    && !crate::operation::dialect::DialectKind::from_agent(e.agent)
+                        .overlay()
+                        .is_native_for_op_name(&e.op, &e.field)
+            })
             .cloned()
             .collect();
         cands.sort_by(|a, b| {

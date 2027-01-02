@@ -30,6 +30,7 @@ pub(crate) fn cmd_catalog() -> Result<()> {
         default_cwd: None,
         request_default_cwd: None,
         client_kind: reach_core::types::CodingAgentKind::Generic,
+        ..Default::default()
     };
     println!(
         "{}",

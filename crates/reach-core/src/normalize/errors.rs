@@ -1,26 +1,49 @@
-use crate::error::Failure;
-use crate::operation::OperationKind;
+use crate::{
+    error::Failure,
+    operation::{OperationKind, dialect::DialectKind},
+};
 
-/// Enrich a serde `unknown field` decode failure with a deterministic `Did you mean '<nearest>'?`
-/// suggestion (Levenshtein distance <= 2), falling back to `Expected fields: ...` when distance > 2, plus the full TypeScript signature.
-pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
-    if OperationKind::from_name(op_name) == Some(OperationKind::Info) {
+/// Enrich a serde `unknown field` decode failure with a deterministic dialect-projected
+/// `Did you mean '<native>'?` suggestion (Levenshtein distance <= 2), falling back to
+/// `Expected fields: ...` when distance > 2, plus the projected TypeScript signature.
+pub fn enrich_decode_failure_for_dialect(
+    op_name: &str,
+    dialect: DialectKind,
+    mut failure: Failure,
+) -> Failure {
+    let kind = OperationKind::from_name(op_name);
+    if kind == Some(OperationKind::Info) {
         failure.recovery = "tools.info() takes no arguments (returns runtime/env metadata). To inspect a tool's TypeScript signature, call help(\"<name>\") in JS (e.g. help(\"write\")).".to_string();
         return failure;
     }
-    if OperationKind::from_name(op_name) == Some(OperationKind::Read)
+    if kind == Some(OperationKind::Read)
         && failure.message.contains("limit:")
         && failure.message.contains("got 0")
     {
-        failure.recovery = "Omit `limit` for the default read window (<=400 lines auto-full), pass a positive integer (1..=2000), or pass `metadata_only: true` for file stats without text.".to_string();
+        failure.recovery = if dialect.overlay().has_read_line_range() {
+            "Omit `end_line` for the default read window (<=400 lines auto-full), pass `end_line >= start_line` (>= 1), or pass `metadata_only: true` for file stats without text.".to_string()
+        } else {
+            "Omit `limit` for the default read window (<=400 lines auto-full), pass a positive integer (1..=2000), or pass `metadata_only: true` for file stats without text.".to_string()
+        };
         return failure;
     }
-    let Some((bad, candidates)) = parse_unknown_field(&failure.message) else {
+    let Some((bad, raw_candidates)) = parse_unknown_field(&failure.message) else {
         return failure;
     };
 
+    let overlay = dialect.overlay();
+    let mut projected: Vec<&str> = Vec::with_capacity(raw_candidates.len());
+    for cand in raw_candidates {
+        let mapped = kind
+            .and_then(|k| overlay.inner_native_for(k, cand))
+            .unwrap_or(cand);
+        if !projected.contains(&mapped) {
+            projected.push(mapped);
+        }
+    }
+
     let bad_lower = bad.to_ascii_lowercase();
-    let best = candidates
+    let best = projected
         .iter()
         .copied()
         .map(|cand| (cand, levenshtein(&bad_lower, &cand.to_ascii_lowercase())))
@@ -28,14 +51,14 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
         .min_by_key(|&(_, dist)| dist);
 
     if let Some((nearest, _)) = best {
-        if let Some(sig) = lookup_full_ts_signature(op_name) {
+        if let Some(sig) = lookup_full_ts_signature(op_name, dialect) {
             failure.recovery = format!("Did you mean '{nearest}'? Signature: tools.{sig}");
         } else {
             failure.recovery = format!("Did you mean '{nearest}'?");
         }
-    } else if !candidates.is_empty() {
-        let expected = candidates.join(", ");
-        if let Some(sig) = lookup_full_ts_signature(op_name) {
+    } else if !projected.is_empty() {
+        let expected = projected.join(", ");
+        if let Some(sig) = lookup_full_ts_signature(op_name, dialect) {
             failure.recovery = format!("Expected fields: {expected}. Signature: tools.{sig}");
         } else {
             failure.recovery = format!("Expected fields: {expected}.");
@@ -89,6 +112,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-fn lookup_full_ts_signature(op_name: &str) -> Option<String> {
-    crate::catalog::spec_by_name(op_name).map(|spec| spec.full_ts_signature.clone())
+fn lookup_full_ts_signature(op_name: &str, dialect: DialectKind) -> Option<String> {
+    crate::catalog::spec_by_name_for_dialect(op_name, dialect)
+        .map(|spec| spec.full_ts_signature.clone())
 }
