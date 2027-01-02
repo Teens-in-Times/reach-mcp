@@ -98,15 +98,19 @@ impl SnapshotCache {
             .clear_prev(owner, &normalize_cache_path(canon_path));
     }
 
-    /// Zero-syscall snapshot of current owned in-memory files (matching latest recorded digest or fresh stamp).
-    pub(crate) fn collect_current_owner_snapshots(
+    /// Deadline-bounded zero-syscall snapshot of current owned in-memory files.
+    pub(crate) fn collect_current_owner_snapshots_until(
         &self,
         owner: &str,
+        deadline: std::time::Instant,
     ) -> Vec<(PathBuf, Arc<CachedSnapshot>)> {
-        let raw = self.entries.collect_owner_snapshots(owner);
+        let raw = self.entries.collect_owner_snapshots_until(owner, deadline);
         let mut seen = HashSet::with_capacity(raw.len());
         let mut out = Vec::new();
-        for (path, sha_hex, snap, has_stamp) in raw {
+        for (idx, (path, snap, has_stamp)) in raw.into_iter().enumerate() {
+            if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
+                break;
+            }
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -114,7 +118,7 @@ impl SnapshotCache {
                 || self
                     .latest
                     .get_latest(owner, &path)
-                    .is_some_and(|lat| lat == sha_hex);
+                    .is_some_and(|lat| lat == snap.sha256);
             if is_latest {
                 out.push((path, snap));
             }

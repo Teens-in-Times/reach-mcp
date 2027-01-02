@@ -879,13 +879,14 @@ impl WorkspaceCache {
     pub(crate) fn for_each_cached_text_until(
         &self,
         deadline: std::time::Instant,
+        mut accept_path: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(Option<&Path>, &str, &Arc<str>) -> bool,
     ) {
         if !self.is_enabled() {
             return;
         }
         for shard in self.inner.shards.iter() {
-            if !shard.for_each_text_until(deadline, &mut visit) {
+            if !shard.for_each_text_until(deadline, &mut accept_path, &mut visit) {
                 return;
             }
         }

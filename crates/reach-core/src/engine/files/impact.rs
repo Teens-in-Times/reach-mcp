@@ -226,7 +226,7 @@ pub(crate) fn populate_edit_impact_hints_until(
     //              slots on files already resident in the caller's session snapshots) ===
     if Instant::now() < deadline && !all_overflowed(&targets) {
         for (idx, (path, snap)) in snapshots
-            .collect_current_owner_snapshots(owner)
+            .collect_current_owner_snapshots_until(owner, deadline)
             .into_iter()
             .enumerate()
         {
@@ -239,7 +239,7 @@ pub(crate) fn populate_edit_impact_hints_until(
             let Some(eco) = Ecosystem::from_path(&path).filter(|e| wants_eco(*e)) else {
                 continue;
             };
-            if has_excluded_dir_component(&path) || !is_under_any_root_key(&path, &scan_root_keys) {
+            if !is_scannable_under_roots(&path, &scan_roots, &scan_root_keys) {
                 continue;
             }
             let norm_key = normalize_target_key(&path);
@@ -257,12 +257,13 @@ pub(crate) fn populate_edit_impact_hints_until(
         }
     }
 
-    // === Pass 1B: Pure-memory zero-syscall `WorkspaceCache` (`TreeRecord` + shard sweep) ===
+    // === Pass 1B: Pure-memory zero-syscall `WorkspaceCache` (`TreeRecord` + conditional shard sweep) ===
     if let Some(ws) = snapshots.workspace_cache()
         && ws.is_enabled()
         && Instant::now() < deadline
         && !all_overflowed(&targets)
     {
+        let mut all_roots_covered_by_tree = !scan_roots.is_empty();
         for root in &scan_roots {
             if Instant::now() >= deadline || all_overflowed(&targets) {
                 break;
@@ -277,9 +278,7 @@ pub(crate) fn populate_edit_impact_hints_until(
                     let Some(eco) = Ecosystem::from_path(path).filter(|e| wants_eco(*e)) else {
                         continue;
                     };
-                    if has_excluded_dir_component(path)
-                        || !is_under_any_root_key(path, &scan_root_keys)
-                    {
+                    if !is_scannable_under_roots(path, &scan_roots, &scan_root_keys) {
                         continue;
                     }
                     let norm_key = normalize_target_key(path);
@@ -302,36 +301,41 @@ pub(crate) fn populate_edit_impact_hints_until(
                         uncached_from_tree.push(path.clone());
                     }
                 }
+            } else {
+                all_roots_covered_by_tree = false;
             }
         }
 
-        if Instant::now() < deadline && !all_overflowed(&targets) {
-            ws.for_each_cached_text_until(deadline, |orig_path, raw_key, text| {
-                if all_overflowed(&targets) {
-                    return false;
-                }
-                let path = orig_path.unwrap_or_else(|| Path::new(raw_key));
-                let Some(eco) = Ecosystem::from_path(path).filter(|e| wants_eco(*e)) else {
-                    return true;
-                };
-                if has_excluded_dir_component(path) || !is_under_any_root_key(path, &scan_root_keys)
-                {
-                    return true;
-                }
-                let norm_key = normalize_target_key(path);
-                if excluded_batch_keys.contains(&norm_key) {
-                    return true;
-                }
-                if !policy.allows_walk(path) {
-                    return true;
-                }
-                if !seen_keys.insert(norm_key) {
-                    return true;
-                }
-                stats.scanned_files += 1;
-                scan_buffer_for_targets(path, eco, text, &mut targets);
-                true
-            });
+        // Only sweep `ContentShard`s when at least one `scan_root` lacked a covering `TreeRecord`;
+        // pre-filter by ecosystem, root subpath, and policy BEFORE cloning `Arc`s under shard lock.
+        if !all_roots_covered_by_tree && Instant::now() < deadline && !all_overflowed(&targets) {
+            ws.for_each_cached_text_until(
+                deadline,
+                |candidate| {
+                    Ecosystem::from_path(candidate).is_some_and(wants_eco)
+                        && is_scannable_under_roots(candidate, &scan_roots, &scan_root_keys)
+                        && policy.allows_walk(candidate)
+                },
+                |orig_path, raw_key, text| {
+                    if all_overflowed(&targets) {
+                        return false;
+                    }
+                    let path = orig_path.unwrap_or_else(|| Path::new(raw_key));
+                    let Some(eco) = Ecosystem::from_path(path).filter(|e| wants_eco(*e)) else {
+                        return true;
+                    };
+                    let norm_key = normalize_target_key(path);
+                    if excluded_batch_keys.contains(&norm_key) {
+                        return true;
+                    }
+                    if !seen_keys.insert(norm_key) {
+                        return true;
+                    }
+                    stats.scanned_files += 1;
+                    scan_buffer_for_targets(path, eco, text, &mut targets);
+                    true
+                },
+            );
         }
     }
 
@@ -351,6 +355,14 @@ pub(crate) fn populate_edit_impact_hints_until(
                 let Some(eco) = Ecosystem::from_path(&path) else {
                     continue;
                 };
+                // Re-verify canonical target against policy to block intermediate junction/symlink escapes.
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                let canon_key = normalize_target_key(&canon);
+                if excluded_batch_keys.contains(&canon_key) || !policy.allows_walk(&canon) {
+                    continue;
+                }
                 stats.uncached_opens += 1;
                 if let Some(body) = read_bounded_utf8_no_follow(&path) {
                     stats.scanned_files += 1;
@@ -426,12 +438,13 @@ fn cold_bfs_scan(
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Ok(ft) = entry.file_type() else {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if ft.is_symlink() {
+            if is_symlink_or_reparse_meta(&meta) {
                 continue;
             }
+            let ft = meta.file_type();
             let path = entry.path();
             if ft.is_dir() {
                 let name = entry.file_name();
@@ -468,6 +481,14 @@ fn cold_bfs_scan(
             if !seen_keys.insert(norm_key) {
                 continue;
             }
+            let Ok(canon) = fs::canonicalize(&path) else {
+                continue;
+            };
+            let canon_key = normalize_target_key(&canon);
+            if excluded_batch_keys.contains(&canon_key) || !policy.allows_walk(&canon) {
+                continue;
+            }
+            let _ = seen_keys.insert(canon_key);
             stats.uncached_opens += 1;
             if let Some(body) = read_bounded_utf8_no_follow(&path) {
                 stats.scanned_files += 1;
@@ -540,13 +561,14 @@ enum LexMode {
     RustRawString { hashes: usize },
     PyTripleString { quote: u8 },
     JsTemplate,
+    JsRegex { in_class: bool },
 }
 
-/// Monotonic O(N) lexical scanner across `text` that tracks line numbers (`1`-based) and skips
-/// identifier occurrences inside line comments (`//`, `#`), single/multi-line block comments
-/// (`/* ... */`, nested in Rust), string/char literals, Rust raw strings (`r#"..."#`), and Python
-/// triple-quoted docstrings (`"""..."""`, `'''...'''`), while keeping JS `${...}` template
-/// interpolations active as code.
+/// Monotonic single-pass O(N) lexical scanner across `text` that tracks `1`-based line numbers and
+/// skips identifier occurrences inside line comments (`//`, `#`), single/multi-line block comments
+/// (`/* ... */`, nested in Rust), string/char/regex literals, Rust raw strings (`r#"..."#`), and
+/// Python triple-quoted docstrings (`"""..."""`, `'''...'''`), while keeping JS `${...}`
+/// template interpolations active as code.
 struct LexScanner<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -556,6 +578,7 @@ struct LexScanner<'a> {
     mode: LexMode,
     js_tpl_braces: [u32; 8],
     js_tpl_depth: usize,
+    ts_can_start_regex: bool,
 }
 
 impl<'a> LexScanner<'a> {
@@ -569,6 +592,7 @@ impl<'a> LexScanner<'a> {
             mode: LexMode::Code,
             js_tpl_braces: [0; 8],
             js_tpl_depth: 0,
+            ts_can_start_regex: true,
         }
     }
 
@@ -587,7 +611,9 @@ impl<'a> LexScanner<'a> {
                 self.idx += 1;
                 if matches!(
                     self.mode,
-                    LexMode::LineComment | LexMode::SingleLineString { .. }
+                    LexMode::LineComment
+                        | LexMode::SingleLineString { .. }
+                        | LexMode::JsRegex { .. }
                 ) {
                     self.mode = LexMode::Code;
                 }
@@ -623,13 +649,43 @@ impl<'a> LexScanner<'a> {
                 }
                 LexMode::SingleLineString { quote } => {
                     if b == b'\\' {
-                        if self.idx + 1 < bytes.len() && bytes[self.idx + 1] != b'\n' {
+                        if bytes.get(self.idx + 1) == Some(&b'\n') {
+                            self.line += 1;
+                            self.idx += 2;
+                        } else if bytes.get(self.idx + 1) == Some(&b'\r')
+                            && bytes.get(self.idx + 2) == Some(&b'\n')
+                        {
+                            self.line += 1;
+                            self.idx += 3;
+                        } else if self.idx + 1 < bytes.len() {
                             self.idx += 2;
                         } else {
                             self.idx += 1;
                         }
                     } else if b == quote {
                         self.mode = LexMode::Code;
+                        self.ts_can_start_regex = false;
+                        self.idx += 1;
+                    } else {
+                        self.idx += 1;
+                    }
+                }
+                LexMode::JsRegex { in_class } => {
+                    if b == b'\\' {
+                        if self.idx + 1 < bytes.len() && bytes[self.idx + 1] != b'\n' {
+                            self.idx += 2;
+                        } else {
+                            self.idx += 1;
+                        }
+                    } else if b == b'[' && !in_class {
+                        self.mode = LexMode::JsRegex { in_class: true };
+                        self.idx += 1;
+                    } else if b == b']' && in_class {
+                        self.mode = LexMode::JsRegex { in_class: false };
+                        self.idx += 1;
+                    } else if b == b'/' && !in_class {
+                        self.mode = LexMode::Code;
+                        self.ts_can_start_regex = false;
                         self.idx += 1;
                     } else {
                         self.idx += 1;
@@ -692,6 +748,7 @@ impl<'a> LexScanner<'a> {
                         }
                     } else if b == b'`' {
                         self.mode = LexMode::Code;
+                        self.ts_can_start_regex = false;
                         self.idx += 1;
                     } else if b == b'$' && bytes.get(self.idx + 1) == Some(&b'{') {
                         if self.js_tpl_depth < self.js_tpl_braces.len() {
@@ -699,6 +756,7 @@ impl<'a> LexScanner<'a> {
                             self.js_tpl_depth += 1;
                         }
                         self.mode = LexMode::Code;
+                        self.ts_can_start_regex = true;
                         self.idx += 2;
                     } else {
                         self.idx += 1;
@@ -754,6 +812,10 @@ impl<'a> LexScanner<'a> {
                     self.mode = LexMode::BlockComment { depth: 1 };
                     self.idx += 2;
                 }
+                b'/' if self.ts_can_start_regex => {
+                    self.mode = LexMode::JsRegex { in_class: false };
+                    self.idx += 1;
+                }
                 b'"' | b'\'' => {
                     self.mode = LexMode::SingleLineString { quote: b };
                     self.idx += 1;
@@ -762,22 +824,62 @@ impl<'a> LexScanner<'a> {
                     self.mode = LexMode::JsTemplate;
                     self.idx += 1;
                 }
-                b'{' if self.js_tpl_depth > 0 => {
-                    let top = self.js_tpl_depth - 1;
-                    self.js_tpl_braces[top] = self.js_tpl_braces[top].saturating_add(1);
-                    self.idx += 1;
-                }
-                b'}' if self.js_tpl_depth > 0 => {
-                    let top = self.js_tpl_depth - 1;
-                    if self.js_tpl_braces[top] <= 1 {
-                        self.js_tpl_depth -= 1;
-                        self.mode = LexMode::JsTemplate;
-                    } else {
-                        self.js_tpl_braces[top] -= 1;
+                b'{' => {
+                    if self.js_tpl_depth > 0 {
+                        let top = self.js_tpl_depth - 1;
+                        self.js_tpl_braces[top] = self.js_tpl_braces[top].saturating_add(1);
                     }
+                    self.ts_can_start_regex = true;
                     self.idx += 1;
                 }
-                _ => self.idx += 1,
+                b'}' => {
+                    if self.js_tpl_depth > 0 {
+                        let top = self.js_tpl_depth - 1;
+                        if self.js_tpl_braces[top] <= 1 {
+                            self.js_tpl_depth -= 1;
+                            self.mode = LexMode::JsTemplate;
+                        } else {
+                            self.js_tpl_braces[top] -= 1;
+                        }
+                    }
+                    self.ts_can_start_regex = false;
+                    self.idx += 1;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    self.idx += 1;
+                }
+                b')' | b']' => {
+                    self.ts_can_start_regex = false;
+                    self.idx += 1;
+                }
+                c if is_ascii_ident_byte(c) => {
+                    let kw_start = i;
+                    let mut end = i + 1;
+                    while end < bytes.len() && is_ascii_ident_byte(bytes[end]) {
+                        end += 1;
+                    }
+                    let word = &bytes[kw_start..end];
+                    self.ts_can_start_regex = matches!(
+                        word,
+                        b"return"
+                            | b"throw"
+                            | b"case"
+                            | b"typeof"
+                            | b"void"
+                            | b"delete"
+                            | b"yield"
+                            | b"await"
+                            | b"in"
+                            | b"of"
+                            | b"instanceof"
+                            | b"new"
+                    );
+                    self.idx = end;
+                }
+                _ => {
+                    self.ts_can_start_regex = true;
+                    self.idx += 1;
+                }
             },
             Ecosystem::Python => match b {
                 b'#' => {
@@ -859,59 +961,91 @@ fn try_skip_rust_char_literal(text: &str, bytes: &[u8], quote_idx: usize) -> Opt
     (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
+/// Single-pass multi-target scan across `text`: initializes SIMD `memmem` cursors for the `<= 3`
+/// active symbols in `eco` and advances a single shared `LexScanner` monotonically across hits.
 fn scan_buffer_for_targets(path: &Path, eco: Ecosystem, text: &str, targets: &mut [TargetSymbol]) {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return;
     }
-    for target in targets.iter_mut() {
+
+    struct TargetCursor {
+        t_idx: usize,
+        next_pos: Option<usize>,
+        last_recorded_line: usize,
+    }
+
+    let mut cursors: Vec<TargetCursor> = Vec::with_capacity(MAX_BATCH_TARGET_SYMBOLS);
+    for (t_idx, target) in targets.iter().enumerate() {
         if target.overflowed || target.ecosystem != eco {
             continue;
         }
-        let needle_len = target.sym.name.len();
-        let Some(first_hit) = target.finder.find(bytes) else {
-            continue;
+        if let Some(first_hit) = target.finder.find(bytes) {
+            cursors.push(TargetCursor {
+                t_idx,
+                next_pos: Some(first_hit),
+                last_recorded_line: 0,
+            });
+        }
+    }
+    if cursors.is_empty() {
+        return;
+    }
+
+    let mut scanner = LexScanner::new(text, eco);
+    loop {
+        let mut best_c_idx: Option<usize> = None;
+        let mut best_pos = usize::MAX;
+        for (c_idx, cur) in cursors.iter().enumerate() {
+            if let Some(pos) = cur.next_pos
+                && pos < best_pos
+            {
+                best_pos = pos;
+                best_c_idx = Some(c_idx);
+            }
+        }
+        let Some(c_idx) = best_c_idx else {
+            break;
         };
 
-        let mut scanner = LexScanner::new(text, eco);
-        let mut last_recorded_line = 0usize;
-        let mut search_from = first_hit;
+        let t_idx = cursors[c_idx].t_idx;
+        let needle_len = targets[t_idx].sym.name.len();
+        let pos = best_pos;
+        let end = pos + needle_len;
+        let search_from = pos + 1;
+        cursors[c_idx].next_pos = if search_from <= bytes.len() {
+            targets[t_idx]
+                .finder
+                .find(&bytes[search_from..])
+                .map(|rel| search_from + rel)
+        } else {
+            None
+        };
 
-        loop {
-            let pos = if search_from == first_hit {
-                first_hit
-            } else {
-                match target.finder.find(&bytes[search_from..]) {
-                    Some(rel) => search_from + rel,
-                    None => break,
-                }
-            };
-            let end = pos + needle_len;
-            search_from = pos + 1;
-
-            if !has_whole_word_boundary(text, bytes, pos, end) {
-                continue;
-            }
-
-            scanner.advance_to(pos);
-            if !scanner.is_in_code() {
-                continue;
-            }
-
-            let cur_line = scanner.line;
-            if cur_line == last_recorded_line {
-                continue;
-            }
-
-            last_recorded_line = cur_line;
-            if target.callsites.len() >= MAX_CALLSITES_PER_SYMBOL {
-                // Lock 2: > 12 callsites across allowed files -> short-circuit silently.
-                target.overflowed = true;
-                target.callsites.clear();
-                break;
-            }
-            target.callsites.push((path.to_path_buf(), cur_line));
+        if !has_whole_word_boundary(text, bytes, pos, end) {
+            continue;
         }
+
+        scanner.advance_to(pos);
+        if !scanner.is_in_code() {
+            continue;
+        }
+
+        let cur_line = scanner.line;
+        if cur_line == cursors[c_idx].last_recorded_line {
+            continue;
+        }
+        cursors[c_idx].last_recorded_line = cur_line;
+
+        let target = &mut targets[t_idx];
+        if target.callsites.len() >= MAX_CALLSITES_PER_SYMBOL {
+            // Lock 2: > 12 callsites across allowed files -> short-circuit silently.
+            target.overflowed = true;
+            target.callsites.clear();
+            cursors[c_idx].next_pos = None;
+            continue;
+        }
+        target.callsites.push((path.to_path_buf(), cur_line));
     }
 }
 
@@ -1017,6 +1151,21 @@ fn trim_trailing_sep(s: &str) -> String {
     }
 }
 
+#[inline]
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn is_under_any_root_key(path: &Path, root_keys: &[String]) -> bool {
     let k = normalize_target_key(path);
     let sep = if cfg!(windows) { '\\' } else { '/' };
@@ -1025,16 +1174,34 @@ fn is_under_any_root_key(path: &Path, root_keys: &[String]) -> bool {
             return true;
         }
         k.strip_prefix(rk.as_str())
-            .is_some_and(|rest| rest.starts_with(sep))
+            .is_some_and(|rest| rk.ends_with(sep) || rest.starts_with(sep))
     })
+}
+
+fn is_scannable_under_roots(
+    path: &Path,
+    scan_roots: &[PathBuf],
+    scan_root_keys: &[String],
+) -> bool {
+    if !is_under_any_root_key(path, scan_root_keys) {
+        return false;
+    }
+    // Check `EXCLUDED_DIRS` strictly on the relative subpath below the matched `scan_root`,
+    // never on ancestor directories above the project root (e.g. `/home/dev/build/my-app`).
+    for root in scan_roots {
+        if let Some(rel) = strip_prefix_unicode_ci(path, root) {
+            return !has_excluded_dir_component(&rel);
+        }
+    }
+    false
 }
 
 fn is_excluded_dir_name(name: &str) -> bool {
     EXCLUDED_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
 }
 
-fn has_excluded_dir_component(path: &Path) -> bool {
-    for comp in path.components() {
+fn has_excluded_dir_component(rel_path: &Path) -> bool {
+    for comp in rel_path.components() {
         if let Component::Normal(os) = comp
             && let Some(s) = os.to_str()
             && is_excluded_dir_name(s)
@@ -1045,9 +1212,21 @@ fn has_excluded_dir_component(path: &Path) -> bool {
     false
 }
 
+fn strip_verbatim_disk_prefix(p: &Path) -> Cow<'_, Path> {
+    if let Some(s) = p.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Cow::Owned(PathBuf::from(rest));
+    }
+    Cow::Borrowed(p)
+}
+
 fn strip_prefix_unicode_ci(path: &Path, base: &Path) -> Option<PathBuf> {
-    let mut p_comps = path.components();
-    for b_comp in base.components() {
+    let p_clean = strip_verbatim_disk_prefix(path);
+    let b_clean = strip_verbatim_disk_prefix(base);
+    let mut p_comps = p_clean.components();
+    for b_comp in b_clean.components() {
         let p_comp = p_comps.next()?;
         let eq = if cfg!(any(windows, target_os = "macos")) {
             p_comp.as_os_str().to_string_lossy().to_lowercase()
@@ -1084,8 +1263,14 @@ fn format_wire_callsite(
     {
         rel = stripped;
     }
+    // Never leak host absolute prefixes if an exotic path still failed relative stripping.
+    if rel.is_absolute()
+        && let Some(fname) = rel.file_name()
+    {
+        rel = PathBuf::from(fname);
+    }
     let mut display = rel.to_string_lossy().into_owned();
-    if display.contains('\\') && !display.starts_with(r"\\?\") {
+    if display.contains('\\') {
         display = display.replace('\\', "/");
     }
     // Sanitize any control chars in exotic filenames to guarantee single-line output.
@@ -1187,365 +1372,5 @@ fn truncate_utf8_with_ellipsis(s: &mut String, max_bytes: usize) {
 }
 
 #[cfg(all(test, feature = "ast"))]
-mod tests {
-    use super::*;
-    use crate::{
-        Config, ReachHome,
-        auth::Principal,
-        changes::{FileReceipt, Outcome},
-        types::PathMode,
-    };
-
-    fn make_receipt_for_changes(changes: &[Change]) -> Receipt {
-        Receipt {
-            preview: false,
-            success: true,
-            crash_atomic: true,
-            files: changes
-                .iter()
-                .map(|c| FileReceipt {
-                    path: c.path.clone(),
-                    before_sha256: None,
-                    sha256: None,
-                    outcome: Outcome::Applied,
-                    error: None,
-                    diff: String::new(),
-                    diff_truncated: false,
-                    added_lines: 0,
-                    removed_lines: 0,
-                    matched_by: Some("exact".into()),
-                    total_lines: Some(5),
-                    line_delta: Some(0),
-                    edit_spans: None,
-                    seam_preview: None,
-                    impact_hint: None,
-                })
-                .collect(),
-            error: None,
-            not_found: false,
-            cwd: None,
-        }
-    }
-
-    #[test]
-    fn lock2_denylist_short_names_comments_strings_and_fanout_over_12_short_circuit() {
-        assert!(!is_trackable_symbol("fn"));
-        assert!(!is_trackable_symbol("get"));
-        assert!(!is_trackable_symbol("parse"));
-        assert!(!is_trackable_symbol("DEFAULT"));
-        assert!(!is_trackable_symbol("Execute"));
-        assert!(is_trackable_symbol("parse_frame_header"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = fs::canonicalize(tmp.path()).unwrap();
-        let lib_rs = ws.join("lib.rs");
-        let before = b"pub fn parse_frame_header(buf: &[u8]) -> usize { buf.len() }\n".to_vec();
-        let after =
-            b"pub fn parse_frame_header(buf: &[u8], strict: bool) -> usize { let _ = strict; buf.len() }\n"
-                .to_vec();
-        fs::write(&lib_rs, &after).unwrap();
-
-        // Block comments (multiline + nested), inline comments, strings, and Rust raw strings -> 0 callers!
-        fs::write(
-            ws.join("comments_only.rs"),
-            concat!(
-                "// parse_frame_header(x)\n",
-                "/*\n * multiline comment mentioning parse_frame_header(buf)\n /* nested parse_frame_header(y) */\n */\n",
-                "pub fn parse_frame_header_ext() {\n",
-                "    let _ = /* parse_frame_header(inline) */ 1;\n",
-                "    let _s = \"parse_frame_header(in_str)\";\n",
-                "    let _raw = r#\"parse_frame_header\\\"#; // still comment parse_frame_header(z)\n",
-                "}\n",
-            ),
-        )
-        .unwrap();
-
-        let policy = Policy::unrestricted_for_test(&ws);
-        let snaps = SnapshotCache::default();
-        snaps.bind_workspace_cache(SnapshotCache::new_workspace_cache());
-        let changes = vec![Change {
-            path: lib_rs.clone(),
-            before: Some(before.clone()),
-            after: Some(after.clone()),
-            matched_by: Some("exact".into()),
-        }];
-        let mut rec = make_receipt_for_changes(&changes);
-        populate_edit_impact_hints(&mut rec, &changes, &ws, &policy, "u1", &snaps);
-        assert!(
-            rec.files[0].impact_hint.is_none(),
-            "comments/strings/raw-strings/substrings must produce zero impact_hint: {:?}",
-            rec.files[0].impact_hint
-        );
-
-        // Add 2 real callers (including one after a raw string with trailing backslash) -> impact_hint lists both!
-        fs::write(
-            ws.join("caller_a.rs"),
-            "fn a<'a>(x: &'a [u8]) { let _ = r#\"\\\"#; let _ = parse_frame_header(x); }\n",
-        )
-        .unwrap();
-        fs::write(
-            ws.join("caller_b.rs"),
-            "\nfn b() {\n    parse_frame_header(b\"ok\");\n}\n",
-        )
-        .unwrap();
-        let mut rec2 = make_receipt_for_changes(&changes);
-        populate_edit_impact_hints(&mut rec2, &changes, &ws, &policy, "u1", &snaps);
-        let hint = rec2.files[0]
-            .impact_hint
-            .as_deref()
-            .expect("impact_hint present");
-        assert!(
-            hint.contains("fn parse_frame_header sig changed; callers(2):"),
-            "{hint}"
-        );
-        assert!(hint.contains("caller_a.rs:1"), "{hint}");
-        assert!(hint.contains("caller_b.rs:3"), "{hint}");
-
-        // Add 11 more callsite lines (total = 13 > 12) -> Lock 2 short-circuits to `None`!
-        let mut many = String::new();
-        for i in 0..11 {
-            many.push_str(&format!(
-                "fn extra_{i}() {{ parse_frame_header(b\"x\"); }}\n"
-            ));
-        }
-        fs::write(ws.join("many_callers.rs"), many).unwrap();
-        let mut rec3 = make_receipt_for_changes(&changes);
-        populate_edit_impact_hints(&mut rec3, &changes, &ws, &policy, "u1", &snaps);
-        assert!(
-            rec3.files[0].impact_hint.is_none(),
-            ">12 callsites must short-circuit silently: {:?}",
-            rec3.files[0].impact_hint
-        );
-    }
-
-    #[test]
-    fn python_docstrings_skipped_and_js_template_interpolations_detected() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = fs::canonicalize(tmp.path()).unwrap();
-        let policy = Policy::unrestricted_for_test(&ws);
-        let snaps = SnapshotCache::default();
-
-        // Python docstring vs real call
-        let py_mod = ws.join("auth.py");
-        let py_b = b"def verify_bearer_claim(tok: str) -> bool:\n    return True\n".to_vec();
-        let py_a =
-            b"def verify_bearer_claim(tok: str, aud: str) -> bool:\n    return True\n".to_vec();
-        fs::write(&py_mod, &py_a).unwrap();
-        fs::write(
-            ws.join("views.py"),
-            "\"\"\"\nDocstring mentioning verify_bearer_claim(tok)\n\"\"\"\ndef view():\n    s = 'verify_bearer_claim(tok)'\n    return verify_bearer_claim('t')\n",
-        )
-        .unwrap();
-        let py_changes = vec![Change {
-            path: py_mod,
-            before: Some(py_b),
-            after: Some(py_a),
-            matched_by: Some("exact".into()),
-        }];
-        let mut py_rec = make_receipt_for_changes(&py_changes);
-        populate_edit_impact_hints(&mut py_rec, &py_changes, &ws, &policy, "u1", &snaps);
-        assert_eq!(
-            py_rec.files[0].impact_hint.as_deref(),
-            Some("impact: def verify_bearer_claim sig changed; callers(1): views.py:6")
-        );
-
-        // TS template literal `${renderToastBanner(x)}` vs plain template text
-        let ts_mod = ws.join("toast.ts");
-        let ts_b =
-            b"export function renderToastBanner(msg: string): string { return msg; }\n".to_vec();
-        let ts_a = b"export function renderToastBanner(msg: string, level: number): string { return msg; }\n".to_vec();
-        fs::write(&ts_mod, &ts_a).unwrap();
-        fs::write(
-            ws.join("page.ts"),
-            "const literalOnly = `renderToastBanner(fake)`;\nconst live = `prefix ${renderToastBanner('hi')} suffix`;\n",
-        )
-        .unwrap();
-        let ts_changes = vec![Change {
-            path: ts_mod,
-            before: Some(ts_b),
-            after: Some(ts_a),
-            matched_by: Some("exact".into()),
-        }];
-        let mut ts_rec = make_receipt_for_changes(&ts_changes);
-        populate_edit_impact_hints(&mut ts_rec, &ts_changes, &ws, &policy, "u1", &snaps);
-        assert_eq!(
-            ts_rec.files[0].impact_hint.as_deref(),
-            Some("impact: fn renderToastBanner sig changed; callers(1): page.ts:2")
-        );
-    }
-
-    #[test]
-    fn impact_radar_filters_policy_before_counting_even_when_workspace_cache_prewarmed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = fs::canonicalize(tmp.path()).unwrap();
-        let allowed_dir = ws.join("src");
-        let denied_dir = ws.join("denied_secret");
-        let protected_dir = ws.join("protected_keys");
-        let sensitive_dir = ws.join(".ssh");
-        fs::create_dir_all(&allowed_dir).unwrap();
-        fs::create_dir_all(&denied_dir).unwrap();
-        fs::create_dir_all(&protected_dir).unwrap();
-        fs::create_dir_all(&sensitive_dir).unwrap();
-
-        let api_rs = allowed_dir.join("api.rs");
-        let before = b"pub fn validate_jwt_token(tok: &str) -> bool { !tok.is_empty() }\n".to_vec();
-        let after =
-            b"pub fn validate_jwt_token(tok: &str, aud: &str) -> bool { !tok.is_empty() && !aud.is_empty() }\n"
-                .to_vec();
-        fs::write(&api_rs, &after).unwrap();
-        fs::write(
-            allowed_dir.join("handler.rs"),
-            "pub fn check() -> bool {\n    validate_jwt_token(\"abc\")\n}\n",
-        )
-        .unwrap();
-
-        // Write 15 callsites each inside `denied_dir`, `protected_dir`, and `.ssh` (45 hidden hits!).
-        let mut secret_calls = String::new();
-        for i in 0..15 {
-            secret_calls.push_str(&format!(
-                "fn s_{i}() {{ let _ = validate_jwt_token(\"k\"); }}\n"
-            ));
-        }
-        let secret_file = denied_dir.join("secret.rs");
-        let vault_file = protected_dir.join("vault.rs");
-        let ssh_file = sensitive_dir.join("id_hook.rs");
-        fs::write(&secret_file, &secret_calls).unwrap();
-        fs::write(&vault_file, &secret_calls).unwrap();
-        fs::write(&ssh_file, &secret_calls).unwrap();
-
-        // Pre-warm shared `WorkspaceCache` with BOTH tree entries and file bodies for `denied_dir` & `protected_dir`
-        // (simulating an earlier admin grep warming the shared Hand cache before a scoped principal edits).
-        let ws_cache = SnapshotCache::new_workspace_cache();
-        let trust = ws_cache.prepare_search_root(&ws);
-        let _ = ws_cache.read_for_search(&secret_file, None, 512 * 1024, 8192, &trust);
-        let _ = ws_cache.read_for_search(&vault_file, None, 512 * 1024, 8192, &trust);
-        let _ = ws_cache.read_for_search(
-            &allowed_dir.join("handler.rs"),
-            None,
-            512 * 1024,
-            8192,
-            &trust,
-        );
-
-        let home = ReachHome::new(ws.join(".reach_home_test"));
-        fs::create_dir_all(home.root()).unwrap();
-        let mut cfg = Config::for_home(&home, ws.clone());
-        cfg.protected_paths.push(protected_dir.clone());
-        cfg.advanced.protect_sensitive_reads = true;
-        let principal = Principal {
-            id: "u1".into(),
-            credential_id: "cred-1".into(),
-            scopes: vec!["*".into()],
-            path_mode: PathMode::Deny,
-            denied_paths: vec![denied_dir.clone()],
-            ..Principal::default()
-        };
-        let policy = Policy::new(&cfg, &principal).unwrap();
-
-        let snaps = SnapshotCache::default();
-        snaps.bind_workspace_cache(ws_cache);
-
-        let changes = vec![Change {
-            path: api_rs,
-            before: Some(before),
-            after: Some(after),
-            matched_by: Some("exact".into()),
-        }];
-        let mut rec = make_receipt_for_changes(&changes);
-        populate_edit_impact_hints(&mut rec, &changes, &ws, &policy, "u1", &snaps);
-
-        let hint = rec.files[0]
-            .impact_hint
-            .as_deref()
-            .expect("allowed callsite must NOT be suppressed by >12 hits in denied/protected dirs");
-        assert_eq!(
-            hint,
-            "impact: fn validate_jwt_token sig changed; callers(1): src/handler.rs:2"
-        );
-        assert!(!hint.contains("denied_secret"));
-        assert!(!hint.contains("protected_keys"));
-        assert!(!hint.contains(".ssh"));
-    }
-
-    #[test]
-    fn sig_diff_bails_on_syntax_error_and_respects_20ms_cap_and_16_open_cap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = fs::canonicalize(tmp.path()).unwrap();
-        let target_rs = ws.join("core_api.rs");
-        let before = concat!(
-            "pub fn alpha_dispatch(x: u32) -> u32 { x }\n",
-            "pub fn beta_transform(y: &str) -> usize { y.len() }\n",
-            "pub fn gamma_finalize(z: bool) -> i32 { i32::from(z) }\n",
-        );
-        let after = concat!(
-            "pub fn alpha_dispatch(x: u32, flag: bool) -> u32 { let _ = flag; x }\n",
-            "pub fn beta_transform(y: &str, max: usize) -> usize { y.len().min(max) }\n",
-            "pub fn gamma_finalize(z: bool, code: i32) -> i32 { if z { code } else { 0 } }\n",
-        );
-        fs::write(&target_rs, after).unwrap();
-
-        // Create 50 uncached sibling `.rs` files on disk so cold Pass 2 hits the 16-file cap.
-        for idx in 0..50 {
-            fs::write(
-                ws.join(format!("mod_{idx:03}.rs")),
-                format!(
-                    "pub fn caller_{idx}() {{\n    let _ = alpha_dispatch(1);\n    let _ = beta_transform(\"s\");\n    let _ = gamma_finalize(true);\n}}\n"
-                ),
-            )
-            .unwrap();
-        }
-
-        let policy = Policy::unrestricted_for_test(&ws);
-        let snaps = SnapshotCache::default();
-
-        // 1. Broken syntax edit -> immediate circuit breaker, 0 disk opens, None hint.
-        let broken_changes = vec![Change {
-            path: target_rs.clone(),
-            before: Some(before.as_bytes().to_vec()),
-            after: Some(b"pub fn alpha_dispatch(x: u32, -> {".to_vec()),
-            matched_by: Some("exact".into()),
-        }];
-        let mut broken_rec = make_receipt_for_changes(&broken_changes);
-        let broken_stats = populate_edit_impact_hints(
-            &mut broken_rec,
-            &broken_changes,
-            &ws,
-            &policy,
-            "u1",
-            &snaps,
-        );
-        assert!(broken_rec.files[0].impact_hint.is_none());
-        assert_eq!(broken_stats.uncached_opens, 0);
-
-        // 2. Cold cache 3-symbol scan -> uncached_opens <= 16, wall time <= 35ms (20ms budget + OS slack), hint <= 250 B.
-        let changes = vec![Change {
-            path: target_rs,
-            before: Some(before.as_bytes().to_vec()),
-            after: Some(after.as_bytes().to_vec()),
-            matched_by: Some("exact".into()),
-        }];
-        let mut rec = make_receipt_for_changes(&changes);
-        let t0 = Instant::now();
-        let stats = populate_edit_impact_hints(&mut rec, &changes, &ws, &policy, "u1", &snaps);
-        let elapsed = t0.elapsed();
-
-        assert!(
-            stats.uncached_opens <= MAX_UNCACHED_DISK_READS,
-            "uncached disk opens {} exceeded cap {}",
-            stats.uncached_opens,
-            MAX_UNCACHED_DISK_READS
-        );
-        assert!(
-            elapsed <= Duration::from_millis(35),
-            "cold 3-symbol scan took {elapsed:?} (expected ~<= 20ms)"
-        );
-        if let Some(ref hint) = rec.files[0].impact_hint {
-            assert!(
-                hint.len() <= MAX_IMPACT_HINT_BYTES,
-                "hint len {} > 250 B: {hint}",
-                hint.len()
-            );
-            assert!(!hint.contains('\n'));
-        }
-    }
-}
+#[path = "impact_tests.rs"]
+mod tests;

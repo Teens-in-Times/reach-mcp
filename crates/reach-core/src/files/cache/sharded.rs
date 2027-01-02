@@ -215,19 +215,25 @@ impl ShardedSnapshotStore {
         }
     }
 
-    /// Collect `(path, digest_hex, snapshot, has_stamp)` tuples currently resident for `owner`.
-    pub(super) fn collect_owner_snapshots(
+    /// Collect `(path, snapshot, has_stamp)` tuples currently resident for `owner` within `deadline`.
+    pub(super) fn collect_owner_snapshots_until(
         &self,
         owner: &str,
-    ) -> Vec<(PathBuf, String, Arc<CachedSnapshot>, bool)> {
+        deadline: std::time::Instant,
+    ) -> Vec<(PathBuf, Arc<CachedSnapshot>, bool)> {
         let mut out = Vec::new();
         for shard_lock in &self.shards {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             let shard = lock_reset_on_poison(shard_lock);
-            for (k, entry) in shard.entries.items.iter().rev() {
+            for (idx, (k, entry)) in shard.entries.items.iter().rev().enumerate() {
+                if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
+                    return out;
+                }
                 if k.owner == owner {
                     out.push((
                         k.path.clone(),
-                        k.sha256.to_hex_string(),
                         Arc::clone(&entry.snap),
                         entry.stamp.is_some(),
                     ));

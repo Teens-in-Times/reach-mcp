@@ -926,26 +926,31 @@ fn format_test_delta_hint(prev: &TestDeltaEntry, curr: &ParsedTestRun) -> String
         return build_capped_paren_list(&prefix, "new: ", &curr.failed_names, curr.failed as usize);
     }
 
-    let fixed_by_name = prev
-        .failed_names
-        .iter()
-        .filter(|n| !curr.failed_names.contains(n))
-        .count();
-    let new_by_name = curr
-        .failed_names
-        .iter()
-        .filter(|n| !prev.failed_names.contains(n))
-        .count();
+    let names_complete = !prev.failed_names.is_empty()
+        && !curr.failed_names.is_empty()
+        && (prev.failed as usize) <= prev.failed_names.len()
+        && (curr.failed as usize) <= curr.failed_names.len();
 
-    let fixed_count = if !prev.failed_names.is_empty() || !curr.failed_names.is_empty() {
-        fixed_by_name.max(prev.failed.saturating_sub(curr.failed) as usize)
+    let (fixed_count, regressed_count) = if names_complete {
+        let fixed_by_name = prev
+            .failed_names
+            .iter()
+            .filter(|n| !curr.failed_names.contains(n))
+            .count();
+        let new_by_name = curr
+            .failed_names
+            .iter()
+            .filter(|n| !prev.failed_names.contains(n))
+            .count();
+        (
+            fixed_by_name.max(prev.failed.saturating_sub(curr.failed) as usize),
+            new_by_name,
+        )
     } else {
-        prev.failed.saturating_sub(curr.failed) as usize
-    };
-    let regressed_count = if !prev.failed_names.is_empty() && !curr.failed_names.is_empty() {
-        new_by_name
-    } else {
-        curr.failed.saturating_sub(prev.failed) as usize
+        (
+            prev.failed.saturating_sub(curr.failed) as usize,
+            curr.failed.saturating_sub(prev.failed) as usize,
+        )
     };
 
     let lead = match (fixed_count > 0, regressed_count > 0) {
@@ -1051,18 +1056,17 @@ fn cap_hint_160(s: &mut String) {
 
 #[inline]
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Zero-subprocess Git HEAD fingerprint (`< 0.2 ms`), compatible with standard `.git` directories,
@@ -1122,27 +1126,82 @@ fn parse_dot_git_file(worktree_root: &Path, dot_git_file: &Path) -> Option<PathB
         return None;
     };
     let git_dir = resolve_safe_local_git_path(worktree_root, rest)?;
-    is_non_symlink_dir(&git_dir).then_some(git_dir)
+    verify_git_target_ancestry(worktree_root, &git_dir).then_some(git_dir)
 }
 
 fn resolve_commondir(git_dir: &Path) -> Option<PathBuf> {
     let commondir_file = git_dir.join("commondir");
-    match fs::symlink_metadata(&commondir_file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(git_dir.to_path_buf()),
-        Err(_) => None,
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta)
-                || !meta.is_file()
-                || meta.len() > MAX_GIT_PTR_READ_BYTES
-            {
-                return None;
-            }
-            let raw = read_tiny_regular_file(&commondir_file, MAX_GIT_PTR_READ_BYTES)?;
-            let first = raw.lines().next()?.trim();
-            let resolved = resolve_safe_local_git_path(git_dir, first)?;
-            is_non_symlink_dir(&resolved).then_some(resolved)
+    let f = match changes::open_regular_read(&commondir_file, true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(git_dir.to_path_buf()),
+        Err(_) => return None,
+    };
+    let raw = read_tiny_from_handle(f, MAX_GIT_PTR_READ_BYTES)?;
+    let first = raw.lines().next()?.trim();
+    let resolved = resolve_safe_local_git_path(git_dir, first)?;
+    verify_git_target_ancestry(git_dir, &resolved).then_some(resolved)
+}
+
+fn normalize_verbatim_disk(path: &Path) -> PathBuf {
+    let mut comps = path.components();
+    if let Some(Component::Prefix(p)) = comps.next()
+        && let std::path::Prefix::VerbatimDisk(drive) = p.kind()
+        && drive.is_ascii_alphabetic()
+    {
+        let mut out = PathBuf::from(format!("{}:", char::from(drive)));
+        for c in comps {
+            out.push(c.as_os_str());
+        }
+        return out;
+    }
+    path.to_path_buf()
+}
+
+/// Ensure `target_dir` shares at least the root + top-level directory hierarchy with `anchor`
+/// (blocking unrelated system probes such as `gitdir: /etc` or `gitdir: C:\Windows`) and
+/// traverses zero symlink/reparse intermediate directories below their common prefix.
+fn verify_git_target_ancestry(anchor: &Path, target_dir: &Path) -> bool {
+    let anchor_norm = normalize_verbatim_disk(anchor);
+    let target_norm = normalize_verbatim_disk(target_dir);
+    let a_comps: Vec<Component<'_>> = anchor_norm.components().collect();
+    let t_comps: Vec<Component<'_>> = target_norm.components().collect();
+    let mut common_len = 0usize;
+    let mut shared_normal = 0usize;
+    for (ac, tc) in a_comps.iter().zip(t_comps.iter()) {
+        let same = if cfg!(any(windows, target_os = "macos")) {
+            ac.as_os_str().to_string_lossy().to_lowercase()
+                == tc.as_os_str().to_string_lossy().to_lowercase()
+        } else {
+            ac == tc
+        };
+        if !same {
+            break;
+        }
+        if matches!(ac, Component::Normal(_)) {
+            shared_normal += 1;
+        }
+        common_len += 1;
+    }
+    if shared_normal == 0 {
+        return false;
+    }
+    if t_comps.len().saturating_sub(common_len) > 24 {
+        return false;
+    }
+    if common_len == t_comps.len() {
+        return is_non_symlink_dir(target_dir);
+    }
+    let mut cur: PathBuf = t_comps[..common_len].iter().collect();
+    for comp in &t_comps[common_len..] {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return false;
         }
     }
+    true
 }
 
 #[inline]
@@ -1236,18 +1295,18 @@ fn is_non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
 }
 
-fn read_tiny_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let f = changes::open_regular_read(path, true).ok()?;
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+fn read_tiny_from_handle(f: fs::File, max_bytes: u64) -> Option<String> {
+    let mut buf = Vec::with_capacity(64.min(max_bytes as usize));
     f.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
     if (buf.len() as u64) > max_bytes || memchr::memchr(0, &buf).is_some() {
         return None;
     }
     String::from_utf8(buf).ok()
+}
+
+fn read_tiny_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let f = changes::open_regular_read(path, true).ok()?;
+    read_tiny_from_handle(f, max_bytes)
 }
 
 fn is_safe_git_ref_rel(ref_rel: &str) -> bool {

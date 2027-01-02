@@ -33,18 +33,22 @@ fn worktree_gitdir_commondir_head_fingerprint_invalidates_on_branch_or_commit_an
     )
     .unwrap();
 
-    // Benchmark `< 0.2 ms` (`200 us`) zero-subprocess worktree HEAD fingerprint!
-    let t_fp = Instant::now();
-    for _ in 0..20 {
+    // Benchmark `< 0.2 ms` (`200 us`) zero-subprocess worktree HEAD fingerprint (p50 across 21 samples
+    // avoids single-quantum OS scheduler preemption noise under heavy parallel workspace test runs).
+    let mut samples = [Duration::ZERO; 21];
+    for slot in &mut samples {
+        let t_fp = Instant::now();
         assert!(matches!(
             probe_git_head_fingerprint(&wt_checkout),
             HeadFingerprint::Repo(_)
         ));
+        *slot = t_fp.elapsed();
     }
-    let avg_fp = t_fp.elapsed() / 20;
+    samples.sort_unstable();
+    let median_fp = samples[samples.len() / 2];
     assert!(
-        avg_fp < Duration::from_millis(2),
-        "worktree HEAD fingerprint avg {avg_fp:?} exceeded budget"
+        median_fp < Duration::from_millis(2),
+        "worktree HEAD fingerprint p50 {median_fp:?} exceeded budget"
     );
 
     let store = TestDeltaStore::new();
@@ -337,4 +341,66 @@ fn parses_pytest_node_vitest_jest_enforces_32_lru_30m_ttl_and_160b_budget() {
         );
     }
     assert_eq!(lock_or_recover(&store.lru).len(), MAX_TEST_DELTA_SLOTS);
+}
+
+#[test]
+fn wave2_regressions_over_16_sliding_window_and_outside_gitdir_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let store = TestDeltaStore::new();
+    let t0 = Instant::now();
+
+    // 20 failing tests -> fix t_01 -> 19 failing tests: t_17 sliding into the 16-name window
+    // MUST NOT be falsely reported as `1 new` regression!
+    let mut run20 = String::new();
+    for i in 1..=20 {
+        run20.push_str(&format!("test suite::case_{i:02} ... FAILED\n"));
+    }
+    run20.push_str("test result: FAILED. 5 passed; 20 failed; 0 ignored\n");
+    assert!(
+        store
+            .observe_and_diff_at(
+                "u1",
+                &dir,
+                ShellCommandHint::Shell("cargo test"),
+                Some(101),
+                &run20,
+                "",
+                t0,
+            )
+            .is_none()
+    );
+
+    let mut run19 = String::new();
+    for i in 2..=20 {
+        run19.push_str(&format!("test suite::case_{i:02} ... FAILED\n"));
+    }
+    run19.push_str("test result: FAILED. 6 passed; 19 failed; 0 ignored\n");
+    let hint = store
+        .observe_and_diff_at(
+            "u1",
+            &dir,
+            ShellCommandHint::Shell("cargo test"),
+            Some(101),
+            &run19,
+            "",
+            t0 + Duration::from_secs(3),
+        )
+        .expect("20 -> 19 delta hint");
+    assert!(
+        hint.starts_with("test delta: 20 failed -> 19 failed (1 fixed; remaining: suite::case_02"),
+        "must not claim false regression when >16 window slides: {hint}"
+    );
+    assert!(!hint.contains("new"), "false regression claimed: {hint}");
+
+    // Unrelated system absolute path in `.git` must be rejected as Invalid!
+    let sub = dir.join("proj");
+    fs::create_dir_all(&sub).unwrap();
+    let sys_probe = if cfg!(windows) {
+        "gitdir: C:\\Windows\n"
+    } else {
+        "gitdir: /etc\n"
+    };
+    fs::write(sub.join(".git"), sys_probe).unwrap();
+    assert_eq!(probe_git_head_fingerprint(&sub), HeadFingerprint::Invalid);
 }

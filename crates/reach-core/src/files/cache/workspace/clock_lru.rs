@@ -892,12 +892,13 @@ impl ContentShard {
         (!entry.is_binary).then(|| Arc::clone(&entry.text))
     }
 
-    /// Deadline-bounded iteration over non-binary UTF-8 entries in this shard.
-    /// Snapshots `(orig_path, key, text)` `Arc` handles under a brief read lock (checking `deadline`
-    /// every 32 entries so oversized caches abort promptly) and invokes `visit` after unlocking.
+    /// Deadline-bounded iteration over matching non-binary UTF-8 entries in this shard.
+    /// Pre-filters paths via `accept_path` under the brief read lock (avoiding `Arc` clones and
+    /// oversized `Vec` allocations for unrelated extensions/roots) and invokes `visit` unlocked.
     pub(crate) fn for_each_text_until(
         &self,
         deadline: std::time::Instant,
+        accept_path: &mut impl FnMut(&Path) -> bool,
         visit: &mut impl FnMut(Option<&Path>, &str, &Arc<str>) -> bool,
     ) -> bool {
         if std::time::Instant::now() >= deadline {
@@ -906,13 +907,19 @@ impl ContentShard {
         type CachedTextSnapshot = (Option<Arc<Path>>, Arc<str>, Arc<str>);
         let batch: Vec<CachedTextSnapshot> = {
             let guard = rwlock_read_or_recover(&self.lru);
-            let mut out = Vec::with_capacity(guard.map.len().saturating_sub(guard.binary_count));
+            let mut out = Vec::new();
             for (idx, (k, e)) in guard.map.iter().enumerate() {
                 if (idx & 31) == 31 && std::time::Instant::now() >= deadline {
                     return false;
                 }
                 if !e.is_binary {
-                    out.push((e.orig_path.clone(), Arc::clone(k), Arc::clone(&e.text)));
+                    let candidate = e
+                        .orig_path
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new(k.as_ref()));
+                    if accept_path(candidate) {
+                        out.push((e.orig_path.clone(), Arc::clone(k), Arc::clone(&e.text)));
+                    }
                 }
             }
             out

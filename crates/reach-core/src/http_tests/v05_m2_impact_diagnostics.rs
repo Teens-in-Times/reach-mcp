@@ -249,7 +249,7 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
     )
     .unwrap();
     let mut rustc_log = String::new();
-    for i in 1..=25 {
+    for i in 1..=35 {
         rustc_log.push_str(&format!("   Compiling dep_crate_{i} v0.1.0\n"));
     }
     for idx in 1..=5 {
@@ -266,7 +266,7 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
     std::fs::write(app_dir.join("rustc_diag.log"), &rustc_log).unwrap();
     std::fs::write(
         app_dir.join("emit_diag.mjs"),
-        "import fs from 'node:fs'; process.stderr.write(fs.readFileSync('rustc_diag.log', 'utf8')); process.exit(101);\n",
+        "import fs from 'node:fs'; fs.writeSync(2, fs.readFileSync('rustc_diag.log')); process.exit(101);\n",
     )
     .unwrap();
 
@@ -275,9 +275,9 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
+            "cwd": "app",
             "code": r#"
-                const r = await tools.shell("node emit_diag.mjs");
+                const r = await tools.shell(["node", "emit_diag.mjs"]);
                 text(JSON.stringify({
                     stderr: r.stderr,
                     spill_key: r.spill_key || null,
@@ -327,8 +327,8 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
-            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+            "cwd": "app",
+            "code": r#"const r = await tools.shell(["node", "--test", "suite.mjs"]); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;
@@ -359,8 +359,8 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
-            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+            "cwd": "app",
+            "code": r#"const r = await tools.shell(["node", "--test", "suite.mjs"]); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;
@@ -389,8 +389,8 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
-            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+            "cwd": "app",
+            "code": r#"const r = await tools.shell(["node", "--test", "suite.mjs"]); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;
@@ -414,8 +414,8 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
-            "code": r#"return await tools.shell("node --test suite.mjs");"#
+            "cwd": "app",
+            "code": r#"return await tools.shell(["node", "--test", "suite.mjs"]);"#
         }),
     )
     .await;
@@ -430,8 +430,8 @@ async fn http_compact_rustc_atomic_blocks_and_worktree_test_delta_e2e() {
         &f.a,
         "Exec",
         json!({
-            "cwd": app_dir,
-            "code": r#"const r = await tools.shell("node --test suite.mjs"); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
+            "cwd": "app",
+            "code": r#"const r = await tools.shell(["node", "--test", "suite.mjs"]); text(JSON.stringify({ exit: r.exit_code, hint: r.hint || null }));"#
         }),
     )
     .await;

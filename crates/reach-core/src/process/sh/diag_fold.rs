@@ -443,8 +443,9 @@ fn render_folded_blocks(blocks: &[DiagBlock<'_>]) -> (String, bool) {
             return;
         }
         for (file, omitted) in pending_omitted.drain(..) {
+            let safe_file = sanitize_and_cap_diag_file(&file, 200);
             out_lines.push(std::borrow::Cow::Owned(format!(
-                "[compact: omitted {omitted} cascading error(s) in {file}; full output in raw_stdout / load(\"_out_N\")]"
+                "[compact: omitted {omitted} cascading error(s) in {safe_file}; full output in raw_stdout / load(\"_out_N\")]"
             )));
         }
         pending_idx.clear();
@@ -503,6 +504,19 @@ fn render_folded_blocks(blocks: &[DiagBlock<'_>]) -> (String, bool) {
         rendered.push_str(line);
     }
     (rendered, true)
+}
+
+fn sanitize_and_cap_diag_file(raw: &str, max_bytes: usize) -> String {
+    let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() > max_bytes {
+        let mut end = max_bytes.saturating_sub(3);
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean.truncate(end);
+        clean.push_str("...");
+    }
+    clean
 }
 
 fn is_rustc_summary_header(clean: &str) -> bool {
