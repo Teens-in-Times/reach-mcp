@@ -123,7 +123,7 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
             compareAutoSeeded: true,
             subView: nextOn ? "diagnosis" : v2State.subView,
           },
-          Boolean(nextOn && !v2State.compare?.ready),
+          nextOn,
         );
       },
     },
@@ -324,51 +324,55 @@ function buildVersionDiffCard(v2State, v2Compare, v2Query, onQueryChange) {
   const aLabel = v2Compare?.cohort_a?.label || "Version A";
   const bLabel = v2Compare?.cohort_b?.label || "Version B";
 
-  const selectors = availVersions.length >= 2
-    ? el(
-        "div",
-        "obs-cmd-group",
+  let selectors;
+  if (availVersions.length >= 2) {
+    const selValA = String(
+      v2State.verA || v2Compare?.cohort_a?.version || availVersions[0]?.reach_version || "",
+    );
+    const selValB = String(
+      v2State.verB ||
+        v2Compare?.cohort_b?.version ||
+        availVersions[availVersions.length - 1]?.reach_version ||
+        "",
+    );
+    const selA = el(
+      "select",
+      {
+        id: "obs-compare-ver-a",
+        class: "obs-select",
+        "aria-label": "Version A",
+        onChange: (e) => onQueryChange?.({ verA: e.target.value }, true),
+      },
+      ...availVersions.map((v) =>
         el(
-          "select",
-          {
-            id: "obs-compare-ver-a",
-            class: "obs-select",
-            "aria-label": "Version A",
-            onChange: (e) => onQueryChange?.({ verA: e.target.value }, true),
-          },
-          ...availVersions.map((v) =>
-            el(
-              "option",
-              {
-                value: v.reach_version,
-                selected: (v2State.verA || v2Compare?.cohort_a?.version) === v.reach_version,
-              },
-              `A: v${v.reach_version}`,
-            ),
-          ),
+          "option",
+          { value: v.reach_version, selected: selValA === v.reach_version },
+          `A: v${v.reach_version}`,
         ),
-        el("span", "seq-arrow", "vs"),
+      ),
+    );
+    selA.value = selValA;
+    const selB = el(
+      "select",
+      {
+        id: "obs-compare-ver-b",
+        class: "obs-select",
+        "aria-label": "Version B",
+        onChange: (e) => onQueryChange?.({ verB: e.target.value }, true),
+      },
+      ...availVersions.map((v) =>
         el(
-          "select",
-          {
-            id: "obs-compare-ver-b",
-            class: "obs-select",
-            "aria-label": "Version B",
-            onChange: (e) => onQueryChange?.({ verB: e.target.value }, true),
-          },
-          ...availVersions.map((v) =>
-            el(
-              "option",
-              {
-                value: v.reach_version,
-                selected: (v2State.verB || v2Compare?.cohort_b?.version) === v.reach_version,
-              },
-              `B: v${v.reach_version}`,
-            ),
-          ),
+          "option",
+          { value: v.reach_version, selected: selValB === v.reach_version },
+          `B: v${v.reach_version}`,
         ),
-      )
-    : pill(t("需 >= 2 个版本样本以激活跨版本对比"), "");
+      ),
+    );
+    selB.value = selValB;
+    selectors = el("div", "obs-cmd-group", selA, el("span", "seq-arrow", "vs"), selB);
+  } else {
+    selectors = pill(t("需 >= 2 个版本样本以激活跨版本对比"), "");
+  }
 
   const head = el(
     "div",

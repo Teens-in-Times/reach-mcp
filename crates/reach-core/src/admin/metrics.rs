@@ -11,7 +11,13 @@ use axum::{
 use serde_json::json;
 
 pub(super) async fn get_metrics(State(admin): State<Admin>) -> ApiResult {
-    let snapshot = admin.hand.audit.telemetry().snapshot();
+    let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        audit_handle.check_and_apply_external_reset();
+        audit_handle.telemetry().snapshot()
+    })
+    .await
+    .map_err(internal)?;
     serde_json::to_value(snapshot).map(Json).map_err(internal)
 }
 
@@ -25,6 +31,7 @@ pub(super) async fn query_metrics(
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
     let cell_overflows = admin.hand.code_mode.v2_delta_overflows();
     let resp = tokio::task::spawn_blocking(move || {
+        audit_handle.check_and_apply_external_reset();
         audit_handle.telemetry_db().flush();
         let dropped = audit_handle
             .telemetry_db()
@@ -55,6 +62,7 @@ pub(super) async fn compare_metrics(
     })?;
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
     let resp = tokio::task::spawn_blocking(move || {
+        audit_handle.check_and_apply_external_reset();
         audit_handle.telemetry_db().flush();
         compare_telemetry_db(audit_handle.telemetry_db().db_path(), &raw)
     })
@@ -74,6 +82,7 @@ pub(super) async fn export_metrics(
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
     let cell_overflows = admin.hand.code_mode.v2_delta_overflows();
     let resp = tokio::task::spawn_blocking(move || {
+        audit_handle.check_and_apply_external_reset();
         audit_handle.telemetry_db().flush();
         let dropped = audit_handle
             .telemetry_db()
@@ -96,11 +105,10 @@ pub(super) async fn export_metrics(
 pub(super) async fn reset_metrics(State(admin): State<Admin>) -> ApiResult {
     admin.hand.code_mode.reset_v2_overflows();
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
-    tokio::task::spawn_blocking(move || {
-        audit_handle.reset_telemetry();
-    })
-    .await
-    .map_err(internal)?;
+    tokio::task::spawn_blocking(move || audit_handle.try_reset_telemetry())
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
     audit(&admin, "metrics.reset", "telemetry").await;
     let snapshot = admin.hand.audit.telemetry().snapshot();
     Ok(Json(json!({

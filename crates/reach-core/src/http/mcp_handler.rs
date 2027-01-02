@@ -466,6 +466,7 @@ impl ServerHandler for McpServer {
             .record_outer_tool(&p.id, &name, !error, dur_ms, outer_err_code);
 
         if v2_enabled {
+            self.hand.audit.check_and_apply_external_reset();
             use crate::audit::telemetry_db::TelemetryEventInsert;
             use crate::audit::telemetry_v2::{
                 IDIOM_LOAD_SPILL, TurnAdvanceInput, build_seq_motif, classify_js_error,

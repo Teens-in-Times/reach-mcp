@@ -238,7 +238,7 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
   const markerNodes = [];
   const trackYs = [3, top + 2, top + 18];
   const trackIntervals = [[], [], []];
-  const visibleMarkers = markers.slice(-4);
+  const visibleMarkers = markers.slice(-3);
   for (let mkIdx = 0; mkIdx < visibleMarkers.length; mkIdx++) {
     const mk = visibleMarkers[mkIdx] || {};
     const rawBucket = Number(mk.bucket_index);
@@ -420,21 +420,15 @@ export function buildCellStackedBar(cm) {
 }
 
 export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls", onChangeMetric) {
+  const toSafeRow = (layer, name, s) => {
+    const calls = Math.round(finitePos(s?.calls));
+    const errors = Math.round(finitePos(s?.errors));
+    const avgMs = calls > 0 ? Math.round(finitePos(s?.total_duration_ms) / calls) : 0;
+    return { layer, name, calls, errors, avgMs };
+  };
   const rows = [
-    ...outerEntries.map(([name, s]) => ({
-      layer: "outer",
-      name,
-      calls: Number(s.calls || 0),
-      errors: Number(s.errors || 0),
-      avgMs: s.calls > 0 ? Math.round(Number(s.total_duration_ms || 0) / s.calls) : 0,
-    })),
-    ...innerEntries.map(([name, s]) => ({
-      layer: "inner",
-      name,
-      calls: Number(s.calls || 0),
-      errors: Number(s.errors || 0),
-      avgMs: s.calls > 0 ? Math.round(Number(s.total_duration_ms || 0) / s.calls) : 0,
-    })),
+    ...outerEntries.map(([name, s]) => toSafeRow("outer", name, s)),
+    ...innerEntries.map(([name, s]) => toSafeRow("inner", name, s)),
   ];
 
   const modeBar = el(
@@ -474,7 +468,8 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
 
   const list = el("div", "bar-chart");
   for (const r of top) {
-    const pct = Math.max(2.5, (r[key] / maxVal) * 100);
+    const rawPct = (finitePos(r[key]) / maxVal) * 100;
+    const pct = Number.isFinite(rawPct) ? Math.max(2.5, Math.min(100, rawPct)) : 2.5;
     const valText = metric === "avg_ms"
       ? t("{dur} · {n} 次", { dur: formatDurationMs(r.avgMs), n: r.calls })
       : r.errors > 0

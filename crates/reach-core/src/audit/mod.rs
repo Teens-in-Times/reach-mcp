@@ -179,6 +179,7 @@ pub struct Audit {
     telemetry_db: Arc<telemetry_db::TelemetryDb>,
     session_ledger: Arc<telemetry_v2::SessionLedger>,
     telemetry_mode: crate::types::TelemetryMode,
+    reset_marker_path: PathBuf,
 }
 
 impl Audit {
@@ -236,6 +237,10 @@ impl Audit {
     ) -> Result<Self> {
         let effective_mode = crate::types::resolve_effective_telemetry_mode(configured_mode);
         crate::auth::ensure_private_dir(state)?;
+        let reset_marker_path = state.join("telemetry.reset");
+        if reset_marker_path.exists() {
+            let _ = std::fs::remove_file(&reset_marker_path);
+        }
         let mut writer = Writer::open(state.join("audit.jsonl"), limit)?;
         let telemetry_path = state.join("telemetry.json");
         let telemetry = Arc::new(if effective_mode.is_enabled() {
@@ -344,6 +349,7 @@ impl Audit {
             telemetry_db,
             session_ledger,
             telemetry_mode: effective_mode,
+            reset_marker_path,
         })
     }
 
@@ -443,16 +449,36 @@ impl Audit {
         self.telemetry_db.flush();
     }
 
+    /// Consume an external `telemetry.reset` marker dropped by CLI `reach telemetry clear`
+    /// while `reach serve` was online, atomically advancing `reset_epoch` and rotating `SessionLedger`.
+    pub fn check_and_apply_external_reset(&self) {
+        if self.reset_marker_path.exists() && std::fs::remove_file(&self.reset_marker_path).is_ok()
+        {
+            self.reset_telemetry();
+        }
+    }
+
     /// Atomically increment `reset_epoch`, clear in-memory telemetry + session ledger,
-    /// wipe `telemetry.db`, and synchronously persist the post-reset `telemetry.json` snapshot.
-    pub fn reset_telemetry(&self) {
+    /// wipe `telemetry.db` (propagating SQLite errors), and persist the post-reset `telemetry.json`.
+    pub fn try_reset_telemetry(&self) -> Result<()> {
+        if self.reset_marker_path.exists() {
+            let _ = std::fs::remove_file(&self.reset_marker_path);
+        }
         self.telemetry.reset();
         let new_epoch = self.telemetry.reset_epoch();
         self.session_ledger.reset();
-        self.telemetry_db.reset(new_epoch);
+        self.telemetry_db.try_reset(new_epoch)?;
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         if self.tx.send(AuditMsg::ResetTelemetry(done_tx)).is_ok() {
             let _ = done_rx.recv();
+        }
+        Ok(())
+    }
+
+    /// Best-effort synchronous telemetry reset.
+    pub fn reset_telemetry(&self) {
+        if let Err(err) = self.try_reset_telemetry() {
+            eprintln!("Telemetry reset warning: {err}");
         }
     }
 }

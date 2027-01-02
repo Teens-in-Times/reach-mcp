@@ -359,15 +359,14 @@ async function loadMetrics({ silent = false, fromPoll = false } = {}) {
         store.telemetryV2.compareAutoSeeded = true;
       }
     }
-    let v2Compare = null;
     if (store.telemetryV2.compareEnabled) {
       const cmpStr = buildV2CompareString();
-      v2Compare = await apiRequest(cmpStr ? `/api/metrics/compare?${cmpStr}` : "/api/metrics/compare").catch(() => null);
+      const v2Compare = await apiRequest(cmpStr ? `/api/metrics/compare?${cmpStr}` : "/api/metrics/compare").catch(() => null);
       if (epoch !== store.authEpoch || seq !== metricsSeq) return;
+      store.telemetryV2.compare = v2Compare;
     }
     store.metrics = m0;
     if (v2Query) store.telemetryV2.query = v2Query;
-    if (v2Compare) store.telemetryV2.compare = v2Compare;
     if (store.activeTab === "settings") renderActiveTab({ fromPoll });
   } catch (err) {
     if (epoch === store.authEpoch && seq === metricsSeq) handleAuthError(err, t("读取指标失败"), silent);

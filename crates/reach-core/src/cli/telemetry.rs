@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use reach_core::{
     Config, ReachHome, TelemetryMode,
     audit::{
-        telemetry_db::clear_sqlite_db_on_disk_with_policy,
+        telemetry_db::{clear_sqlite_db_on_disk_with_policy, write_external_reset_marker},
         telemetry_query::{
             RawMetricsCompareParams, RawMetricsQueryParams, TelemetryQueryFilter,
             compare_telemetry_db, format_cli_summary, query_telemetry_db,
@@ -76,14 +76,28 @@ pub(crate) fn cmd_telemetry(
         }
         TelemetryCommand::Clear => {
             let daemon_online = super::serve::is_core_lock_held(home);
+            let reset_marker = home.state_dir().join("telemetry.reset");
             let json_path = home.telemetry_file();
+            let db_path = home.telemetry_db_file();
             let mut cleared_any = false;
+            if daemon_online && home.state_dir().exists() {
+                let _ = write_external_reset_marker(&home.state_dir());
+            } else if reset_marker.exists() {
+                let _ = std::fs::remove_file(&reset_marker);
+            }
             if json_path.exists() {
                 std::fs::remove_file(&json_path)?;
                 cleared_any = true;
             }
-            if clear_sqlite_db_on_disk_with_policy(&home.telemetry_db_file(), !daemon_online)? {
+            if clear_sqlite_db_on_disk_with_policy(&db_path, !daemon_online)? {
                 cleared_any = true;
+            }
+            if daemon_online && db_path.exists() {
+                // Drain any in-flight 500 ms writer batch queued right before `clear` ran.
+                std::thread::sleep(std::time::Duration::from_millis(550));
+                if clear_sqlite_db_on_disk_with_policy(&db_path, false)? {
+                    cleared_any = true;
+                }
             }
             if cleared_any {
                 println!(
@@ -98,7 +112,7 @@ pub(crate) fn cmd_telemetry(
             }
             if daemon_online {
                 println!(
-                    "Note: Reach Core is currently running; to also reset in-memory M0 counters and rotate the session salt, click Clear in Reach Workbench (POST /api/metrics/reset)."
+                    "Note: Reach Core is running; queued an in-memory reset marker for the next request. For immediate live reset of M0 gauges and pending buffers, use Workbench Clear (POST /api/metrics/reset)."
                 );
             }
             Ok(())

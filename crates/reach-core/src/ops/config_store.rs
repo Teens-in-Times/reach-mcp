@@ -244,6 +244,10 @@ pub fn strip_v05_optional_keys_for_pre_05_rollback(
         }
     }
     if modified {
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+        let _ = write_bytes_atomic(lock_dir, &bak_path, &bytes);
         let mut payload = serde_json::to_vec_pretty(&root)?;
         payload.push(b'\n');
         write_bytes_atomic(lock_dir, &cfg_path, &payload)?;

@@ -1843,9 +1843,11 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
   function assertZeroInlineStylesInTree(node) {
     if (!node || typeof node !== "object") return;
     assert.equal(node.getAttribute?.("style") ?? null, null, `unexpected inline style on <${node.tagName}>`);
-    if ( node.tagName === "PATH" ) {
-      const d = node.getAttribute("d") || "";
-      assert.ok(!d.includes("NaN") && !d.includes("Infinity"), `invalid SVG path geometry: ${d}`);
+    for (const attr of ["d", "x", "y", "width", "height", "x1", "y1", "x2", "y2", "cx", "cy"]) {
+      const v = node.getAttribute?.(attr);
+      if (v !== null && v !== undefined) {
+        assert.ok(!String(v).includes("NaN") && !String(v).includes("Infinity"), `invalid SVG ${attr}=${v}`);
+      }
     }
     for (const child of node.children || []) {
       assertZeroInlineStylesInTree(child);
@@ -1935,7 +1937,8 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
     "Settings config form must indicate REACH_TELEMETRY=off override",
   );
 
-  // Expanded #obs-runtime-details accordion stays open across 5s background polls
+  // Expanded #obs-runtime-details accordion stays open across 5s background polls,
+  // AND manually collapsing it is respected on subsequent updates!
   byId.get("obs-runtime-details").open = true;
   renderSettingsTab({}, { fromPoll: true });
   assert.equal(
@@ -1943,6 +1946,38 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
     true,
     "#obs-runtime-details open state must survive background poll renders",
   );
+  let refreshCalls = 0;
+  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { fromPoll: true });
+  // Manually collapse AFTER renderSettingsTab captured prevRuntimeOpen=true, then trigger a local non-refetch toggle:
+  byId.get("obs-runtime-details").open = false;
+  byId.get("obs-compare-toggle").click();
+  assert.equal(
+    byId.get("obs-runtime-details").open,
+    false,
+    "manually collapsed #obs-runtime-details must NOT reopen on local subview/compare toggle",
+  );
+
+  // Turning compare OFF, changing filter (invalidates compare cache), and turning compare ON triggers refetch
+  store.telemetryV2.compareEnabled = true;
+  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { force: true });
+  byId.get("obs-compare-toggle").click();
+  assert.equal(store.telemetryV2.compareEnabled, false);
+  byId.get("obs-agent-select").change("codex");
+  assert.equal(store.telemetryV2.compare, null, "changing filter must invalidate stale compare cache");
+  const prevRefreshes = refreshCalls;
+  byId.get("obs-compare-toggle").click();
+  assert.equal(store.telemetryV2.compareEnabled, true);
+  assert.equal(refreshCalls, prevRefreshes + 1, "re-enabling compare must refetch fresh A vs B data");
+
+  // Malformed duration/calls in outer_tools never produce NaN SVG rect width
+  const malformedMetricsNode = buildMetricsSection(
+    {
+      ...store.metrics,
+      outer_tools: { Exec: { calls: 5, errors: -1, total_duration_ms: Number.NaN } },
+    },
+    { v2: store.telemetryV2 },
+  );
+  assertZeroInlineStylesInTree(malformedMetricsNode);
 
   assert.deepEqual(htmlSinks, []);
 });

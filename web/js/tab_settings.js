@@ -329,12 +329,11 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
   if (!root) return;
   const prevAdvOpen = Boolean($("cfg-advanced-accordion")?.open);
   const prevRuntimeOpen = Boolean($("obs-runtime-details")?.open);
-  const replaceObservatory = (card) => {
+  const replaceObservatory = (card, restoreOpen) => {
     const wrap = $("settings-metrics-wrap");
     if (!wrap) return;
-    const wasOpen = Boolean($("obs-runtime-details")?.open);
     wrap.replaceChildren(card);
-    if ((wasOpen || prevRuntimeOpen) && $("obs-runtime-details")) {
+    if (restoreOpen && $("obs-runtime-details")) {
       $("obs-runtime-details").open = true;
     }
   };
@@ -345,16 +344,21 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
       onReset: actions.onResetMetrics,
       onExport: actions.onExportMetrics,
       onQueryChange: (patch, refetch = true) => {
+        if (patch && ("window" in patch || "agent" in patch || "verA" in patch || "verB" in patch)) {
+          store.telemetryV2.compare = null;
+        }
         Object.assign(store.telemetryV2, patch || {});
         if (refetch && actions.onRefreshMetrics) {
           actions.onRefreshMetrics({ fromFilter: true });
         } else {
-          replaceObservatory(buildObservatory());
+          const liveOpen = Boolean($("obs-runtime-details")?.open);
+          replaceObservatory(buildObservatory(), liveOpen);
         }
       },
       onChangeChartMetric: (metric) => {
         store.chartMetric = metric;
-        replaceObservatory(buildObservatory());
+        const liveOpen = Boolean($("obs-runtime-details")?.open);
+        replaceObservatory(buildObservatory(), liveOpen);
       },
     });
   const metricsCard = buildObservatory();
@@ -368,7 +372,7 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
     String(activeEl?.id || "").startsWith("obs-");
   if ((fromPoll || (!force && isDirty)) && existingForm && $("settings-metrics-wrap")) {
     if (!obsSelectFocused) {
-      replaceObservatory(metricsCard);
+      replaceObservatory(metricsCard, prevRuntimeOpen);
     }
     const upStatusWrap = $("settings-upgrade-status-wrap");
     if (upStatusWrap) {

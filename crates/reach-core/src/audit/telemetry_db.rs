@@ -218,7 +218,7 @@ enum DbMsg {
     Maintain(SyncSender<()>),
     Reset {
         new_epoch: u64,
-        done: SyncSender<()>,
+        done: SyncSender<Result<(), String>>,
     },
     Shutdown,
 }
@@ -363,8 +363,9 @@ impl TelemetryDb {
         }
     }
 
-    /// Synchronously discard pre-`new_epoch` queued records and wipe all 3 SQLite tables + WAL.
-    pub fn reset(&self, new_epoch: u64) {
+    /// Synchronously discard pre-`new_epoch` queued records and wipe all 3 SQLite tables + WAL,
+    /// propagating SQLite lock/I/O failures so Admin reset endpoints never report a false 200 OK.
+    pub fn try_reset(&self, new_epoch: u64) -> anyhow::Result<()> {
         self.dropped.store(0, Ordering::Relaxed);
         if let Some(ref tx) = self.tx {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -375,12 +376,22 @@ impl TelemetryDb {
                 })
                 .is_ok()
             {
-                let _ = done_rx.recv();
-                return;
+                return match done_rx.recv() {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => anyhow::bail!("Failed to reset telemetry.db: {err}"),
+                    Err(_) => anyhow::bail!("Telemetry DB worker disconnected during reset"),
+                };
             }
         }
         // When disabled, wipe any pre-existing DB on disk without unlinking an active WAL inode.
-        let _ = clear_sqlite_db_on_disk_with_policy(&self.db_path, false);
+        clear_sqlite_db_on_disk_with_policy(&self.db_path, false).map(|_| ())
+    }
+
+    /// Best-effort synchronous reset wrapper.
+    pub fn reset(&self, new_epoch: u64) {
+        if let Err(err) = self.try_reset(new_epoch) {
+            eprintln!("{err}");
+        }
     }
 }
 
@@ -478,6 +489,16 @@ fn secure_wal_sidecars_post_open(db_path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write an owner-only `<state_dir>/telemetry.reset` marker file consumed by an online `reach serve`
+/// daemon to advance `reset_epoch` and rotate `SessionLedger` salt.
+pub fn write_external_reset_marker(state_dir: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    let marker = state_dir.join("telemetry.reset");
+    ensure_not_symlink_or_reparse(&marker)?;
+    let mut f = crate::auth::open_append_private_file(&marker)?;
+    writeln!(f, "{}", now_ms())
 }
 
 /// Clear an existing `telemetry.db` on disk without unlinking an online daemon's WAL inode.
@@ -643,6 +664,16 @@ fn ensure_column_exists(
     col: &str,
     col_def_sql: &str,
 ) -> Result<(), String> {
+    if !matches!(table, "telemetry_events" | "telemetry_daily_rollups")
+        || !matches!(
+            col,
+            "prior_saved_tok" | "events_total" | "events_ok" | "recovered_1turn_total"
+        )
+    {
+        return Err(format!(
+            "refusing unexpected schema identifier {table}.{col}"
+        ));
+    }
     let has_col: i64 = conn
         .query_row(
             &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1;"),
@@ -694,14 +725,27 @@ fn quarantine_corrupt_db(db_path: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let ts = now_ms();
-    let mut backup = sidecar_path(db_path, &format!(".corrupt.{ts}"));
-    if backup.exists() {
-        backup = sidecar_path(db_path, &format!(".corrupt.{ts}.1"));
+    let pid = std::process::id();
+    let mut backup = sidecar_path(db_path, &format!(".corrupt.{ts}.{pid}"));
+    for seq in 1..=256u32 {
+        let collides = backup.exists()
+            || ["-wal", "-shm", "-journal"]
+                .iter()
+                .any(|s| sidecar_path(&backup, s).exists());
+        if !collides {
+            break;
+        }
+        backup = sidecar_path(db_path, &format!(".corrupt.{ts}.{pid}.{seq}"));
     }
     let mut quarantined_main = None;
     if db_path.exists() {
         fs::rename(db_path, &backup)?;
-        let _ = tighten_private_file_perms(&backup);
+        if let Err(e) = tighten_private_file_perms(&backup) {
+            eprintln!(
+                "Warning: failed to tighten permissions on {}: {e}",
+                backup.display()
+            );
+        }
         quarantined_main = Some(backup.clone());
     }
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -709,7 +753,12 @@ fn quarantine_corrupt_db(db_path: &Path) -> io::Result<Option<PathBuf>> {
         if sp.exists() {
             let sidecar_backup = sidecar_path(&backup, suffix);
             if fs::rename(&sp, &sidecar_backup).is_ok() {
-                let _ = tighten_private_file_perms(&sidecar_backup);
+                if let Err(e) = tighten_private_file_perms(&sidecar_backup) {
+                    eprintln!(
+                        "Warning: failed to tighten permissions on {}: {e}",
+                        sidecar_backup.display()
+                    );
+                }
             } else {
                 fs::remove_file(&sp)?;
             }
@@ -835,9 +884,9 @@ fn run_db_worker(
                             *inserts_since_maint = 0;
                             *sidecars_hardened = false;
                             dropped.store(0, Ordering::Relaxed);
-                            wipe_all_tables(conn);
+                            let res = wipe_all_tables(conn);
                             let _ = secure_wal_sidecars_post_open(&db_path);
-                            let _ = done.send(());
+                            let _ = done.send(res);
                             false
                         }
                         DbMsg::Shutdown => true,
@@ -1060,24 +1109,26 @@ fn flush_pending_batch(
     }
 }
 
-fn wipe_all_tables(conn: &mut Connection) {
-    if let Err(err) = conn.execute_batch(
+fn wipe_all_tables(conn: &mut Connection) -> Result<(), String> {
+    conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          BEGIN IMMEDIATE;
          DELETE FROM telemetry_op_calls;
          DELETE FROM telemetry_events;
          DELETE FROM telemetry_daily_rollups;
          COMMIT;",
-    ) {
+    )
+    .map_err(|err| {
         eprintln!("Telemetry v2 table reset failed: {err}");
-        return;
-    }
+        err.to_string()
+    })?;
     let _ = conn.execute(
         "DELETE FROM sqlite_sequence WHERE name IN ('telemetry_events', 'telemetry_op_calls');",
         [],
     );
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+    Ok(())
 }
 
 /// Roll up rows older than `retention_days` or exceeding `max_event_rows` into
@@ -1198,12 +1249,12 @@ pub(crate) fn archive_and_prune(
                 SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN recovered_prev = 1 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END),
-                MAX(0, SUM(CASE
+                SUM(CASE
                     WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
                     WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
-                         AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'code_mode_runtime')) THEN -1
+                         AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'js_runtime')) THEN -1
                     ELSE 0
-                END)),
+                END),
                 SUM(inner_ops_count),
                 SUM(turns_saved),
                 SUM(raw_bytes),
@@ -1330,6 +1381,8 @@ fn enforce_zero_pii_valve(ev: &mut TelemetryEventInsert) {
     if !is_valid_seq_motif(&ev.seq_motif) {
         ev.seq_motif.clear();
     }
+    ev.turns_saved = ev.turns_saved.min(10_000);
+    ev.ctx_floor_tokens = ev.ctx_floor_tokens.min(10_000_000);
 
     for op in &mut ev.op_calls {
         let kind = lookup_op_kind(op.op_name);
@@ -1353,7 +1406,13 @@ fn enforce_zero_pii_valve(ev: &mut TelemetryEventInsert) {
             let mut kept: Vec<String> = parsed
                 .iter()
                 .filter_map(|k| {
-                    if k == "_other" {
+                    let lower = k.to_ascii_lowercase();
+                    if k == "_other"
+                        || matches!(
+                            lower.as_str(),
+                            "pat" | "pwd" | "pin" | "sid" | "pem" | "ssn" | "jwt"
+                        )
+                    {
                         Some("_other".to_owned())
                     } else {
                         classify_unknown_field_key(op_label, k, &[])

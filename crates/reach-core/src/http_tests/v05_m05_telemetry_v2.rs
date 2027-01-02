@@ -995,4 +995,128 @@ async fn telemetry_v2_archival_conservation_online_clear_yield_wait_and_modal_ti
         "concurrent read({{ path: 'b.txt' }}) in Promise.all must stay obj"
     );
     assert_eq!(qbody["sequences"][0]["seq_motif"], "Read+->Glob");
+
+    // 3. Cross-archival / cross-day `Wait` pure JS runtime failure (`err_cat = js_runtime`, `inner_ops_count = 0`)
+    //    must decrement `cells_ok` cleanly without getting swallowed by premature `MAX(0, ...)`,
+    //    and external `telemetry.reset` marker must wipe live DB + memory on next query!
+    let dir2 = tempfile::tempdir().expect("tempdir2");
+    let st2 = dir2.path().join("state");
+    std::fs::create_dir_all(&st2).expect("mkdir2");
+    let db2 = st2.join("telemetry.db");
+    let audit2 = crate::audit::Audit::open_with_full_options(
+        &st2,
+        1024 * 1024,
+        Duration::from_secs(60),
+        TelemetryMode::Local,
+        RetentionLimits {
+            max_event_rows: 100,
+            retention_days: 90,
+            batch_max_items: 16,
+            batch_flush_ms: 50,
+        },
+    )
+    .expect("open audit2");
+
+    audit2.telemetry_db().try_record(TelemetryEventInsert {
+        ts_ms: old_base + 500,
+        reach_version: "0.5.0".to_owned(),
+        git_sha: "abc1234".to_owned(),
+        profile_tag: "unified:guided:canonical".to_owned(),
+        sess_hash: "s_aabbccddeeff".to_owned(),
+        turn_idx: 1,
+        agent_kind: CodingAgentKind::ClaudeCode,
+        outer_tool: "Exec",
+        outer_keys_json: "[\"code\"]".to_owned(),
+        max_tok_req: None,
+        max_tok_eff: Some(4000),
+        inner_ops_count: 0,
+        seq_motif: String::new(),
+        idioms_mask: 0,
+        dur_ms: 20,
+        raw_bytes: 120,
+        out_bytes: 120,
+        shell_saved_bytes: 0,
+        turns_saved: 0,
+        ctx_floor_tokens: 1_500,
+        prior_saved_tok: Some(0),
+        ok: true,
+        err_cat: None,
+        err_sub: None,
+        tip_emitted: None,
+        recovered_prev: false,
+        op_calls: Vec::new(),
+    });
+    audit2.telemetry_db().try_record(TelemetryEventInsert {
+        ts_ms: now - 1_000,
+        reach_version: "0.5.0".to_owned(),
+        git_sha: "abc1234".to_owned(),
+        profile_tag: "unified:guided:canonical".to_owned(),
+        sess_hash: "s_aabbccddeeff".to_owned(),
+        turn_idx: 2,
+        agent_kind: CodingAgentKind::ClaudeCode,
+        outer_tool: "Wait",
+        outer_keys_json: "[\"id\"]".to_owned(),
+        max_tok_req: None,
+        max_tok_eff: Some(4000),
+        inner_ops_count: 0,
+        seq_motif: String::new(),
+        idioms_mask: 0,
+        dur_ms: 25,
+        raw_bytes: 180,
+        out_bytes: 180,
+        shell_saved_bytes: 0,
+        turns_saved: 0,
+        ctx_floor_tokens: 1_600,
+        prior_saved_tok: Some(0),
+        ok: false,
+        err_cat: Some(ErrorCategory::JsRuntime),
+        err_sub: Some(ErrorSubkind::TypeError),
+        tip_emitted: None,
+        recovered_prev: false,
+        op_calls: vec![TelemetryOpCallInsert {
+            ts_ms: now - 1_000,
+            op_name: "read",
+            call_form: "obj",
+            keys_json: "[\"path\"]".to_owned(),
+            aliases_json: None,
+            unknown_keys_json: Some("[\"pat\",\"pwd\",\"sid\",\"jwt\"]".to_owned()),
+            clamps_json: None,
+            shell_flavor: None,
+            compact_mode: None,
+            dur_ms: 2,
+            ok: false,
+            err_cat: Some(ErrorCategory::ArgValidation),
+            err_sub: Some(ErrorSubkind::UnknownField),
+        }],
+    });
+    audit2.telemetry_db().run_maintenance();
+    audit2.flush();
+
+    let cross_q = query_telemetry_db(&db2, TelemetryMode::Local, 0, &all_filter)
+        .expect("cross-archival js_runtime query");
+    assert_eq!(cross_q.hero.cells_total, 1);
+    assert_eq!(
+        cross_q.hero.cells_ok, 0,
+        "archived yielded Exec + live failed JsRuntime Wait must net out to cells_ok = 0"
+    );
+
+    let conn2 = rusqlite::Connection::open(&db2).expect("open db2");
+    let unk_stored: String = conn2
+        .query_row(
+            "SELECT unknown_keys_json FROM telemetry_op_calls LIMIT 1;",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read unknown_keys_json");
+    assert_eq!(
+        unk_stored, "[\"_other\"]",
+        "short sensitive tokens must fold to _other"
+    );
+    drop(conn2);
+
+    std::fs::write(st2.join("telemetry.reset"), b"1\n").expect("write reset marker");
+    audit2.check_and_apply_external_reset();
+    let after_marker = query_telemetry_db(&db2, TelemetryMode::Local, 0, &all_filter)
+        .expect("query after external reset marker");
+    assert_eq!(after_marker.hero.events_total, 0);
 }

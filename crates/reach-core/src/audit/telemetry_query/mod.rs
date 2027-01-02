@@ -735,12 +735,12 @@ pub(super) fn query_hero_for_range(
         SELECT
             COUNT(*),
             COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
-            MAX(0, COALESCE(SUM(CASE
+            COALESCE(SUM(CASE
                 WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
                 WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
-                     AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'code_mode_runtime')) THEN -1
+                     AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'js_runtime')) THEN -1
                 ELSE 0
-            END), 0)),
+            END), 0),
             COALESCE(SUM(inner_ops_count), 0),
             COALESCE(SUM(turns_saved), 0),
             COALESCE(SUM(raw_bytes), 0),
@@ -755,12 +755,13 @@ pub(super) fn query_hero_for_range(
     );
 
     let mut shell_saved_bytes_total = 0u64;
+    let mut signed_cells_ok: i64 = 0;
     if let Ok(mut stmt) = conn.prepare(&ev_sql)
         && let Ok(row) = stmt.query_row(params_from_iter(ev_clause.params.iter()), |r| {
             Ok((
                 r.get::<_, i64>(0).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
-                r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(2).unwrap_or(0),
                 r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
@@ -774,7 +775,7 @@ pub(super) fn query_hero_for_range(
     {
         hero.events_total = row.0;
         hero.cells_total = row.1;
-        hero.cells_ok = row.2;
+        signed_cells_ok = row.2;
         hero.inner_ops_total = row.3;
         hero.turns_saved = row.4;
         hero.raw_bytes_total = row.5;
@@ -808,7 +809,7 @@ pub(super) fn query_hero_for_range(
                 r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
-                r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(4).unwrap_or(0),
                 r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
@@ -821,7 +822,7 @@ pub(super) fn query_hero_for_range(
         hero.failed_events_total = hero.failed_events_total.saturating_add(ro.1);
         hero.recovered_1turn_total = hero.recovered_1turn_total.saturating_add(ro.2);
         hero.cells_total = hero.cells_total.saturating_add(ro.3);
-        hero.cells_ok = hero.cells_ok.saturating_add(ro.4).min(hero.cells_total);
+        signed_cells_ok = signed_cells_ok.saturating_add(ro.4);
         hero.inner_ops_total = hero.inner_ops_total.saturating_add(ro.5);
         hero.turns_saved = hero.turns_saved.saturating_add(ro.6);
         hero.raw_bytes_total = hero.raw_bytes_total.saturating_add(ro.7);
@@ -829,6 +830,7 @@ pub(super) fn query_hero_for_range(
         hero.context_replay_tokens_saved_floor =
             hero.context_replay_tokens_saved_floor.saturating_add(ro.9);
     }
+    hero.cells_ok = (signed_cells_ok.max(0) as u64).min(hero.cells_total);
 
     // Op-level success rate from `telemetry_op_calls` joined to `telemetry_events`.
     let toc_clause = build_events_where("e", min_ts_ms, max_ts_ms, version, agent, profile);

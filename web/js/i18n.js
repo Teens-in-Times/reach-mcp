@@ -694,6 +694,7 @@ export const EN = {
   "off（关闭遥测 · 零建库零落盘）": "off (Disabled · zero DB / disk writes)",
   "遥测已关闭（REACH_TELEMETRY=off 覆盖）": "Telemetry off (REACH_TELEMETRY=off override)",
   "当前已被环境变量 REACH_TELEMETRY=off 强制关闭（零落盘）": "Forced off by REACH_TELEMETRY=off env var (zero disk writes)",
+  "Ops / Cell": "Ops / Cell",
 };
 
 let current = DEFAULT_LOCALE;
