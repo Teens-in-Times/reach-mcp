@@ -1,8 +1,12 @@
-use super::matching::{
-    MAX_RECOVERY_SNIPPET_BYTES, apply_single_edit, has_line_number_prefix, is_dedent_allowed_path,
-    try_dedent_unique_edit, try_trimmed_line_edit,
+use super::{
+    matching::{
+        adapt_crlf, apply_single_edit, is_dedent_allowed_path, try_dedent_unique_edit,
+        try_trimmed_line_edit,
+    },
+    recovery::{MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix},
 };
 use crate::error::Code;
+use std::borrow::Cow;
 use std::path::Path;
 
 #[test]
@@ -151,7 +155,7 @@ fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
         },
     ];
     let mut diags = Vec::new();
-    let (out, _) = super::batch::apply_batch_mixed_edits(
+    let (out, _) = super::apply_batch_mixed_edits(
         Path::new("lib.rs"),
         src,
         &edits,
@@ -375,4 +379,21 @@ fn plan_edit_non_utf8_preserves_utf16_bom_and_cp1252_and_fails_closed_on_unmappa
         "error must never leak file contents: {err_corrupt:?}"
     );
     assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+}
+
+#[test]
+fn normalizes_mixed_line_endings_without_doubling_cr() {
+    assert_eq!(
+        adapt_crlf("a\r\nb\nc\r\n", true).as_ref(),
+        "a\r\nb\r\nc\r\n"
+    );
+    assert_eq!(adapt_crlf("\na\r\n", true).as_ref(), "\r\na\r\n");
+    assert!(matches!(
+        adapt_crlf("a\r\nb\r\n", true),
+        Cow::Borrowed("a\r\nb\r\n")
+    ));
+    assert!(matches!(
+        adapt_crlf("a\nb\n", false),
+        Cow::Borrowed("a\nb\n")
+    ));
 }

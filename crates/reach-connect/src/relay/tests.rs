@@ -940,11 +940,8 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
     };
     use rustls_pki_types::{PrivateKeyDer, pem::PemObject};
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "reach-p2p3-synergy-{}-{}",
-        std::process::id(),
-        hex_encode(&random_bytes::<6>().unwrap())
-    ));
+    let _tmp_guard_1 = tempfile::tempdir().unwrap();
+    let tmp_dir = _tmp_guard_1.path().to_path_buf();
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     let relay_cert = rcgen::generate_simple_self_signed(vec!["ctrl.synergy.test".into()]).unwrap();
@@ -1137,7 +1134,8 @@ fn spki_pin_verifier_supports_single_multi_mismatch_and_empty_fail_closed() {
     use rustls::client::danger::ServerCertVerifier;
     use rustls_pki_types::{ServerName, UnixTime};
 
-    let dir = std::env::temp_dir().join(format!("reach-multi-spki-{}", std::process::id()));
+    let _tmp_guard_2 = tempfile::tempdir().unwrap();
+    let dir = _tmp_guard_2.path().to_path_buf();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let cert_path = dir.join("c.pem");

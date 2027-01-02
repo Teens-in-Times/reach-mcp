@@ -163,6 +163,7 @@ struct MatchedFileLoader<'a> {
     root_is_file: bool,
     workspace_cache: Option<&'a crate::files::cache::WorkspaceCache>,
     search_trust: &'a crate::files::cache::workspace::SearchTrust,
+    #[cfg_attr(not(feature = "ast"), allow(dead_code))]
     snapshot_cache: Option<&'a crate::files::cache::SnapshotCache>,
     ws_hits: HashMap<PathBuf, Option<CachedHitEntry>>,
     cache: HashMap<PathBuf, Option<Vec<u8>>>,

@@ -7,7 +7,7 @@
 //! `undefined reference`, `unresolved external symbol`, `ld:`), build-script/test panics,
 //! `error: could not compile`, and `error: aborting due to` summaries.
 
-use super::milestone::strip_ansi;
+use super::live_tail::strip_ansi;
 use std::collections::HashMap;
 
 pub(super) const MAX_ERRORS_PER_FILE: usize = 3;

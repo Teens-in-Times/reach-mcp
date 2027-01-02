@@ -1066,7 +1066,8 @@ mod tests {
 
     #[test]
     fn probe_local_cert_reports_positive_expiry_countdown_and_detects_key_mismatch() {
-        let dir = std::env::temp_dir().join(format!("reach-doctor-cert-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
@@ -1100,7 +1101,8 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_report_serializes_json_for_valid_config() {
-        let dir = std::env::temp_dir().join(format!("reach-doctor-json-{}", std::process::id()));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
@@ -1146,8 +1148,8 @@ mod tests {
         let dead_addr = dead_probe.local_addr().unwrap();
         drop(dead_probe);
 
-        let dir =
-            std::env::temp_dir().join(format!("reach-doctor-degraded-{}", std::process::id()));
+        let _tmp_guard_3 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_3.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("connect.json");

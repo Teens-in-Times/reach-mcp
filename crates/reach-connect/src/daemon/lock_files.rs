@@ -241,24 +241,16 @@ pub fn spawn_shutdown_req_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static DAEMON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_home(tag: &str) -> ReachHome {
-        let seq = DAEMON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-daemon-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        ReachHome::new(dir)
+    fn temp_home(_tag: &str) -> (tempfile::TempDir, ReachHome) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = ReachHome::new(tmp.path().to_path_buf());
+        (tmp, home)
     }
 
     #[test]
     fn remove_pid_file_if_matches_preserves_mismatched_pid() {
-        let home = temp_home("pid-match");
+        let (_tmp, home) = temp_home("pid-match");
         let pid_file = home.connect_pid_file();
         write_pid_file_atomic(&pid_file, 2222).unwrap();
         assert!(!remove_pid_file_if_matches(&pid_file, 1111));
@@ -270,7 +262,7 @@ mod tests {
 
     #[test]
     fn shutdown_request_roundtrip_and_pid_mismatch_guard() {
-        let home = temp_home("shutdown");
+        let (_tmp, home) = temp_home("shutdown");
         let req = home.connect_shutdown_req_file();
 
         write_shutdown_request(&req, 4242).unwrap();
@@ -292,7 +284,7 @@ mod tests {
 
     #[test]
     fn daemon_lock_enforces_single_instance_and_releases_on_drop() {
-        let home = temp_home("lock");
+        let (_tmp, home) = temp_home("lock");
         let guard = DaemonLockGuard::acquire(&home).unwrap();
         assert_eq!(
             read_pid_file(&home.connect_pid_file()),
@@ -312,7 +304,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn is_lock_held_rejects_symlink() {
-        let home = temp_home("lock-symlink");
+        let (_tmp, home) = temp_home("lock-symlink");
         fs::create_dir_all(home.state_dir()).unwrap();
         let target = home.state_dir().join("other.lock");
         fs::write(&target, "").unwrap();

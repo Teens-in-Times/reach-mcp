@@ -2,21 +2,16 @@
 //! OS user through the CLI; MCP credentials never authorize this listener.
 mod assets;
 mod auth;
-mod config_api;
 mod connect_api;
-mod connect_status;
+mod core_api;
 mod credentials;
-mod journal_api;
-mod logs_api;
 mod metrics;
-mod rate_limit;
-mod service_api;
-mod service_cmds;
-mod state_api;
+mod service;
 
 pub use auth::{login_url, prepare};
 
 use crate::engine::Hand;
+use auth::{DEFAULT_LOGIN_RATE_LIMIT, IpRateLimiter};
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
@@ -24,7 +19,6 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use rate_limit::{DEFAULT_LOGIN_RATE_LIMIT, IpRateLimiter};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -44,10 +38,11 @@ struct Admin {
     login_lock: Arc<tokio::sync::Mutex<()>>,
     login_attempts: Arc<Mutex<IpRateLimiter>>,
     login_rate_limit: usize,
-    restart_hook: Option<service_api::RestartHook>,
-    upgrade_hook: Option<service_api::UpgradeHook>,
-    rollback_hook: Option<service_api::RollbackHook>,
-    service_ops: Arc<service_api::ServiceOpGate>,
+    service_grace_delay: std::time::Duration,
+    restart_hook: Option<service::RestartHook>,
+    upgrade_hook: Option<service::UpgradeHook>,
+    rollback_hook: Option<service::RollbackHook>,
+    service_ops: Arc<service::ServiceOpGate>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -78,7 +73,15 @@ fn fail_from(err: crate::error::Failure) -> ApiError {
 }
 
 pub fn router(hand: Hand, listen: SocketAddr) -> Router {
-    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, None, None, None)
+    router_inner(
+        hand,
+        listen,
+        DEFAULT_LOGIN_RATE_LIMIT,
+        std::time::Duration::from_millis(service::DEFAULT_SERVICE_GRACE_DELAY_MS),
+        None,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -87,7 +90,15 @@ pub(crate) fn router_for_test_with_login_limit(
     listen: SocketAddr,
     login_rate_limit: usize,
 ) -> Router {
-    router_inner(hand, listen, login_rate_limit, None, None, None)
+    router_inner(
+        hand,
+        listen,
+        login_rate_limit,
+        std::time::Duration::from_millis(120),
+        None,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -100,6 +111,7 @@ pub(crate) fn router_for_test_with_restart_hook(
         hand,
         listen,
         DEFAULT_LOGIN_RATE_LIMIT,
+        std::time::Duration::from_millis(120),
         Some(hook),
         None,
         None,
@@ -110,14 +122,15 @@ pub(crate) fn router_for_test_with_restart_hook(
 pub(crate) fn router_for_test_with_service_hooks(
     hand: Hand,
     listen: SocketAddr,
-    restart_hook: Option<service_api::RestartHook>,
-    upgrade_hook: Option<service_api::UpgradeHook>,
-    rollback_hook: Option<service_api::RollbackHook>,
+    restart_hook: Option<service::RestartHook>,
+    upgrade_hook: Option<service::UpgradeHook>,
+    rollback_hook: Option<service::RollbackHook>,
 ) -> Router {
     router_inner(
         hand,
         listen,
         DEFAULT_LOGIN_RATE_LIMIT,
+        std::time::Duration::from_millis(120),
         restart_hook,
         upgrade_hook,
         rollback_hook,
@@ -128,9 +141,10 @@ fn router_inner(
     hand: Hand,
     listen: SocketAddr,
     login_rate_limit: usize,
-    restart_hook: Option<service_api::RestartHook>,
-    upgrade_hook: Option<service_api::UpgradeHook>,
-    rollback_hook: Option<service_api::RollbackHook>,
+    service_grace_delay: std::time::Duration,
+    restart_hook: Option<service::RestartHook>,
+    upgrade_hook: Option<service::UpgradeHook>,
+    rollback_hook: Option<service::RollbackHook>,
 ) -> Router {
     let admin = Admin {
         hand,
@@ -143,13 +157,14 @@ fn router_inner(
         restart_hook,
         upgrade_hook,
         rollback_hook,
-        service_ops: Arc::new(service_api::ServiceOpGate::default()),
+        service_ops: Arc::new(service::ServiceOpGate::default()),
+        service_grace_delay,
     };
 
     let config_routes = Router::new()
         .route(
             "/api/config",
-            get(config_api::get_config).put(config_api::put_config),
+            get(core_api::get_config).put(core_api::put_config),
         )
         .route(
             "/api/connect/config",
@@ -159,14 +174,14 @@ fn router_inner(
 
     let standard_routes = Router::new()
         .route("/", get(assets::index))
-        .route("/health", get(state_api::health))
+        .route("/health", get(core_api::health))
         .route("/web/css/{name}", get(assets::css))
         .route("/web/js/{name}", get(assets::js))
         .route("/api/login", post(auth::login))
-        .route("/api/state", get(state_api::state))
-        .route("/api/runtime/cells", get(state_api::runtime_cells))
-        .route("/api/journal/recent", get(journal_api::list_recent))
-        .route("/api/journal/rollback", post(journal_api::rollback))
+        .route("/api/state", get(core_api::state))
+        .route("/api/runtime/cells", get(core_api::runtime_cells))
+        .route("/api/journal/recent", get(core_api::list_recent))
+        .route("/api/journal/rollback", post(core_api::rollback))
         .route("/api/credentials", post(credentials::issue))
         .route("/api/credentials/{id}/rotate", post(credentials::rotate))
         .route(
@@ -182,21 +197,18 @@ fn router_inner(
             "/api/connect/gateway/status",
             get(connect_api::gateway_status),
         )
-        .route("/api/logs/{target}", get(logs_api::get_logs))
-        .route("/api/service/restart", post(service_api::restart_service))
-        .route("/api/service/upgrade", post(service_api::upgrade_service))
-        .route("/api/service/rollback", post(service_api::rollback_service))
-        .route(
-            "/api/service/upgrade/status",
-            get(service_api::upgrade_status),
-        )
+        .route("/api/logs/{target}", get(core_api::get_logs))
+        .route("/api/service/restart", post(service::restart_service))
+        .route("/api/service/upgrade", post(service::upgrade_service))
+        .route("/api/service/rollback", post(service::rollback_service))
+        .route("/api/service/upgrade/status", get(service::upgrade_status))
         .route("/api/metrics", get(metrics::get_metrics))
         .route("/api/metrics/query", get(metrics::query_metrics))
         .route("/api/metrics/compare", get(metrics::compare_metrics))
         .route("/api/metrics/export", get(metrics::export_metrics))
         .route("/api/metrics/reset", post(metrics::reset_metrics))
-        .route("/api/tasks/{id}/cancel", post(state_api::cancel))
-        .route("/api/terminals/{id}/close", post(state_api::close_terminal))
+        .route("/api/tasks/{id}/cancel", post(core_api::cancel))
+        .route("/api/terminals/{id}/close", post(core_api::close_terminal))
         .route("/api/logout", post(auth::logout))
         .layer(DefaultBodyLimit::max(DEFAULT_API_BODY_LIMIT));
 

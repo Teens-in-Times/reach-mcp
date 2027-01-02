@@ -1,11 +1,11 @@
 use super::{
     Hand, blocking, cancelled_failure, cancelled_not_started,
+    cold_ops::ended_task,
     files::{
         MutationExecCtx, delete_if_exists_missing_receipt, execute_mutation_blocking,
         plan_work_checked, scrub_write_only_receipt, validate_and_probe_implicit_occ,
     },
     is_cancel_set,
-    recover::ended_task,
 };
 use crate::{
     auth::Principal,

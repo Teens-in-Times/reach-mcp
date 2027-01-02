@@ -1,15 +1,9 @@
 //! Zero-baggage Two-Tier v4 configuration and `REACH_HOME` layout (L0).
-mod advanced;
 mod home;
-mod validate;
 
-pub use advanced::{
-    AdvancedConfig, DEFAULT_MAX_PROCESSES, DEFAULT_REQUESTS_PER_MINUTE, DEFAULT_TERMINAL_IDLE_S,
-    MAX_REQUESTS_PER_MINUTE, MIN_REQUESTS_PER_MINUTE, MIN_TERMINAL_IDLE_S,
-};
 pub use home::{ENV_REACH_HOME, PORTABLE_MARKER, ReachHome};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -20,7 +14,8 @@ use std::{
 pub use crate::{
     operation::dialect::{DialectKind, DialectSetting},
     types::{
-        Durability, ExecLimits, PromptMode, PromptStyle, ShellKind, TelemetryMode, ToolSurface,
+        DEFAULT_MAX_OUTPUT_TOKENS, Durability, ExecLimits, PromptMode, PromptStyle, ShellKind,
+        TelemetryMode, ToolSurface,
     },
 };
 
@@ -389,13 +384,202 @@ impl Config {
 
     /// Validate JSON schema fields and bounds without touching `credentials.json`.
     pub fn validate_schema(&self) -> Result<()> {
-        validate::validate_schema(self)
+        validate_schema(self)
     }
 
     /// Full runtime validation (schema + derived paths + credential store).
     pub fn validate(&self) -> Result<()> {
-        validate::validate_full(self)
+        validate_full(self)
     }
+}
+
+pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 600;
+pub const MIN_REQUESTS_PER_MINUTE: u32 = 10;
+pub const MAX_REQUESTS_PER_MINUTE: u32 = 10_000;
+pub const DEFAULT_TERMINAL_IDLE_S: u64 = 1800;
+pub const MIN_TERMINAL_IDLE_S: u64 = 10;
+pub const DEFAULT_MAX_PROCESSES: u32 = 256;
+
+fn default_requests_per_minute() -> u32 {
+    DEFAULT_REQUESTS_PER_MINUTE
+}
+
+fn default_max_output_tokens() -> usize {
+    DEFAULT_MAX_OUTPUT_TOKENS
+}
+
+fn default_terminal_idle_s() -> u64 {
+    DEFAULT_TERMINAL_IDLE_S
+}
+
+fn default_max_processes() -> u32 {
+    DEFAULT_MAX_PROCESSES
+}
+
+fn default_protect_sensitive_paths() -> bool {
+    true
+}
+
+/// Optional `advanced` tuning section in v4 `config.json`.
+/// Omitted during serialization when all fields equal their defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvancedConfig {
+    #[serde(default = "default_requests_per_minute")]
+    pub requests_per_minute: u32,
+    #[serde(default = "default_max_output_tokens")]
+    pub default_max_output_tokens: usize,
+    #[serde(default = "default_terminal_idle_s")]
+    pub terminal_idle_s: u64,
+    #[serde(default = "default_max_processes")]
+    pub max_processes: u32,
+    #[serde(default)]
+    pub max_memory_mb: Option<u64>,
+    #[serde(default)]
+    pub durability: Durability,
+    #[serde(default = "default_protect_sensitive_paths")]
+    pub protect_sensitive_paths: bool,
+    #[serde(default)]
+    pub protect_sensitive_reads: bool,
+    #[serde(default)]
+    pub redact_secrets: bool,
+    #[serde(default, skip_serializing_if = "TelemetryMode::is_default")]
+    pub telemetry: TelemetryMode,
+    #[serde(default, skip_serializing_if = "DialectSetting::is_auto")]
+    pub dialect: DialectSetting,
+    #[serde(default, skip_serializing_if = "PromptStyle::is_guided")]
+    pub prompt_style: PromptStyle,
+}
+
+impl Default for AdvancedConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_minute: DEFAULT_REQUESTS_PER_MINUTE,
+            default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            terminal_idle_s: DEFAULT_TERMINAL_IDLE_S,
+            max_processes: DEFAULT_MAX_PROCESSES,
+            max_memory_mb: None,
+            durability: Durability::Balanced,
+            protect_sensitive_paths: true,
+            protect_sensitive_reads: false,
+            redact_secrets: false,
+            telemetry: TelemetryMode::Local,
+            dialect: DialectSetting::Auto,
+            prompt_style: PromptStyle::Guided,
+        }
+    }
+}
+
+impl AdvancedConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn exec_limits(&self) -> ExecLimits {
+        ExecLimits {
+            max_processes: self.max_processes,
+            max_memory_mb: self.max_memory_mb,
+            terminal_idle_s: self.terminal_idle_s,
+        }
+    }
+}
+
+fn is_valid_allowed_host(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > 253 {
+        return false;
+    }
+    if entry.contains(':') {
+        return entry.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if entry.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    // Strict DNS hostname validation: dot-separated ASCII alphanumeric/hyphen labels,
+    // no empty labels (blocks leading/trailing dots) and no leading/trailing hyphens.
+    entry.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Validate all JSON schema fields and bounds without touching `credentials.json`.
+fn validate_schema(cfg: &Config) -> Result<()> {
+    ensure!(cfg.listen.port() > 0, "Listener port must be positive");
+    ensure!(
+        cfg.listen.ip().is_loopback(),
+        "Listener must be loopback; use reach-connect or a separately authenticated TLS gateway"
+    );
+    if let Some(admin_listen) = cfg.admin_listen {
+        ensure!(
+            admin_listen.port() > 0,
+            "Admin listener port must be positive"
+        );
+        ensure!(
+            admin_listen.ip().is_loopback() && admin_listen != cfg.listen,
+            "Admin must use a separate loopback listener"
+        );
+    }
+    ensure!(
+        cfg.default_cwd.is_absolute() && cfg.default_cwd.is_dir(),
+        "default_cwd must be an existing absolute directory"
+    );
+    for p in &cfg.protected_paths {
+        ensure!(
+            p.is_absolute(),
+            "protected_paths entry must be absolute: {}",
+            p.display()
+        );
+    }
+    if let Some(label) = &cfg.host_label {
+        let trimmed = label.trim();
+        ensure!(
+            !trimmed.is_empty()
+                && trimmed.chars().count() <= 64
+                && trimmed.chars().all(|c| !c.is_control() && c != '`'),
+            "host_label must be 1..=64 printable characters without backticks or control characters"
+        );
+    }
+    for host in &cfg.allowed_hosts {
+        ensure!(
+            is_valid_allowed_host(host),
+            "allowed_hosts entry must be a bare hostname or IP without whitespace, control chars, wildcards, '/', '@', or port: '{host}'"
+        );
+    }
+    ensure!(
+        (MIN_REQUESTS_PER_MINUTE..=MAX_REQUESTS_PER_MINUTE)
+            .contains(&cfg.advanced.requests_per_minute),
+        "advanced.requests_per_minute must be in {MIN_REQUESTS_PER_MINUTE}..={MAX_REQUESTS_PER_MINUTE}, got {}",
+        cfg.advanced.requests_per_minute
+    );
+    let min_tok = crate::types::MIN_MAX_OUTPUT_TOKENS;
+    let max_tok = crate::types::MAX_MAX_OUTPUT_TOKENS;
+    ensure!(
+        (min_tok..=max_tok).contains(&cfg.advanced.default_max_output_tokens),
+        "advanced.default_max_output_tokens must be in {min_tok}..={max_tok}, got {}",
+        cfg.advanced.default_max_output_tokens
+    );
+    ensure!(
+        cfg.advanced.terminal_idle_s >= MIN_TERMINAL_IDLE_S,
+        "advanced.terminal_idle_s must be >= {MIN_TERMINAL_IDLE_S}, got {}",
+        cfg.advanced.terminal_idle_s
+    );
+    Ok(())
+}
+
+/// Full runtime validation: schema bounds + derived home paths + credential store readability.
+fn validate_full(cfg: &Config) -> Result<()> {
+    validate_schema(cfg)?;
+    ensure!(
+        cfg.auth_file.is_absolute() && cfg.state_dir.is_absolute(),
+        "derived auth_file and state_dir must be absolute (bind a ReachHome before validating)"
+    );
+    crate::auth::Store::load(&cfg.auth_file)?;
+    Ok(())
 }
 
 #[cfg(test)]

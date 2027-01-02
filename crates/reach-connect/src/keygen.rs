@@ -875,9 +875,7 @@ fn write_file_checked(path: &Path, data: &[u8], force: bool, private: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     use crate::{
         crypto::decode_sha256_hex,
         relay::{
@@ -894,15 +892,8 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_rustls::TlsConnector;
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-keygen-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(_tag: &str) -> crate::tests::support::TestDir {
+        crate::tests::support::test_temp_dir()
     }
 
     #[test]

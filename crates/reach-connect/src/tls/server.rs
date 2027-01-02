@@ -412,17 +412,9 @@ async fn run_reloader_loop(
 mod tests {
     use super::*;
     use rcgen::generate_simple_self_signed;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("reach-tls-srv-{tag}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(_tag: &str) -> crate::tests::support::TestDir {
+        crate::tests::support::test_temp_dir()
     }
 
     #[test]
