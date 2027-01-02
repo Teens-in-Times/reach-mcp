@@ -316,20 +316,12 @@ impl ServerHandler for McpServer {
                             .is_antigravity
                             .then_some(CodingAgentKind::Antigravity)
                     });
-                let incoming_is_generic =
-                    agent.kind == CodingAgentKind::Generic && !agent.is_antigravity;
-                if incoming_is_generic && existing_specific.is_some() {
-                    false
-                } else if session_id.is_some()
-                    && existing_specific.is_some_and(|ek| ek != agent.kind)
-                {
-                    // Multi-client shared token with distinct `Mcp-Session-Id`s: this session is
-                    // already isolated in `SessionDialectMap`, so preserve the primary persisted
-                    // fallback profile instead of clobbering stateless siblings sharing the token.
-                    false
-                } else {
-                    true
-                }
+                // Multi-client shared token with an explicit `Mcp-Session-Id`: this session is
+                // already isolated in `SessionDialectMap`, so preserve an existing specific
+                // persisted profile instead of clobbering sibling sessions sharing the token.
+                // In stateless HTTP mode (`session_id.is_none()`), `client_profiles` is the sole
+                // cross-request carrier and must reflect the latest `initialize`.
+                !(session_id.is_some() && existing_specific.is_some_and(|ek| ek != agent.kind))
             }
         };
         if should_persist_profile {
