@@ -1894,11 +1894,55 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
   assert.ok(viewBText.includes("Promise.all 并发编排"));
   assert.ok(viewBText.includes("shell:pwsh (18)"));
 
-  // Single-point & empty-series SVG trend boundary checks (zero NaN/Infinity)
-  const singlePtNode = buildMetricsSection(store.metrics, {
-    v2: { ...store.telemetryV2, query: { ...v2Query, series: [v2Query.series[0]] } },
+  // Single-point, colliding markers, NaN bucket_index & B/T compact tier checks (zero NaN/Infinity)
+  const { formatCompactCount } = await importWebModule("charts.js");
+  assert.equal(formatCompactCount(2_500_000_000), "2.50B");
+  assert.equal(formatCompactCount(1_250_000_000_000), "1.25T");
+  const collidingNode = buildMetricsSection(store.metrics, {
+    v2: {
+      ...store.telemetryV2,
+      query: {
+        ...v2Query,
+        series: [v2Query.series[0]],
+        release_markers: [
+          { reach_version: "0.4.11", git_sha: "1111111", first_ts_ms: 1, bucket_index: 0 },
+          { reach_version: "0.4.12", git_sha: "2222222", first_ts_ms: 2, bucket_index: 0 },
+          { reach_version: "0.4.13", git_sha: "3333333", first_ts_ms: 3, bucket_index: Number.NaN },
+        ],
+      },
+    },
   });
-  assertZeroInlineStylesInTree(singlePtNode);
+  assertZeroInlineStylesInTree(collidingNode);
+
+  // Toggling compareEnabled=false MUST hide #obs-version-diff even when v2Compare.ready === true
+  const compareOffNode = buildMetricsSection(store.metrics, {
+    v2: { ...store.telemetryV2, compareEnabled: false },
+  });
+  assert.ok(
+    !collectText(compareOffNode).includes("Version A vs B 并排演进对比"),
+    "compareEnabled=false must hide Version A vs B diff card even when compare cache is ready",
+  );
+
+  // REACH_TELEMETRY=off env override surfaces explicit warning in both L1 Command Strip & Settings form
+  store.telemetryV2.query = { ...v2Query, telemetry_mode: "off", env_forced_off: true };
+  renderSettingsTab({}, { force: true });
+  assert.ok(
+    collectText(byId.get("obs-privacy-badge")).includes("REACH_TELEMETRY=off"),
+    "L1 privacy badge must indicate REACH_TELEMETRY=off override",
+  );
+  assert.ok(
+    collectText(byId.get("config-form")).includes("REACH_TELEMETRY=off"),
+    "Settings config form must indicate REACH_TELEMETRY=off override",
+  );
+
+  // Expanded #obs-runtime-details accordion stays open across 5s background polls
+  byId.get("obs-runtime-details").open = true;
+  renderSettingsTab({}, { fromPoll: true });
+  assert.equal(
+    byId.get("obs-runtime-details").open,
+    true,
+    "#obs-runtime-details open state must survive background poll renders",
+  );
 
   assert.deepEqual(htmlSinks, []);
 });

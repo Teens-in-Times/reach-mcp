@@ -183,7 +183,15 @@ function buildConfigCard(actions) {
         el("div", "field", el("label", { for: "cfg-max-processes" }, t("最大并发进程数 (max_processes)")), maxProcEl),
         el("div", "field", el("label", { for: "cfg-max-memory" }, t("单进程内存上限 MB (max_memory_mb)")), maxMemEl),
         el("div", "field", el("label", { for: "cfg-durability" }, t("持久化级别 (durability)")), durEl),
-        el("div", "field", el("label", { for: "cfg-telemetry" }, t("本地遥测模式 (telemetry)")), telEl),
+        el(
+          "div",
+          "field",
+          el("label", { for: "cfg-telemetry" }, t("本地遥测模式 (telemetry)")),
+          telEl,
+          store.telemetryV2?.query?.env_forced_off
+            ? pill(t("当前已被环境变量 REACH_TELEMETRY=off 强制关闭（零落盘）"), "warn")
+            : null,
+        ),
         el("div", "field full", el("label", "checkbox-row", sensEl, el("span", {}, t("启用敏感路径保护 (protect_sensitive_paths)")))),
         el("div", "field full", el("label", "checkbox-row", sensReadEl, el("span", {}, t("启用敏感凭证读取拦截 (protect_sensitive_reads)")))),
         el("div", "field full", el("label", "checkbox-row", redactEl, el("span", {}, t("启用输出流凭据自动脱敏 (redact_secrets)")))),
@@ -320,6 +328,16 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
   const root = $("panel-settings");
   if (!root) return;
   const prevAdvOpen = Boolean($("cfg-advanced-accordion")?.open);
+  const prevRuntimeOpen = Boolean($("obs-runtime-details")?.open);
+  const replaceObservatory = (card) => {
+    const wrap = $("settings-metrics-wrap");
+    if (!wrap) return;
+    const wasOpen = Boolean($("obs-runtime-details")?.open);
+    wrap.replaceChildren(card);
+    if ((wasOpen || prevRuntimeOpen) && $("obs-runtime-details")) {
+      $("obs-runtime-details").open = true;
+    }
+  };
   const buildObservatory = () =>
     buildMetricsSection(store.metrics, {
       v2: store.telemetryV2,
@@ -330,23 +348,28 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
         Object.assign(store.telemetryV2, patch || {});
         if (refetch && actions.onRefreshMetrics) {
           actions.onRefreshMetrics({ fromFilter: true });
-        } else if ($("settings-metrics-wrap")) {
-          $("settings-metrics-wrap").replaceChildren(buildObservatory());
+        } else {
+          replaceObservatory(buildObservatory());
         }
       },
       onChangeChartMetric: (metric) => {
         store.chartMetric = metric;
-        if ($("settings-metrics-wrap")) {
-          $("settings-metrics-wrap").replaceChildren(buildObservatory());
-        }
+        replaceObservatory(buildObservatory());
       },
     });
   const metricsCard = buildObservatory();
-  // Preserve mounted #config-form & #upgrade-form drafts, focus, and <details> state across polls and while dirty.
+  // Preserve mounted #config-form & #upgrade-form drafts, active <select> focus, and <details> state across polls.
   const existingForm = $("config-form");
   const isDirty = existingForm?.dataset?.dirty === "1";
+  const activeEl = globalThis.document?.activeElement;
+  const obsSelectFocused =
+    fromPoll &&
+    String(activeEl?.tagName || "").toUpperCase() === "SELECT" &&
+    String(activeEl?.id || "").startsWith("obs-");
   if ((fromPoll || (!force && isDirty)) && existingForm && $("settings-metrics-wrap")) {
-    $("settings-metrics-wrap").replaceChildren(metricsCard);
+    if (!obsSelectFocused) {
+      replaceObservatory(metricsCard);
+    }
     const upStatusWrap = $("settings-upgrade-status-wrap");
     if (upStatusWrap) {
       const fresh = buildUpgradeStatusSummary(actions);
@@ -361,4 +384,5 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
   const metricsWrap = el("div", { id: "settings-metrics-wrap" }, metricsCard);
   root.replaceChildren(upgradeCard, configCard, metricsWrap);
   if (prevAdvOpen && $("cfg-advanced-accordion")) $("cfg-advanced-accordion").open = true;
+  if (prevRuntimeOpen && $("obs-runtime-details")) $("obs-runtime-details").open = true;
 }

@@ -18,6 +18,8 @@ function finitePos(v) {
 
 export function formatCompactCount(v) {
   const n = finitePos(v);
+  if (n >= 1_000_000_000_000) return `${(n / 1_000_000_000_000).toFixed(2)}T`;
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(Math.round(n));
@@ -232,18 +234,28 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
     ),
   );
 
-  // Release vertical dashed lines (`▲ v0.5.0`)
+  // Release vertical dashed lines (`▲ v0.5.0`) with 3-track interval collision avoidance
   const markerNodes = [];
-  const usedX = [];
-  for (const mk of markers.slice(-4)) {
-    const bIdx = Math.max(0, Math.min(pts.length - 1, Number(mk.bucket_index || 0)));
+  const trackYs = [3, top + 2, top + 18];
+  const trackIntervals = [[], [], []];
+  const visibleMarkers = markers.slice(-4);
+  for (let mkIdx = 0; mkIdx < visibleMarkers.length; mkIdx++) {
+    const mk = visibleMarkers[mkIdx] || {};
+    const rawBucket = Number(mk.bucket_index);
+    const safeBucket = Number.isFinite(rawBucket) ? Math.trunc(rawBucket) : 0;
+    const bIdx = Math.max(0, Math.min(pts.length - 1, safeBucket));
     const mx = xFor(bIdx);
     const labelText = `\u25B2 v${String(mk.reach_version || "").replace(/^v/, "")}`;
     const tagW = Math.max(44, labelText.length * 5.8 + 8);
     const clampedTagX = Math.max(left, Math.min(right - tagW, mx - tagW / 2));
-    const collision = usedX.some((prev) => Math.abs(prev - clampedTagX) < tagW + 4);
-    const tagY = collision ? top + 13 : 3;
-    usedX.push(clampedTagX);
+    const xLo = clampedTagX - 3;
+    const xHi = clampedTagX + tagW + 3;
+    let chosenTrack = trackIntervals.findIndex((intervals) =>
+      intervals.every(([lo, hi]) => xHi < lo || xLo > hi),
+    );
+    if (chosenTrack < 0) chosenTrack = mkIdx % trackYs.length;
+    trackIntervals[chosenTrack].push([clampedTagX, clampedTagX + tagW]);
+    const tagY = trackYs[chosenTrack];
     markerNodes.push(
       svgEl("line", {
         class: "obs-release-line",

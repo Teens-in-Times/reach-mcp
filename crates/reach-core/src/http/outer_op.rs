@@ -489,7 +489,11 @@ impl Hand {
                             );
                             let cell_id = c.cell_id.clone();
                             let cell_error = c.error.clone();
-                            let cell_delta = self.code_mode.take_v2_delta(&cell_id);
+                            let cell_delta = if c.status == crate::code_mode::CellStatus::Yielded {
+                                crate::code_mode::telemetry::CellV2TelemetryDelta::default()
+                            } else {
+                                self.code_mode.take_v2_delta(&cell_id)
+                            };
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
                                 let notice = policy.format_not_finished_notice(&cell_id);
@@ -584,7 +588,11 @@ impl Hand {
                             );
                             let cell_id = c.cell_id.clone();
                             let cell_error = c.error.clone();
-                            let cell_delta = self.code_mode.take_v2_delta(&cell_id);
+                            let cell_delta = if c.status == crate::code_mode::CellStatus::Yielded {
+                                crate::code_mode::telemetry::CellV2TelemetryDelta::default()
+                            } else {
+                                self.code_mode.take_v2_delta(&cell_id)
+                            };
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
                                 let notice = policy.format_not_finished_notice(&cell_id);

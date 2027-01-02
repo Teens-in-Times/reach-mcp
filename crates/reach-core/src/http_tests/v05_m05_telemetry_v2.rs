@@ -240,6 +240,7 @@ async fn telemetry_v2_sqlite_zero_pii_version_diff_and_off_switch() {
             shell_saved_bytes: 0,
             turns_saved: 0,
             ctx_floor_tokens: 1700,
+            prior_saved_tok: Some(0),
             ok: false,
             err_cat: Some(ErrorCategory::JsSyntax),
             err_sub: Some(ErrorSubkind::MultilineWriteQuoteEscape),
@@ -446,8 +447,11 @@ async fn telemetry_v2_corrupt_db_self_heals_and_90d_row_cap_rolls_up() {
     std::fs::create_dir_all(&state_dir).expect("mkdir");
     let db_path = state_dir.join("telemetry.db");
 
-    // Write corrupt non-SQLite bytes to `telemetry.db` before opening `Audit`.
+    // Write corrupt non-SQLite bytes to BOTH `telemetry.db` and `telemetry.db-wal` before opening `Audit`.
     std::fs::write(&db_path, b"CORRUPT_HEADER_NOT_SQLITE_3_BYTES_XXXX").expect("write corrupt");
+    let wal_path = crate::audit::telemetry_db::sidecar_path(&db_path, "-wal");
+    std::fs::write(&wal_path, b"DIRTY_STALE_WAL_FRAMES_MUST_BE_QUARANTINED")
+        .expect("write dirty wal");
 
     let audit = crate::audit::Audit::open_with_full_options(
         &state_dir,
@@ -507,6 +511,7 @@ async fn telemetry_v2_corrupt_db_self_heals_and_90d_row_cap_rolls_up() {
             shell_saved_bytes: 0,
             turns_saved: 2,
             ctx_floor_tokens: 2_000,
+            prior_saved_tok: None,
             ok: true,
             err_cat: None,
             err_sub: None,
@@ -621,4 +626,373 @@ async fn telemetry_v2_fail_closed_headers_and_query_injection_guards() {
             "expected HTTP 400 for {bad_uri}, got {st} ({body})"
         );
     }
+
+    // 3. Unauthenticated GET returns 401; POST /api/metrics/reset without X-Reach-Csrf returns 403.
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri("/api/metrics/query")
+        .header("host", "127.0.0.1:42374")
+        .body(Body::empty())
+        .expect("unauth get");
+    let unauth_res = fx
+        .admin_app
+        .clone()
+        .oneshot(unauth_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+    let no_csrf_req = Request::builder()
+        .method("POST")
+        .uri("/api/metrics/reset")
+        .header("host", "127.0.0.1:42374")
+        .header("origin", "http://127.0.0.1:42374")
+        .header("cookie", &fx.admin_cookie)
+        .header("x-reach-session", &fx.admin_session)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .expect("no csrf post");
+    let no_csrf_res = fx
+        .admin_app
+        .clone()
+        .oneshot(no_csrf_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(no_csrf_res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn telemetry_v2_archival_conservation_online_clear_yield_wait_and_modal_tip() {
+    // 1. Exact pre/post-archival conservation across partial session archival + modal tip + online clear.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("mkdir");
+    let db_path = state_dir.join("telemetry.db");
+
+    let audit = crate::audit::Audit::open_with_full_options(
+        &state_dir,
+        1024 * 1024,
+        Duration::from_secs(60),
+        TelemetryMode::Local,
+        RetentionLimits {
+            max_event_rows: 100,
+            retention_days: 90,
+            batch_max_items: 16,
+            batch_flush_ms: 50,
+        },
+    )
+    .expect("open audit");
+
+    let now = crate::util::now_ms();
+    let old_base = now.saturating_sub(100 * 86_400_000);
+    // 4-turn session spanning old (>90d) and recent (<90d) timestamps:
+    // Turn 1 (old, ok=false, OCC tip_a), Turn 2 (old, ok=true, recovered_prev=true, direct_saved=500),
+    // Turn 3 (recent, ok=false, Wait non-cell, tip_b), Turn 4 (recent, ok=true, recovered_prev=true, turns_saved=2).
+    let turns = [
+        (
+            old_base + 1_000,
+            1u64,
+            "Exec",
+            1u64,
+            400u64,
+            400u64,
+            0u64,
+            false,
+            false,
+            Some(TipEmitted::OccReadFirst),
+        ),
+        (
+            old_base + 2_000,
+            2u64,
+            "Exec",
+            2u64,
+            2_400u64,
+            400u64,
+            1u64,
+            true,
+            true,
+            None,
+        ),
+        (
+            now - 5_000,
+            3u64,
+            "Wait",
+            0u64,
+            300u64,
+            300u64,
+            0u64,
+            false,
+            false,
+            Some(TipEmitted::PolicyScopeHint),
+        ),
+        (
+            now - 4_000,
+            4u64,
+            "Exec",
+            3u64,
+            3_600u64,
+            400u64,
+            2u64,
+            true,
+            true,
+            None,
+        ),
+    ];
+    for (ts, tidx, tool, ops, raw_b, out_b, saved_t, ok, rec, tip) in turns {
+        audit.telemetry_db().try_record(TelemetryEventInsert {
+            ts_ms: ts,
+            reach_version: "0.5.0".to_owned(),
+            git_sha: "abc1234".to_owned(),
+            profile_tag: "unified:guided:canonical".to_owned(),
+            sess_hash: "s_112233445566".to_owned(),
+            turn_idx: tidx,
+            agent_kind: CodingAgentKind::ClaudeCode,
+            outer_tool: tool,
+            outer_keys_json: "[\"code\"]".to_owned(),
+            max_tok_req: None,
+            max_tok_eff: Some(4000),
+            inner_ops_count: ops,
+            seq_motif: if ops > 0 {
+                "Read->Edit".to_owned()
+            } else {
+                String::new()
+            },
+            idioms_mask: 0,
+            dur_ms: 15,
+            raw_bytes: raw_b,
+            out_bytes: out_b,
+            shell_saved_bytes: 0,
+            turns_saved: saved_t,
+            ctx_floor_tokens: 3_000,
+            prior_saved_tok: None,
+            ok,
+            err_cat: (!ok).then_some(ErrorCategory::ArgValidation),
+            err_sub: (!ok).then_some(ErrorSubkind::UnknownField),
+            tip_emitted: tip,
+            recovered_prev: rec,
+            op_calls: Vec::new(),
+        });
+    }
+    // Add 3 recent UnknownField failures (2 with DidYouMeanField, 1 with PolicyScopeHint > DidYouMeanField alphabetically)
+    // to verify modal primary_tip picks DidYouMeanField (count 2) over alphabetical MAX (policy_scope_hint)!
+    for (k, tip) in [
+        (0u64, TipEmitted::DidYouMeanField),
+        (1u64, TipEmitted::DidYouMeanField),
+        (2u64, TipEmitted::PolicyScopeHint),
+    ] {
+        audit.telemetry_db().try_record(TelemetryEventInsert {
+            ts_ms: now - 2_000 + k * 10,
+            reach_version: "0.5.0".to_owned(),
+            git_sha: "abc1234".to_owned(),
+            profile_tag: "unified:guided:canonical".to_owned(),
+            sess_hash: "s_998877665544".to_owned(),
+            turn_idx: k + 1,
+            agent_kind: CodingAgentKind::Codex,
+            outer_tool: "Exec",
+            outer_keys_json: "[\"code\"]".to_owned(),
+            max_tok_req: None,
+            max_tok_eff: Some(4000),
+            inner_ops_count: 1,
+            seq_motif: "Read".to_owned(),
+            idioms_mask: 0,
+            dur_ms: 8,
+            raw_bytes: 200,
+            out_bytes: 200,
+            shell_saved_bytes: 0,
+            turns_saved: 0,
+            ctx_floor_tokens: 1_500,
+            prior_saved_tok: Some(0),
+            ok: false,
+            err_cat: Some(ErrorCategory::ArgValidation),
+            err_sub: Some(ErrorSubkind::UnknownField),
+            tip_emitted: Some(tip),
+            recovered_prev: false,
+            op_calls: Vec::new(),
+        });
+    }
+    audit.flush();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wal = crate::audit::telemetry_db::sidecar_path(&db_path, "-wal");
+        if wal.exists() {
+            let mode = std::fs::metadata(&wal)
+                .expect("wal meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "telemetry.db-wal must be hardened to 0o600 after first write"
+            );
+        }
+    }
+
+    let all_filter =
+        TelemetryQueryFilter::from_raw(&RawMetricsQueryParams::default()).expect("all filter");
+    let before = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter)
+        .expect("query before archival");
+    assert_eq!(
+        before.errors[0].primary_tip.as_deref(),
+        Some("did_you_mean_field"),
+        "modal tip_emitted must win over alphabetical MAX"
+    );
+
+    // Archive the 2 >90d turns (leaving turns 3 & 4 of s_112233445566 live) and verify exact conservation!
+    audit.telemetry_db().run_maintenance();
+    audit.flush();
+    let after = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter)
+        .expect("query after archival");
+    assert_eq!(after.hero.events_total, before.hero.events_total);
+    assert_eq!(after.hero.cells_total, before.hero.cells_total);
+    assert_eq!(after.hero.cells_ok, before.hero.cells_ok);
+    assert_eq!(
+        after.hero.failed_events_total,
+        before.hero.failed_events_total
+    );
+    assert_eq!(
+        after.hero.recovered_1turn_total,
+        before.hero.recovered_1turn_total
+    );
+    assert_eq!(
+        after.hero.direct_tokens_saved,
+        before.hero.direct_tokens_saved
+    );
+    assert_eq!(
+        after.hero.context_replay_tokens_saved_floor, before.hero.context_replay_tokens_saved_floor,
+        "quadratic compound replay floor must stay exact when early session turns are archived"
+    );
+    assert_eq!(
+        after.hero.total_tokens_saved_floor,
+        before.hero.total_tokens_saved_floor
+    );
+
+    // Online `clear_sqlite_db_on_disk` must wipe rows WITHOUT unlinking live daemon WAL inode!
+    assert!(crate::audit::telemetry_db::clear_sqlite_db_on_disk(&db_path).expect("online clear"));
+    let cleared = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter)
+        .expect("query after online clear");
+    assert_eq!(cleared.hero.events_total, 0);
+
+    // Subsequent writes on the still-live `Audit` worker must continue persisting seamlessly!
+    audit.telemetry_db().try_record(TelemetryEventInsert {
+        ts_ms: now,
+        reach_version: "0.5.0".to_owned(),
+        git_sha: "abc1234".to_owned(),
+        profile_tag: "unified:guided:canonical".to_owned(),
+        sess_hash: "s_112233445566".to_owned(),
+        turn_idx: 1,
+        agent_kind: CodingAgentKind::ClaudeCode,
+        outer_tool: "Exec",
+        outer_keys_json: "[\"code\"]".to_owned(),
+        max_tok_req: None,
+        max_tok_eff: Some(4000),
+        inner_ops_count: 1,
+        seq_motif: "Read".to_owned(),
+        idioms_mask: 0,
+        dur_ms: 5,
+        raw_bytes: 100,
+        out_bytes: 100,
+        shell_saved_bytes: 0,
+        turns_saved: 0,
+        ctx_floor_tokens: 1_500,
+        prior_saved_tok: Some(0),
+        ok: true,
+        err_cat: None,
+        err_sub: None,
+        tip_emitted: None,
+        recovered_prev: false,
+        op_calls: Vec::new(),
+    });
+    audit.flush();
+    let post_write = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter)
+        .expect("query post write");
+    assert_eq!(
+        post_write.hero.events_total, 1,
+        "live writer must still persist after online clear"
+    );
+
+    // 2. Live MCP async Exec (yield_ms=10) -> Wait cell accounting & Promise.all pos+obj call_form.
+    let fx = v2_full_fixture(TelemetryMode::Local).await;
+    std::fs::write(
+        fx._root.path().join("a.txt"),
+        "alpha
+",
+    )
+    .expect("write a");
+    std::fs::write(
+        fx._root.path().join("b.txt"),
+        "beta
+",
+    )
+    .expect("write b");
+    let (st_exec, r_exec) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[("user-agent", "claude-code/1.0"), ("mcp-session-id", "sess-yield-wait")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "Exec",
+                "arguments": {
+                    "yield_ms": 1,
+                    "code": "const [r1, r2] = await Promise.all([tools.read('a.txt'), tools.read({ path: 'b.txt' })]); await new Promise((r) => setTimeout(r, 80)); const g = await tools.glob('*.txt'); return { r1: r1.text, r2: r2.text, count: g.matches.length };"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_exec, StatusCode::OK);
+    let first_txt = r_exec["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    if let Some(cid_idx) = first_txt.find("c_") {
+        let cid: String = first_txt[cid_idx..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        if crate::types::is_cell_id(&cid) {
+            let (st_wait, r_wait) = mcp_call_with_headers(
+                &fx.mcp_app,
+                &fx.mcp_token,
+                &[
+                    ("user-agent", "claude-code/1.0"),
+                    ("mcp-session-id", "sess-yield-wait"),
+                ],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 102,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "Wait",
+                        "arguments": { "id": cid, "wait_ms": 5000 }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st_wait, StatusCode::OK);
+            assert_ne!(r_wait["result"]["isError"], Value::Bool(true), "{r_wait}");
+        }
+    }
+    fx.hand.audit.flush();
+    let (qs, qbody) = admin_get(&fx, "/api/metrics/query?window=all").await;
+    assert_eq!(qs, StatusCode::OK);
+    assert_eq!(qbody["hero"]["cells_total"], 1);
+    assert_eq!(qbody["hero"]["cells_ok"], 1);
+    assert_eq!(qbody["hero"]["inner_ops_total"], 3);
+    assert_eq!(
+        qbody["hero"]["turns_saved"], 2,
+        "yielded cell must preserve unified 3-op turns_saved=2 on terminal completion"
+    );
+    assert_eq!(
+        qbody["idioms"]["pos_calls"], 2,
+        "read('a.txt') and glob('*.txt') are positional"
+    );
+    assert_eq!(
+        qbody["idioms"]["obj_calls"], 1,
+        "concurrent read({{ path: 'b.txt' }}) in Promise.all must stay obj"
+    );
+    assert_eq!(qbody["sequences"][0]["seq_motif"], "Read+->Glob");
 }

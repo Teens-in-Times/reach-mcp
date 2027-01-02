@@ -143,6 +143,14 @@ impl CodeMode {
         self.telemetry.take_v2_delta(cell_id)
     }
 
+    pub fn v2_delta_overflows(&self) -> u64 {
+        self.telemetry.v2_delta_overflows()
+    }
+
+    pub fn reset_v2_overflows(&self) {
+        self.telemetry.reset_v2_overflows();
+    }
+
     pub fn evict_idle(&self) {
         self.backend.evict_idle();
         let ttl = self.finished_cell_ttl();

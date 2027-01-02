@@ -3,11 +3,17 @@
 
 use crate::util::{lock_or_recover, now_secs};
 use serde::Serialize;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 const MAX_TELEMETRY_CELLS: usize = 100;
 const MAX_CALLS_PER_CELL_RECORD: usize = 64;
-const MAX_V2_DELTA_SLOTS: usize = 128;
+const MAX_V2_DELTA_SLOTS: usize = 256;
 
 /// Incremental Telemetry v2 cell accumulator drained by outer `Exec` / `Explore` / `Wait` / `Cancel`.
 #[derive(Clone, Debug, Default)]
@@ -77,6 +83,7 @@ struct InnerState {
 #[derive(Default)]
 pub struct CellTelemetryStore {
     inner: Mutex<InnerState>,
+    v2_delta_overflows: AtomicU64,
 }
 
 impl CellTelemetryStore {
@@ -153,6 +160,7 @@ impl CellTelemetryStore {
         } else {
             if guard.v2_deltas.len() >= MAX_V2_DELTA_SLOTS {
                 guard.v2_deltas.pop_front();
+                self.v2_delta_overflows.fetch_add(1, Ordering::Relaxed);
             }
             guard
                 .v2_deltas
@@ -186,6 +194,7 @@ impl CellTelemetryStore {
         } else {
             if guard.v2_deltas.len() >= MAX_V2_DELTA_SLOTS {
                 guard.v2_deltas.pop_front();
+                self.v2_delta_overflows.fetch_add(1, Ordering::Relaxed);
             }
             guard.v2_deltas.push_back((
                 cell_id.to_owned(),
@@ -209,6 +218,14 @@ impl CellTelemetryStore {
         } else {
             CellV2TelemetryDelta::default()
         }
+    }
+
+    pub fn v2_delta_overflows(&self) -> u64 {
+        self.v2_delta_overflows.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_v2_overflows(&self) {
+        self.v2_delta_overflows.store(0, Ordering::Relaxed);
     }
 }
 

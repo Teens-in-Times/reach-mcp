@@ -566,6 +566,7 @@ impl ServerHandler for McpServer {
                     shell_saved_bytes: v2_cap.cell_delta.shell_saved_bytes,
                     turns_saved: turn.turns_saved,
                     ctx_floor_tokens: turn.ctx_floor_tokens,
+                    prior_saved_tok: Some(turn.prior_direct_saved_tokens),
                     ok: !error,
                     err_cat,
                     err_sub,

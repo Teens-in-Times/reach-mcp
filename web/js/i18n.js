@@ -692,6 +692,8 @@ export const EN = {
   "本地遥测模式 (telemetry)": "Local telemetry mode (telemetry)",
   "local（默认本地 SQLite · 零外发）": "local (Default local SQLite · zero phone-home)",
   "off（关闭遥测 · 零建库零落盘）": "off (Disabled · zero DB / disk writes)",
+  "遥测已关闭（REACH_TELEMETRY=off 覆盖）": "Telemetry off (REACH_TELEMETRY=off override)",
+  "当前已被环境变量 REACH_TELEMETRY=off 强制关闭（零落盘）": "Forced off by REACH_TELEMETRY=off env var (zero disk writes)",
 };
 
 let current = DEFAULT_LOCALE;

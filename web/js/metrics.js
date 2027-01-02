@@ -84,7 +84,8 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
   const selectedAgent = v2State.agent || "all";
   const compareOn = Boolean(v2State.compareEnabled);
   const availVersions = Array.isArray(v2Query?.available_versions) ? v2Query.available_versions : [];
-  const telOff = v2Query?.telemetry_mode === "off";
+  const envForcedOff = Boolean(v2Query?.env_forced_off);
+  const telOff = envForcedOff || v2Query?.telemetry_mode === "off";
 
   const verOptions = [
     el("option", { value: "all", selected: selectedVer === "all" }, t("版本: 全部")),
@@ -114,14 +115,17 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
       type: "button",
       class: "obs-compare-btn",
       "aria-pressed": String(compareOn),
-      onClick: () =>
+      onClick: () => {
+        const nextOn = !compareOn;
         onQueryChange?.(
           {
-            compareEnabled: !compareOn,
-            subView: !compareOn ? "diagnosis" : v2State.subView,
+            compareEnabled: nextOn,
+            compareAutoSeeded: true,
+            subView: nextOn ? "diagnosis" : v2State.subView,
           },
-          false,
-        ),
+          Boolean(nextOn && !v2State.compare?.ready),
+        );
+      },
     },
     "\u26A1 A vs B",
   );
@@ -173,7 +177,11 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
       class: telOff ? "obs-privacy-badge off" : "obs-privacy-badge",
     },
     el("span", "dot"),
-    telOff ? t("遥测已关闭 · 零落盘") : t("本地 SQLite · 零外发"),
+    envForcedOff
+      ? t("遥测已关闭（REACH_TELEMETRY=off 覆盖）")
+      : telOff
+        ? t("遥测已关闭 · 零落盘")
+        : t("本地 SQLite · 零外发"),
   );
 
   const exportBtn = button(t("导出脱敏 JSON"), "quiet btn-sm", () => onExport?.(), {
@@ -1014,7 +1022,7 @@ export function buildMetricsSection(
 
   const runtimeDetails = el(
     "details",
-    { class: "accordion" },
+    { id: "obs-runtime-details", class: "accordion" },
     el("summary", {}, t("展开进程内存快照、原语耗时明细与最近摩擦队列")),
     buildGaugesRow(mSafe, totalCalls, cellsTotal, occTotal),
     el("div", "metrics-grid-2", cellCard, ergCard),
@@ -1033,7 +1041,7 @@ export function buildMetricsSection(
           buildIdiomAdoptionCard(v2Query),
         ]
       : [
-          v2State.compareEnabled || v2Compare?.ready
+          v2State.compareEnabled
             ? buildVersionDiffCard(v2State, v2Compare, v2Query, onQueryChange)
             : null,
           buildErrorAndRecoveryMatrix(v2Query),

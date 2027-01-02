@@ -46,6 +46,7 @@ export const store = {
     version: "all",
     agent: "all",
     compareEnabled: false,
+    compareAutoSeeded: false,
     verA: "",
     verB: "",
     trendMode: "calls_err",
@@ -210,6 +211,7 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.telemetryV2.version = "all";
   store.telemetryV2.agent = "all";
   store.telemetryV2.compareEnabled = false;
+  store.telemetryV2.compareAutoSeeded = false;
   store.telemetryV2.verA = "";
   store.telemetryV2.verB = "";
   store.telemetryV2.trendMode = "calls_err";

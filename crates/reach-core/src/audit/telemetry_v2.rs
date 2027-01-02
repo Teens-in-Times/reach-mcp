@@ -1014,6 +1014,7 @@ pub struct SessionTurnAccounting {
     pub ctx_floor_tokens: u64,
     pub turns_saved: u64,
     pub direct_tokens_saved: u64,
+    pub prior_direct_saved_tokens: u64,
     pub marginal_replay_tokens_saved: u64,
     pub recovered_prev: bool,
 }
@@ -1029,11 +1030,28 @@ pub struct SessionLedger {
 }
 
 fn generate_process_salt() -> [u8; 32] {
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut salt = [0u8; 32];
     if getrandom::fill(&mut salt).is_err() {
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stack_addr = (&salt as *const _ as usize) as u64;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
         let mut h = Sha256::new();
         h.update(now_ms().to_le_bytes());
+        h.update(nanos.to_le_bytes());
         h.update(std::process::id().to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(stack_addr.to_le_bytes());
+        h.update(
+            format!(
+                "{:?}:{:?}",
+                std::time::Instant::now(),
+                std::thread::current().id()
+            )
+            .as_bytes(),
+        );
         let digest = h.finalize();
         salt.copy_from_slice(&digest);
     }
@@ -1177,9 +1195,9 @@ impl SessionLedger {
         //   sum_{t=1..T} [ Delta_t * (T - t) + turns_saved_t * ctx_floor_t ]
         // Marginal contribution on turn T equals:
         //   (sum_{j=1..T-1} Delta_j) + turns_saved_T * ctx_floor_T
-        let marginal_replay_tokens_saved = entry
-            .prior_direct_saved_tokens
-            .saturating_add(turns_saved.saturating_mul(ctx_floor_tokens));
+        let prior_direct_saved_tokens = entry.prior_direct_saved_tokens;
+        let marginal_replay_tokens_saved =
+            prior_direct_saved_tokens.saturating_add(turns_saved.saturating_mul(ctx_floor_tokens));
 
         let recovered_prev = if inp.ok {
             if let Some(ref prev_fail) = entry.last_failure {
@@ -1217,6 +1235,7 @@ impl SessionLedger {
             ctx_floor_tokens,
             turns_saved,
             direct_tokens_saved,
+            prior_direct_saved_tokens,
             marginal_replay_tokens_saved,
             recovered_prev,
         };

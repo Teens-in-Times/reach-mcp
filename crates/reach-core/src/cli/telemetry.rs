@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use reach_core::{
     Config, ReachHome, TelemetryMode,
     audit::{
-        telemetry_db::clear_sqlite_db_on_disk,
+        telemetry_db::clear_sqlite_db_on_disk_with_policy,
         telemetry_query::{
             RawMetricsCompareParams, RawMetricsQueryParams, TelemetryQueryFilter,
             compare_telemetry_db, format_cli_summary, query_telemetry_db,
@@ -75,13 +75,14 @@ pub(crate) fn cmd_telemetry(
             Ok(())
         }
         TelemetryCommand::Clear => {
+            let daemon_online = super::serve::is_core_lock_held(home);
             let json_path = home.telemetry_file();
             let mut cleared_any = false;
             if json_path.exists() {
                 std::fs::remove_file(&json_path)?;
                 cleared_any = true;
             }
-            if clear_sqlite_db_on_disk(&home.telemetry_db_file())? {
+            if clear_sqlite_db_on_disk_with_policy(&home.telemetry_db_file(), !daemon_online)? {
                 cleared_any = true;
             }
             if cleared_any {
@@ -93,6 +94,11 @@ pub(crate) fn cmd_telemetry(
                 println!(
                     "No local telemetry files present under {}",
                     home.state_dir().display()
+                );
+            }
+            if daemon_online {
+                println!(
+                    "Note: Reach Core is currently running; to also reset in-memory M0 counters and rotate the session salt, click Clear in Reach Workbench (POST /api/metrics/reset)."
                 );
             }
             Ok(())

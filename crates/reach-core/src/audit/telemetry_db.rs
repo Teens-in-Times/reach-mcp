@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     shell_saved_bytes  INTEGER NOT NULL,
     turns_saved        INTEGER NOT NULL,
     ctx_floor_tokens   INTEGER NOT NULL,
+    prior_saved_tok    INTEGER,
     ok                 INTEGER NOT NULL,
     err_cat            TEXT,
     err_sub            TEXT,
@@ -120,18 +121,21 @@ CREATE INDEX IF NOT EXISTS idx_toc_ver_op ON telemetry_op_calls(reach_version, a
 CREATE INDEX IF NOT EXISTS idx_toc_event ON telemetry_op_calls(event_id);
 
 CREATE TABLE IF NOT EXISTS telemetry_daily_rollups (
-    day_utc            TEXT NOT NULL,
-    reach_version      TEXT NOT NULL,
-    git_sha            TEXT NOT NULL,
-    profile_tag        TEXT NOT NULL,
-    agent_kind         TEXT NOT NULL,
-    cells_total        INTEGER NOT NULL,
-    cells_ok           INTEGER NOT NULL,
-    inner_ops_total    INTEGER NOT NULL,
-    turns_saved        INTEGER NOT NULL,
-    raw_bytes_total    INTEGER NOT NULL,
-    out_bytes_total    INTEGER NOT NULL,
-    replay_tok_saved   INTEGER NOT NULL,
+    day_utc               TEXT NOT NULL,
+    reach_version         TEXT NOT NULL,
+    git_sha               TEXT NOT NULL,
+    profile_tag           TEXT NOT NULL,
+    agent_kind            TEXT NOT NULL,
+    events_total          INTEGER NOT NULL DEFAULT 0,
+    events_ok             INTEGER NOT NULL DEFAULT 0,
+    recovered_1turn_total INTEGER NOT NULL DEFAULT 0,
+    cells_total           INTEGER NOT NULL,
+    cells_ok              INTEGER NOT NULL,
+    inner_ops_total       INTEGER NOT NULL,
+    turns_saved           INTEGER NOT NULL,
+    raw_bytes_total       INTEGER NOT NULL,
+    out_bytes_total       INTEGER NOT NULL,
+    replay_tok_saved      INTEGER NOT NULL,
     PRIMARY KEY (day_utc, reach_version, git_sha, profile_tag, agent_kind)
 );
 "#;
@@ -177,6 +181,7 @@ pub struct TelemetryEventInsert {
     pub shell_saved_bytes: u64,
     pub turns_saved: u64,
     pub ctx_floor_tokens: u64,
+    pub prior_saved_tok: Option<u64>,
     pub ok: bool,
     pub err_cat: Option<ErrorCategory>,
     pub err_sub: Option<ErrorSubkind>,
@@ -224,7 +229,7 @@ pub struct TelemetryDb {
     db_path: PathBuf,
     tx: Option<SyncSender<DbMsg>>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    dropped: AtomicU64,
+    dropped: Arc<AtomicU64>,
     reset_epoch: Arc<AtomicU64>,
 }
 
@@ -236,7 +241,7 @@ impl TelemetryDb {
             db_path,
             tx: None,
             worker: Mutex::new(None),
-            dropped: AtomicU64::new(0),
+            dropped: Arc::new(AtomicU64::new(0)),
             reset_epoch,
         }
     }
@@ -266,10 +271,22 @@ impl TelemetryDb {
         };
 
         let initial_epoch = reset_epoch.load(Ordering::Acquire);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_dropped = Arc::clone(&dropped);
+        let worker_db_path = db_path.clone();
         let (tx, rx) = mpsc::sync_channel::<DbMsg>(TELEMETRY_CHANNEL_CAPACITY);
         let spawn_res = std::thread::Builder::new()
             .name("reach-telemetry-db".into())
-            .spawn(move || run_db_worker(conn, rx, initial_epoch, limits));
+            .spawn(move || {
+                run_db_worker(
+                    conn,
+                    worker_db_path,
+                    rx,
+                    initial_epoch,
+                    limits,
+                    worker_dropped,
+                )
+            });
 
         match spawn_res {
             Ok(handle) => Self {
@@ -277,7 +294,7 @@ impl TelemetryDb {
                 db_path,
                 tx: Some(tx),
                 worker: Mutex::new(Some(handle)),
-                dropped: AtomicU64::new(0),
+                dropped,
                 reset_epoch,
             },
             Err(err) => {
@@ -348,6 +365,7 @@ impl TelemetryDb {
 
     /// Synchronously discard pre-`new_epoch` queued records and wipe all 3 SQLite tables + WAL.
     pub fn reset(&self, new_epoch: u64) {
+        self.dropped.store(0, Ordering::Relaxed);
         if let Some(ref tx) = self.tx {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
             if tx
@@ -361,8 +379,8 @@ impl TelemetryDb {
                 return;
             }
         }
-        // When disabled, wipe any pre-existing DB on disk without creating one if absent.
-        let _ = clear_sqlite_db_on_disk(&self.db_path);
+        // When disabled, wipe any pre-existing DB on disk without unlinking an active WAL inode.
+        let _ = clear_sqlite_db_on_disk_with_policy(&self.db_path, false);
     }
 }
 
@@ -427,76 +445,113 @@ fn verify_and_secure_db_paths(db_path: &Path, precreate_main: bool) -> io::Resul
     Ok(())
 }
 
+fn tighten_private_file_perms(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        let flags = crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        let f = opts.open(path)?;
+        if !f.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SQLite telemetry file is not a regular file",
+            ));
+        }
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn secure_wal_sidecars_post_open(db_path: &Path) -> io::Result<()> {
     for suffix in ["-wal", "-shm"] {
         let sp = sidecar_path(db_path, suffix);
         ensure_not_symlink_or_reparse(&sp)?;
-        #[cfg(unix)]
         if sp.exists() {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
-            let flags = crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK;
-            if flags != 0 {
-                opts.custom_flags(flags);
-            }
-            let f = opts.open(&sp)?;
-            if !f.metadata()?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SQLite WAL/SHM sidecar is not a regular file",
-                ));
-            }
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            tighten_private_file_perms(&sp)?;
         }
     }
     Ok(())
 }
 
-/// Clear an existing `telemetry.db` on disk without ever creating a file when absent.
+/// Clear an existing `telemetry.db` on disk without unlinking an online daemon's WAL inode.
 pub fn clear_sqlite_db_on_disk(db_path: &Path) -> anyhow::Result<bool> {
+    clear_sqlite_db_on_disk_with_policy(db_path, false)
+}
+
+/// Clear an existing `telemetry.db` on disk without ever creating a file when absent.
+/// When `allow_unlink_fallback` is `false` (daemon online), file unlinking and `VACUUM` are
+/// suppressed so an active WAL connection in `reach serve` is never detached from its disk inode.
+pub fn clear_sqlite_db_on_disk_with_policy(
+    db_path: &Path,
+    allow_unlink_fallback: bool,
+) -> anyhow::Result<bool> {
     ensure_not_symlink_or_reparse(db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         ensure_not_symlink_or_reparse(&sidecar_path(db_path, suffix))?;
     }
     if !db_path.exists() {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sp = sidecar_path(db_path, suffix);
-            if sp.exists() {
-                let _ = fs::remove_file(&sp);
+        if allow_unlink_fallback {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sp = sidecar_path(db_path, suffix);
+                if sp.exists() {
+                    let _ = fs::remove_file(&sp);
+                }
             }
         }
         return Ok(false);
     }
-    // If no active lock prevents opening, clear tables cleanly and truncate WAL;
-    // also remove standalone files when CLI `reach telemetry clear` runs offline.
-    if let Ok(conn) = Connection::open_with_flags(
+
+    let last_err = match Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
-        let _ = conn.busy_timeout(Duration::from_millis(2500));
-        let wiped = conn
-            .execute_batch(
+        Ok(conn) => {
+            let _ = conn.busy_timeout(Duration::from_millis(2500));
+            let del_res = conn.execute_batch(
                 "PRAGMA foreign_keys = ON;
+                 BEGIN IMMEDIATE;
                  DELETE FROM telemetry_op_calls;
                  DELETE FROM telemetry_events;
                  DELETE FROM telemetry_daily_rollups;
-                 DELETE FROM sqlite_sequence WHERE name IN ('telemetry_events', 'telemetry_op_calls');
-                 PRAGMA wal_checkpoint(TRUNCATE);
-                 VACUUM;",
-            )
-            .is_ok();
-        drop(conn);
-        if wiped {
-            return Ok(true);
+                 COMMIT;",
+            );
+            match del_res {
+                Ok(()) => {
+                    let _ = conn.execute(
+                        "DELETE FROM sqlite_sequence WHERE name IN ('telemetry_events', 'telemetry_op_calls');",
+                        [],
+                    );
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    if allow_unlink_fallback {
+                        let _ = conn.execute_batch("VACUUM;");
+                    }
+                    return Ok(true);
+                }
+                Err(e) => e.to_string(),
+            }
         }
+        Err(e) => e.to_string(),
+    };
+
+    if !allow_unlink_fallback {
+        anyhow::bail!(
+            "Failed to clear active telemetry.db while Reach Core is running ({last_err}); use Workbench Clear or POST /api/metrics/reset"
+        );
     }
-    // Fallback for corrupt offline DB: remove file + sidecars directly.
+
+    // Offline fallback for corrupt DB: remove main file + sidecars directly.
     fs::remove_file(db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let sp = sidecar_path(db_path, suffix);
         if sp.exists() {
-            let _ = fs::remove_file(&sp);
+            fs::remove_file(&sp)?;
         }
     }
     Ok(true)
@@ -554,6 +609,7 @@ fn open_and_migrate_once(db_path: &Path) -> Result<Connection, String> {
 
     conn.execute_batch(SCHEMA_V1_SQL)
         .map_err(|e| format!("migrate v1 schema: {e}"))?;
+    ensure_v1_schema_columns(&conn)?;
 
     if user_ver < TELEMETRY_DB_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", TELEMETRY_DB_SCHEMA_VERSION)
@@ -581,12 +637,60 @@ fn open_and_migrate_once(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    col_def_sql: &str,
+) -> Result<(), String> {
+    let has_col: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1;"),
+            params![col],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("inspect {table}.{col}: {e}"))?;
+    if has_col == 0 {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {col} {col_def_sql};"
+        ))
+        .map_err(|e| format!("add column {table}.{col}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_v1_schema_columns(conn: &Connection) -> Result<(), String> {
+    ensure_column_exists(conn, "telemetry_events", "prior_saved_tok", "INTEGER")?;
+    ensure_column_exists(
+        conn,
+        "telemetry_daily_rollups",
+        "events_total",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(
+        conn,
+        "telemetry_daily_rollups",
+        "events_ok",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(
+        conn,
+        "telemetry_daily_rollups",
+        "recovered_1turn_total",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
 fn quarantine_corrupt_db(db_path: &Path) -> io::Result<Option<PathBuf>> {
     ensure_not_symlink_or_reparse(db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         ensure_not_symlink_or_reparse(&sidecar_path(db_path, suffix))?;
     }
-    if !db_path.exists() {
+    let any_sidecar = ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|s| sidecar_path(db_path, s).exists());
+    if !db_path.exists() && !any_sidecar {
         return Ok(None);
     }
     let ts = now_ms();
@@ -594,14 +698,30 @@ fn quarantine_corrupt_db(db_path: &Path) -> io::Result<Option<PathBuf>> {
     if backup.exists() {
         backup = sidecar_path(db_path, &format!(".corrupt.{ts}.1"));
     }
-    fs::rename(db_path, &backup)?;
+    let mut quarantined_main = None;
+    if db_path.exists() {
+        fs::rename(db_path, &backup)?;
+        let _ = tighten_private_file_perms(&backup);
+        quarantined_main = Some(backup.clone());
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         let sp = sidecar_path(db_path, suffix);
         if sp.exists() {
-            let _ = fs::remove_file(&sp);
+            let sidecar_backup = sidecar_path(&backup, suffix);
+            if fs::rename(&sp, &sidecar_backup).is_ok() {
+                let _ = tighten_private_file_perms(&sidecar_backup);
+            } else {
+                fs::remove_file(&sp)?;
+            }
+        }
+        if sp.exists() {
+            return Err(io::Error::other(format!(
+                "lingering SQLite sidecar after quarantine: {}",
+                sp.display()
+            )));
         }
     }
-    Ok(Some(backup))
+    Ok(quarantined_main.or(Some(backup)))
 }
 
 fn open_with_self_heal(db_path: &Path) -> Result<Connection, String> {
@@ -633,17 +753,32 @@ fn open_with_self_heal(db_path: &Path) -> Result<Connection, String> {
 
 fn run_db_worker(
     mut conn: Connection,
+    db_path: PathBuf,
     rx: mpsc::Receiver<DbMsg>,
     mut active_epoch: u64,
     limits: RetentionLimits,
+    dropped: Arc<AtomicU64>,
 ) {
     let flush_window = Duration::from_millis(limits.batch_flush_ms.max(10));
     let batch_cap = limits.batch_max_items.max(1);
     let mut pending: Vec<(u64, Box<TelemetryEventInsert>)> = Vec::with_capacity(batch_cap);
     let mut batch_deadline: Option<Instant> = None;
     let mut inserts_since_maint = 0usize;
+    let mut sidecars_hardened = false;
 
     let _ = archive_and_prune(&mut conn, now_ms(), limits);
+
+    let flush_and_harden = |conn: &mut Connection,
+                            pending: &mut Vec<(u64, Box<TelemetryEventInsert>)>,
+                            epoch: u64,
+                            sidecars_hardened: &mut bool|
+     -> usize {
+        let n = flush_pending_batch(conn, pending, epoch, &dropped);
+        if n > 0 && !*sidecars_hardened {
+            *sidecars_hardened = secure_wal_sidecars_post_open(&db_path).is_ok();
+        }
+        n
+    };
 
     let mut stop = false;
     while !stop {
@@ -662,7 +797,8 @@ fn run_db_worker(
                                    pending: &mut Vec<(u64, Box<TelemetryEventInsert>)>,
                                    batch_deadline: &mut Option<Instant>,
                                    active_epoch: &mut u64,
-                                   inserts_since_maint: &mut usize|
+                                   inserts_since_maint: &mut usize,
+                                   sidecars_hardened: &mut bool|
                  -> bool {
                     match msg {
                         DbMsg::Record { epoch, event } => {
@@ -676,14 +812,14 @@ fn run_db_worker(
                         }
                         DbMsg::Flush(done) => {
                             *inserts_since_maint +=
-                                flush_pending_batch(conn, pending, *active_epoch);
+                                flush_and_harden(conn, pending, *active_epoch, sidecars_hardened);
                             *batch_deadline = None;
                             let _ = done.send(());
                             false
                         }
                         DbMsg::Maintain(done) => {
                             *inserts_since_maint +=
-                                flush_pending_batch(conn, pending, *active_epoch);
+                                flush_and_harden(conn, pending, *active_epoch, sidecars_hardened);
                             *batch_deadline = None;
                             let _ = archive_and_prune(conn, now_ms(), limits);
                             *inserts_since_maint = 0;
@@ -697,7 +833,10 @@ fn run_db_worker(
                             pending.clear();
                             *batch_deadline = None;
                             *inserts_since_maint = 0;
+                            *sidecars_hardened = false;
+                            dropped.store(0, Ordering::Relaxed);
                             wipe_all_tables(conn);
+                            let _ = secure_wal_sidecars_post_open(&db_path);
                             let _ = done.send(());
                             false
                         }
@@ -712,6 +851,7 @@ fn run_db_worker(
                     &mut batch_deadline,
                     &mut active_epoch,
                     &mut inserts_since_maint,
+                    &mut sidecars_hardened,
                 ) {
                     stop = true;
                 }
@@ -726,6 +866,7 @@ fn run_db_worker(
                         &mut batch_deadline,
                         &mut active_epoch,
                         &mut inserts_since_maint,
+                        &mut sidecars_hardened,
                     ) {
                         stop = true;
                     }
@@ -733,21 +874,34 @@ fn run_db_worker(
 
                 let deadline_due = batch_deadline.is_some_and(|d| Instant::now() >= d);
                 if !pending.is_empty() && (pending.len() >= batch_cap || deadline_due || stop) {
-                    inserts_since_maint +=
-                        flush_pending_batch(&mut conn, &mut pending, active_epoch);
+                    inserts_since_maint += flush_and_harden(
+                        &mut conn,
+                        &mut pending,
+                        active_epoch,
+                        &mut sidecars_hardened,
+                    );
                     batch_deadline = None;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if !pending.is_empty() {
-                    inserts_since_maint +=
-                        flush_pending_batch(&mut conn, &mut pending, active_epoch);
+                    inserts_since_maint += flush_and_harden(
+                        &mut conn,
+                        &mut pending,
+                        active_epoch,
+                        &mut sidecars_hardened,
+                    );
                 }
                 batch_deadline = None;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 if !pending.is_empty() {
-                    let _ = flush_pending_batch(&mut conn, &mut pending, active_epoch);
+                    let _ = flush_and_harden(
+                        &mut conn,
+                        &mut pending,
+                        active_epoch,
+                        &mut sidecars_hardened,
+                    );
                 }
                 break;
             }
@@ -762,7 +916,12 @@ fn run_db_worker(
     }
 
     if !pending.is_empty() {
-        let _ = flush_pending_batch(&mut conn, &mut pending, active_epoch);
+        let _ = flush_and_harden(
+            &mut conn,
+            &mut pending,
+            active_epoch,
+            &mut sidecars_hardened,
+        );
     }
 }
 
@@ -774,12 +933,21 @@ fn flush_pending_batch(
     conn: &mut Connection,
     pending: &mut Vec<(u64, Box<TelemetryEventInsert>)>,
     active_epoch: u64,
+    dropped: &AtomicU64,
 ) -> usize {
     if pending.is_empty() {
         return 0;
     }
     let items: Vec<(u64, Box<TelemetryEventInsert>)> = std::mem::take(pending);
+    let eligible = items
+        .iter()
+        .filter(|(epoch, _)| *epoch >= active_epoch)
+        .count();
+    if eligible == 0 {
+        return 0;
+    }
     let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+        dropped.fetch_add(eligible as u64, Ordering::Relaxed);
         return 0;
     };
     let mut written = 0usize;
@@ -789,16 +957,17 @@ fn flush_pending_batch(
                 ts_ms, reach_version, git_sha, profile_tag, sess_hash, turn_idx,
                 agent_kind, outer_tool, outer_keys_json, max_tok_req, max_tok_eff,
                 inner_ops_count, seq_motif, idioms_mask, dur_ms, raw_bytes, out_bytes,
-                shell_saved_bytes, turns_saved, ctx_floor_tokens, ok,
+                shell_saved_bytes, turns_saved, ctx_floor_tokens, prior_saved_tok, ok,
                 err_cat, err_sub, tip_emitted, recovered_prev
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25
+                ?18, ?19, ?20, ?21, ?22,
+                ?23, ?24, ?25, ?26
             );",
         ) else {
+            dropped.fetch_add(eligible as u64, Ordering::Relaxed);
             return 0;
         };
         let Ok(mut op_stmt) = tx.prepare_cached(
@@ -812,6 +981,7 @@ fn flush_pending_batch(
                 ?11, ?12, ?13, ?14, ?15, ?16
             );",
         ) else {
+            dropped.fetch_add(eligible as u64, Ordering::Relaxed);
             return 0;
         };
 
@@ -844,6 +1014,7 @@ fn flush_pending_batch(
                 clamp_i64(ev.shell_saved_bytes),
                 clamp_i64(ev.turns_saved),
                 clamp_i64(ev.ctx_floor_tokens),
+                ev.prior_saved_tok.map(clamp_i64),
                 i64::from(u8::from(ev.ok)),
                 err_cat_s,
                 err_sub_s,
@@ -877,21 +1048,36 @@ fn flush_pending_batch(
             }
         }
     }
-    if tx.commit().is_ok() { written } else { 0 }
+    if tx.commit().is_ok() {
+        let failed = eligible.saturating_sub(written);
+        if failed > 0 {
+            dropped.fetch_add(failed as u64, Ordering::Relaxed);
+        }
+        written
+    } else {
+        dropped.fetch_add(eligible as u64, Ordering::Relaxed);
+        0
+    }
 }
 
 fn wipe_all_tables(conn: &mut Connection) {
-    let _ = conn.execute_batch(
+    if let Err(err) = conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          BEGIN IMMEDIATE;
          DELETE FROM telemetry_op_calls;
          DELETE FROM telemetry_events;
          DELETE FROM telemetry_daily_rollups;
-         DELETE FROM sqlite_sequence WHERE name IN ('telemetry_events', 'telemetry_op_calls');
-         COMMIT;
-         PRAGMA wal_checkpoint(TRUNCATE);
-         PRAGMA incremental_vacuum;",
+         COMMIT;",
+    ) {
+        eprintln!("Telemetry v2 table reset failed: {err}");
+        return;
+    }
+    let _ = conn.execute(
+        "DELETE FROM sqlite_sequence WHERE name IN ('telemetry_events', 'telemetry_op_calls');",
+        [],
     );
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
 }
 
 /// Roll up rows older than `retention_days` or exceeding `max_event_rows` into
@@ -920,7 +1106,44 @@ pub(crate) fn archive_and_prune(
             break;
         }
         let chunk = (need_prune as usize).min(ARCHIVE_CHUNK_LIMIT);
+        let chunk_i64 = i64::try_from(chunk).unwrap_or(2048);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Materialize `prior_saved_tok` onto surviving turns of any session being partially
+        // archived (in case synthetic/legacy rows had `prior_saved_tok IS NULL`), guaranteeing
+        // exact post-archival conservation of the quadratic compound replay floor!
+        tx.execute(
+            "WITH computed AS (
+                SELECT
+                    id,
+                    COALESCE(
+                        prior_saved_tok,
+                        SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
+                            PARTITION BY sess_hash
+                            ORDER BY turn_idx ASC, id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ),
+                        0
+                    ) AS exact_prior
+                FROM telemetry_events
+            )
+            UPDATE telemetry_events
+            SET prior_saved_tok = (
+                SELECT exact_prior FROM computed WHERE computed.id = telemetry_events.id
+            )
+            WHERE prior_saved_tok IS NULL
+              AND sess_hash IN (
+                  SELECT DISTINCT sess_hash FROM (
+                      SELECT sess_hash FROM telemetry_events
+                      WHERE ts_ms < ?1 OR id IN (
+                          SELECT id FROM telemetry_events ORDER BY id ASC LIMIT ?2
+                      )
+                      ORDER BY id ASC
+                      LIMIT ?3
+                  )
+              );",
+            params![age_cutoff_ms, excess, chunk_i64],
+        )?;
+
         // Select the oldest `chunk` rows that are either older than 90d or push total over cap,
         // computing their exact per-session compound replay token floor before deletion.
         tx.execute(
@@ -938,7 +1161,10 @@ pub(crate) fn archive_and_prune(
                     raw_bytes,
                     out_bytes,
                     ok,
+                    err_cat,
+                    recovered_prev,
                     COALESCE(
+                        prior_saved_tok,
                         SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
                             PARTITION BY sess_hash
                             ORDER BY turn_idx ASC, id ASC
@@ -958,6 +1184,7 @@ pub(crate) fn archive_and_prune(
             )
             INSERT INTO telemetry_daily_rollups (
                 day_utc, reach_version, git_sha, profile_tag, agent_kind,
+                events_total, events_ok, recovered_1turn_total,
                 cells_total, cells_ok, inner_ops_total, turns_saved,
                 raw_bytes_total, out_bytes_total, replay_tok_saved
             )
@@ -967,8 +1194,16 @@ pub(crate) fn archive_and_prune(
                 git_sha,
                 profile_tag,
                 agent_kind,
+                COUNT(*),
+                SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN recovered_prev = 1 THEN 1 ELSE 0 END),
                 SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END),
-                SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1 ELSE 0 END),
+                MAX(0, SUM(CASE
+                    WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
+                    WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
+                         AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'code_mode_runtime')) THEN -1
+                    ELSE 0
+                END)),
                 SUM(inner_ops_count),
                 SUM(turns_saved),
                 SUM(raw_bytes),
@@ -977,14 +1212,17 @@ pub(crate) fn archive_and_prune(
             FROM doomed
             GROUP BY day_utc, reach_version, git_sha, profile_tag, agent_kind
             ON CONFLICT(day_utc, reach_version, git_sha, profile_tag, agent_kind) DO UPDATE SET
-                cells_total      = telemetry_daily_rollups.cells_total + excluded.cells_total,
-                cells_ok         = telemetry_daily_rollups.cells_ok + excluded.cells_ok,
-                inner_ops_total  = telemetry_daily_rollups.inner_ops_total + excluded.inner_ops_total,
-                turns_saved      = telemetry_daily_rollups.turns_saved + excluded.turns_saved,
-                raw_bytes_total  = telemetry_daily_rollups.raw_bytes_total + excluded.raw_bytes_total,
-                out_bytes_total  = telemetry_daily_rollups.out_bytes_total + excluded.out_bytes_total,
-                replay_tok_saved = telemetry_daily_rollups.replay_tok_saved + excluded.replay_tok_saved;",
-            params![age_cutoff_ms, excess, i64::try_from(chunk).unwrap_or(2048)],
+                events_total          = telemetry_daily_rollups.events_total + excluded.events_total,
+                events_ok             = telemetry_daily_rollups.events_ok + excluded.events_ok,
+                recovered_1turn_total = telemetry_daily_rollups.recovered_1turn_total + excluded.recovered_1turn_total,
+                cells_total           = telemetry_daily_rollups.cells_total + excluded.cells_total,
+                cells_ok              = telemetry_daily_rollups.cells_ok + excluded.cells_ok,
+                inner_ops_total       = telemetry_daily_rollups.inner_ops_total + excluded.inner_ops_total,
+                turns_saved           = telemetry_daily_rollups.turns_saved + excluded.turns_saved,
+                raw_bytes_total       = telemetry_daily_rollups.raw_bytes_total + excluded.raw_bytes_total,
+                out_bytes_total       = telemetry_daily_rollups.out_bytes_total + excluded.out_bytes_total,
+                replay_tok_saved      = telemetry_daily_rollups.replay_tok_saved + excluded.replay_tok_saved;",
+            params![age_cutoff_ms, excess, chunk_i64],
         )?;
 
         let deleted = tx.execute(

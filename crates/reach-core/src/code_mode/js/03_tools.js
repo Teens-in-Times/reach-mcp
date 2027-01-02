@@ -229,10 +229,17 @@
       }
       const isPositional =
         args.length > 0 && (typeof own(args, 0) === "string" || isArray(own(args, 0)));
+      let promise;
       if (markCallForm !== null) {
         markCallForm(isPositional);
       }
-      const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      try {
+        promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      } finally {
+        if (markCallForm !== null) {
+          markCallForm(false);
+        }
+      }
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
         (res) => {
           if (targetName === "read") {

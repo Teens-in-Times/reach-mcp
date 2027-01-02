@@ -36,6 +36,7 @@ pub(super) fn query_trend_series(
                     id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
                     inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
                     COALESCE(
+                        prior_saved_tok,
                         SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
                             PARTITION BY sess_hash
                             ORDER BY turn_idx ASC, id ASC
@@ -120,6 +121,7 @@ pub(super) fn query_trend_series(
                 id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
                 inner_ops_count, turns_saved, raw_bytes, out_bytes, ok,
                 COALESCE(
+                    prior_saved_tok,
                     SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
                         PARTITION BY sess_hash
                         ORDER BY turn_idx ASC, id ASC
@@ -183,8 +185,9 @@ pub(super) fn query_trend_series(
         "SELECT
             day_utc,
             CAST(strftime('%s', day_utc) AS INTEGER) * 1000,
+            COALESCE(SUM(CASE WHEN events_total > 0 THEN events_total ELSE cells_total END), 0),
             COALESCE(SUM(cells_total), 0),
-            COALESCE(SUM(cells_total - cells_ok), 0),
+            COALESCE(SUM(CASE WHEN events_total > 0 THEN MAX(0, events_total - events_ok) ELSE MAX(0, cells_total - cells_ok) END), 0),
             COALESCE(SUM(inner_ops_total), 0),
             COALESCE(SUM(MAX(0, raw_bytes_total - out_bytes_total) / 4), 0),
             COALESCE(SUM(replay_tok_saved), 0)
@@ -203,15 +206,16 @@ pub(super) fn query_trend_series(
                 r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
             ))
         })
     {
-        for (day, ts, cells, errs, ops, d_tok, r_tok) in rows.flatten() {
+        for (day, ts, calls, cells, errs, ops, d_tok, r_tok) in rows.flatten() {
             let e = by_day.entry(day).or_insert_with(|| DayAcc {
                 ts_ms: ts,
                 ..Default::default()
             });
-            e.calls = e.calls.saturating_add(cells);
+            e.calls = e.calls.saturating_add(calls);
             e.cells_total = e.cells_total.saturating_add(cells);
             e.errors = e.errors.saturating_add(errs);
             e.ops = e.ops.saturating_add(ops);
@@ -279,17 +283,37 @@ pub(super) fn query_errors_and_tips(
                     0
                 ) AS next_rec
             FROM telemetry_events
+        ),
+        filtered AS (
+            SELECT err_cat, err_sub, tip_emitted, next_rec
+            FROM with_next
+            {extra_fail}
+        ),
+        tip_ranked AS (
+            SELECT
+                err_cat,
+                err_sub,
+                tip_emitted,
+                ROW_NUMBER() OVER (
+                    PARTITION BY err_cat, err_sub
+                    ORDER BY COUNT(*) DESC, tip_emitted ASC
+                ) AS rn
+            FROM filtered
+            WHERE tip_emitted IS NOT NULL
+            GROUP BY err_cat, err_sub, tip_emitted
         )
         SELECT
-            err_cat,
-            err_sub,
+            f.err_cat,
+            f.err_sub,
             COUNT(*) AS cnt,
-            MAX(tip_emitted) AS sample_tip,
-            COALESCE(SUM(CASE WHEN next_rec = 1 THEN 1 ELSE 0 END), 0) AS rec_cnt
-        FROM with_next
-        {extra_fail}
-        GROUP BY err_cat, err_sub
-        ORDER BY cnt DESC, err_cat ASC, err_sub ASC
+            (
+                SELECT t.tip_emitted FROM tip_ranked t
+                WHERE t.err_cat = f.err_cat AND t.err_sub = f.err_sub AND t.rn = 1
+            ) AS modal_tip,
+            COALESCE(SUM(CASE WHEN f.next_rec = 1 THEN 1 ELSE 0 END), 0) AS rec_cnt
+        FROM filtered f
+        GROUP BY f.err_cat, f.err_sub
+        ORDER BY cnt DESC, f.err_cat ASC, f.err_sub ASC
         LIMIT 24;"
     );
 

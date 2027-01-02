@@ -446,19 +446,37 @@ pub(super) fn open_readonly_if_exists(db_path: &Path) -> Result<Option<Connectio
             )
         })?;
     }
-    if !db_path.is_file() {
-        return Ok(None);
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(Failure::invalid(format!(
+                    "Telemetry DB path is not a regular file: {}",
+                    db_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Failure::new(
+                Code::Io,
+                format!("Failed to inspect telemetry DB metadata: {e}"),
+                "Check REACH_HOME/state permissions.",
+            ));
+        }
     }
-    match Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(2500));
-            Ok(Some(conn))
-        }
-        Err(_) => Ok(None),
-    }
+    )
+    .map_err(|e| {
+        Failure::new(
+            Code::Io,
+            format!("Failed to open telemetry DB read-only: {e}"),
+            "Check REACH_HOME/state/telemetry.db integrity.",
+        )
+    })?;
+    let _ = conn.busy_timeout(Duration::from_millis(2500));
+    Ok(Some(conn))
 }
 
 pub(super) fn empty_param_matrix() -> BTreeMap<String, Vec<ParamMatrixRow>> {
@@ -635,7 +653,7 @@ pub(super) fn load_versions_and_profiles(
                    git_sha,
                    CAST(strftime('%s', day_utc) AS INTEGER) * 1000 AS first_ts,
                    CAST(strftime('%s', day_utc) AS INTEGER) * 1000 AS last_ts,
-                   cells_total AS ev_cnt,
+                   CASE WHEN events_total > 0 THEN events_total ELSE cells_total END AS ev_cnt,
                    cells_total AS cells_cnt
             FROM telemetry_daily_rollups
         )
@@ -702,8 +720,9 @@ pub(super) fn query_hero_for_range(
             SELECT
                 id, ts_ms, reach_version, profile_tag, agent_kind, outer_tool,
                 inner_ops_count, turns_saved, raw_bytes, out_bytes, shell_saved_bytes,
-                ok, recovered_prev,
+                ok, err_cat, recovered_prev,
                 COALESCE(
+                    prior_saved_tok,
                     SUM(MAX(0, raw_bytes - out_bytes) / 4) OVER (
                         PARTITION BY sess_hash
                         ORDER BY turn_idx ASC, id ASC
@@ -716,7 +735,12 @@ pub(super) fn query_hero_for_range(
         SELECT
             COUNT(*),
             COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1 ELSE 0 END), 0),
+            MAX(0, COALESCE(SUM(CASE
+                WHEN outer_tool IN ('Explore', 'Exec') AND ok = 1 THEN 1
+                WHEN outer_tool IN ('Wait', 'Cancel') AND ok = 0
+                     AND (inner_ops_count > 0 OR err_cat IN ('js_syntax', 'code_mode_runtime')) THEN -1
+                ELSE 0
+            END), 0)),
             COALESCE(SUM(inner_ops_count), 0),
             COALESCE(SUM(turns_saved), 0),
             COALESCE(SUM(raw_bytes), 0),
@@ -763,6 +787,9 @@ pub(super) fn query_hero_for_range(
 
     let ro_sql = format!(
         "SELECT
+            COALESCE(SUM(CASE WHEN events_total > 0 THEN events_total ELSE cells_total END), 0),
+            COALESCE(SUM(CASE WHEN events_total > 0 THEN MAX(0, events_total - events_ok) ELSE MAX(0, cells_total - cells_ok) END), 0),
+            COALESCE(SUM(recovered_1turn_total), 0),
             COALESCE(SUM(cells_total), 0),
             COALESCE(SUM(cells_ok), 0),
             COALESCE(SUM(inner_ops_total), 0),
@@ -784,21 +811,23 @@ pub(super) fn query_hero_for_range(
                 r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
                 r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+                r.get::<_, i64>(9).unwrap_or(0).max(0) as u64,
             ))
         })
     {
         hero.events_total = hero.events_total.saturating_add(ro.0);
-        hero.cells_total = hero.cells_total.saturating_add(ro.0);
-        hero.cells_ok = hero.cells_ok.saturating_add(ro.1);
-        hero.inner_ops_total = hero.inner_ops_total.saturating_add(ro.2);
-        hero.turns_saved = hero.turns_saved.saturating_add(ro.3);
-        hero.raw_bytes_total = hero.raw_bytes_total.saturating_add(ro.4);
-        hero.out_bytes_total = hero.out_bytes_total.saturating_add(ro.5);
+        hero.failed_events_total = hero.failed_events_total.saturating_add(ro.1);
+        hero.recovered_1turn_total = hero.recovered_1turn_total.saturating_add(ro.2);
+        hero.cells_total = hero.cells_total.saturating_add(ro.3);
+        hero.cells_ok = hero.cells_ok.saturating_add(ro.4).min(hero.cells_total);
+        hero.inner_ops_total = hero.inner_ops_total.saturating_add(ro.5);
+        hero.turns_saved = hero.turns_saved.saturating_add(ro.6);
+        hero.raw_bytes_total = hero.raw_bytes_total.saturating_add(ro.7);
+        hero.out_bytes_total = hero.out_bytes_total.saturating_add(ro.8);
         hero.context_replay_tokens_saved_floor =
-            hero.context_replay_tokens_saved_floor.saturating_add(ro.6);
-        hero.failed_events_total = hero
-            .failed_events_total
-            .saturating_add(ro.0.saturating_sub(ro.1));
+            hero.context_replay_tokens_saved_floor.saturating_add(ro.9);
     }
 
     // Op-level success rate from `telemetry_op_calls` joined to `telemetry_events`.

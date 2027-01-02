@@ -347,13 +347,24 @@ async function loadMetrics({ silent = false, fromPoll = false } = {}) {
   const epoch = store.authEpoch, seq = ++metricsSeq;
   try {
     const qStr = buildV2QueryString();
-    const cmpStr = buildV2CompareString();
-    const [m0, v2Query, v2Compare] = await Promise.all([
+    const [m0, v2Query] = await Promise.all([
       apiRequest("/api/metrics"),
       apiRequest(qStr ? `/api/metrics/query?${qStr}` : "/api/metrics/query").catch(() => null),
-      apiRequest(cmpStr ? `/api/metrics/compare?${cmpStr}` : "/api/metrics/compare").catch(() => null),
     ]);
     if (epoch !== store.authEpoch || seq !== metricsSeq) return;
+    if (v2Query && !store.telemetryV2.compareAutoSeeded) {
+      const vers = Array.isArray(v2Query.available_versions) ? v2Query.available_versions : [];
+      if (vers.length >= 2) {
+        store.telemetryV2.compareEnabled = true;
+        store.telemetryV2.compareAutoSeeded = true;
+      }
+    }
+    let v2Compare = null;
+    if (store.telemetryV2.compareEnabled) {
+      const cmpStr = buildV2CompareString();
+      v2Compare = await apiRequest(cmpStr ? `/api/metrics/compare?${cmpStr}` : "/api/metrics/compare").catch(() => null);
+      if (epoch !== store.authEpoch || seq !== metricsSeq) return;
+    }
     store.metrics = m0;
     if (v2Query) store.telemetryV2.query = v2Query;
     if (v2Compare) store.telemetryV2.compare = v2Compare;
@@ -546,6 +557,11 @@ export const actions = {
       store.metrics = res.metrics || null;
       store.telemetryV2.query = null;
       store.telemetryV2.compare = null;
+      store.telemetryV2.version = "all";
+      store.telemetryV2.verA = "";
+      store.telemetryV2.verB = "";
+      store.telemetryV2.compareEnabled = false;
+      store.telemetryV2.compareAutoSeeded = false;
       await loadMetrics({ silent: true, fromPoll: true });
       renderActiveTab({ fromPoll: true });
       showToast(t("指标已重置"), "ok");
