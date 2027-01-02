@@ -76,28 +76,54 @@ fn parse_request_prompt_mode(
         .ok_or(err_msg)
 }
 
+struct HeaderOrQuerySpec {
+    header_lower: &'static str,
+    query_key: &'static str,
+    dup_header_err: &'static str,
+    dup_query_err: &'static str,
+    header_err: &'static str,
+    query_err: &'static str,
+}
+
+fn extract_header_or_query<T>(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    spec: HeaderOrQuerySpec,
+    parse: fn(&str, &'static str) -> std::result::Result<Option<T>, &'static str>,
+) -> std::result::Result<Option<T>, &'static str> {
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
+    let mut header_values = headers.get_all(spec.header_lower).iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err(spec.dup_header_err);
+        }
+        let s = first.to_str().map_err(|_| spec.header_err)?;
+        return parse(s, spec.header_err);
+    }
+    if let Some(v) = extract_single_query_param(uri, spec.query_key, spec.dup_query_err, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| spec.query_err)?;
+        return parse(&decoded, spec.query_err);
+    }
+    Ok(None)
+}
+
 pub(super) fn extract_request_prompt_mode(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
-    const HEADER_ERR: &str = "Invalid X-Reach-Mode header; expected 'auto', 'code', or 'remote'";
-    const QUERY_ERR: &str = "Invalid mode query parameter; expected 'auto', 'code', or 'remote'";
-    const DUP_ERR: &str = "Duplicate mode query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
-
-    let mut header_values = headers.get_all("x-reach-mode").iter();
-    if let Some(first) = header_values.next() {
-        if header_values.next().is_some() {
-            return Err("Duplicate X-Reach-Mode header; provide at most one value");
-        }
-        let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        return parse_request_prompt_mode(s, HEADER_ERR);
-    }
-    if let Some(v) = extract_single_query_param(uri, "mode", DUP_ERR, KEY_ERR)? {
-        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-        return parse_request_prompt_mode(&decoded, QUERY_ERR);
-    }
-    Ok(None)
+    extract_header_or_query(
+        headers,
+        uri,
+        HeaderOrQuerySpec {
+            header_lower: "x-reach-mode",
+            query_key: "mode",
+            dup_header_err: "Duplicate X-Reach-Mode header; provide at most one value",
+            dup_query_err: "Duplicate mode query parameter; provide at most one value",
+            header_err: "Invalid X-Reach-Mode header; expected 'auto', 'code', or 'remote'",
+            query_err: "Invalid mode query parameter; expected 'auto', 'code', or 'remote'",
+        },
+        parse_request_prompt_mode,
+    )
 }
 
 fn parse_request_tool_surface(
@@ -120,26 +146,19 @@ pub(super) fn extract_request_tool_surface(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<crate::types::ToolSurface>, &'static str> {
-    const HEADER_ERR: &str =
-        "Invalid X-Reach-Surface header; expected 'auto', 'split', or 'unified'";
-    const QUERY_ERR: &str =
-        "Invalid surface query parameter; expected 'auto', 'split', or 'unified'";
-    const DUP_ERR: &str = "Duplicate surface query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
-
-    let mut header_values = headers.get_all("x-reach-surface").iter();
-    if let Some(first) = header_values.next() {
-        if header_values.next().is_some() {
-            return Err("Duplicate X-Reach-Surface header; provide at most one value");
-        }
-        let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        return parse_request_tool_surface(s, HEADER_ERR);
-    }
-    if let Some(v) = extract_single_query_param(uri, "surface", DUP_ERR, KEY_ERR)? {
-        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-        return parse_request_tool_surface(&decoded, QUERY_ERR);
-    }
-    Ok(None)
+    extract_header_or_query(
+        headers,
+        uri,
+        HeaderOrQuerySpec {
+            header_lower: "x-reach-surface",
+            query_key: "surface",
+            dup_header_err: "Duplicate X-Reach-Surface header; provide at most one value",
+            dup_query_err: "Duplicate surface query parameter; provide at most one value",
+            header_err: "Invalid X-Reach-Surface header; expected 'auto', 'split', or 'unified'",
+            query_err: "Invalid surface query parameter; expected 'auto', 'split', or 'unified'",
+        },
+        parse_request_tool_surface,
+    )
 }
 
 fn is_absolute_request_cwd(s: &str) -> bool {
@@ -196,26 +215,19 @@ pub(super) fn extract_request_default_cwd(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<std::path::PathBuf>, &'static str> {
-    const HEADER_ERR: &str =
-        "Invalid X-Reach-Cwd header; expected an absolute path, 'auto', or 'inherit'";
-    const QUERY_ERR: &str =
-        "Invalid cwd query parameter; expected an absolute path, 'auto', or 'inherit'";
-    const DUP_ERR: &str = "Duplicate cwd query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
-
-    let mut header_values = headers.get_all("x-reach-cwd").iter();
-    if let Some(first) = header_values.next() {
-        if header_values.next().is_some() {
-            return Err("Duplicate X-Reach-Cwd header; provide at most one value");
-        }
-        let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        return parse_request_default_cwd(s, HEADER_ERR);
-    }
-    if let Some(v) = extract_single_query_param(uri, "cwd", DUP_ERR, KEY_ERR)? {
-        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-        return parse_request_default_cwd(&decoded, QUERY_ERR);
-    }
-    Ok(None)
+    extract_header_or_query(
+        headers,
+        uri,
+        HeaderOrQuerySpec {
+            header_lower: "x-reach-cwd",
+            query_key: "cwd",
+            dup_header_err: "Duplicate X-Reach-Cwd header; provide at most one value",
+            dup_query_err: "Duplicate cwd query parameter; provide at most one value",
+            header_err: "Invalid X-Reach-Cwd header; expected an absolute path, 'auto', or 'inherit'",
+            query_err: "Invalid cwd query parameter; expected an absolute path, 'auto', or 'inherit'",
+        },
+        parse_request_default_cwd,
+    )
 }
 
 fn parse_request_max_output_tokens(
@@ -240,24 +252,19 @@ pub(super) fn extract_request_max_output_tokens(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<usize>, &'static str> {
-    const HEADER_ERR: &str = "Invalid X-Reach-Max-Output-Tokens header; expected 'auto' or an integer within allowed bounds";
-    const QUERY_ERR: &str = "Invalid max_output_tokens query parameter; expected 'auto' or an integer within allowed bounds";
-    const DUP_ERR: &str = "Duplicate max_output_tokens query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
-
-    let mut header_values = headers.get_all("x-reach-max-output-tokens").iter();
-    if let Some(first) = header_values.next() {
-        if header_values.next().is_some() {
-            return Err("Duplicate X-Reach-Max-Output-Tokens header; provide at most one value");
-        }
-        let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        return parse_request_max_output_tokens(s, HEADER_ERR);
-    }
-    if let Some(v) = extract_single_query_param(uri, "max_output_tokens", DUP_ERR, KEY_ERR)? {
-        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-        return parse_request_max_output_tokens(&decoded, QUERY_ERR);
-    }
-    Ok(None)
+    extract_header_or_query(
+        headers,
+        uri,
+        HeaderOrQuerySpec {
+            header_lower: "x-reach-max-output-tokens",
+            query_key: "max_output_tokens",
+            dup_header_err: "Duplicate X-Reach-Max-Output-Tokens header; provide at most one value",
+            dup_query_err: "Duplicate max_output_tokens query parameter; provide at most one value",
+            header_err: "Invalid X-Reach-Max-Output-Tokens header; expected 'auto' or an integer within allowed bounds",
+            query_err: "Invalid max_output_tokens query parameter; expected 'auto' or an integer within allowed bounds",
+        },
+        parse_request_max_output_tokens,
+    )
 }
 
 fn parse_request_call_limit_ms(
@@ -315,24 +322,19 @@ pub(super) fn extract_request_call_limit_ms(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<Option<super::deadline::HostDeadlinePolicy>>, &'static str> {
-    const HEADER_ERR: &str = "Invalid X-Reach-Call-Limit-Ms header; expected 'auto', 'off', or an integer 5001..=3600000";
-    const QUERY_ERR: &str = "Invalid call_limit_ms query parameter; expected 'auto', 'off', or an integer 5001..=3600000";
-    const DUP_ERR: &str = "Duplicate call_limit_ms query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
-
-    let mut header_values = headers.get_all("x-reach-call-limit-ms").iter();
-    if let Some(first) = header_values.next() {
-        if header_values.next().is_some() {
-            return Err("Duplicate X-Reach-Call-Limit-Ms header; provide at most one value");
-        }
-        let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        return parse_request_call_limit_ms(s, HEADER_ERR);
-    }
-    if let Some(v) = extract_single_query_param(uri, "call_limit_ms", DUP_ERR, KEY_ERR)? {
-        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-        return parse_request_call_limit_ms(&decoded, QUERY_ERR);
-    }
-    Ok(None)
+    extract_header_or_query(
+        headers,
+        uri,
+        HeaderOrQuerySpec {
+            header_lower: "x-reach-call-limit-ms",
+            query_key: "call_limit_ms",
+            dup_header_err: "Duplicate X-Reach-Call-Limit-Ms header; provide at most one value",
+            dup_query_err: "Duplicate call_limit_ms query parameter; provide at most one value",
+            header_err: "Invalid X-Reach-Call-Limit-Ms header; expected 'auto', 'off', or an integer 5001..=3600000",
+            query_err: "Invalid call_limit_ms query parameter; expected 'auto', 'off', or an integer 5001..=3600000",
+        },
+        parse_request_call_limit_ms,
+    )
 }
 
 fn extract_strict_query_param<'a>(

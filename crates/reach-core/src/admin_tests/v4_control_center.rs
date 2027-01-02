@@ -460,7 +460,7 @@ async fn service_restart_returns_202_and_invokes_test_hook() {
     let val: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(val["restarting"], true);
 
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -583,7 +583,7 @@ async fn service_upgrade_rollback_status_and_shared_lease_end_to_end() {
     assert_eq!(mid["status"]["phase"], "swapping");
 
     // Wait for test hook grace period to release lease.
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
 
     // With status still 'swapping' and no active lock/lease, stale_in_progress is surfaced.
     let (st, raw, _) =
@@ -600,7 +600,7 @@ async fn service_upgrade_rollback_status_and_shared_lease_end_to_end() {
     let rb_val: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(rb_val["rolling_back"], true);
     assert_eq!(rb_val["core_only"], true);
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
 
     // 6. Holding disk upgrade.lock blocks restart, upgrade, and rollback with 409.
@@ -805,7 +805,7 @@ async fn service_restart_coalesces_concurrent_requests_with_409_conflict() {
     let calls_hook = Arc::clone(&calls);
     let f = fixture_with_restart_hook(Arc::new(move || {
         calls_hook.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }));
     let (cookie, session, csrf) = login(&f).await;
     let host = f.admin_listen.to_string();
@@ -844,7 +844,7 @@ async fn service_restart_coalesces_concurrent_requests_with_409_conflict() {
     statuses.sort_by_key(|s| s.as_u16());
     assert_eq!(statuses, vec![StatusCode::ACCEPTED, StatusCode::CONFLICT]);
 
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 

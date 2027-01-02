@@ -1087,8 +1087,8 @@ mod tests {
 
     #[test]
     fn peer_add_list_remove_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("reach-connect-peer-cli-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
@@ -1172,7 +1172,8 @@ mod tests {
 
     #[test]
     fn run_init_writes_valid_configs_for_all_kinds_and_respects_force() {
-        let dir = std::env::temp_dir().join(format!("reach-connect-init-{}", std::process::id()));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
@@ -1197,8 +1198,8 @@ mod tests {
     #[test]
     fn run_init_writes_0600_and_refuses_symlink() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir =
-            std::env::temp_dir().join(format!("reach-connect-init-perms-{}", std::process::id()));
+        let _tmp_guard_3 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_3.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
@@ -1217,8 +1218,8 @@ mod tests {
 
     #[tokio::test]
     async fn join_force_failure_preserves_existing_credentials_and_rejects_reserved_names() {
-        let dir =
-            std::env::temp_dir().join(format!("reach-connect-join-stage-{}", std::process::id()));
+        let _tmp_guard_4 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_4.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();

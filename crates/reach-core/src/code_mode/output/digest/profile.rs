@@ -8,53 +8,53 @@ use super::chunks::build_chunks_for_kind;
 use super::{Chunk, DocKind};
 use serde_json::Value;
 
-pub(crate) const SIG_IN_FENCE: u8 = 1 << 0;
-pub(crate) const SIG_COMMENT: u8 = 1 << 1;
-pub(crate) const SIG_HARD_ERR: u8 = 1 << 2;
-pub(crate) const SIG_WARN: u8 = 1 << 3;
-pub(crate) const SIG_CHATTER: u8 = 1 << 4;
-pub(crate) const SIG_CODE_SYM: u8 = 1 << 5;
-pub(crate) const SIG_PIPE_ROW: u8 = 1 << 6;
-pub(crate) const SIG_ATX: u8 = 1 << 7;
+pub(in crate::code_mode) const SIG_IN_FENCE: u8 = 1 << 0;
+pub(in crate::code_mode) const SIG_COMMENT: u8 = 1 << 1;
+pub(in crate::code_mode) const SIG_HARD_ERR: u8 = 1 << 2;
+pub(in crate::code_mode) const SIG_WARN: u8 = 1 << 3;
+pub(in crate::code_mode) const SIG_CHATTER: u8 = 1 << 4;
+pub(in crate::code_mode) const SIG_CODE_SYM: u8 = 1 << 5;
+pub(in crate::code_mode) const SIG_PIPE_ROW: u8 = 1 << 6;
+pub(in crate::code_mode) const SIG_ATX: u8 = 1 << 7;
 
 const MAX_JSON_PARSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LineSpan {
-    pub(crate) byte_start: usize,
-    pub(crate) byte_end: usize,
-    pub(crate) content_end: usize,
+pub(in crate::code_mode) struct LineSpan {
+    pub(in crate::code_mode) byte_start: usize,
+    pub(in crate::code_mode) byte_end: usize,
+    pub(in crate::code_mode) content_end: usize,
 }
 
 impl LineSpan {
     #[inline]
-    pub(crate) fn as_str<'a>(&self, text: &'a str) -> &'a str {
+    pub(in crate::code_mode) fn as_str<'a>(&self, text: &'a str) -> &'a str {
         &text[self.byte_start..self.content_end]
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DocFenceSpan {
-    pub(crate) open_line: usize,
-    pub(crate) close_line: Option<usize>,
-    pub(crate) opening_text: String,
-    pub(crate) closing_text: String,
+pub(in crate::code_mode) struct DocFenceSpan {
+    pub(in crate::code_mode) open_line: usize,
+    pub(in crate::code_mode) close_line: Option<usize>,
+    pub(in crate::code_mode) opening_text: String,
+    pub(in crate::code_mode) closing_text: String,
 }
 
-pub(crate) struct DocProfile {
-    pub(crate) kind: DocKind,
-    pub(crate) byte_len: usize,
-    pub(crate) line_count: usize,
-    pub(crate) lines: Vec<LineSpan>,
-    pub(crate) line_signals: Vec<u8>,
-    pub(crate) fences: Option<Vec<DocFenceSpan>>,
-    pub(crate) chunks: Vec<Chunk>,
-    pub(crate) sub_chunks: Vec<Chunk>,
-    pub(crate) parsed_json: Option<Value>,
-    pub(crate) ndjson_bookends: Option<(Value, Value, usize)>,
+pub(in crate::code_mode) struct DocProfile {
+    pub(in crate::code_mode) kind: DocKind,
+    pub(in crate::code_mode) byte_len: usize,
+    pub(in crate::code_mode) line_count: usize,
+    pub(in crate::code_mode) lines: Vec<LineSpan>,
+    pub(in crate::code_mode) line_signals: Vec<u8>,
+    pub(in crate::code_mode) fences: Option<Vec<DocFenceSpan>>,
+    pub(in crate::code_mode) chunks: Vec<Chunk>,
+    pub(in crate::code_mode) sub_chunks: Vec<Chunk>,
+    pub(in crate::code_mode) parsed_json: Option<Value>,
+    pub(in crate::code_mode) ndjson_bookends: Option<(Value, Value, usize)>,
 }
 
-pub(crate) fn collect_line_spans(text: &str) -> Vec<LineSpan> {
+pub(in crate::code_mode) fn collect_line_spans(text: &str) -> Vec<LineSpan> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -77,7 +77,7 @@ pub(crate) fn collect_line_spans(text: &str) -> Vec<LineSpan> {
 }
 
 #[inline]
-pub(crate) fn is_source_comment_line(trimmed: &str) -> bool {
+pub(in crate::code_mode) fn is_source_comment_line(trimmed: &str) -> bool {
     trimmed.starts_with("//")
         || trimmed.starts_with("/*")
         || trimmed.starts_with("* ")
@@ -110,7 +110,7 @@ fn update_block_comment_state(trimmed: &str, in_block_comment: &mut bool) -> boo
     false
 }
 
-pub(crate) fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
+pub(in crate::code_mode) fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     let bytes = line.as_bytes();
     let mut indent = 0usize;
     while indent < bytes.len() && bytes[indent] == b' ' {
@@ -134,7 +134,7 @@ pub(crate) fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     (!title.is_empty()).then_some((hashes as u8, title))
 }
 
-pub(crate) fn is_horizontal_rule(trimmed: &str) -> bool {
+pub(in crate::code_mode) fn is_horizontal_rule(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
         return false;
     }
@@ -190,7 +190,7 @@ fn has_ident_after_kw(rest: &str, require_upper_or_delim: bool) -> bool {
     true
 }
 
-pub(crate) fn looks_like_code_symbol(line: &str) -> Option<&'static str> {
+pub(in crate::code_mode) fn looks_like_code_symbol(line: &str) -> Option<&'static str> {
     let bytes = line.as_bytes();
     let indent = bytes
         .iter()
@@ -201,8 +201,8 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> Option<&'static str> {
     }
     let tr = &line[indent..];
     let stripped = tr
-        .strip_prefix("pub(crate) ")
-        .or_else(|| tr.strip_prefix("pub(super) "))
+        .strip_prefix("pub(in crate::code_mode) ")
+        .or_else(|| tr.strip_prefix("pub(in crate::code_mode) "))
         .or_else(|| tr.strip_prefix("pub "))
         .or_else(|| tr.strip_prefix("export default "))
         .or_else(|| tr.strip_prefix("export "))
@@ -512,7 +512,11 @@ fn try_detect_json(
 }
 
 impl DocProfile {
-    pub(crate) fn analyze(text: &str, kind_hint: Option<&str>, build_chunks: bool) -> Self {
+    pub(in crate::code_mode) fn analyze(
+        text: &str,
+        kind_hint: Option<&str>,
+        build_chunks: bool,
+    ) -> Self {
         let lines = collect_line_spans(text);
         let line_count = lines.len();
         let byte_len = text.len();

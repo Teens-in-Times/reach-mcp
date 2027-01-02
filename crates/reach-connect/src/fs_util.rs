@@ -353,18 +353,9 @@ pub fn write_file_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-fs-util-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(_tag: &str) -> crate::tests::support::TestDir {
+        crate::tests::support::test_temp_dir()
     }
 
     #[test]

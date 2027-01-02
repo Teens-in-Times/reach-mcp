@@ -2,8 +2,7 @@
 //! cancellation, and lightweight `LiveTail` incremental delta / idle-stuck reporting.
 pub(crate) mod compact;
 pub(super) mod diag_fold;
-mod live_tail;
-pub(crate) mod milestone;
+pub(crate) mod live_tail;
 #[cfg(test)]
 mod tests;
 #[cfg(not(windows))]

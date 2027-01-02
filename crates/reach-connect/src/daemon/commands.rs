@@ -1,14 +1,14 @@
 //! Subcommand implementations for `reach-connect serve --background`, `stop`, and `status`.
 
-#[cfg(windows)]
-use super::{lock_files::write_shutdown_request, win_spawn};
 use super::{
+    append_daemon_log_line,
     lock_files::{
         is_lock_held, read_pid_file, remove_pid_file_if_matches_unlocked, write_reload_request,
     },
-    log_writer::append_daemon_log_line,
     process::{self, ProcessOwnership, check_process_ownership, is_connect_process_alive},
 };
+#[cfg(windows)]
+use super::{lock_files::write_shutdown_request, win_spawn};
 use crate::{
     home::ReachHome,
     sanitize::sanitize_tunnel_error,
@@ -421,24 +421,16 @@ pub fn cmd_status(home: &ReachHome) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static CMD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_home(tag: &str) -> ReachHome {
-        let seq = CMD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-daemon-cmd-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        ReachHome::new(dir)
+    fn temp_home(_tag: &str) -> (tempfile::TempDir, ReachHome) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = ReachHome::new(tmp.path().to_path_buf());
+        (tmp, home)
     }
 
     #[test]
     fn read_log_tail_sanitizes_sensitive_tokens() {
-        let home = temp_home("log-tail");
+        let (_tmp, home) = temp_home("log-tail");
         let log = home.connect_log_file();
         fs::create_dir_all(log.parent().unwrap()).unwrap();
         fs::write(
@@ -459,7 +451,7 @@ mod tests {
 
     #[test]
     fn read_log_tail_aligns_utf8_on_long_single_line_and_rejects_non_regular() {
-        let home = temp_home("log-tail-utf8");
+        let (_tmp, home) = temp_home("log-tail-utf8");
         let log = home.connect_log_file();
         fs::create_dir_all(log.parent().unwrap()).unwrap();
         // 30,000 * 3 bytes = 90,000 bytes > 64 KiB LOG_TAIL_MAX_BYTES; 90000 - 65536 = 24464,
@@ -483,7 +475,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn cmd_stop_does_not_kill_unlocked_process() {
-        let home = temp_home("stop-unlocked");
+        let (_tmp, home) = temp_home("stop-unlocked");
         let pid_file = home.connect_pid_file();
         // Write our own PID with NO daemon lock held; cmd_stop must NOT send SIGTERM to self.
         let my_pid = std::process::id();

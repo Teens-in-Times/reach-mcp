@@ -1,7 +1,6 @@
 pub(crate) mod friction_filter;
 pub(crate) mod telemetry;
 pub mod telemetry_db;
-pub(crate) mod telemetry_persist;
 pub mod telemetry_query;
 pub mod telemetry_v2;
 
@@ -196,7 +195,7 @@ impl Audit {
         Self::open_with_full_options(
             state,
             ROTATE_BYTES,
-            telemetry_persist::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
+            telemetry::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
             telemetry_mode,
             telemetry_db::RetentionLimits::default(),
         )
@@ -204,11 +203,7 @@ impl Audit {
 
     #[cfg(test)]
     pub(crate) fn open_with_limit(state: &Path, limit: u64) -> Result<Self> {
-        Self::open_with_options(
-            state,
-            limit,
-            telemetry_persist::DEFAULT_TELEMETRY_FLUSH_INTERVAL,
-        )
+        Self::open_with_options(state, limit, telemetry::DEFAULT_TELEMETRY_FLUSH_INTERVAL)
     }
 
     #[cfg(test)]
@@ -244,7 +239,7 @@ impl Audit {
         let mut writer = Writer::open(state.join("audit.jsonl"), limit)?;
         let telemetry_path = state.join("telemetry.json");
         let telemetry = Arc::new(if effective_mode.is_enabled() {
-            telemetry_persist::load_or_new(&telemetry_path)
+            telemetry::load_or_new(&telemetry_path)
         } else {
             Telemetry::new()
         });
@@ -279,7 +274,7 @@ impl Audit {
                                     AuditMsg::Flush(done) => {
                                         writer.flush();
                                         if persist_json {
-                                            let _ = telemetry_persist::flush_if_dirty(
+                                            let _ = telemetry::flush_if_dirty(
                                                 &telemetry_for_worker,
                                                 &telemetry_path,
                                             );
@@ -290,7 +285,7 @@ impl Audit {
                                     }
                                     AuditMsg::ResetTelemetry(done) => {
                                         if persist_json {
-                                            let _ = telemetry_persist::write_current_snapshot(
+                                            let _ = telemetry::write_current_snapshot(
                                                 &telemetry_for_worker,
                                                 &telemetry_path,
                                             );
@@ -314,7 +309,7 @@ impl Audit {
                             }
                             writer.flush();
                             if !stop && persist_json && last_tel_flush.elapsed() >= flush_period {
-                                let _ = telemetry_persist::flush_if_dirty(
+                                let _ = telemetry::flush_if_dirty(
                                     &telemetry_for_worker,
                                     &telemetry_path,
                                 );
@@ -323,7 +318,7 @@ impl Audit {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if persist_json {
-                                let _ = telemetry_persist::flush_if_dirty(
+                                let _ = telemetry::flush_if_dirty(
                                     &telemetry_for_worker,
                                     &telemetry_path,
                                 );
@@ -335,8 +330,7 @@ impl Audit {
                 }
                 writer.flush();
                 if persist_json {
-                    let _ =
-                        telemetry_persist::flush_if_dirty(&telemetry_for_worker, &telemetry_path);
+                    let _ = telemetry::flush_if_dirty(&telemetry_for_worker, &telemetry_path);
                 }
             })?;
         Ok(Self {

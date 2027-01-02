@@ -16,16 +16,16 @@ const EXACT_PHRASE_BONUS: f64 = 2.0;
 const BOILERPLATE_PENALTY: f64 = 0.65;
 const DEFAULT_TOP_K: usize = 8;
 const DEFAULT_BM25_TOTAL_BUDGET: usize = 16 * 1024;
-pub(crate) const FENCE_CLOSE_SLACK: usize = 1_500;
+pub(in crate::code_mode) const FENCE_CLOSE_SLACK: usize = 1_500;
 
-pub(crate) const STOPWORDS: &[&str] = &[
+pub(in crate::code_mode) const STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "how", "what",
     "does", "into", "your", "have", "can", "not", "use", "using", "about", "when", "where",
     "which", "but", "all", "any", "its", "our", "out",
 ];
 
 #[inline]
-pub(crate) fn is_cjk_char(ch: char) -> bool {
+pub(in crate::code_mode) fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
         0x1100..=0x11FF
@@ -103,7 +103,7 @@ fn emit_seg_subparts<F: FnMut(&str)>(seg: &str, trimmed: &str, seg_low: &str, em
     }
 }
 
-pub(crate) fn for_each_ident_part<F: FnMut(&str)>(raw_ident: &str, mut emit: F) {
+pub(in crate::code_mode) fn for_each_ident_part<F: FnMut(&str)>(raw_ident: &str, mut emit: F) {
     let trimmed = raw_ident.trim_matches('_');
     if trimmed.len() < 2 {
         return;
@@ -159,7 +159,7 @@ pub(crate) fn for_each_ident_part<F: FnMut(&str)>(raw_ident: &str, mut emit: F) 
 }
 
 /// Zero-allocation CJK 1-gram, 2-gram, and contiguous run (`3..=16` chars) emitter.
-pub(crate) fn for_each_cjk_ngram<'a, F: FnMut(&'a str)>(run: &'a str, mut emit: F) {
+pub(in crate::code_mode) fn for_each_cjk_ngram<'a, F: FnMut(&'a str)>(run: &'a str, mut emit: F) {
     let mut char_cnt = 0usize;
     for (idx, ch) in run.char_indices() {
         char_cnt += 1;
@@ -182,7 +182,7 @@ pub(crate) fn for_each_cjk_ngram<'a, F: FnMut(&'a str)>(run: &'a str, mut emit: 
 }
 
 /// Stream every token in `text` to `emit` without allocating per-document HashMaps.
-pub(crate) fn for_each_token<F: FnMut(&str)>(text: &str, mut emit: F) {
+pub(in crate::code_mode) fn for_each_token<F: FnMut(&str)>(text: &str, mut emit: F) {
     if text.is_ascii() {
         let bytes = text.as_bytes();
         let mut i = 0usize;
@@ -247,7 +247,7 @@ pub(crate) fn for_each_token<F: FnMut(&str)>(text: &str, mut emit: F) {
     }
 }
 
-pub(crate) fn extract_query_terms(query: &str) -> Vec<String> {
+pub(in crate::code_mode) fn extract_query_terms(query: &str) -> Vec<String> {
     let mut raw_terms: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for_each_token(query, |tok| {
@@ -357,7 +357,7 @@ fn fence_open_after(fences: &[DocFenceSpan], line_idx: usize) -> Option<&DocFenc
 }
 
 #[cfg(test)]
-pub(crate) fn settle_fence_bounds(
+pub(in crate::code_mode) fn settle_fence_bounds(
     text: &str,
     lines: &[LineSpan],
     lo: usize,
@@ -469,15 +469,15 @@ fn settle_fence_bounds_indexed(
 /// Center a window around the highest-scoring `±3` line cluster inside `chunk`, expand to natural
 /// paragraph bounds and `target_bytes`, settle CommonMark fences via [`settle_fence_bounds`],
 /// and synthesize fence wrappers if the match itself sits inside an oversized fenced block.
-pub(crate) struct SnippetQueryOpts<'a> {
-    pub(crate) terms: &'a [String],
-    pub(crate) q_low: &'a str,
-    pub(crate) target_bytes: usize,
-    pub(crate) hard_cap_bytes: usize,
-    pub(crate) extra_context: usize,
+pub(in crate::code_mode) struct SnippetQueryOpts<'a> {
+    pub(in crate::code_mode) terms: &'a [String],
+    pub(in crate::code_mode) q_low: &'a str,
+    pub(in crate::code_mode) target_bytes: usize,
+    pub(in crate::code_mode) hard_cap_bytes: usize,
+    pub(in crate::code_mode) extra_context: usize,
 }
 
-pub(crate) fn centered_snippet_with_bounds(
+pub(in crate::code_mode) fn centered_snippet_with_bounds(
     text: &str,
     lines: &[LineSpan],
     fences: Option<&[DocFenceSpan]>,
@@ -759,17 +759,20 @@ fn render_fence_balanced_span(
     }
 }
 
-pub(crate) struct Bm25QueryParams<'a> {
-    pub(crate) query: &'a str,
-    pub(crate) offset: usize,
-    pub(crate) limit: Option<usize>,
-    pub(crate) context: usize,
-    pub(crate) max_bytes: usize,
+pub(in crate::code_mode) struct Bm25QueryParams<'a> {
+    pub(in crate::code_mode) query: &'a str,
+    pub(in crate::code_mode) offset: usize,
+    pub(in crate::code_mode) limit: Option<usize>,
+    pub(in crate::code_mode) context: usize,
+    pub(in crate::code_mode) max_bytes: usize,
 }
 
 /// Execute sparse query-only BM25 retrieval over `text`, returning fence-balanced centered
 /// snippets annotated with `[in: <breadcrumb> (Ls-e)]` headers in natural document order.
-pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<String, String> {
+pub(in crate::code_mode) fn bm25_query(
+    text: &str,
+    params: &Bm25QueryParams<'_>,
+) -> Result<String, String> {
     let q_trimmed = params.query.trim();
     if q_trimmed.is_empty() {
         return Err("load() option `query` must be a non-empty string".to_owned());
@@ -787,7 +790,7 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
     bm25_query_with_profile(text, &profile, params)
 }
 
-pub(crate) fn bm25_query_with_profile(
+pub(in crate::code_mode) fn bm25_query_with_profile(
     text: &str,
     profile: &DocProfile,
     params: &Bm25QueryParams<'_>,

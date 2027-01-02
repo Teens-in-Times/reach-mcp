@@ -789,7 +789,8 @@ mod tests {
 
     #[test]
     fn normalize_cli_path_for_config_resolves_cwd_files_when_config_dir_differs() {
-        let root = std::env::temp_dir().join(format!("reach-peer-cli-norm-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let root = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&root);
         let cwd_dir = root.join("work");
         let cfg_dir = root.join("etc").join("reach");
@@ -847,7 +848,8 @@ mod tests {
 
     #[test]
     fn peer_add_v2_policy_and_revoke_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("reach-peer-v2-cli-{}", std::process::id()));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();

@@ -774,7 +774,8 @@ mod tests {
 
     #[test]
     fn relay_config_file_and_cli_override_work() {
-        let dir = std::env::temp_dir().join(format!("reach-relay-cfg-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("relay.json");
@@ -826,7 +827,8 @@ mod tests {
 
     #[test]
     fn relay_init_check_invite_lifecycle() {
-        let dir = std::env::temp_dir().join(format!("reach-relay-ops-{}", std::process::id()));
+        let _tmp_guard_2 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_2.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         run_init(
             &dir,

@@ -9,12 +9,14 @@
 
 pub mod env;
 pub mod hand;
+pub mod http;
 pub mod poll;
 pub mod proc_fixture;
 pub mod workspace;
 
 pub use env::ScopedEnvGuard;
 pub use hand::{ExecFailure, HandFixture, PrincipalSpec, cell_text, extract_spill_key, sha256_hex};
+pub use http::{extract_tool_text, mcp_call_tool, mcp_rpc, mcp_rpc_with_headers};
 pub use poll::{
     DEFAULT_READY_LINE, poll_until, poll_until_async, poll_until_bool, release_proc_gate,
     wait_proc_ready,

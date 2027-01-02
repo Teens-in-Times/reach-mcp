@@ -69,7 +69,7 @@ impl SpillDecodedCache {
         }
     }
 
-    pub(crate) fn full_doc_profile(&self, text: &str) -> Arc<DocProfile> {
+    pub(in crate::code_mode) fn full_doc_profile(&self, text: &str) -> Arc<DocProfile> {
         Arc::clone(
             self.full_profile
                 .get_or_init(|| Arc::new(DocProfile::analyze(text, None, true))),

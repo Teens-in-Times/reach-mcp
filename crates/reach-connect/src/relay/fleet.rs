@@ -1323,7 +1323,8 @@ mod tests {
 
     #[test]
     fn fleet_lease_key_persists_and_reloads_atomically() {
-        let dir = std::env::temp_dir().join(format!("reach-fleet-key-{}", std::process::id()));
+        let _tmp_guard_1 = tempfile::tempdir().unwrap();
+        let dir = _tmp_guard_1.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
         let key_path = dir.join("fleet-lease.key");
 

@@ -19,7 +19,7 @@ const BM25_SUBCHUNK_MIN_LINES: usize = 16;
 const BM25_SUBCHUNK_MAX_LINES: usize = 35;
 const LONG_SINGLE_LINE_SUBCHUNK_BYTES: usize = 1600;
 
-pub(crate) fn is_boilerplate_heading(raw_heading: &str) -> bool {
+pub(in crate::code_mode) fn is_boilerplate_heading(raw_heading: &str) -> bool {
     let cleaned = strip_inline_markdown_links(raw_heading);
     let norm: String = cleaned
         .trim_matches(|c: char| !c.is_alphanumeric())
@@ -66,7 +66,7 @@ fn find_balanced_closing(s: &str, open_ch: u8, close_ch: u8) -> Option<usize> {
 
 /// Strip inline Markdown links `[label](url)` -> `label` (supporting nested brackets in labels
 /// and balanced parentheses in URLs such as Wikipedia links) and remove anchor pilcrows.
-pub(crate) fn strip_inline_markdown_links(s: &str) -> String {
+pub(in crate::code_mode) fn strip_inline_markdown_links(s: &str) -> String {
     let s = if s.len() > MAX_INLINE_LINK_SCAN_BYTES {
         &s[..floor_char_boundary(s, MAX_INLINE_LINK_SCAN_BYTES)]
     } else {
@@ -143,7 +143,7 @@ fn is_noisy_preview_line(tr: &str) -> bool {
     )
 }
 
-pub(crate) fn extract_preview(
+pub(in crate::code_mode) fn extract_preview(
     text: &str,
     lines: &[LineSpan],
     signals: &[u8],
@@ -182,7 +182,7 @@ pub(crate) fn extract_preview(
     String::new()
 }
 
-pub(crate) fn build_chunks_for_kind(
+pub(in crate::code_mode) fn build_chunks_for_kind(
     text: &str,
     kind: DocKind,
     lines: &[LineSpan],
@@ -554,7 +554,7 @@ fn split_long_single_line_chunk(
 /// Second-level chunk splitting for BM25: splits chunks spanning >= 35 lines at non-fenced
 /// blank lines (when `sub_len >= 16`) or every 35 lines, and splits giant single-line payloads
 /// (e.g. minified JSON/JS) on UTF-8 byte windows so mid-line matches are retrievable.
-pub(crate) fn split_for_bm25(
+pub(in crate::code_mode) fn split_for_bm25(
     text: &str,
     lines: &[LineSpan],
     signals: &[u8],

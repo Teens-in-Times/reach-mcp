@@ -1,5 +1,5 @@
 use super::*;
-use crate::audit::telemetry_persist;
+use crate::audit::telemetry as telemetry_persist;
 use crate::code_mode::CellStageTracker;
 use crate::operation::OperationKind;
 use crate::process::LiveTail;

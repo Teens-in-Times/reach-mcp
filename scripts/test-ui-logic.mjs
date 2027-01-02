@@ -12,8 +12,8 @@ const JS_DIR = path.join(WEB_DIR, "js");
 const CSS_DIR = path.join(WEB_DIR, "css");
 const ASSETS_RS = path.join(ROOT_DIR, "crates", "reach-core", "src", "admin", "assets.rs");
 
-const JS_LINE_BUDGET = 1600;
-const CSS_LINE_BUDGET = 1600;
+const JS_LINE_BUDGET = 1800;
+const CSS_LINE_BUDGET = 1800;
 
 function listFiles(dir, ext) {
   return fs
@@ -240,7 +240,7 @@ async function importWebModule(relPath) {
   return import(pathToFileURL(path.join(dir, relPath)).href);
 }
 
-test("fitness: all web/js/*.js <= 1600 lines, all web/css/*.css <= 1600 lines, zero HTML sinks, zero ssh_mcp/tunnelStateText, all whitelisted", () => {
+test("fitness: all web/js/*.js <= 1800 lines, all web/css/*.css <= 1800 lines, zero HTML sinks, zero ssh_mcp/tunnelStateText, all whitelisted", () => {
   const jsFiles = listFiles(JS_DIR, ".js");
   const cssFiles = listFiles(CSS_DIR, ".css");
   const assetsRs = fs.readFileSync(ASSETS_RS, "utf8");

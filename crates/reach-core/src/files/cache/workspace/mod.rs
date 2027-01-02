@@ -10,8 +10,6 @@ pub mod watcher_unix;
 #[cfg(windows)]
 pub mod watcher_win;
 #[cfg(windows)]
-mod watcher_win_parse;
-#[cfg(windows)]
 mod win_fs;
 
 #[cfg(not(windows))]

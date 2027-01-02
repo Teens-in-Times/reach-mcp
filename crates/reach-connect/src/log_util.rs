@@ -259,23 +259,17 @@ pub fn log_error(component: &str, msg: &str) {
     emit("ERROR", component, msg);
 }
 
+/// Best-effort helper to append an internal daemon event line using [`RotatingLogWriter`].
+pub fn append_daemon_log_line(log_path: &Path, line: &str) {
+    if let Ok(mut writer) = RotatingLogWriter::open(log_path, DEFAULT_LOG_MAX_BYTES) {
+        let _ = writer.write_line(line);
+        let _ = writer.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reach-connect-log-util-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn utc_timestamp_has_iso8601_shape() {
@@ -288,16 +282,58 @@ mod tests {
 
     #[test]
     fn rotating_writer_rolls_over_at_max_bytes() {
-        let dir = temp_dir("roll");
-        let log = dir.join("connect.log");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("connect.log");
         let mut w = RotatingLogWriter::open(&log, 48).unwrap();
         w.write_line("line-1-aaaaaaaaaaaaaaaaaaaa").unwrap();
         w.write_line("line-2-bbbbbbbbbbbbbbbbbbbb").unwrap();
         w.write_line("line-3-cccccccc").unwrap();
         w.flush().unwrap();
-        assert!(dir.join("connect.log.1").is_file());
+        assert!(dir.path().join("connect.log.1").is_file());
         let active = fs::read_to_string(&log).unwrap();
         assert!(active.contains("line-3-cccccccc"));
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_log_appends_without_truncating_and_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("connect.log");
+        {
+            let mut f = open_rotating_log_append(&log, 64).unwrap();
+            writeln!(f, "line-one").unwrap();
+        }
+        {
+            let mut f = open_rotating_log_append(&log, 64).unwrap();
+            writeln!(f, "line-two").unwrap();
+        }
+        let body = fs::read_to_string(&log).unwrap();
+        assert!(body.contains("line-one") && body.contains("line-two"));
+
+        {
+            let mut f = open_rotating_log_append(&log, 64).unwrap();
+            writeln!(f, "{}", "x".repeat(80)).unwrap();
+        }
+        {
+            let mut f = open_rotating_log_append(&log, 64).unwrap();
+            writeln!(f, "after-rotate").unwrap();
+        }
+        assert!(dir.path().join("connect.log.1").is_file());
+        let rotated = fs::read_to_string(&log).unwrap();
+        assert!(rotated.contains("after-rotate") && !rotated.contains("line-one"));
+        append_daemon_log_line(&log, "daemon-banner");
+        assert!(fs::read_to_string(&log).unwrap().contains("daemon-banner"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rotating_log_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.log");
+        fs::write(&target, "secret").unwrap();
+        let link = dir.path().join("connect.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_rotating_log_append(&link, 1024).is_err());
+        assert!(RotatingLogWriter::open(&link, 1024).is_err());
     }
 }

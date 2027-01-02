@@ -59,7 +59,7 @@ fn spill_section_footer(
 /// Applies 7-class semantic distillation (JSON skeleton, BuildLog error blocks, Diff/Code/Markdown
 /// outline, Table sample) whenever `spill_key` is present and the section has sufficient budget,
 /// falling back seamlessly to `truncate_head_tail` for `DocKind::Flat` or tight budgets.
-pub(crate) fn render_spilled_section(
+pub(in crate::code_mode) fn render_spilled_section(
     text: &str,
     max_bytes: usize,
     spill_key: Option<&str>,
@@ -125,7 +125,7 @@ pub(crate) fn render_spilled_section(
 /// Preserves exact `truncate_head_tail` behavior when `spill_key` is `None`, budget is tiny,
 /// or document is `DocKind::Flat` (preserving `starts_with(HEAD)` and `ends_with(TAIL)` invariants).
 #[cfg(test)]
-pub(crate) fn render_spilled_with_digest(
+pub(in crate::code_mode) fn render_spilled_with_digest(
     text: &str,
     max_bytes: usize,
     spill_key: Option<&str>,
@@ -136,7 +136,7 @@ pub(crate) fn render_spilled_with_digest(
 
 /// Entry point called by `render_collected` that reuses a pre-analyzed `DocProfile` across
 /// wire-cap convergence iterations so `DocProfile::analyze` executes at most once per cell drain.
-pub(crate) fn render_spilled_with_profile(
+pub(in crate::code_mode) fn render_spilled_with_profile(
     text: &str,
     max_bytes: usize,
     spill_key: Option<&str>,
@@ -211,7 +211,12 @@ fn format_json_str_preview(s: &str) -> String {
     }
 }
 
-pub(crate) fn json_skeleton(val: &Value, depth: usize, indent: usize, out: &mut String) {
+pub(in crate::code_mode) fn json_skeleton(
+    val: &Value,
+    depth: usize,
+    indent: usize,
+    out: &mut String,
+) {
     let pad = "  ".repeat(indent);
     match val {
         Value::Null => out.push_str("null"),
@@ -754,7 +759,7 @@ fn sanitize_map_label(s: &str) -> String {
     s.trim_start_matches(['`', '~']).trim().to_owned()
 }
 
-pub(crate) fn format_chunk_outline_line(chunk: &Chunk) -> String {
+pub(in crate::code_mode) fn format_chunk_outline_line(chunk: &Chunk) -> String {
     let indent = if chunk.level > 1 {
         "  ".repeat((chunk.level as usize - 1).min(4))
     } else {
@@ -786,7 +791,10 @@ pub(crate) fn format_chunk_outline_line(chunk: &Chunk) -> String {
     }
 }
 
-pub(crate) fn render_structure_map_only(profile: &DocProfile, budget: usize) -> String {
+pub(in crate::code_mode) fn render_structure_map_only(
+    profile: &DocProfile,
+    budget: usize,
+) -> String {
     let primary: Vec<&Chunk> = profile
         .chunks
         .iter()

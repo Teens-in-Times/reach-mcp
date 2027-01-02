@@ -3,7 +3,7 @@ mod cache;
 mod edit;
 mod read;
 #[cfg(test)]
-pub(crate) use read::media::path_to_file_uri;
+pub(crate) use read::path_to_file_uri;
 pub(crate) mod search;
 #[cfg(test)]
 mod tests;
