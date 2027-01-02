@@ -99,7 +99,7 @@ pub(crate) fn cmd_rollback(
                     // and if probing also fails, conservatively strip v0.5 optional keys (saving
                     // `.v05.bak`) so `< 0.5.0` `#[serde(deny_unknown_fields)]` cannot prevent startup.
                     helpers::query_binary_version(&dir.join(archive::primary_bin_rel()))
-                        .is_none_or(|v| reach_core::ops::upgrade::is_version_pre_v05(&v))
+                        .is_none_or(|v| reach_core::ops::upgrade::is_version_pre_v05_or_unknown(&v))
                 };
             if target_pre_v05 {
                 reach_core::ops::upgrade::strip_v05_optional_keys_for_rollback(home, config_path)?;

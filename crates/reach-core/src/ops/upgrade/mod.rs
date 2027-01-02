@@ -58,6 +58,11 @@ pub fn is_version_pre_v05(version: &str) -> bool {
     matches!(parse_major_minor(version), Some((0, minor)) if minor < 5)
 }
 
+/// Fail-safe version predicate: true iff `version` is prior to `0.5.0` OR cannot be parsed as semver.
+pub fn is_version_pre_v05_or_unknown(version: &str) -> bool {
+    parse_major_minor(version).is_none_or(|(major, minor)| major == 0 && minor < 5)
+}
+
 fn reject_if_symlink_or_non_regular(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -386,6 +391,11 @@ mod tests {
         assert!(!is_version_pre_v05("0.6.0"));
         assert!(!is_version_pre_v05("1.0.0"));
         assert!(!is_version_pre_v05("unknown"));
+        assert!(is_version_pre_v05_or_unknown("0.4.13"));
+        assert!(is_version_pre_v05_or_unknown("unknown"));
+        assert!(is_version_pre_v05_or_unknown("reach dev"));
+        assert!(!is_version_pre_v05_or_unknown("0.5.0"));
+        assert!(!is_version_pre_v05_or_unknown("1.0.0"));
     }
 
     #[test]

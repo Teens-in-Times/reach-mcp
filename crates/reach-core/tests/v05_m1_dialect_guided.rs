@@ -835,4 +835,100 @@ fn guided_exceeding_byte_budget_auto_downgrades_to_lean_and_clamps_null_aliases(
     )
     .expect("Write with overwrite:null and double-null cwd/workdir must decode cleanly");
     assert!(matches!(w_ok, Operation::Write(_)));
+
+    // ClaudeCode `Shell.timeout < 100` hint recommends native `timeout`, not `timeout_ms`.
+    let claude_tmo_err = Operation::decode_with_stats_for_dialect(
+        "Shell",
+        DialectKind::ClaudeCode,
+        json!({ "command": "echo hi", "timeout": 30 }),
+    )
+    .expect_err("timeout < 100 must fail");
+    assert!(
+        claude_tmo_err.message.contains("via `timeout`")
+            && !claude_tmo_err.message.contains("`timeout_ms`"),
+        "ClaudeCode shell timeout error must project native `timeout`: {}",
+        claude_tmo_err.message
+    );
+
+    // Antigravity `start_line: 0` + `end_line: 10` error names `start_line`, not `offset`.
+    let agy_zero_err = Operation::decode_with_stats_for_dialect(
+        "Read",
+        DialectKind::Antigravity,
+        json!({ "path": "a.rs", "start_line": 0, "end_line": 10 }),
+    )
+    .expect_err("start_line:0 + end_line:10 must fail");
+    assert!(
+        agy_zero_err.message.contains("`start_line`") && !agy_zero_err.message.contains("`offset`"),
+        "Antigravity Read error must project `start_line`: {}",
+        agy_zero_err.message
+    );
+}
+
+#[tokio::test]
+async fn claude_ls_file_path_alias_and_codex_outer_unknown_field_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let sub = work.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("note.txt"), "hello\n").unwrap();
+
+    let home = ReachHome::new(dir.path().join("home"));
+    fs::create_dir_all(home.root()).unwrap();
+    let mut cfg = Config::for_home(&home, work.clone());
+    cfg.advanced.dialect = DialectSetting::Auto;
+    let mut store = Store::default();
+    let (cid, tok) = store.issue("dev", "dev", vec!["*".into()], None).unwrap();
+    store.credentials.get_mut(&cid).unwrap().roots = vec![work.clone()];
+    store.save(&cfg.auth_file).unwrap();
+
+    let mut hand = Hand::open(cfg).unwrap();
+    hand.code_mode = Arc::new(CodeMode::with_worker_exe(std::path::PathBuf::from(env!(
+        "CARGO_BIN_EXE_reach"
+    ))));
+    let app = reach_core::http::router(hand, CancellationToken::new());
+
+    // 1. ClaudeCode `tools.ls({ file_path: "sub" })` must not inject conflicting `path: "."`.
+    let (st_ls, body_ls) = mcp_call(
+        &app,
+        "/mcp?surface=unified",
+        &tok,
+        &[("X-Reach-Dialect", "claude_code")],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": { "code": "return await tools.ls({ file_path: 'sub' });" }
+        }),
+    )
+    .await;
+    assert_eq!(st_ls, StatusCode::OK);
+    assert_ne!(body_ls["result"]["isError"], json!(true), "{body_ls}");
+    let ls_txt = body_ls["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(ls_txt.contains("note.txt"), "{ls_txt}");
+
+    // 2. Codex outer unknown field `workdr` projects both expected fields and `Did you mean 'workdir'?`.
+    let (st_bad, body_bad) = mcp_call(
+        &app,
+        "/mcp?surface=unified",
+        &tok,
+        &[("X-Reach-Dialect", "codex")],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": { "code": "return 1;", "workdr": "sub" }
+        }),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::OK);
+    assert_eq!(body_bad["result"]["isError"], json!(true), "{body_bad}");
+    let bad_txt = body_bad["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bad_txt.contains("Did you mean 'workdir'?")
+            && bad_txt.contains("`workdir`")
+            && !bad_txt.contains("`cwd`"),
+        "Codex outer unknown field must project `workdir` without leaking `cwd`: {bad_txt}"
+    );
 }

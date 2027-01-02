@@ -749,3 +749,48 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
     ));
     assert!(!stop_rb_called);
 }
+
+#[test]
+fn rollback_post_restore_error_restores_live_binaries_and_rollback_slot() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+    let bin = super::archive::primary_bin_rel();
+    fs::write(install_dir.join(bin), b"v04-reach").expect("seed v0.4");
+
+    let zip_v05 = tmp.path().join("v05.zip");
+    build_test_zip(&zip_v05, &[(bin, b"v05-reach")]);
+    execute_upgrade_transaction(
+        &install_dir,
+        &zip_v05,
+        "v0.5.0",
+        true,
+        || Ok(()),
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect("upgrade to v0.5");
+
+    let Err(err) = execute_rollback_transaction(
+        &install_dir,
+        true,
+        |_| Ok(()),
+        |_, _, _| anyhow::bail!("simulated v0.5 strip lock timeout"),
+    ) else {
+        panic!("post_restore failure must abort rollback");
+    };
+    assert!(
+        err.to_string()
+            .contains("simulated v0.5 strip lock timeout")
+    );
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("live binary restored"),
+        b"v05-reach",
+        "live v0.5 binary must be restored on post_restore failure"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(ROLLBACK_DIR_NAME).join(bin)).expect("rollback slot intact"),
+        b"v04-reach",
+        "rollback slot binary must remain intact for retry"
+    );
+}

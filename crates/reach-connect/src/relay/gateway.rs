@@ -2019,7 +2019,7 @@ Content-Length: 2\r\n\r\n";
         // BEFORE dialing the first peer so Bob's Bearer token can never reach Evil!
         let mut pipe = TcpStream::connect(gw_addr).await.unwrap();
         pipe.write_all(
-            b"GET /peers/evil/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /peers/bob/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer bob-top-secret\r\nContent-Length: 2\r\n\r\n",
+            b"GET /peers/evil/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /peers/bob/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer bob-top-secret\r\nContent-Length: 2\r\n\r\n{}",
         )
         .await
         .unwrap();
@@ -2249,7 +2249,7 @@ Content-Length: 2\r\n\r\n";
         let mut c_slow = TcpStream::connect(gw_addr).await.unwrap();
         c_slow
             .write_all(
-                b"POST /peers/friendbox/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
+                b"POST /peers/friendbox/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
             )
             .await
             .unwrap();

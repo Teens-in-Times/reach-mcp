@@ -484,7 +484,15 @@ where
         }
         restored.push(clean_rel.clone());
     }
-    post_restore(install_dir, effective_core_only, &meta)?;
+    if let Err(err) = post_restore(install_dir, effective_core_only, &meta) {
+        for r in &restored {
+            let _ = rename_with_retry(&install_dir.join(r), &rollback_dir.join(r));
+        }
+        for m in &moved_aside {
+            let _ = rename_with_retry(&failed_dir.join(m), &install_dir.join(m));
+        }
+        return Err(err);
+    }
     let _ = fs::remove_dir_all(&rollback_dir);
     Ok(RollbackOutcome {
         meta,

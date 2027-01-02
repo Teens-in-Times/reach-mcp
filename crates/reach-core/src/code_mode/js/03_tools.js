@@ -314,11 +314,34 @@
                       const k = own(keys, i);
                       cloned[k] = own(first, k);
                     }
-                    if (
-                      !apply(hasOwn, cloned, ["path"]) ||
-                      own(cloned, "path") === undefined ||
-                      own(cloned, "path") === null
-                    ) {
+                    const pathAliasKeys = [
+                      "path",
+                      "Path",
+                      "file_path",
+                      "filePath",
+                      "FilePath",
+                      "file",
+                      "File",
+                      "target_file",
+                      "targetFile",
+                      "TargetFile",
+                      "absolute_path",
+                      "absolutePath",
+                      "AbsolutePath",
+                    ];
+                    let hasAnyPath = false;
+                    for (let i = 0; i < pathAliasKeys.length; i++) {
+                      const pk = pathAliasKeys[i];
+                      if (
+                        apply(hasOwn, cloned, [pk]) &&
+                        own(cloned, pk) !== undefined &&
+                        own(cloned, pk) !== null
+                      ) {
+                        hasAnyPath = true;
+                        break;
+                      }
+                    }
+                    if (!hasAnyPath) {
                       cloned.path = ".";
                     }
                     const nextArgs = setPrototypeOf([cloned], null);

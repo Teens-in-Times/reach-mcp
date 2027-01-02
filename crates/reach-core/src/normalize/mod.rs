@@ -14,7 +14,7 @@ mod paths;
 mod tests;
 
 use aliases::{clamp_upper_bounds, normalize_aliases_for_dialect};
-pub use errors::enrich_decode_failure_for_dialect;
+pub use errors::{enrich_decode_failure_for_dialect, enrich_outer_decode_failure_for_dialect};
 #[cfg(test)]
 use paths::clean_path;
 use paths::clean_paths;

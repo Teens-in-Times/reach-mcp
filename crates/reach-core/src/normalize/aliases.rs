@@ -818,9 +818,23 @@ fn normalize_shell_timeout(
             )));
         };
         if ms_key == "timeout" && ms < 100 {
+            let ms_hint = if dialect
+                .overlay()
+                .inner_param(OperationKind::Shell, "timeout_ms")
+                == "timeout"
+            {
+                format!(
+                    "pass milliseconds via `timeout` (e.g. {})",
+                    ms.saturating_mul(1_000)
+                )
+            } else {
+                format!(
+                    "pass `timeout_ms` (e.g. {}) for milliseconds",
+                    ms.saturating_mul(1_000)
+                )
+            };
             return Err(Failure::invalid(format!(
-                "`timeout` is in milliseconds (>= 100 ms, got {ms}); pass `timeout_ms` (e.g. {}) for milliseconds or `timeout_s` (e.g. {ms}) for seconds.",
-                ms.saturating_mul(1_000)
+                "`timeout` is in milliseconds (>= 100 ms, got {ms}); {ms_hint} or `timeout_s` (e.g. {ms}) for seconds."
             )));
         }
         if ms > 86_400_000 {
@@ -923,14 +937,15 @@ fn normalize_end_line(
     if map.get("offset").is_some_and(Value::is_null) {
         map.remove("offset");
     }
+    let start_key = dialect.overlay().inner_param(OperationKind::Read, "offset");
     let start = match map.get("offset") {
         None => 1,
         Some(v) => match v.as_u64().filter(|&n| n >= 1) {
             Some(n) => n,
             None => {
-                return Err(Failure::invalid(
-                    "`offset` must be a positive integer (>= 1) when used with `end_line`",
-                ));
+                return Err(Failure::invalid(format!(
+                    "`{start_key}` must be a positive integer (>= 1) when used with `end_line`"
+                )));
             }
         },
     };

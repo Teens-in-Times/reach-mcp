@@ -1,6 +1,9 @@
 use crate::{
     error::Failure,
-    operation::{OperationKind, dialect::DialectKind},
+    operation::{
+        OperationKind,
+        dialect::{DialectKind, OuterToolKind},
+    },
 };
 
 /// Enrich a serde `unknown field` decode failure with a deterministic dialect-projected
@@ -63,6 +66,80 @@ pub fn enrich_decode_failure_for_dialect(
         } else {
             failure.recovery = format!("Expected fields: {expected}.");
         }
+    }
+
+    failure
+}
+
+/// Enrich an outer MCP tool (`Explore`/`Exec`/`Wait`/`Cancel`) decode failure with
+/// dialect-projected expected field names, `Did you mean '<native>'?` recovery, and signature.
+pub fn enrich_outer_decode_failure_for_dialect(
+    tool_name: &str,
+    dialect: DialectKind,
+    mut failure: Failure,
+) -> Failure {
+    let sig = crate::catalog::signature_for_dialect(tool_name, dialect);
+    let (nearest, rewrite_clause) = {
+        let Some((bad, raw_candidates)) = parse_unknown_field(&failure.message) else {
+            if let Some(sig) = sig {
+                failure.recovery = format!("Signature: {sig}");
+            }
+            return failure;
+        };
+
+        let outer = OuterToolKind::from_name(tool_name);
+        let overlay = dialect.overlay();
+        let mut projected: Vec<&str> = Vec::with_capacity(raw_candidates.len());
+        let mut any_changed = false;
+        for cand in &raw_candidates {
+            let mapped = outer
+                .and_then(|k| overlay.outer_native_for(k, cand))
+                .unwrap_or(cand);
+            if mapped != *cand {
+                any_changed = true;
+            }
+            if !projected.contains(&mapped) {
+                projected.push(mapped);
+            }
+        }
+
+        let bad_lower = bad.to_ascii_lowercase();
+        let nearest = projected
+            .iter()
+            .copied()
+            .map(|cand| (cand, levenshtein(&bad_lower, &cand.to_ascii_lowercase())))
+            .filter(|&(_, dist)| dist <= 2)
+            .min_by_key(|&(_, dist)| dist)
+            .map(|(cand, _)| cand.to_owned());
+
+        let rewrite_clause = if any_changed {
+            let quoted: Vec<String> = projected.iter().map(|f| format!("`{f}`")).collect();
+            Some(match quoted.as_slice() {
+                [] => String::new(),
+                [only] => format!(", expected {only}"),
+                _ => format!(", expected one of {}", quoted.join(", ")),
+            })
+        } else {
+            None
+        };
+        (nearest, rewrite_clause)
+    };
+
+    if let Some(expected_clause) = rewrite_clause
+        && let Some(exp_idx) = failure.message.find(", expected ")
+    {
+        failure.message.truncate(exp_idx);
+        failure.message.push_str(&expected_clause);
+    }
+
+    if let Some(nearest) = nearest {
+        if let Some(sig) = sig {
+            failure.recovery = format!("Did you mean '{nearest}'? Signature: {sig}");
+        } else {
+            failure.recovery = format!("Did you mean '{nearest}'?");
+        }
+    } else if let Some(sig) = sig {
+        failure.recovery = format!("Signature: {sig}");
     }
 
     failure

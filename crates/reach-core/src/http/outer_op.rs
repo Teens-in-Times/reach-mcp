@@ -304,7 +304,11 @@ impl Hand {
             self.audit
                 .telemetry()
                 .record_unknown_field_from_error(p.client_kind, name, &msg);
-            attach_signature_for_dialect(crate::error::Failure::invalid(msg), name, p.dialect)
+            crate::normalize::enrich_outer_decode_failure_for_dialect(
+                name,
+                p.dialect,
+                crate::error::Failure::invalid(msg),
+            )
         };
         let invalid_id = |id: &str| {
             attach_signature_for_dialect(
