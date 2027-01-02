@@ -956,11 +956,19 @@ fn run_db_worker(
                             pending.clear();
                             *batch_deadline = None;
                             *inserts_since_maint = 0;
-                            *live_row_count = 0;
                             *last_age_check = Instant::now();
                             *sidecars_hardened = false;
                             dropped.store(0, Ordering::Relaxed);
                             let res = wipe_all_tables(conn);
+                            if res.is_ok() {
+                                *live_row_count = 0;
+                            } else {
+                                *live_row_count = conn
+                                    .query_row("SELECT COUNT(*) FROM telemetry_events", [], |r| {
+                                        r.get::<_, i64>(0)
+                                    })
+                                    .map_or(0, |n| usize::try_from(n.max(0)).unwrap_or(0));
+                            }
                             let _ = secure_wal_sidecars_post_open(&db_path);
                             let _ = done.send(res);
                             false

@@ -173,6 +173,7 @@ pub(in crate::code_mode::worker::pool) struct ReuseWaitCtx<'a> {
     pub(in crate::code_mode::worker::pool) owner: String,
     pub(in crate::code_mode::worker::pool) cells_used: usize,
     pub(in crate::code_mode::worker::pool) created_at: Instant,
+    pub(in crate::code_mode::worker::pool) recycling_guard: Option<RecyclingGuard>,
 }
 
 pub(in crate::code_mode::worker::pool) fn await_reuse_ready(
@@ -192,6 +193,7 @@ pub(in crate::code_mode::worker::pool) fn await_reuse_ready(
         owner,
         cells_used,
         created_at,
+        recycling_guard,
     } = ctx;
     let Ok(wd) = StopperWatchdog::start(WORKER_READY_TIMEOUT, reader_stopper) else {
         reader_stopper();
@@ -221,7 +223,7 @@ pub(in crate::code_mode::worker::pool) fn await_reuse_ready(
                     idle_since: Instant::now(),
                     armed: true,
                 };
-                if pool.return_reusable(reused) {
+                if pool.return_reusable(reused, recycling_guard) {
                     return true;
                 }
             }
@@ -315,6 +317,7 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
         let frame_ctx = CellFrameCtx {
             worker_gen,
             active_cell_seq: cell_seq,
+            owner: &owner,
             event_tx: &event_tx,
             reader_terminated: &reader_terminated,
             yield_queued: &yield_queued,
@@ -362,6 +365,7 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
                 owner,
                 cells_used,
                 created_at,
+                recycling_guard: outcome.recycling_guard,
             },
         ) {
             break;
@@ -429,11 +433,13 @@ pub(in crate::code_mode::worker::pool) struct CellFrameOutcome {
     pub(in crate::code_mode::worker::pool) saw_terminal: bool,
     pub(in crate::code_mode::worker::pool) protocol_err: Option<String>,
     pub(in crate::code_mode::worker::pool) want_reuse: bool,
+    pub(in crate::code_mode::worker::pool) recycling_guard: Option<RecyclingGuard>,
 }
 
 pub(in crate::code_mode::worker::pool) struct CellFrameCtx<'a> {
     pub(in crate::code_mode::worker::pool) worker_gen: u64,
     pub(in crate::code_mode::worker::pool) active_cell_seq: u64,
+    pub(in crate::code_mode::worker::pool) owner: &'a str,
     pub(in crate::code_mode::worker::pool) event_tx: &'a tokio_mpsc::UnboundedSender<RuntimeEvent>,
     pub(in crate::code_mode::worker::pool) reader_terminated: &'a Arc<AtomicBool>,
     pub(in crate::code_mode::worker::pool) yield_queued: &'a Arc<AtomicBool>,
@@ -507,6 +513,7 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
     let CellFrameCtx {
         worker_gen,
         active_cell_seq,
+        owner,
         event_tx,
         reader_terminated,
         yield_queued,
@@ -521,6 +528,7 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
     let mut saw_terminal = false;
     let mut protocol_err: Option<String> = None;
     let mut want_reuse = false;
+    let mut recycling_guard: Option<RecyclingGuard> = None;
     let mut output_truncated_sent = false;
 
     loop {
@@ -716,16 +724,26 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
                             .into_iter()
                             .map(|(k, opt)| (k, opt.map(|(v, bytes)| (Arc::new(v), bytes))))
                             .collect();
+                        let reuse_pool = if clean_result
+                            && *cells_used < MAX_WORKER_REUSE_CELLS
+                            && created_at.elapsed() < MAX_WORKER_REUSE_AGE
+                            && !reuse_cmd_tx.is_closed()
+                        {
+                            pool_weak.upgrade().filter(|p| !p.is_closed())
+                        } else {
+                            None
+                        };
+                        if let Some(pool) = reuse_pool {
+                            want_reuse = true;
+                            // Register recycling BEFORE sending terminal Result so a tight next
+                            // `acquire(owner)` sees `recycling_by_owner > 0` with zero race window.
+                            recycling_guard = Some(pool.begin_recycling(owner));
+                        }
                         let _ = event_tx.send(RuntimeEvent::Result {
                             stored_writes: writes,
                             error_text,
                             spill_reads,
                         });
-                        want_reuse = clean_result
-                            && *cells_used < MAX_WORKER_REUSE_CELLS
-                            && created_at.elapsed() < MAX_WORKER_REUSE_AGE
-                            && !reuse_cmd_tx.is_closed()
-                            && pool_weak.upgrade().is_some_and(|p| !p.is_closed());
                         break;
                     }
                     WorkerMsg::ThreadPanicked => {
@@ -750,6 +768,7 @@ pub(in crate::code_mode::worker::pool) fn drive_cell_frames(
         saw_terminal,
         protocol_err,
         want_reuse,
+        recycling_guard,
     }
 }
 
@@ -820,6 +839,7 @@ mod seq_mismatch_tests {
         let ctx = CellFrameCtx {
             worker_gen: 7,
             active_cell_seq: 42,
+            owner: "test-owner",
             event_tx: &event_tx,
             reader_terminated: &Arc::new(AtomicBool::new(false)),
             yield_queued: &Arc::new(AtomicBool::new(false)),
@@ -876,6 +896,7 @@ mod seq_mismatch_tests {
         let ctx = CellFrameCtx {
             worker_gen: 1,
             active_cell_seq: 1,
+            owner: "test-owner",
             event_tx: &event_tx,
             reader_terminated: &Arc::new(AtomicBool::new(false)),
             yield_queued: &Arc::new(AtomicBool::new(false)),
@@ -949,6 +970,7 @@ mod seq_mismatch_tests {
         let ctx = CellFrameCtx {
             worker_gen: 1,
             active_cell_seq: 1,
+            owner: "test-owner",
             event_tx: &event_tx,
             reader_terminated: &Arc::new(AtomicBool::new(false)),
             yield_queued: &Arc::new(AtomicBool::new(false)),

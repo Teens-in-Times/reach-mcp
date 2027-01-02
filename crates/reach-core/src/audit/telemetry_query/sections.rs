@@ -413,7 +413,7 @@ pub(super) fn query_errors_and_tips(
                     SELECT n.recovered_prev
                     FROM telemetry_events n
                     WHERE n.sess_hash = e.sess_hash
-                      AND (n.turn_idx > e.turn_idx OR (n.turn_idx = e.turn_idx AND n.id > e.id))
+                      AND (n.turn_idx, n.id) > (e.turn_idx, e.id)
                     ORDER BY n.turn_idx ASC, n.id ASC
                     LIMIT 1
                 ), 0) AS next_rec
@@ -496,7 +496,7 @@ pub(super) fn query_errors_and_tips(
                     SELECT n.recovered_prev
                     FROM telemetry_events n
                     WHERE n.sess_hash = e.sess_hash
-                      AND (n.turn_idx > e.turn_idx OR (n.turn_idx = e.turn_idx AND n.id > e.id))
+                      AND (n.turn_idx, n.id) > (e.turn_idx, e.id)
                     ORDER BY n.turn_idx ASC, n.id ASC
                     LIMIT 1
                 ), 0) AS next_rec

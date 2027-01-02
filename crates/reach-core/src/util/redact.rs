@@ -43,6 +43,7 @@ const HIGH_ENTROPY_BYTE: [bool; 256] = build_high_entropy_table();
 #[inline]
 fn is_high_entropy_lead_delim(b: u8) -> bool {
     b.is_ascii_whitespace()
+        || b == 0x0B
         || matches!(
             b,
             b'\'' | b'"' | b'`' | b'=' | b':' | b',' | b'(' | b'{' | b'['
@@ -50,8 +51,44 @@ fn is_high_entropy_lead_delim(b: u8) -> bool {
 }
 
 #[inline]
+fn is_high_entropy_lead_ok(snapshot: &str, bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    if prev < 0x80 {
+        is_high_entropy_lead_delim(prev)
+    } else {
+        snapshot[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    }
+}
+
+#[inline]
+fn is_high_entropy_trail_ok(snapshot: &str, bytes: &[u8], idx: usize) -> bool {
+    if idx >= bytes.len() {
+        return true;
+    }
+    let next = bytes[idx];
+    if next < 0x80 {
+        next == 0x0B || is_high_entropy_trail_delim(next)
+    } else {
+        snapshot[idx..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    }
+}
+
+#[inline]
 fn is_high_entropy_trail_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']')
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']' | b'&' | b'#'
+        )
 }
 
 static PATTERNS: LazyLock<Option<RedactionPatterns>> = LazyLock::new(|| {
@@ -515,15 +552,29 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     let mut i = 0usize;
     while i < len {
         if HIGH_ENTROPY_BYTE[bytes[i] as usize] {
-            let lead_ok = i == 0 || is_high_entropy_lead_delim(bytes[i - 1]);
-            let start = i;
+            let mut lead_ok = is_high_entropy_lead_ok(snapshot, bytes, i);
+            let mut start = i;
             i += 1;
             while i < len && HIGH_ENTROPY_BYTE[bytes[i] as usize] {
                 i += 1;
             }
             let end = i;
+            // `=` is both a base64 character (`HIGH_ENTROPY_BYTE`) and a lead delimiter:
+            // when a run begins after non-lead punctuation (e.g. `?sig=...`, `&key=...`,
+            // `cfg.val=...`, `$KEY=...`), promote `start` past the first `=` so secrets
+            // assigned after `=` are never bypassed.
+            if !lead_ok
+                && end - start >= 33
+                && let Some(rel) = memchr::memchr(b'=', &bytes[start..end])
+            {
+                let after_eq = start + rel + 1;
+                if end - after_eq >= 32 {
+                    start = after_eq;
+                    lead_ok = true;
+                }
+            }
             if lead_ok && end - start >= 32 {
-                let next_ok = end == len || is_high_entropy_trail_delim(bytes[end]);
+                let next_ok = is_high_entropy_trail_ok(snapshot, bytes, end);
                 if next_ok {
                     let mut ctx_start = start.saturating_sub(12);
                     while ctx_start < start && !snapshot.is_char_boundary(ctx_start) {
@@ -699,5 +750,38 @@ mod tests {
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
         eprintln!("[C-1 bench] redact_secrets(512 KiB clean Rust corpus) avg: {avg_ms:.3} ms");
+    }
+
+    #[test]
+    fn high_entropy_scanner_redacts_after_equals_and_unicode_whitespace() {
+        // 36-char high-entropy secret (>= 32 chars, upper+lower+digit, entropy > 4.5, no known prefix).
+        let secret = "aZ9kL2mN8pQ4rS7tV1wX5yB3cD6fG0hJ9qW2";
+        let cases = [
+            format!("https://cdn.example.test/obj?sig={secret}&exp=999"),
+            format!("https://cdn.example.test/obj?a=1&key={secret}&b=2"),
+            format!("cfg.val={secret}"),
+            format!("$MY_CUSTOM_CRED={secret}"),
+            format!("prefix\u{00A0}{secret}\u{00A0}suffix"),
+            format!("prefix\u{3000}{secret}\u{3000}suffix"),
+            format!("prefix\x0b{secret}\x0bsuffix"),
+        ];
+        for input in &cases {
+            let scrubbed = redact_secrets(input);
+            assert!(
+                !scrubbed.contains(secret),
+                "high-entropy secret leaked in {input:?} -> {scrubbed:?}"
+            );
+            assert!(
+                scrubbed.contains("[REDACTED:HIGH_ENTROPY]"),
+                "expected HIGH_ENTROPY tag for {input:?} -> {scrubbed:?}"
+            );
+        }
+
+        // Low-entropy or pure-hex values after '=' must still borrow cleanly without false positives.
+        let benign = "https://example.test/commit?sha=0123456789abcdef0123456789abcdef01234567&mode=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(
+            matches!(redact_secrets(benign), Cow::Borrowed(_)),
+            "benign query params must not trigger false-positive high-entropy redaction"
+        );
     }
 }

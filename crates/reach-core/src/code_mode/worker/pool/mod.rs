@@ -133,9 +133,13 @@ impl Drop for WarmWorker {
     }
 }
 
+const WORKER_RECYCLE_WAIT_GRACE: Duration = Duration::from_millis(1_000);
+
 struct PoolState {
     idle: VecDeque<WarmWorker>,
     in_flight: usize,
+    recycling_total: usize,
+    recycling_by_owner: HashMap<String, usize>,
     closed: bool,
     target_idle: usize,
     last_acquire: Option<Instant>,
@@ -204,6 +208,36 @@ impl Drop for InFlightGuard {
     }
 }
 
+pub(in crate::code_mode::worker::pool) struct RecyclingGuard {
+    pool: Arc<WorkerPool>,
+    owner: String,
+    active: bool,
+}
+
+impl RecyclingGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RecyclingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            {
+                let mut st = lock_or_recover(&self.pool.state);
+                st.recycling_total = st.recycling_total.saturating_sub(1);
+                if let Some(cnt) = st.recycling_by_owner.get_mut(&self.owner) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        st.recycling_by_owner.remove(&self.owner);
+                    }
+                }
+            }
+            self.pool.ready_notify.notify_waiters();
+        }
+    }
+}
+
 pub(crate) struct WorkerPool {
     exe: Option<PathBuf>,
     max_idle: usize,
@@ -221,6 +255,8 @@ impl WorkerPool {
             state: Mutex::new(PoolState {
                 idle: VecDeque::with_capacity(max_idle),
                 in_flight: 0,
+                recycling_total: 0,
+                recycling_by_owner: HashMap::new(),
                 closed: false,
                 target_idle: 0,
                 last_acquire: None,
@@ -279,15 +315,42 @@ impl WorkerPool {
         drop(evicted);
     }
 
-    fn return_reusable(&self, warm: WarmWorker) -> bool {
+    pub(in crate::code_mode::worker::pool) fn begin_recycling(
+        self: &Arc<Self>,
+        owner: &str,
+    ) -> RecyclingGuard {
+        let mut st = lock_or_recover(&self.state);
+        st.recycling_total += 1;
+        *st.recycling_by_owner.entry(owner.to_owned()).or_insert(0) += 1;
+        RecyclingGuard {
+            pool: Arc::clone(self),
+            owner: owner.to_owned(),
+            active: true,
+        }
+    }
+
+    fn return_reusable(&self, warm: WarmWorker, mut guard: Option<RecyclingGuard>) -> bool {
         if !warm.is_healthy() {
             drop(warm);
+            drop(guard);
             return false;
         }
         let mut evicted = Vec::new();
         let mut rejected: Option<WarmWorker> = None;
         let accepted = {
             let mut st = lock_or_recover(&self.state);
+            if let Some(ref mut g) = guard
+                && g.active
+            {
+                g.disarm();
+                st.recycling_total = st.recycling_total.saturating_sub(1);
+                if let Some(cnt) = st.recycling_by_owner.get_mut(&g.owner) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        st.recycling_by_owner.remove(&g.owner);
+                    }
+                }
+            }
             if st.closed {
                 rejected = Some(warm);
                 false
@@ -310,9 +373,7 @@ impl WorkerPool {
         };
         drop(rejected);
         drop(evicted);
-        if accepted {
-            self.ready_notify.notify_one();
-        }
+        self.ready_notify.notify_waiters();
         accepted
     }
 
@@ -324,7 +385,7 @@ impl WorkerPool {
                 0
             } else {
                 st.drain_expired_limits(&mut evicted, false);
-                let total = st.idle.len() + st.in_flight;
+                let total = st.idle.len() + st.in_flight + st.recycling_total;
                 let need = st.target_idle.saturating_sub(total);
                 let slots = MAX_CONCURRENT_WARM_SPAWNS.saturating_sub(st.in_flight);
                 let batch = need.min(slots);
@@ -355,7 +416,8 @@ impl WorkerPool {
                         }
                         Err(_) => false,
                     };
-                    let need_more = !st.closed && (st.idle.len() + st.in_flight) < st.target_idle;
+                    let need_more = !st.closed
+                        && (st.idle.len() + st.in_flight + st.recycling_total) < st.target_idle;
                     (pushed, need_more)
                 };
                 drop(rejected_warm);
@@ -381,12 +443,14 @@ impl WorkerPool {
     }
 
     async fn acquire(self: &Arc<Self>, owner: &str) -> std::result::Result<WarmWorker, Failure> {
+        let recycle_deadline = Instant::now() + WORKER_RECYCLE_WAIT_GRACE;
         loop {
             let notified = self.ready_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let recycle_remaining = recycle_deadline.saturating_duration_since(Instant::now());
             let mut evicted = Vec::new();
-            let (popped, has_in_flight) = {
+            let (popped, wait_for_own_recycle, has_in_flight) = {
                 let mut st = lock_or_recover(&self.state);
                 if st.closed {
                     return Err(internal_failure("V8 worker pool is shut down"));
@@ -395,21 +459,33 @@ impl WorkerPool {
                 st.drain_expired_limits(&mut evicted, false);
 
                 // 1. Prefer a same-principal warm reusable worker.
-                // 2. Otherwise take an unassigned fresh worker (NEVER cross-principal).
-                let idx = st
+                // 2. If a same-principal worker is actively recycling (milliseconds away from Ready),
+                //    wait briefly instead of grabbing a cold `owner: None` worker and retransmitting
+                //    the full spill ring.
+                // 3. Otherwise take an unassigned fresh worker (NEVER cross-principal).
+                let own_idx = st
                     .idle
                     .iter()
-                    .position(|w| w.owner.as_deref() == Some(owner))
-                    .or_else(|| st.idle.iter().position(|w| w.owner.is_none()));
+                    .position(|w| w.owner.as_deref() == Some(owner));
+                let own_recycling = st.recycling_by_owner.get(owner).copied().unwrap_or(0) > 0;
+                let defer_to_recycle =
+                    own_idx.is_none() && own_recycling && !recycle_remaining.is_zero();
+                let idx = own_idx.or_else(|| {
+                    if defer_to_recycle {
+                        None
+                    } else {
+                        st.idle.iter().position(|w| w.owner.is_none())
+                    }
+                });
                 let found = idx.and_then(|i| st.idle.remove(i));
 
-                // Lazy warm target: 0 -> 1 on first use; burst up to `max_idle` only under contention.
+                // Lazy warm target: 0 -> 1 on first use; burst up to `max_idle` only under real contention.
                 if st.target_idle == 0 {
                     st.target_idle = 1.min(self.max_idle);
-                } else if found.is_none() && st.target_idle < self.max_idle {
+                } else if found.is_none() && !defer_to_recycle && st.target_idle < self.max_idle {
                     st.target_idle = (st.target_idle + 1).min(self.max_idle);
                 }
-                (found, st.in_flight > 0)
+                (found, defer_to_recycle, st.in_flight > 0)
             };
             drop(evicted);
 
@@ -420,6 +496,10 @@ impl WorkerPool {
                 }
                 self.ensure_warm();
                 return Ok(warm);
+            }
+            if wait_for_own_recycle {
+                let _ = tokio::time::timeout(recycle_remaining, notified).await;
+                continue;
             }
             if has_in_flight
                 && tokio::time::timeout(Duration::from_millis(250), notified)
@@ -536,7 +616,7 @@ pub(crate) async fn spawn_worker(
         let mut buf = Vec::with_capacity(est_cap.min(MAX_INIT_FRAME_BYTES + 8));
         if let Err(e) = encode_frame_into(&mut buf, &init_msg, MAX_INIT_FRAME_BYTES) {
             // Return the untouched `warm` worker to the pool on validation failure (e.g. oversized `code`).
-            let _ = pool.return_reusable(warm);
+            let _ = pool.return_reusable(warm, None);
             return Err(
                 if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
                     Failure::invalid(format!(
@@ -591,7 +671,7 @@ pub(crate) async fn spawn_worker(
             .saturating_add(full_bytes);
         let mut buf = Vec::with_capacity(est_cap.min(MAX_INIT_FRAME_BYTES + 8));
         if let Err(e) = encode_frame_into(&mut buf, &init_msg, MAX_INIT_FRAME_BYTES) {
-            let _ = pool.return_reusable(warm);
+            let _ = pool.return_reusable(warm, None);
             return Err(
                 if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
                     Failure::invalid(format!(
@@ -618,4 +698,95 @@ pub(crate) async fn spawn_worker(
         inflight_output_bytes,
         event_tx,
     )
+}
+
+#[cfg(test)]
+mod pool_recycle_tests {
+    use super::*;
+
+    struct MockHandles {
+        _cmd_rx: tokio_mpsc::Receiver<WriterCmd>,
+        _attach_rx: std_mpsc::Receiver<Option<AttachPayload>>,
+    }
+
+    fn make_mock_worker(worker_gen: u64, owner: Option<&str>) -> (WarmWorker, MockHandles) {
+        let (cmd_tx, _cmd_rx) = tokio_mpsc::channel(4);
+        let (attach_tx, _attach_rx) = std_mpsc::sync_channel(1);
+        let worker = WarmWorker {
+            cmd_tx,
+            attach_tx: Some(attach_tx),
+            stopper: Arc::new(|| {}),
+            is_alive: Arc::new(|| true),
+            synced_revs: Arc::new(Mutex::new(HashMap::new())),
+            synced_tools_hash: Arc::new(AtomicU64::new(0)),
+            worker_gen,
+            owner: owner.map(str::to_owned),
+            cells_used: 1,
+            created_at: Instant::now(),
+            idle_since: Instant::now(),
+            armed: false,
+        };
+        (
+            worker,
+            MockHandles {
+                _cmd_rx,
+                _attach_rx,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn acquire_waits_for_same_owner_recycling_worker_over_cold_idle_worker() {
+        let pool = WorkerPool::new(None, 2);
+        // Seed an unassigned cold idle worker (`owner: None`, gen=10) AND mark an active recycle for "alice".
+        let (cold, _h_cold) = make_mock_worker(10, None);
+        assert!(pool.return_reusable(cold, None));
+        let guard = pool.begin_recycling("alice");
+
+        let pool_ret = Arc::clone(&pool);
+        let (alice_worker, _h_alice) = make_mock_worker(42, Some("alice"));
+        let returner = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(pool_ret.return_reusable(alice_worker, Some(guard)));
+        });
+
+        let acquired = pool.acquire("alice").await.expect("acquire warm worker");
+        returner.await.expect("returner join");
+
+        assert_eq!(
+            acquired.worker_gen, 42,
+            "acquire must wait for alice's recycling worker instead of grabbing cold owner:None worker"
+        );
+        assert_eq!(acquired.owner.as_deref(), Some("alice"));
+        let st = lock_or_recover(&pool.state);
+        assert_eq!(st.recycling_total, 0);
+        assert!(st.recycling_by_owner.is_empty());
+        assert_eq!(
+            st.target_idle, 1,
+            "deferring to recycling worker must not spuriously burst target_idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_wakes_immediately_when_recycling_guard_drops_unreturned() {
+        let pool = WorkerPool::new(None, 2);
+        let (cold, _h_cold) = make_mock_worker(11, None);
+        assert!(pool.return_reusable(cold, None));
+        let guard = pool.begin_recycling("bob");
+
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(guard);
+        });
+
+        let t0 = Instant::now();
+        let acquired = pool.acquire("bob").await.expect("acquire fallback worker");
+        dropper.await.expect("dropper join");
+
+        assert_eq!(acquired.worker_gen, 11);
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "dropping RecyclingGuard must wake acquire immediately instead of waiting for full grace timeout"
+        );
+    }
 }

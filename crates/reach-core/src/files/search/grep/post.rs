@@ -83,13 +83,10 @@ fn format_snippet_from_str(
     line_no: usize,
     shown_override: Option<&str>,
 ) -> Option<String> {
-    if line_no == 0 {
+    if line_no == 0 || raw_text.len() > MAX_PASSIVE_CONTEXT_FILE_BYTES {
         return None;
     }
     let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
-    if text.len() > MAX_PASSIVE_CONTEXT_FILE_BYTES {
-        return None;
-    }
     let b = text.as_bytes();
     let target_idx = line_no - 1;
     let start_idx = target_idx.saturating_sub(PASSIVE_CONTEXT_LINES);
@@ -656,6 +653,133 @@ mod tests {
         assert!(
             snap.get_outline(&file_a, full_sha, "rs").is_some(),
             "grep post-processing must backfill SnapshotCache OutlineLru for subsequent read/grep"
+        );
+    }
+
+    #[test]
+    fn t2_workspace_cache_peek_never_serves_stale_utf8_or_sha_after_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon root");
+        let file_b = root.join("beta.rs");
+        let old_src = "pub fn old_fn() -> u32 {\n    let old_tok = 11;\n    old_tok\n}\n";
+        std::fs::write(&file_b, old_src).expect("write old beta.rs");
+
+        let ws = crate::files::cache::WorkspaceCache::default();
+        let trust = ws.prepare_search_root(&root);
+        let unwatched = crate::files::cache::workspace::SearchTrust {
+            case_sensitive: trust.case_sensitive,
+            verified_watcher: None,
+        };
+        let warm = ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &trust);
+        assert!(matches!(
+            warm,
+            crate::files::cache::workspace::SearchReadResult::Text(_)
+        ));
+        assert!(ws.peek_cached_text_and_sha256(&file_b, &trust).is_some());
+
+        // Case 1a (watched): Overwrite with UTF-16LE BOM + bytes and start a new search root
+        // (flushing the watcher Ping barrier on Windows). `read_for_search` must return `Uncached`
+        // and `peek_cached_text_and_sha256` must never return stale UTF-8 text/SHA.
+        let utf16_bytes: Vec<u8> = [0xFFu8, 0xFE, b'x', 0x00, b'y', 0x00, b'\n', 0x00].to_vec();
+        std::fs::write(&file_b, &utf16_bytes).expect("write utf16 beta.rs");
+        let trust_after_utf16 = ws.prepare_search_root(&root);
+        let res_utf16 =
+            ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &trust_after_utf16);
+        assert!(matches!(
+            res_utf16,
+            crate::files::cache::workspace::SearchReadResult::Uncached(_)
+        ));
+        assert!(
+            ws.peek_cached_text_and_sha256(&file_b, &trust_after_utf16)
+                .is_none(),
+            "non-UTF-8 overwrite must invalidate stale cached UTF-8 text and SHA-256"
+        );
+
+        // Case 1b (unwatched direct miss): Re-warm unwatched, overwrite with UTF-16LE, and verify
+        // `read_for_search` explicitly purges the stale UTF-8 entry even without a DirWatcher.
+        std::fs::write(&file_b, old_src).expect("rewrite old beta.rs for unwatched utf16 test");
+        let _ = ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+        assert!(
+            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+                .is_some()
+        );
+        std::fs::write(&file_b, &utf16_bytes).expect("overwrite utf16 unwatched");
+        let res_utf16_unwatched =
+            ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+        assert!(matches!(
+            res_utf16_unwatched,
+            crate::files::cache::workspace::SearchReadResult::Uncached(_)
+        ));
+        assert!(
+            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+                .is_none(),
+            "unwatched non-UTF-8 read_for_search must purge stale UTF-8 entry"
+        );
+
+        // Case 2: Re-warm with valid UTF-8, then overwrite in place with SAME-LENGTH valid UTF-8.
+        // Under unwatched trust (as on Linux/Unix), `peek_cached_text_and_sha256` must revalidate
+        // against disk and NEVER serve stale text or stale SHA-256.
+        std::fs::write(&file_b, old_src).expect("rewrite old beta.rs");
+        let warm2 = ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+        assert!(matches!(
+            warm2,
+            crate::files::cache::workspace::SearchReadResult::Text(_)
+        ));
+        let (_, old_sha, _) = ws
+            .peek_cached_text_and_sha256(&file_b, &unwatched)
+            .expect("freshly warmed unwatched entry must revalidate cleanly");
+
+        let new_src = "pub fn new_fn() -> u32 {\n    let new_tok = 99;\n    new_tok\n}\n";
+        assert_eq!(old_src.len(), new_src.len());
+        std::fs::write(&file_b, new_src).expect("overwrite same-length new beta.rs");
+
+        assert!(
+            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+                .is_none(),
+            "same-length external overwrite must invalidate stale entry on unwatched peek"
+        );
+
+        // MatchedFileLoader must fall back to disk and observe the NEW content & NEW SHA-256.
+        let mut loader = MatchedFileLoader::new(&root, &root, Some(&ws), &unwatched, None);
+        let mut kept = vec![SearchMatch {
+            path: PathBuf::from("beta.rs"),
+            line: Some(2),
+            text: Some("    let new_tok = 99;".to_owned()),
+            line_truncated: None,
+            snippet: None,
+            enclosing_symbol: None,
+            bytes: None,
+            mtime_unix: None,
+        }];
+        attach_passive_context_snippets(&mut loader, &mut kept, 64 * 1024);
+        let (_, observed_hashes) = loader.compute_file_hashes(&kept);
+        assert_eq!(loader.disk_reads, 1);
+        assert!(
+            kept[0]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains(">2:     let new_tok = 99;")),
+            "expected fresh snippet after external overwrite, got: {:?}",
+            kept[0].snippet
+        );
+        assert_eq!(observed_hashes.len(), 1);
+        assert_ne!(
+            observed_hashes[0].1.as_str(),
+            old_sha.as_ref(),
+            "OCC observed SHA-256 must match new disk bytes, never stale cached SHA-256"
+        );
+    }
+
+    #[test]
+    fn format_snippet_from_str_checks_raw_byte_cap_before_bom_strip() {
+        // UTF-8 BOM (3 bytes) + (MAX_PASSIVE_CONTEXT_FILE_BYTES - 1) ASCII bytes = cap + 2 bytes.
+        let mut oversized_with_bom = String::with_capacity(MAX_PASSIVE_CONTEXT_FILE_BYTES + 4);
+        oversized_with_bom.push('\u{feff}');
+        oversized_with_bom.push_str(&"a".repeat(MAX_PASSIVE_CONTEXT_FILE_BYTES - 1));
+        assert!(oversized_with_bom.len() > MAX_PASSIVE_CONTEXT_FILE_BYTES);
+        assert!(
+            format_snippet_from_str(&oversized_with_bom, 1, None).is_none(),
+            "raw byte length including UTF-8 BOM must enforce MAX_PASSIVE_CONTEXT_FILE_BYTES"
         );
     }
 }

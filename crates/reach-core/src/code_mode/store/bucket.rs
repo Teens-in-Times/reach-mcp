@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -12,6 +12,15 @@ use std::{
 pub(in crate::code_mode) type StoreValueMap = HashMap<String, (common::SharedRawJson, usize)>;
 pub(in crate::code_mode) type StoreRevMap = HashMap<String, u64>;
 pub(in crate::code_mode) type SpillCacheMap = HashMap<String, Arc<SpillDecodedCache>>;
+
+/// Process-wide strictly monotonic entry revision generator (NEVER resets on bucket eviction
+/// or spill rollback, eliminating same-principal ABA stale reads on warm workers).
+static NEXT_STORE_ENTRY_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_store_rev() -> u64 {
+    NEXT_STORE_ENTRY_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) const MAX_SPILL_SLOTS: usize = 12;
 pub(crate) const MAX_SPILL_BYTES: usize = 1024 * 1024;
@@ -62,8 +71,7 @@ pub(in crate::code_mode) struct PrincipalBucket {
     pub(in crate::code_mode) total_bytes: usize,
     pub(in crate::code_mode) spill_bytes: usize,
     pub(in crate::code_mode) seq: u64,
-    /// Strictly monotonic entry revision generator (NEVER decremented on rollback, preventing ABA).
-    pub(in crate::code_mode) next_rev: u64,
+
     pub(super) last_touched: u64,
     pub(in crate::code_mode) spills: VecDeque<SpillEntry>,
     pub(in crate::code_mode) spill_seq: u64,
@@ -201,8 +209,7 @@ impl PrincipalBucket {
             }
         }
         self.spill_seq += 1;
-        self.next_rev += 1;
-        let rev = self.next_rev;
+        let rev = alloc_store_rev();
         let key = format!("_out_{}", self.spill_seq);
         self.spill_bytes = self.spill_bytes.saturating_add(bytes);
         self.add_global(global_bytes, bytes);
@@ -376,8 +383,7 @@ impl PrincipalBucket {
                     self.sub_global(global_bytes, delta);
                 }
             }
-            self.next_rev += 1;
-            let erev = self.next_rev;
+            let erev = alloc_store_rev();
             self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
             self.add_global(global_bytes, entry_bytes);
             self.entries.insert(
