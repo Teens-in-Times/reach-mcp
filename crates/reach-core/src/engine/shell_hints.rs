@@ -115,6 +115,27 @@ pub(super) fn diagnose_dialect_misuse(
     None
 }
 
+/// 1-turn targeted recovery hint when Python hits legacy Windows ANSI/OEM console encoding
+/// (e.g., `python -I` / `-E` stripping `PYTHONUTF8=1` or writing to files with default locale).
+pub(super) fn diagnose_python_encoding_error(stderr: &str, stdout: &str) -> Option<String> {
+    let matches_stream = |s: &str| {
+        if !s.contains("UnicodeEncodeError") {
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        lower.contains("'gbk' codec")
+            || lower.contains("'cp936'")
+            || lower.contains("'cp932'")
+            || lower.contains("'cp950'")
+            || lower.contains("'cp1252'")
+            || lower.contains("'charmap' codec")
+    };
+    (matches_stream(stderr) || matches_stream(stdout)).then(|| {
+        "Python hit legacy Windows console encoding (note: 'python -I' / '-E' ignores PYTHONUTF8=1; pass '-X utf8' or open files with encoding='utf-8')."
+            .to_owned()
+    })
+}
+
 /// `S3`: On successful shell runs, emit a rate-limited tip (at most once per 10 min per kind)
 /// when the command is strictly and trivially replaceable by a built-in Reach tool or JS.
 pub(super) fn maybe_replaceable_hint(command: Option<&str>) -> Option<String> {
@@ -575,5 +596,24 @@ mod tests {
         assert!(!limiter.try_emit_at(ReplaceableKind::Read, t0 + Duration::from_secs(599)));
         assert!(limiter.try_emit_at(ReplaceableKind::Grep, t0 + Duration::from_secs(1)));
         assert!(limiter.try_emit_at(ReplaceableKind::Read, t0 + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn python_encoding_error_hint_matches_legacy_windows_codecs() {
+        for sample in [
+            r"UnicodeEncodeError: 'gbk' codec can't encode character '\u2192' in position 0",
+            r"UnicodeEncodeError: 'cp932' codec can't encode character '\u2014'",
+            r"UnicodeEncodeError: 'cp1252' codec can't encode character '\u4e2d'",
+            r"UnicodeEncodeError: 'charmap' codec can't encode characters in position 0-1",
+        ] {
+            let hint = diagnose_python_encoding_error(sample, "");
+            assert_eq!(
+                hint.as_deref(),
+                Some(
+                    "Python hit legacy Windows console encoding (note: 'python -I' / '-E' ignores PYTHONUTF8=1; pass '-X utf8' or open files with encoding='utf-8')."
+                )
+            );
+        }
+        assert!(diagnose_python_encoding_error("UnicodeDecodeError: 'utf-8' codec", "").is_none());
     }
 }

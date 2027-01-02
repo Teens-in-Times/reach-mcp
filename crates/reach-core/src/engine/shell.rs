@@ -357,7 +357,8 @@ impl Context<'_> {
                 exit_code,
                 &streams.stderr,
             )
-        });
+        })
+        .or_else(|| shell_hints::diagnose_python_encoding_error(&streams.stderr, &streams.stdout));
         if hint.is_none() {
             hint = self.check_port_in_use_hint(streams);
         }

@@ -272,7 +272,9 @@ pub(crate) async fn run_sh(
     let spawned = tokio::task::spawn_blocking(move || {
         if let Some(argv) = argv {
             anyhow::ensure!(!argv.is_empty(), "argv must not be empty");
-            let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            let mut args_tail: Vec<String> = argv[1..].to_vec();
+            super::super::maybe_inject_python_isolated_utf8(&argv[0], &mut args_tail, &extra_env);
+            let rest: Vec<&str> = args_tail.iter().map(String::as_str).collect();
             crate::windows_pty::spawn_piped_in_job_iocp(
                 &argv[0],
                 crate::windows_pty::CommandLine::Args(&rest),

@@ -495,6 +495,7 @@ impl Terminals {
         ct: Option<&CancellationToken>,
         defer_advance: bool,
     ) -> Result<(ReadReceipt, bool, u64)> {
+        let wait_started = tokio::time::Instant::now();
         let wait_pred = parse_wait_for(a.wait_for.as_deref())?;
         let s = self.get_live_or_expired(owner, &a.id)?;
         s.touch();
@@ -624,6 +625,36 @@ impl Terminals {
                         st.has_more = st.next_cursor < latest_end;
                     }
                 }
+                let elapsed_ms = wait_started.elapsed().as_millis() as u64;
+                let (raw_delta_bytes, raw_delta_lines) =
+                    if let Some(txt) = sample.stream.as_ref().and_then(|st| st.text.as_deref()) {
+                        (txt.len() as u64, txt.lines().count() as u64)
+                    } else if let Some(sc) = sample.screen.as_ref() {
+                        (
+                            sampled_end.saturating_sub(cfg.cursor),
+                            (sc.scrollback.len() + sc.lines.len()) as u64,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                let should_fold_stream = match a.compact {
+                    Some(true) => true,
+                    Some(false) => false,
+                    None => cfg.cursor_omitted,
+                };
+                if should_fold_stream
+                    && let Some(st) = sample.stream.as_mut()
+                    && let Some(ref txt) = st.text
+                    && txt.len() >= crate::terminal_output::STREAM_FOLD_MIN_BYTES
+                {
+                    st.text = Some(crate::terminal_output::fold_repetitive_stream_lines(txt));
+                }
+                let (waited_ms, delta_bytes, delta_lines) =
+                    if elapsed_ms >= crate::terminal_output::WAIT_THROUGHPUT_HEADER_MIN_MS {
+                        (elapsed_ms, raw_delta_bytes, raw_delta_lines)
+                    } else {
+                        (0, 0, 0)
+                    };
                 let idle_ms = now().saturating_sub(s.last_output_ms.load(Ordering::Acquire));
                 let dropped_bytes = sample
                     .stream
@@ -646,6 +677,9 @@ impl Terminals {
                         } else {
                             None
                         },
+                        waited_ms,
+                        delta_bytes,
+                        delta_lines,
                         terminal: r,
                         end_cursor: sample.cur_end,
                     },
@@ -746,6 +780,7 @@ impl Terminals {
                 encoding: a.encoding,
                 settle_ms: a.settle_ms,
                 wait_for: a.wait_for.clone(),
+                compact: None,
             };
             let wait_for_len = literal_overlap_len(parsed_pred.as_ref());
             match self

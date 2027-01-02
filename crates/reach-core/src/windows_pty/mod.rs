@@ -10,6 +10,7 @@ mod piped;
 pub use conpty::{capabilities, open_conpty_pair};
 pub(crate) use iocp::{AbortSignal, IocpStreamArgs, run_iocp_stream};
 pub(crate) use job::Job;
+pub(crate) use node_shim::try_match_node_cmd_shim;
 pub(crate) use piped::{
     CommandLine, IocpPipedProcess, PipedProcess, is_process_alive, set_inheritable,
     spawn_piped_in_job, spawn_piped_in_job_clean, spawn_piped_in_job_extra,

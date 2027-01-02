@@ -339,8 +339,19 @@
           pushNull(hdrTags, `cursor=${nextC}/${endC}`);
         }
       }
+      let hdrLine = apply(arrJoin, hdrTags, [" "]);
+      const waitedMs = own(r, "waited_ms");
+      if (typeof waitedMs === "number" && waitedMs >= 5000) {
+        const dbRaw = own(r, "delta_bytes");
+        const dlRaw = own(r, "delta_lines");
+        const db = typeof dbRaw === "number" && dbRaw >= 0 ? dbRaw : 0;
+        const dl = typeof dlRaw === "number" && dlRaw >= 0 ? dlRaw : 0;
+        const dbStr = db < 1024 ? `${db}B` : db < 1048576 ? `${(db / 1024).toFixed(1)}KB` : `${(db / 1048576).toFixed(1)}MB`;
+        const secs = mathFloor((waitedMs + 500) / 1000);
+        hdrLine += ` | +${dbStr} / ${dl}L in ${secs}s`;
+      }
       const parts = newArr();
-      pushNull(parts, `[${apply(arrJoin, hdrTags, [" "])}]`);
+      pushNull(parts, `[${hdrLine}]`);
       let hasBody = false;
       if (screenObj !== null) {
         const sb = own(screenObj, "scrollback");

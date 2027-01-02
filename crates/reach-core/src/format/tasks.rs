@@ -6,6 +6,25 @@ use crate::{
 };
 use std::fmt::Write;
 
+/// Formats persistent process throughput (` | +4.1KB / 84L in 300s`) when a `Wait`/`proc_read`
+/// call waited for at least 5,000 ms.
+pub(super) fn format_proc_wait_throughput(
+    waited_ms: u64,
+    delta_bytes: u64,
+    delta_lines: u64,
+) -> Option<String> {
+    if waited_ms < crate::terminal_output::WAIT_THROUGHPUT_HEADER_MIN_MS {
+        return None;
+    }
+    let secs = waited_ms.saturating_add(500) / 1_000;
+    Some(format!(
+        " | +{} / {}L in {}s",
+        super::human_bytes(delta_bytes),
+        delta_lines,
+        secs
+    ))
+}
+
 pub(super) fn render_shell(r: &ShellReply) -> String {
     let mut out = String::new();
     let _ = write!(out, "[shell");
@@ -294,6 +313,69 @@ mod tests {
         assert!(
             running.starts_with(&format!("[Edit running task={id}]\n")),
             "{running}"
+        );
+    }
+
+    #[test]
+    fn proc_wait_throughput_renders_only_at_or_above_five_seconds() {
+        assert_eq!(format_proc_wait_throughput(4_999, 4_198, 84), None);
+        assert_eq!(
+            format_proc_wait_throughput(300_000, 4_198, 84).as_deref(),
+            Some(" | +4.1KB / 84L in 300s")
+        );
+        let term = crate::terminal::Record {
+            terminal_id: uuid::Uuid::nil(),
+            pty: false,
+            owner: "alice".into(),
+            cwd: std::path::PathBuf::from("."),
+            program: "python".into(),
+            pid: Some(42),
+            state: crate::terminal::State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: 1,
+            last_client_ms: 2,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "fp".into(),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        };
+        let rr = crate::terminal::ReadReceipt {
+            id: term.proc_id(),
+            pty: false,
+            state: crate::terminal::State::Running,
+            exit_code: None,
+            error: None,
+            screen: None,
+            stream: Some(crate::terminal_output::Stream {
+                text: Some("step ok\n".into()),
+                data_base64: None,
+                next_cursor: 4_198,
+                oldest_cursor: 0,
+                end_cursor: 4_198,
+                gap: None,
+                has_more: false,
+            }),
+            idle_ms: 0,
+            dropped_bytes: 0,
+            wait_for_matched: None,
+            waited_ms: 300_000,
+            delta_bytes: 4_198,
+            delta_lines: 84,
+            terminal: term,
+            end_cursor: 4_198,
+        };
+        let rendered = crate::format::reply(&crate::results::Reply::ProcRead(Box::new(rr)));
+        let first_line = rendered.lines().next().unwrap_or("");
+        assert!(
+            first_line.ends_with(" | +4.1KB / 84L in 300s]"),
+            "unexpected header: {first_line}"
         );
     }
 }

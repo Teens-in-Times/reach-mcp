@@ -2799,6 +2799,23 @@ test("v0.4.6: conditional read/proc headers and adaptive glob timestamps", async
   );
   assert.equal(procTimeout, "[p_2 running wait_timeout]\n[unchanged]");
 
+  const procThroughput = formatLean(
+    context,
+    emittedText,
+    await context.tools.proc_read({
+      id: "p_6f0335",
+      state: "running",
+      waited_ms: 300000,
+      delta_bytes: 4198,
+      delta_lines: 84,
+      stream: { text: "step ok", next_cursor: 4198, end_cursor: 4198 },
+    }),
+  );
+  assert.equal(
+    procThroughput,
+    "[p_6f0335 running cursor=4198/4198 | +4.1KB / 84L in 300s]\nstep ok",
+  );
+
   const globOut = formatLean(context, emittedText, await context.tools.glob("*.rs"));
   assert.ok(globOut.includes("recent.rs  (10B, 3m ago)"), globOut);
   assert.ok(!globOut.includes(" / 3m ago"), globOut);

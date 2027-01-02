@@ -290,6 +290,7 @@ async fn piped_proc_open_send_eof_and_read_work() {
                 encoding: crate::types::OutputEncoding::Text,
                 settle_ms: None,
                 wait_for: None,
+                compact: None,
             },
         )
         .await

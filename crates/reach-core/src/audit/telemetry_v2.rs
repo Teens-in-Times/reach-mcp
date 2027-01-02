@@ -363,6 +363,7 @@ pub fn canonical_keys_for_op(kind: OperationKind) -> &'static [&'static str] {
             "shell",
         ],
         OperationKind::ProcRead => &[
+            "compact",
             "cursor",
             "encoding",
             "expected_screen",

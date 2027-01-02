@@ -15,6 +15,7 @@ mod stateful_journal_fuzz;
 mod v043_ergonomics;
 mod v044_ergonomics;
 mod v05_m1_dialect_guided;
+mod v06_m1a_direct_exec_utf8;
 mod v2_core_contract;
 mod w2_digest_read_tests;
 mod w2_workspace_cache;

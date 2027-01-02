@@ -1,6 +1,9 @@
 // Adapted in part from QwinkleTee/fastsh (src/runner_win.rs), Copyright (c) 2026 fastsh contributors, licensed under MIT.
+pub(crate) mod direct_exec;
 mod pwsh_pool;
 mod sh;
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use direct_exec::maybe_inject_python_isolated_utf8;
 pub(crate) use pwsh_pool::PwshPool;
 #[cfg(test)]
 pub(crate) use sh::compact::compact_shell_stream;
@@ -296,6 +299,17 @@ pub(crate) fn spawn_windows_shell(
     pwsh_pool: Option<&PwshPool>,
 ) -> Result<crate::windows_pty::PipedProcess> {
     let resolved = kind.resolve();
+    if let Some(direct) = direct_exec::try_prepare_direct_exe(command, cwd, extra_env, resolved) {
+        let refs: Vec<&str> = direct.args.iter().map(String::as_str).collect();
+        return crate::windows_pty::spawn_piped_in_job(
+            &direct.program,
+            crate::windows_pty::CommandLine::Args(&refs),
+            cwd,
+            extra_env,
+            keep_stdin,
+            exec_limits,
+        );
+    }
     if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
     {
         return Ok(warm);
@@ -326,6 +340,18 @@ pub(crate) fn spawn_windows_shell_iocp(
     pwsh_pool: Option<&PwshPool>,
 ) -> Result<SpawnedWinShell> {
     let resolved = kind.resolve();
+    if let Some(direct) = direct_exec::try_prepare_direct_exe(command, cwd, extra_env, resolved) {
+        let refs: Vec<&str> = direct.args.iter().map(String::as_str).collect();
+        return crate::windows_pty::spawn_piped_in_job_iocp(
+            &direct.program,
+            crate::windows_pty::CommandLine::Args(&refs),
+            cwd,
+            extra_env,
+            keep_stdin,
+            exec_limits,
+        )
+        .map(|p| SpawnedWinShell::Iocp(p, TempScriptGuard(None)));
+    }
     if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
     {
         return Ok(SpawnedWinShell::Warm(warm));
