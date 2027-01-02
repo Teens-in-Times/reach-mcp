@@ -26,6 +26,7 @@
   const NativeNumber = globalThis.Number;
   const numberIsFinite = NativeNumber.isFinite;
   const numberIsInteger = NativeNumber.isInteger;
+  const numberToFixed = NativeNumber.prototype.toFixed;
   const NativeString = globalThis.String;
   const NativePromise = globalThis.Promise;
   const NativeMap = globalThis.Map;

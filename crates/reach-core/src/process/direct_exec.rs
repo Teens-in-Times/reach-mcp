@@ -63,6 +63,7 @@ pub(crate) fn tokenize_direct_command(command: &str) -> Option<Vec<String>> {
     let mut cur = String::new();
     let mut in_token = false;
     let mut in_quotes = false;
+    let mut quote_start_len = 0usize;
     let mut token_had_quotes = false;
     let mut quote_just_closed = false;
     let mut chars = trimmed.chars().peekable();
@@ -102,8 +103,8 @@ pub(crate) fn tokenize_direct_command(command: &str) -> Option<Vec<String>> {
                 }
             }
             if ch == '"' {
-                // Empty `""` differs between PowerShell 5.1 and 7; fall back to the active shell.
-                if cur.is_empty() {
+                // Empty `""` (including `--k=""`) differs between PowerShell 5.1 and 7; fall back to the active shell.
+                if cur.len() == quote_start_len {
                     return None;
                 }
                 in_quotes = false;
@@ -133,6 +134,7 @@ pub(crate) fn tokenize_direct_command(command: &str) -> Option<Vec<String>> {
             if token_had_quotes || (in_token && !cur.ends_with('=')) {
                 return None;
             }
+            quote_start_len = cur.len();
             in_token = true;
             in_quotes = true;
             token_had_quotes = true;
@@ -215,6 +217,7 @@ pub(crate) fn is_shell_builtin_or_cmdlet(prog: &str, resolved_shell: ShellKind) 
                 | "move"
                 | "mv"
                 | "ren"
+                | "rename"
                 | "set"
                 | "export"
                 | "unset"
@@ -256,23 +259,75 @@ pub(crate) fn is_shell_builtin_or_cmdlet(prog: &str, resolved_shell: ShellKind) 
     if is_blacklisted(&lower) || is_blacklisted(stem) {
         return true;
     }
-    // Windows PowerShell 5.1 aliases bare `curl` / `wget` to `Invoke-WebRequest`.
-    if ext.is_none()
-        && matches!(resolved_shell, ShellKind::Powershell | ShellKind::Auto)
-        && matches!(stem, "curl" | "wget")
-    {
-        return true;
+    if ext.is_none() {
+        // cmd.exe internal commands that are not external binaries in cmd sessions.
+        if resolved_shell == ShellKind::Cmd
+            && matches!(
+                stem,
+                "assoc"
+                    | "color"
+                    | "date"
+                    | "ftype"
+                    | "mklink"
+                    | "path"
+                    | "prompt"
+                    | "time"
+                    | "title"
+                    | "ver"
+                    | "verify"
+                    | "vol"
+            )
+        {
+            return true;
+        }
+        // PowerShell 5.1 & 7 built-in single-word aliases (e.g. `fc` -> `Format-Custom` vs System32\fc.exe).
+        if resolved_shell != ShellKind::Cmd
+            && matches!(
+                stem,
+                "clv"
+                    | "fc"
+                    | "fl"
+                    | "ft"
+                    | "fw"
+                    | "gl"
+                    | "gm"
+                    | "gp"
+                    | "group"
+                    | "gsv"
+                    | "gu"
+                    | "gv"
+                    | "ii"
+                    | "mi"
+                    | "nv"
+                    | "ogv"
+                    | "oh"
+                    | "r"
+                    | "rp"
+                    | "sal"
+                    | "saps"
+                    | "sasv"
+                    | "select"
+                    | "shcm"
+                    | "sp"
+                    | "trcm"
+                    | "wai"
+            )
+        {
+            return true;
+        }
+        // Windows PowerShell 5.1 aliases bare `curl` / `wget` to `Invoke-WebRequest`.
+        if matches!(resolved_shell, ShellKind::Powershell | ShellKind::Auto)
+            && matches!(stem, "curl" | "wget")
+        {
+            return true;
+        }
     }
     // PowerShell `Verb-Noun` cmdlet pattern (`-` with alphabetic ASCII segments on all sides).
-    if ext.is_none()
+    ext.is_none()
         && stem.contains('-')
         && stem
             .split('-')
             .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphabetic()))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_python_executable_name(program: &str) -> bool {
@@ -290,11 +345,8 @@ fn is_python_executable_name(program: &str) -> bool {
 }
 
 fn is_x_utf8_spec(opt: &str) -> bool {
-    let trimmed = opt.trim();
-    trimmed.eq_ignore_ascii_case("utf8")
-        || trimmed
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("utf8="))
+    // CPython `-X` keys are strictly lowercase and do not trim whitespace (`-X UTF8` is ignored).
+    opt == "utf8" || opt.starts_with("utf8=")
 }
 
 /// When invoking `python`/`python3` on Windows with `-I` or `-E` inside the interpreter option
@@ -395,6 +447,20 @@ fn append_ext(base: &Path, ext: &str) -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
+fn has_invalid_colon_prefix(prog: &str) -> bool {
+    let Some(colon_idx) = prog.find(':') else {
+        return false;
+    };
+    let b = prog.as_bytes();
+    let valid_drive_root = colon_idx == 1
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && matches!(b[2], b'/' | b'\\')
+        && !prog[2..].contains(':');
+    !valid_drive_root
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn try_prepare_direct_exe_with<F>(
     command: &str,
     cwd: &Path,
@@ -409,9 +475,13 @@ where
     if resolved_shell == ShellKind::Bash || is_direct_exec_disabled(extra_env) {
         return None;
     }
+    // PowerShell rejects a leading quoted executable (`"git" status`) unless preceded by `&`.
+    if command.trim_start().starts_with('"') && resolved_shell != ShellKind::Cmd {
+        return None;
+    }
     let tokens = tokenize_direct_command(command)?;
     let (prog, tail) = tokens.split_first()?;
-    if is_shell_builtin_or_cmdlet(prog, resolved_shell) {
+    if has_invalid_colon_prefix(prog) || is_shell_builtin_or_cmdlet(prog, resolved_shell) {
         return None;
     }
 
@@ -471,13 +541,23 @@ where
                 }
             } else {
                 let base = dir.join(prog);
+                // Honor Windows PATHEXT (`.COM;.EXE;.BAT;.CMD`) + PS `.PS1` order within each dir
+                // so console `.com` wrappers (e.g. `devenv.com`) are never shadowed by GUI `.exe`.
+                if append_ext(&base, "com").is_file() {
+                    return None;
+                }
                 let exe = append_ext(&base, "exe");
                 if exe.is_file() {
                     resolved = Some((exe, tail.to_vec()));
                     break;
                 }
-                if append_ext(&base, "com").is_file() {
-                    return None;
+                let bat_file = append_ext(&base, "bat");
+                if bat_file.is_file() {
+                    let shim = match_node_shim(&bat_file, custom_path)?;
+                    let mut args = shim.prefix_args;
+                    args.extend_from_slice(tail);
+                    resolved = Some((shim.node_exe, args));
+                    break;
                 }
                 let cmd_file = append_ext(&base, "cmd");
                 if cmd_file.is_file() {
@@ -487,7 +567,7 @@ where
                     resolved = Some((shim.node_exe, args));
                     break;
                 }
-                if append_ext(&base, "bat").is_file() || append_ext(&base, "ps1").is_file() {
+                if append_ext(&base, "ps1").is_file() {
                     return None;
                 }
             }
@@ -567,6 +647,7 @@ mod tests {
             "git status # comment",
             "cargo test --features a,b",
             "git commit -m \"\"",
+            "cargo test --features=\"\"",
         ] {
             assert_eq!(
                 tokenize_direct_command(rejected),
@@ -596,6 +677,17 @@ mod tests {
                 "expected builtin/cmdlet rejection for {b}"
             );
         }
+        for ps_alias in ["fc", "gp", "select", "group", "gl", "gm", "ii"] {
+            assert!(
+                is_shell_builtin_or_cmdlet(ps_alias, ShellKind::Pwsh),
+                "expected PS alias rejection for {ps_alias}"
+            );
+            assert!(!is_shell_builtin_or_cmdlet(ps_alias, ShellKind::Cmd));
+        }
+        for cmd_builtin in ["date", "time", "mklink", "assoc", "ver"] {
+            assert!(is_shell_builtin_or_cmdlet(cmd_builtin, ShellKind::Cmd));
+        }
+        assert!(is_shell_builtin_or_cmdlet("rename", ShellKind::Cmd));
         assert!(is_shell_builtin_or_cmdlet("curl", ShellKind::Powershell));
         assert!(!is_shell_builtin_or_cmdlet("curl", ShellKind::Pwsh));
         assert!(!is_shell_builtin_or_cmdlet("git", ShellKind::Pwsh));
@@ -637,6 +729,11 @@ mod tests {
         let mut explicit_attached = vec!["-E".into(), "-Xutf8=0".into(), "run.py".into()];
         maybe_inject_python_isolated_utf8("python3", &mut explicit_attached, &env);
         assert_eq!(explicit_attached, vec!["-E", "-Xutf8=0", "run.py"]);
+
+        // Uppercase `-X UTF8` is ignored by CPython, so we still inject valid lowercase `-X utf8`.
+        let mut wrong_case = vec!["-I".into(), "-X".into(), "UTF8".into(), "run.py".into()];
+        maybe_inject_python_isolated_utf8("python3", &mut wrong_case, &env);
+        assert_eq!(wrong_case, vec!["-X", "utf8", "-I", "-X", "UTF8", "run.py"]);
 
         // Explicit `PYTHONUTF8=0` in extra_env disables injection.
         let mut env_off = BTreeMap::new();
@@ -696,6 +793,46 @@ mod tests {
         )
         .expect("explicit ./git.exe should resolve");
         assert_eq!(Path::new(&explicit_rel.program), cwd.join("./git.exe"));
+
+        // PATHEXT: `.com` in the same PATH directory wins over `.exe` -> falls back to Shell.
+        std::fs::write(safe_bin.join("devenv.com"), b"COM").unwrap();
+        std::fs::write(safe_bin.join("devenv.exe"), b"EXE").unwrap();
+        assert_eq!(
+            try_prepare_direct_exe_with("devenv /build", &cwd, &env, ShellKind::Pwsh, |_, _| None),
+            None
+        );
+
+        // Drive-relative paths (`C:sub\git.exe`) and NTFS ADS (`./git.exe:zone`) are rejected.
+        assert_eq!(
+            try_prepare_direct_exe_with(
+                "C:sub\\git.exe status",
+                &cwd,
+                &env,
+                ShellKind::Pwsh,
+                |_, _| None
+            ),
+            None
+        );
+        assert_eq!(
+            try_prepare_direct_exe_with(
+                "./git.exe:zone status",
+                &cwd,
+                &env,
+                ShellKind::Pwsh,
+                |_, _| None
+            ),
+            None
+        );
+
+        // Leading quoted program token is rejected under PowerShell (`ParserError`) and allowed under Cmd.
+        assert_eq!(
+            try_prepare_direct_exe_with("\"git\" status", &cwd, &env, ShellKind::Pwsh, |_, _| None),
+            None
+        );
+        assert!(
+            try_prepare_direct_exe_with("\"git\" status", &cwd, &env, ShellKind::Cmd, |_, _| None)
+                .is_some()
+        );
 
         // `REACH_NO_DIRECT_EXEC=1` disables direct-exec immediately.
         env.insert("REACH_NO_DIRECT_EXEC".into(), "1".into());

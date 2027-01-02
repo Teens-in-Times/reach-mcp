@@ -153,6 +153,17 @@ async fn direct_exec_fast_path_and_anti_cwd_hijack() {
             .unwrap_or("")
             .contains("git.exe")
     );
+
+    // 6. Invalid/0-byte `.exe` failing `CreateProcessW` (`ERROR_BAD_EXE_FORMAT`) falls back to
+    // Shell cleanly and returns a standard non-zero `ShellReply` rather than an RPC error.
+    let bad_exe = ws.join("corrupt_stub.exe");
+    std::fs::write(&bad_exe, b"NOT_A_VALID_PE").expect("write corrupt_stub.exe");
+    let r_bad_exe = run_shell_json(&fix, json!({ "command": "./corrupt_stub.exe --help" })).await;
+    assert_ne!(
+        r_bad_exe["exit_code"],
+        json!(0),
+        "expected non-zero ShellReply fallback on invalid PE: {r_bad_exe}"
+    );
 }
 
 #[cfg(windows)]

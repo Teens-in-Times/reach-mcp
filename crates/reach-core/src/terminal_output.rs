@@ -209,6 +209,40 @@ impl Output {
     pub fn end(&self) -> u64 {
         self.end
     }
+    /// Counts logical lines (`\n`-delimited, plus 1 for a non-empty trailing partial line,
+    /// matching `str::lines().count()`) across retained raw bytes in `[from_cursor..to_cursor]`.
+    pub fn count_lines_in_range(&self, from_cursor: u64, to_cursor: u64) -> u64 {
+        let lo = from_cursor.max(self.start);
+        let hi = to_cursor.min(self.end);
+        if hi <= lo || self.bytes.is_empty() {
+            return 0;
+        }
+        let start_idx = usize::try_from(lo - self.start).unwrap_or(self.bytes.len());
+        let end_idx = usize::try_from(hi - self.start)
+            .unwrap_or(self.bytes.len())
+            .min(self.bytes.len());
+        if end_idx <= start_idx {
+            return 0;
+        }
+        let (front, back) = self.bytes.as_slices();
+        let front_len = front.len();
+        let count_nl = |slice: &[u8]| slice.iter().filter(|&&b| b == b'\n').count() as u64;
+        let nl = if start_idx < front_len {
+            let f_end = end_idx.min(front_len);
+            let mut c = count_nl(&front[start_idx..f_end]);
+            if end_idx > front_len {
+                c += count_nl(&back[..end_idx - front_len]);
+            }
+            c
+        } else {
+            count_nl(&back[start_idx - front_len..end_idx - front_len])
+        };
+        if self.bytes[end_idx - 1] == b'\n' {
+            nl
+        } else {
+            nl + 1
+        }
+    }
     #[cfg(test)]
     pub(crate) fn has_cached_screen_version(&self) -> bool {
         self.version_cache.is_some()
@@ -653,20 +687,19 @@ pub const STREAM_FOLD_MIN_BYTES: usize = 2_048;
 /// Minimum wait wall-clock time (`5,000 ms`) before emitting throughput summary in proc headers.
 pub const WAIT_THROUGHPUT_HEADER_MIN_MS: u64 = 5_000;
 
-const DIAG_EXEMPT_KEYWORDS: &[&str] = &[
-    "error",
-    "warn",
-    "fail",
-    "panic",
-    "fatal",
-    "exception",
-    "traceback",
-    "critical",
-    "oom",
-    "denied",
-    "killed",
-    "segfault",
+const DIAG_PREFIX_KEYWORDS: &[&[u8]] = &[
+    b"error",
+    b"warn",
+    b"fail",
+    b"panic",
+    b"fatal",
+    b"exception",
+    b"traceback",
+    b"critical",
+    b"segfault",
 ];
+
+const DIAG_EXACT_KEYWORDS: &[&[u8]] = &[b"oom", b"denied", b"killed"];
 
 fn strip_ansi_for_fold(s: &str) -> String {
     if !s.contains('\x1b') {
@@ -717,9 +750,54 @@ fn strip_ansi_for_fold(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
+fn has_diag_word_start(b: &[u8], start: usize) -> bool {
+    if start == 0 || !b[start - 1].is_ascii_alphabetic() {
+        return true;
+    }
+    // CamelCase boundary (`RuntimeError`, `DeprecationWarning`, `PermissionDenied`)
+    if b[start - 1].is_ascii_lowercase() && b[start].is_ascii_uppercase() {
+        return true;
+    }
+    // Acronym + TitleCase boundary (`IOError`, `OSError`, `EOFError`, `OOMKilled`)
+    b[start - 1].is_ascii_uppercase()
+        && b[start].is_ascii_uppercase()
+        && start + 1 < b.len()
+        && b[start + 1].is_ascii_lowercase()
+}
+
+fn has_diag_word_end(b: &[u8], end: usize) -> bool {
+    if end >= b.len() || !b[end].is_ascii_alphabetic() {
+        return true;
+    }
+    (b[end - 1].is_ascii_lowercase() && b[end].is_ascii_uppercase())
+        || (b[end].is_ascii_uppercase() && end + 1 < b.len() && b[end + 1].is_ascii_lowercase())
+}
+
+fn matches_kw_at(b: &[u8], start: usize, kw: &[u8], require_end: bool) -> bool {
+    let end = start + kw.len();
+    if end > b.len() || !b[start..end].eq_ignore_ascii_case(kw) || !has_diag_word_start(b, start) {
+        return false;
+    }
+    !require_end || has_diag_word_end(b, end)
+}
+
 fn contains_diag_keyword(stripped: &str) -> bool {
-    let lower = stripped.to_ascii_lowercase();
-    DIAG_EXEMPT_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    let b = stripped.as_bytes();
+    for i in 0..b.len() {
+        if !b[i].is_ascii_alphabetic() || !has_diag_word_start(b, i) {
+            continue;
+        }
+        if DIAG_PREFIX_KEYWORDS
+            .iter()
+            .any(|kw| matches_kw_at(b, i, kw, false))
+            || DIAG_EXACT_KEYWORDS
+                .iter()
+                .any(|kw| matches_kw_at(b, i, kw, true))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_exception_summary(trimmed: &str) -> bool {
@@ -733,8 +811,79 @@ fn looks_like_exception_summary(trimmed: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
+fn looks_like_json_object_line(trimmed: &str) -> bool {
+    trimmed.starts_with('{') && (trimmed.ends_with('}') || trimmed.ends_with("},"))
+}
+
+fn looks_like_trace_or_diag_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("File \"")
+        || trimmed.starts_with("at ")
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('=')
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+    {
+        return true;
+    }
+    for prefix in ["note:", "help:", "hint:", "info:"] {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            return true;
+        }
+    }
+    // GDB / LLDB (`#0 0x...`) or Rust std::backtrace (`0: std::...`) numbered stack frames.
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b' ') {
+            return true;
+        }
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && trimmed.as_bytes().get(digits) == Some(&b':')
+}
+
+fn indent_width(s: &str) -> usize {
+    s.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn split_stream_segments(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\r' {
+            if i + 1 < b.len() && b[i + 1] == b'\n' {
+                out.push(&text[start..i + 2]);
+                i += 2;
+                start = i;
+            } else {
+                out.push(&text[start..i + 1]);
+                i += 1;
+                start = i;
+            }
+        } else if b[i] == b'\n' {
+            out.push(&text[start..i + 1]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < b.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
 fn build_line_skeleton(trimmed: &str) -> String {
-    if !trimmed.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if !trimmed.chars().any(char::is_alphabetic) {
         return String::new();
     }
     let mut out = String::with_capacity(trimmed.len());
@@ -779,7 +928,7 @@ pub fn fold_repetitive_stream_lines(text: &str) -> String {
         return text.to_owned();
     }
 
-    let raw_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let raw_lines = split_stream_segments(text);
     if raw_lines.len() < 6 {
         return text.to_owned();
     }
@@ -791,46 +940,83 @@ pub fn fold_repetitive_stream_lines(text: &str) -> String {
 
     let mut classes = Vec::with_capacity(raw_lines.len());
     let mut in_diag_block = false;
+    let mut diag_indent = 0usize;
     let mut after_indented_trace = false;
+    let mut prev_was_file_loc = false;
     for &raw in &raw_lines {
         let body = raw
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
+            .or_else(|| raw.strip_suffix('\r'))
             .unwrap_or(raw);
         let stripped = strip_ansi_for_fold(body);
         let trimmed_body = stripped.trim();
-        let is_indented = stripped.starts_with(' ') || stripped.starts_with('\t');
-        let has_kw = !trimmed_body.is_empty() && contains_diag_keyword(&stripped);
+        if trimmed_body.is_empty() {
+            in_diag_block = false;
+            after_indented_trace = false;
+            prev_was_file_loc = false;
+            classes.push(LineClass {
+                exempt: false,
+                skeleton: String::new(),
+            });
+            continue;
+        }
+        if looks_like_json_object_line(trimmed_body) {
+            classes.push(LineClass {
+                exempt: true,
+                skeleton: String::new(),
+            });
+            continue;
+        }
+
+        let line_indent = indent_width(&stripped);
+        let is_indented = line_indent > 0;
+        let has_kw = contains_diag_keyword(&stripped);
 
         let exempt = if has_kw {
             in_diag_block = true;
+            diag_indent = line_indent;
             after_indented_trace = false;
+            prev_was_file_loc =
+                trimmed_body.starts_with("File \"") || trimmed_body.starts_with("-->");
             true
         } else if in_diag_block {
-            if trimmed_body.is_empty() {
-                true
-            } else if is_indented {
-                after_indented_trace = true;
-                true
-            } else if trimmed_body
+            if trimmed_body
                 .get(..10)
                 .is_some_and(|p| p.eq_ignore_ascii_case("caused by:"))
+                || trimmed_body
+                    .get(..16)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("stack backtrace:"))
             {
+                prev_was_file_loc = false;
                 true
-            } else if after_indented_trace && looks_like_exception_summary(trimmed_body) {
+            } else if is_indented
+                && (looks_like_trace_or_diag_line(trimmed_body)
+                    || (prev_was_file_loc && line_indent > diag_indent))
+            {
+                after_indented_trace = true;
+                prev_was_file_loc =
+                    trimmed_body.starts_with("File \"") || trimmed_body.starts_with("-->");
+                true
+            } else if after_indented_trace
+                && !is_indented
+                && looks_like_exception_summary(trimmed_body)
+            {
                 in_diag_block = false;
                 after_indented_trace = false;
+                prev_was_file_loc = false;
                 true
             } else {
                 in_diag_block = false;
                 after_indented_trace = false;
+                prev_was_file_loc = false;
                 false
             }
         } else {
             false
         };
 
-        let skeleton = if exempt || trimmed_body.is_empty() {
+        let skeleton = if exempt {
             String::new()
         } else {
             build_line_skeleton(trimmed_body)
@@ -855,12 +1041,14 @@ pub fn fold_repetitive_stream_lines(text: &str) -> String {
                 did_fold = true;
                 let le = if raw_lines[i].ends_with("\r\n") {
                     "\r\n"
+                } else if raw_lines[i].ends_with('\r') {
+                    "\r"
                 } else {
                     "\n"
                 };
                 out.push_str(raw_lines[i]);
                 out.push_str(raw_lines[i + 1]);
-                if !raw_lines[i + 1].ends_with('\n') {
+                if !raw_lines[i + 1].ends_with(['\n', '\r']) {
                     out.push_str(le);
                 }
                 let omitted = run_len - 4;
@@ -1261,5 +1449,62 @@ mod tests {
                 "missing {must_keep:?}:\n{folded}"
             );
         }
+
+        // 4. Cargo-style warning + indented snippet + blank/direct transition does NOT block
+        // subsequent 3-space indented `   Compiling ...` progress runs, and words like `room`/`zoom`
+        // do not false-trigger `"oom"`.
+        let mut cargo_out = String::from(
+            "warning: unused variable `x`\n  --> src/lib.rs:10:9\n   |\n   = note: `#[warn(unused_variables)]`\n\n",
+        );
+        for i in 1..=80 {
+            cargo_out.push_str(&format!("   Compiling room_zoom_crate_{i} v0.1.{i}\n"));
+        }
+        let folded_cargo = fold_repetitive_stream_lines(&cargo_out);
+        assert!(
+            folded_cargo.contains("  [... 76 similar progress lines folded ...]"),
+            "expected cargo indented progress to fold:\n{folded_cargo}"
+        );
+        assert!(folded_cargo.contains("warning: unused variable `x`"));
+        assert!(folded_cargo.contains("  --> src/lib.rs:10:9"));
+
+        // 5. Mid-line chunk-truncated NDJSON is never corrupted by folding.
+        let mut truncated_ndjson = ndjson.clone();
+        truncated_ndjson.push_str("{\"frame\":81,\"stat");
+        assert_eq!(
+            fold_repetitive_stream_lines(&truncated_ndjson),
+            truncated_ndjson
+        );
+
+        // 6. Standalone `\r` carriage-return progress bars & CJK progress lines fold cleanly.
+        let cr_only: String = (1..=100)
+            .map(|i| format!("Downloading model weights {i}/100 ({i}%)\r"))
+            .collect();
+        let folded_cr = fold_repetitive_stream_lines(&cr_only);
+        assert!(
+            folded_cr.contains("  [... 96 similar progress lines folded ...]\r"),
+            "{folded_cr:?}"
+        );
+
+        let cjk_only: String = (1..=100)
+            .map(|i| format!("已完成 {i}/100 帧渲染并保存输出文件\n"))
+            .collect();
+        let folded_cjk = fold_repetitive_stream_lines(&cjk_only);
+        assert!(
+            folded_cjk.contains("  [... 96 similar progress lines folded ...]\n"),
+            "{folded_cjk}"
+        );
+    }
+
+    #[test]
+    fn count_lines_in_range_tracks_exact_wait_window_delta_lines() {
+        let mut o = Output::new(24, 80, 128);
+        assert_eq!(o.count_lines_in_range(0, 0), 0);
+        o.push(b"line1\nline2\n");
+        let c1 = o.end();
+        assert_eq!(o.count_lines_in_range(0, c1), 2);
+        assert_eq!(o.count_lines_in_range(c1, c1), 0);
+        o.push(b"partial");
+        let c2 = o.end();
+        assert_eq!(o.count_lines_in_range(c1, c2), 1);
     }
 }

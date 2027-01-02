@@ -301,14 +301,16 @@ pub(crate) fn spawn_windows_shell(
     let resolved = kind.resolve();
     if let Some(direct) = direct_exec::try_prepare_direct_exe(command, cwd, extra_env, resolved) {
         let refs: Vec<&str> = direct.args.iter().map(String::as_str).collect();
-        return crate::windows_pty::spawn_piped_in_job(
+        if let Ok(proc) = crate::windows_pty::spawn_piped_in_job(
             &direct.program,
             crate::windows_pty::CommandLine::Args(&refs),
             cwd,
             extra_env,
             keep_stdin,
             exec_limits,
-        );
+        ) {
+            return Ok(proc);
+        }
     }
     if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
     {
@@ -342,15 +344,16 @@ pub(crate) fn spawn_windows_shell_iocp(
     let resolved = kind.resolve();
     if let Some(direct) = direct_exec::try_prepare_direct_exe(command, cwd, extra_env, resolved) {
         let refs: Vec<&str> = direct.args.iter().map(String::as_str).collect();
-        return crate::windows_pty::spawn_piped_in_job_iocp(
+        if let Ok(p) = crate::windows_pty::spawn_piped_in_job_iocp(
             &direct.program,
             crate::windows_pty::CommandLine::Args(&refs),
             cwd,
             extra_env,
             keep_stdin,
             exec_limits,
-        )
-        .map(|p| SpawnedWinShell::Iocp(p, TempScriptGuard(None)));
+        ) {
+            return Ok(SpawnedWinShell::Iocp(p, TempScriptGuard(None)));
+        }
     }
     if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
     {

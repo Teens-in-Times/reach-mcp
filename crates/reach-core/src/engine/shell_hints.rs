@@ -126,6 +126,7 @@ pub(super) fn diagnose_python_encoding_error(stderr: &str, stdout: &str) -> Opti
         lower.contains("'gbk' codec")
             || lower.contains("'cp936'")
             || lower.contains("'cp932'")
+            || lower.contains("'cp949'")
             || lower.contains("'cp950'")
             || lower.contains("'cp1252'")
             || lower.contains("'charmap' codec")
@@ -603,6 +604,7 @@ mod tests {
         for sample in [
             r"UnicodeEncodeError: 'gbk' codec can't encode character '\u2192' in position 0",
             r"UnicodeEncodeError: 'cp932' codec can't encode character '\u2014'",
+            r"UnicodeEncodeError: 'cp949' codec can't encode character '\U0001f600'",
             r"UnicodeEncodeError: 'cp1252' codec can't encode character '\u4e2d'",
             r"UnicodeEncodeError: 'charmap' codec can't encode characters in position 0-1",
         ] {

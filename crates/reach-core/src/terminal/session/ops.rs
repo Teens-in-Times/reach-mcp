@@ -629,11 +629,12 @@ impl Terminals {
                 let (raw_delta_bytes, raw_delta_lines) =
                     if let Some(txt) = sample.stream.as_ref().and_then(|st| st.text.as_deref()) {
                         (txt.len() as u64, txt.lines().count() as u64)
-                    } else if let Some(sc) = sample.screen.as_ref() {
-                        (
-                            sampled_end.saturating_sub(cfg.cursor),
-                            (sc.scrollback.len() + sc.lines.len()) as u64,
-                        )
+                    } else if sample.screen.is_some() {
+                        let delta_b = sampled_end.saturating_sub(cfg.cursor);
+                        let delta_l = lock_or_recover(&s.output)
+                            .as_ref()
+                            .map_or(0, |o| o.count_lines_in_range(cfg.cursor, sampled_end));
+                        (delta_b, delta_l)
                     } else {
                         (0, 0)
                     };
