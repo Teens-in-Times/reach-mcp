@@ -1,4 +1,5 @@
 //! Cross-platform tray subcommand facade and health/status snapshot probing.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
 mod win32;
@@ -173,7 +174,6 @@ pub(crate) fn tray_mutex_name(home_root: &Path) -> String {
 }
 
 /// Deterministic hidden window title used to locate & cleanly signal an active tray instance.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn tray_window_title(home_root: &Path) -> String {
     format!("ReachTray_{}", home_hash_hex(home_root))
 }
@@ -238,7 +238,6 @@ fn read_connect_counts(path: &Path) -> Option<(usize, usize, bool)> {
 }
 
 /// Probe current Core & Connect status for tray display.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn probe_tray_snapshot(home: &ReachHome, config: Option<&Config>) -> TraySnapshot {
     let lock_held = is_core_lock_held(home);
     let core_health_ok =
@@ -305,7 +304,6 @@ pub(crate) fn format_tooltip(snap: &TraySnapshot) -> String {
 }
 
 /// Format multi-detail status summary for balloon notifications (<= 255 UTF-16 code units).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn format_status_summary(snap: &TraySnapshot) -> String {
     let core_line = if snap.core_health_ok {
         "Core: 运行中 (/health OK)".to_owned()
@@ -338,7 +336,6 @@ pub(crate) fn format_status_summary(snap: &TraySnapshot) -> String {
     truncate_utf16(&raw, MAX_BALLOON_UTF16_LEN)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst.fill(0);
     let max_units = N.saturating_sub(1);

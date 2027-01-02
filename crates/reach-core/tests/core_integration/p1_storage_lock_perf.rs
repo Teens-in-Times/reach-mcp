@@ -501,8 +501,11 @@ async fn lock06_background_persist_coalesces_hot_reads_and_flushes_synchronously
         "updated_95\n"
     );
 
-    // Verify rapid open + write + immediate drop bounded within < 2s (no hung background thread).
-    let t_drop = Instant::now();
+    // Verify rapid open + write + immediate drop stays bounded (no hung background thread).
+    // Measure `drop(h_r)` separately from full `Hand::open` (which initializes SQLite WAL +
+    // journal under heavy 80-test parallel CI disk contention on Windows NTFS).
+    let t_loop = Instant::now();
+    let mut drop_total = Duration::ZERO;
     for round in 0..8 {
         let st_r = tempfile::tempdir().expect("st_r");
         let h_r = Hand::open(HandFixture::build_config(&ws, st_r.path())).expect("open");
@@ -513,9 +516,20 @@ async fn lock06_background_persist_coalesces_hot_reads_and_flushes_synchronously
             json!({ "path": format!("persist_bench/f_{round:02}.txt") }),
         )
         .await;
+        let t_one_drop = Instant::now();
         drop(h_r);
+        drop_total += t_one_drop.elapsed();
         assert!(st_r.path().join("read-cache.json").is_file());
     }
-    assert!(t_drop.elapsed() < Duration::from_secs(5));
+    assert!(
+        drop_total < Duration::from_secs(5),
+        "8x synchronous Drop flush exceeded 5s: drop_total={drop_total:?} total={:?}",
+        t_loop.elapsed()
+    );
+    assert!(
+        t_loop.elapsed() < Duration::from_secs(20),
+        "8x Hand::open+Read+Drop exceeded 20s: total={:?} drop_total={drop_total:?}",
+        t_loop.elapsed()
+    );
     println!("[LOCK-06] 96x Read + Drop sync flush={reads_and_drop_ms:.2}ms");
 }
