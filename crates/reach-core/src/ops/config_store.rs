@@ -365,9 +365,34 @@ mod tests {
         assert!(err.to_string().contains("busy"), "unexpected err: {err}");
     }
 
+    #[test]
+    fn strip_v05_optional_keys_for_pre_05_rollback_backs_up_and_strips_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+        let cfg_path = home.config_file();
+        fs::write(
+            &cfg_path,
+            r#"{"advanced":{"telemetry":"local","max_processes":8}}"#,
+        )
+        .expect("write cfg");
+
+        assert!(
+            strip_v05_optional_keys_for_pre_05_rollback(&home, None, "0.4.13")
+                .expect("strip rollback")
+        );
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_path).expect("read updated")).expect("json");
+        assert!(updated["advanced"].get("telemetry").is_none());
+        assert_eq!(updated["advanced"]["max_processes"].as_u64(), Some(8));
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        assert!(std::path::PathBuf::from(bak_os).is_file());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn strip_v05_advanced_keys_rejects_symlinked_backup() {
+    fn strip_v05_optional_keys_for_pre_05_rollback_rejects_symlinked_backup() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = ReachHome::new(tmp.path().join("home"));
         fs::create_dir_all(home.root()).expect("mkdir home");
@@ -381,7 +406,7 @@ mod tests {
         let bak_path = std::path::PathBuf::from(bak_os);
         std::os::unix::fs::symlink(&victim, &bak_path).expect("symlink v05 bak");
 
-        assert!(strip_v05_advanced_keys_for_rollback(&home, None, "0.4.13").is_err());
+        assert!(strip_v05_optional_keys_for_pre_05_rollback(&home, None, "0.4.13").is_err());
         assert_eq!(fs::read_to_string(&victim).expect("read victim"), "keep-me");
     }
 }
