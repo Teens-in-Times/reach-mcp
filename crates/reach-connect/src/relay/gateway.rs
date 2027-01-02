@@ -1024,23 +1024,40 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                         name.trim()
                     ));
                 }
-                let v = val.trim();
-                if v.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                if val.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
                     return ParsedGatewayRequest::BadRequest(
                         "invalid control character in forwarded X-Reach-* header".to_owned(),
                     );
                 }
+                let v = val.trim_matches(' ');
                 if !connection_nominated.contains(lower.as_str()) {
                     forward_headers.push((name.trim().to_owned(), v.to_owned()));
                 }
-            } else if lower == "mcp-session-id"
-                && mcp_session_id.is_none()
-                && let Some((_, val)) = line.split_once(':')
-            {
-                let v = val.trim();
-                if !v.is_empty() && v.len() <= 256 && v.bytes().all(|b| b > 0x20 && b < 0x7f) {
-                    mcp_session_id = Some(v.to_owned());
+            } else if lower == "mcp-session-id" {
+                if mcp_session_id.is_some() {
+                    return ParsedGatewayRequest::BadRequest(
+                        "duplicate Mcp-Session-Id header".to_owned(),
+                    );
                 }
+                let Some((_, val)) = line.split_once(':') else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "malformed HTTP header line".to_owned(),
+                    );
+                };
+                if val.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid Mcp-Session-Id header; expected visible ASCII (1..=256 bytes)"
+                            .to_owned(),
+                    );
+                }
+                let v = val.trim_matches(' ');
+                if v.is_empty() || v.len() > 256 || !v.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid Mcp-Session-Id header; expected visible ASCII (1..=256 bytes)"
+                            .to_owned(),
+                    );
+                }
+                mcp_session_id = Some(v.to_owned());
             } else if lower == "user-agent"
                 && user_agent.is_none()
                 && let Some((_, val)) = line.split_once(':')
@@ -2513,6 +2530,9 @@ Content-Length: 2\r\n\r\n";
             b"POST /fleet/mcp?%20dialect=codex HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
             b"POST /fleet/mcp?dialect=%20codex HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
             b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Mode: code\r\nX-Reach-Mode: remote\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Mode: \tremote\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: sess-a\r\nMcp-Session-Id: sess-b\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: bad id\r\nContent-Length: 2\r\n\r\n",
         ];
         for (idx, raw) in bad_cases.iter().enumerate() {
             assert!(

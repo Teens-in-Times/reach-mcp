@@ -348,6 +348,10 @@ async fn v8_cd_workdir_and_positional_file_path_harmony() {
             "/mcp?dialect=codex",
             &[("X-Reach-Dialect", "claude_code")][..],
         ),
+        ("/mcp?%20dialect=codex", &[][..]),
+        ("/mcp?dialect=%20codex", &[][..]),
+        ("/mcp?%20prompt_style=lean", &[][..]),
+        ("/mcp?prompt_style=%20lean", &[][..]),
         ("/mcp", &[("X-Reach-Prompt-Style", "auto")][..]),
         (
             "/mcp?prompt_style=lean",
@@ -494,6 +498,21 @@ async fn v8_cd_workdir_and_positional_file_path_harmony() {
                         await tools.read("a.rs", {{ path: "b.rs" }});
                     }} catch (_) {{
                         canonConflictRejected = true;
+                    }}
+                    let procIdConflictRejected = false;
+                    try {{
+                        await tools.proc_read("p_111111", {{ id: "p_222222" }});
+                    }} catch (_) {{
+                        procIdConflictRejected = true;
+                    }}
+                    let editOldConflictRejected = false;
+                    try {{
+                        await tools.edit("a.rs", "alpha", "beta", {{ old_string: "gamma" }});
+                    }} catch (_) {{
+                        editOldConflictRejected = true;
+                    }}
+                    if (!procIdConflictRejected || !editOldConflictRejected) {{
+                        throw new Error("positional id/old_string conflict not rejected");
                     }}
                     cd("sub");
                     const sh = await tools.shell({{ cmd: {}, workdir: "child" }});
@@ -724,4 +743,75 @@ fn five_surface_prose_and_full_ts_signature_have_zero_half_translation() {
             }
         }
     }
+}
+
+#[test]
+fn guided_exceeding_byte_budget_auto_downgrades_to_lean_and_clamps_null_aliases() {
+    let p = Principal {
+        id: "budget-guard-principal".to_string(),
+        credential_id: "cred-guard".to_string(),
+        scopes: vec!["*".to_string()],
+        prompt_mode: Some(PromptMode::Code),
+        tool_surface: Some(ToolSurface::Unified),
+        dialect: DialectKind::Codex,
+        prompt_style: PromptStyle::Guided,
+        ..Principal::default()
+    };
+
+    // Tight 6,000-byte ceiling forces `Guided` (~6,550 B) to auto-downgrade to `Lean` (~5,309 B).
+    let downgraded = catalog::exposed_catalog_with_budget(
+        &p,
+        Some(Path::new("/workspace/app")),
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Unified,
+        10_000,
+        6_000,
+    );
+    assert!(downgraded.downgraded_to_lean);
+    assert_eq!(downgraded.effective_style, PromptStyle::Lean);
+    let exec_desc = downgraded.tools[0].description.as_deref().unwrap_or("");
+    assert!(
+        exec_desc.contains("declare const tools:") && !exec_desc.contains("// 1) Fan-out"),
+        "downgraded catalog must omit Guided examples while keeping TS declarations: {exec_desc}"
+    );
+    let total_after = catalog::guide_with_mode_and_surface(
+        &p,
+        Path::new("/workspace/app"),
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Unified,
+    )
+    .len()
+        + serde_json::to_string(&downgraded.tools).unwrap().len();
+    assert!(
+        total_after <= 6_000,
+        "downgraded Lean catalog ({total_after} B) must fit inside 6,000 B ceiling"
+    );
+
+    // `offset: 0` with `start_line: null` still clamps `offset -> 1` and records `bound_clamps == 1`
+    let (op_clamped, st_clamped) = Operation::decode_with_stats_for_dialect(
+        "Read",
+        DialectKind::ClaudeCode,
+        json!({ "file_path": "a.rs", "offset": 0, "start_line": null }),
+    )
+    .expect("offset:0 + start_line:null must clamp cleanly");
+    assert_eq!(st_clamped.bound_clamps, 1);
+    assert_eq!(st_clamped.dialect_hits, 1);
+    if let Operation::Read(r) = op_clamped {
+        assert_eq!(serde_json::to_value(&r).unwrap()["offset"], json!(1));
+    } else {
+        panic!("expected Read");
+    }
+
+    // Double-null aliases and `overwrite: null` collapse without false conflict error.
+    let (w_ok, _) = Operation::decode_with_stats_for_dialect(
+        "Write",
+        DialectKind::ClaudeCode,
+        json!({ "file_path": "a.rs", "content": "ok", "overwrite": null, "cwd": null, "workdir": null }),
+    )
+    .expect("Write with overwrite:null and double-null cwd/workdir must decode cleanly");
+    assert!(matches!(w_ok, Operation::Write(_)));
 }

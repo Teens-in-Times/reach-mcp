@@ -329,6 +329,31 @@ pub fn exposed_catalog(
     surface: ToolSurface,
     default_max_output_tokens: usize,
 ) -> ExposedCatalog {
+    exposed_catalog_with_budget(
+        p,
+        default_cwd,
+        shell,
+        mode,
+        host_label,
+        surface,
+        default_max_output_tokens,
+        prompt_byte_budget(surface),
+    )
+}
+
+/// Same as [`exposed_catalog`] with an explicit byte ceiling `budget` (used by runtime budget
+/// enforcement and deterministic downgrade tests).
+#[allow(clippy::too_many_arguments)]
+pub fn exposed_catalog_with_budget(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    surface: ToolSurface,
+    default_max_output_tokens: usize,
+    budget: usize,
+) -> ExposedCatalog {
     let tools = build_exposed_for_style(
         p,
         default_cwd,
@@ -344,7 +369,7 @@ pub fn exposed_catalog(
         let guide_len =
             guide_with_mode_and_surface(p, guide_cwd, shell, mode, host_label, surface).len();
         let tools_len = serde_json::to_string(&tools).map_or(0, |s| s.len());
-        if guide_len.saturating_add(tools_len) > prompt_byte_budget(surface) {
+        if guide_len.saturating_add(tools_len) > budget {
             let lean_tools = build_exposed_for_style(
                 p,
                 default_cwd,

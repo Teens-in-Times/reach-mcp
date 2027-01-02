@@ -306,18 +306,57 @@ pub(super) fn extract_request_call_limit_ms(
     Ok(None)
 }
 
+fn extract_strict_query_param<'a>(
+    uri: &'a axum::http::Uri,
+    target_lower: &str,
+    dup_err: &'static str,
+    key_err: &'static str,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    let Some(query) = uri.query() else {
+        return Ok(None);
+    };
+    let mut found: Option<&'a str> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode_utf8(k).map_err(|_| key_err)?;
+        if decoded_key != decoded_key.trim()
+            && decoded_key.trim().eq_ignore_ascii_case(target_lower)
+        {
+            return Err(key_err);
+        }
+        if decoded_key.eq_ignore_ascii_case(target_lower) {
+            if found.is_some() {
+                return Err(dup_err);
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
 fn parse_strict_request_dialect(
     raw: &str,
+    allow_http_ows: bool,
     err_msg: &'static str,
 ) -> std::result::Result<crate::operation::DialectSetting, &'static str> {
     if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
         return Err(err_msg);
     }
-    let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() {
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        if raw.contains(' ') {
+            return Err(err_msg);
+        }
+        raw
+    };
+    if token.is_empty() {
         return Err(err_msg);
     }
-    crate::operation::DialectSetting::parse(trimmed).ok_or(err_msg)
+    crate::operation::DialectSetting::parse(token).ok_or(err_msg)
 }
 
 pub(super) fn extract_request_dialect(
@@ -327,7 +366,7 @@ pub(super) fn extract_request_dialect(
     const HEADER_ERR: &str = "Invalid X-Reach-Dialect header; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'";
     const QUERY_ERR: &str = "Invalid dialect query parameter; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'";
     const DUP_ERR: &str = "Duplicate dialect query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
+    const KEY_ERR: &str = "Invalid query parameter name for dialect override";
 
     let mut header_values = headers.get_all("x-reach-dialect").iter();
     let header_parsed = if let Some(first) = header_values.next() {
@@ -335,15 +374,15 @@ pub(super) fn extract_request_dialect(
             return Err("Duplicate X-Reach-Dialect header; provide at most one value");
         }
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        Some(parse_strict_request_dialect(s, HEADER_ERR)?)
+        Some(parse_strict_request_dialect(s, true, HEADER_ERR)?)
     } else {
         None
     };
 
     let query_parsed =
-        if let Some(v) = extract_single_query_param(uri, "dialect", DUP_ERR, KEY_ERR)? {
+        if let Some(v) = extract_strict_query_param(uri, "dialect", DUP_ERR, KEY_ERR)? {
             let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-            Some(parse_strict_request_dialect(&decoded, QUERY_ERR)?)
+            Some(parse_strict_request_dialect(&decoded, false, QUERY_ERR)?)
         } else {
             None
         };
@@ -358,16 +397,24 @@ pub(super) fn extract_request_dialect(
 
 fn parse_strict_request_prompt_style(
     raw: &str,
+    allow_http_ows: bool,
     err_msg: &'static str,
 ) -> std::result::Result<crate::types::PromptStyle, &'static str> {
     if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
         return Err(err_msg);
     }
-    let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() {
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        if raw.contains(' ') {
+            return Err(err_msg);
+        }
+        raw
+    };
+    if token.is_empty() {
         return Err(err_msg);
     }
-    crate::types::PromptStyle::parse(trimmed).ok_or(err_msg)
+    crate::types::PromptStyle::parse(token).ok_or(err_msg)
 }
 
 pub(super) fn extract_request_prompt_style(
@@ -377,7 +424,7 @@ pub(super) fn extract_request_prompt_style(
     const HEADER_ERR: &str = "Invalid X-Reach-Prompt-Style header; expected 'guided' or 'lean'";
     const QUERY_ERR: &str = "Invalid prompt_style query parameter; expected 'guided' or 'lean'";
     const DUP_ERR: &str = "Duplicate prompt_style query parameter; provide at most one value";
-    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
+    const KEY_ERR: &str = "Invalid query parameter name for prompt_style override";
 
     let mut header_values = headers.get_all("x-reach-prompt-style").iter();
     let header_parsed = if let Some(first) = header_values.next() {
@@ -385,15 +432,17 @@ pub(super) fn extract_request_prompt_style(
             return Err("Duplicate X-Reach-Prompt-Style header; provide at most one value");
         }
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
-        Some(parse_strict_request_prompt_style(s, HEADER_ERR)?)
+        Some(parse_strict_request_prompt_style(s, true, HEADER_ERR)?)
     } else {
         None
     };
 
     let query_parsed =
-        if let Some(v) = extract_single_query_param(uri, "prompt_style", DUP_ERR, KEY_ERR)? {
+        if let Some(v) = extract_strict_query_param(uri, "prompt_style", DUP_ERR, KEY_ERR)? {
             let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-            Some(parse_strict_request_prompt_style(&decoded, QUERY_ERR)?)
+            Some(parse_strict_request_prompt_style(
+                &decoded, false, QUERY_ERR,
+            )?)
         } else {
             None
         };

@@ -48,22 +48,52 @@ fn normalize_camel_case_keys(
         return Ok(rewritten_targets);
     }
     let prefix = context.map_or_else(String::new, |c| format!("{c}: "));
+    // Prune null-valued camelCase shadow keys when a sibling snake_case or another camelCase key exists.
+    let mut filtered_rewrites = Vec::with_capacity(rewrites.len());
+    for (camel, snake) in rewrites {
+        let camel_is_null = map.get(&camel).is_some_and(Value::is_null);
+        let snake_exists = map.contains_key(&snake);
+        let snake_is_null = map.get(&snake).is_some_and(Value::is_null);
+        if camel_is_null && snake_exists {
+            map.remove(&camel);
+            continue;
+        }
+        if !camel_is_null && snake_is_null {
+            map.remove(&snake);
+        }
+        filtered_rewrites.push((camel, snake));
+    }
     let mut seen_targets: std::collections::HashMap<String, String> =
-        std::collections::HashMap::with_capacity(rewrites.len());
-    for (camel, snake) in &rewrites {
-        if let Some(prev_camel) = seen_targets.get(snake) {
+        std::collections::HashMap::with_capacity(filtered_rewrites.len());
+    let mut active_rewrites = Vec::with_capacity(filtered_rewrites.len());
+    for (camel, snake) in filtered_rewrites {
+        if let Some(prev_camel) = seen_targets.get(&snake) {
+            let prev_is_null = map.get(prev_camel).is_some_and(Value::is_null);
+            let cur_is_null = map.get(&camel).is_some_and(Value::is_null);
+            if cur_is_null {
+                map.remove(&camel);
+                continue;
+            }
+            if prev_is_null {
+                map.remove(prev_camel);
+                active_rewrites.retain(|(c, _)| c != prev_camel);
+                seen_targets.insert(snake.clone(), camel.clone());
+                active_rewrites.push((camel, snake));
+                continue;
+            }
             return Err(Failure::invalid(format!(
                 "{prefix}Conflicting arguments: both `{prev_camel}` and `{camel}` normalize to `{snake}`"
             )));
         }
-        if map.contains_key(snake) {
+        if map.contains_key(&snake) {
             return Err(Failure::invalid(format!(
                 "{prefix}Conflicting arguments: both `{snake}` and `{camel}` were provided"
             )));
         }
         seen_targets.insert(snake.clone(), camel.clone());
+        active_rewrites.push((camel, snake));
     }
-    for (camel, snake) in rewrites {
+    for (camel, snake) in active_rewrites {
         if let Some(val) = map.remove(&camel) {
             map.insert(snake.clone(), val);
             rewritten_targets.insert(snake);
@@ -299,7 +329,7 @@ pub(super) fn normalize_aliases_for_dialect(
     let cc = normalize_camel_case_keys(map, None, stats)?;
     match kind {
         OperationKind::Read => {
-            if !map.contains_key("start_line")
+            if !map.get("start_line").is_some_and(|v| !v.is_null())
                 && map.get("offset").and_then(Value::as_u64) == Some(0)
             {
                 map.insert("offset".to_owned(), Value::from(1u64));
@@ -634,6 +664,10 @@ fn normalize_write_overwrite(
         return Ok(());
     };
     match raw {
+        Value::Null => {
+            map.remove("overwrite");
+            Ok(())
+        }
         Value::Bool(true) => {
             // Silently accept harmless `overwrite: true` (models routinely pass it from other
             // file tools) while keeping strict OCC enforcement completely intact downstream.
@@ -680,6 +714,21 @@ fn apply_aliases(
             }
             if !non_null_aliases.is_empty() && map.get(canonical).is_some_and(Value::is_null) {
                 map.remove(canonical);
+            }
+        } else {
+            // All present keys in this group are `Value::Null`. If multiple synonymous keys are
+            // `null`, collapse duplicate null aliases so outer/inner behavior is symmetric while
+            // preserving a single `canonical: null` (or single alias -> canonical: null) for serde.
+            let canonical_present = map.contains_key(canonical);
+            let mut kept_one = canonical_present;
+            for &alias in aliases {
+                if map.contains_key(alias) {
+                    if kept_one {
+                        map.remove(alias);
+                    } else {
+                        kept_one = true;
+                    }
+                }
             }
         }
         let has_canonical = map.contains_key(canonical);

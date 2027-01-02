@@ -225,6 +225,7 @@ impl ClientProfileStore {
 }
 
 pub(super) const MAX_SESSION_DIALECTS: usize = 256;
+pub(super) const MAX_SESSIONS_PER_CREDENTIAL: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SessionDialectEntry {
@@ -251,6 +252,27 @@ impl SessionDialectMap {
         }
     }
 
+    fn evict_credential_oldest_if_at_quota(
+        guard: &mut hashlink::LruCache<(String, String), SessionDialectEntry>,
+        credential_id: &str,
+    ) {
+        let mut oldest_key: Option<(String, String)> = None;
+        let mut count = 0_usize;
+        for (k, _) in guard.iter() {
+            if k.0 == credential_id {
+                if oldest_key.is_none() {
+                    oldest_key = Some(k.clone());
+                }
+                count += 1;
+            }
+        }
+        if count >= MAX_SESSIONS_PER_CREDENTIAL
+            && let Some(victim) = oldest_key
+        {
+            guard.remove(&victim);
+        }
+    }
+
     pub(super) fn lock_session(
         &self,
         credential_id: &str,
@@ -258,10 +280,12 @@ impl SessionDialectMap {
         dialect: crate::operation::DialectKind,
         agent: Option<AgentTruncProfile>,
     ) {
-        crate::util::lock_or_recover(&self.inner).insert(
-            (credential_id.to_owned(), session_id.to_owned()),
-            SessionDialectEntry { dialect, agent },
-        );
+        let mut guard = crate::util::lock_or_recover(&self.inner);
+        let key = (credential_id.to_owned(), session_id.to_owned());
+        if !guard.contains_key(&key) {
+            Self::evict_credential_oldest_if_at_quota(&mut guard, credential_id);
+        }
+        guard.insert(key, SessionDialectEntry { dialect, agent });
     }
 
     pub(super) fn get_and_touch(
@@ -286,6 +310,7 @@ impl SessionDialectMap {
         if let Some(existing) = guard.get(&key).copied() {
             return existing;
         }
+        Self::evict_credential_oldest_if_at_quota(&mut guard, credential_id);
         let entry = SessionDialectEntry { dialect, agent };
         guard.insert(key, entry);
         entry
