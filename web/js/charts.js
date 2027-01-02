@@ -29,7 +29,7 @@ export function buildInlineRatioBar(ratio, tone = "accent", secondaryErrorRatio 
   const w = (clamp01(ratio) * 100).toFixed(1);
   const errW = (clamp01(secondaryErrorRatio) * 100).toFixed(1);
   const nodes = [
-    svgEl("rect", { class: "obs-ratio-track", x: "0", y: "0", width: "100", height: "7", rx: "3.5" }),
+    svgEl("rect", { class: "obs-ratio-track", x: "0", y: "0", width: "100", height: "7", rx: "1.5" }),
   ];
   if (Number(w) > 0) {
     nodes.push(
@@ -39,7 +39,7 @@ export function buildInlineRatioBar(ratio, tone = "accent", secondaryErrorRatio 
         y: "0",
         width: String(Math.max(2, Number(w))),
         height: "7",
-        rx: "3.5",
+        rx: "1.5",
       }),
     );
   }
@@ -51,7 +51,7 @@ export function buildInlineRatioBar(ratio, tone = "accent", secondaryErrorRatio 
         y: "4.5",
         width: String(Math.max(2, Number(errW))),
         height: "2.5",
-        rx: "1.2",
+        rx: "1",
       }),
     );
   }
@@ -69,13 +69,13 @@ export function buildDualCompareBar(valA, valB, maxScale, bTone = "neutral") {
   return svgEl(
     "svg",
     { class: "obs-dual-svg", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true" },
-    svgEl("rect", { class: "obs-dual-track", x: "0", y: "1", width: "100", height: "4", rx: "2" }),
+    svgEl("rect", { class: "obs-dual-track", x: "0", y: "1", width: "100", height: "4", rx: "1.5" }),
     Number(wA) > 0
-      ? svgEl("rect", { class: "obs-dual-a", x: "0", y: "1", width: String(Math.max(1.5, Number(wA))), height: "4", rx: "2" })
+      ? svgEl("rect", { class: "obs-dual-a", x: "0", y: "1", width: String(Math.max(1.5, Number(wA))), height: "4", rx: "1.5" })
       : null,
-    svgEl("rect", { class: "obs-dual-track", x: "0", y: "7", width: "100", height: "4", rx: "2" }),
+    svgEl("rect", { class: "obs-dual-track", x: "0", y: "7", width: "100", height: "4", rx: "1.5" }),
     Number(wB) > 0
-      ? svgEl("rect", { class: `obs-dual-b ${bTone}`, x: "0", y: "7", width: String(Math.max(1.5, Number(wB))), height: "4", rx: "2" })
+      ? svgEl("rect", { class: `obs-dual-b ${bTone}`, x: "0", y: "7", width: String(Math.max(1.5, Number(wB))), height: "4", rx: "1.5" })
       : null,
   );
 }
@@ -129,12 +129,12 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
     modeToggle,
   );
 
-  const W = 540;
-  const H = 152;
-  const left = 36;
-  const right = W - 12;
-  const top = 22;
-  const bottom = 128;
+  const W = 560;
+  const H = 178;
+  const left = 40;
+  const right = W - 40;
+  const top = 38;
+  const bottom = 150;
   const plotW = right - left;
   const plotH = bottom - top;
 
@@ -144,8 +144,8 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
     svgEl(
       "linearGradient",
       { id: "obs-trend-grad", x1: "0", y1: "0", x2: "0", y2: "1" },
-      svgEl("stop", { offset: "0%", "stop-color": "var(--accent)", "stop-opacity": "0.22" }),
-      svgEl("stop", { offset: "100%", "stop-color": "var(--accent)", "stop-opacity": "0.01" }),
+      svgEl("stop", { offset: "0%", class: "obs-grad-start" }),
+      svgEl("stop", { offset: "100%", class: "obs-grad-end" }),
     ),
   );
 
@@ -180,7 +180,10 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
   const primaryVals = pts.map((p) => (isTokensMode ? finitePos(p.tokens_saved) : finitePos(p.calls)));
   const secondaryVals = pts.map((p) => (isTokensMode ? finitePos(p.avg_ops_per_cell) : clamp01(p.error_rate)));
   const maxPrimary = Math.max(1, ...primaryVals);
-  const maxSecondary = isTokensMode ? Math.max(1, ...secondaryVals) : 1;
+  const maxErrRaw = Math.max(0, ...secondaryVals);
+  const maxSecondary = isTokensMode
+    ? Math.max(1, Math.ceil(maxErrRaw * 2) / 2)
+    : Math.min(1, Math.max(0.2, Math.ceil(maxErrRaw * 10) / 10));
 
   const xFor = (idx) => {
     if (pts.length === 1) return left + plotW / 2;
@@ -192,17 +195,74 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
   const coords = pts.map((_, i) => [xFor(i), yPrimary(primaryVals[i])]);
   const secCoords = pts.map((_, i) => [xFor(i), ySecondary(secondaryVals[i])]);
 
+  // Fritsch-Carlson monotone cubic Hermite interpolation (shape-preserving, zero stair-step distortion, never overshoots)
+  const buildSmoothPath = (arr) => {
+    const n = arr.length;
+    if (n <= 2) {
+      return arr.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    }
+    const dx = [];
+    const dy = [];
+    const slopes = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dxi = Math.max(1e-6, arr[i + 1][0] - arr[i][0]);
+      const dyi = arr[i + 1][1] - arr[i][1];
+      dx.push(dxi);
+      dy.push(dyi);
+      slopes.push(dyi / dxi);
+    }
+    const tangents = new Array(n).fill(0);
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        const w1 = 2 * dx[i] + dx[i - 1];
+        const w2 = dx[i] + 2 * dx[i - 1];
+        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+      }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(slopes[i]) < 1e-9) {
+        tangents[i] = 0;
+        tangents[i + 1] = 0;
+      } else {
+        const a = tangents[i] / slopes[i];
+        const b = tangents[i + 1] / slopes[i];
+        const mag = Math.hypot(a, b);
+        if (mag > 3) {
+          const scale = 3 / mag;
+          tangents[i] = scale * a * slopes[i];
+          tangents[i + 1] = scale * b * slopes[i];
+        }
+      }
+    }
+    const parts = [`M ${arr[0][0].toFixed(1)} ${arr[0][1].toFixed(1)}`];
+    for (let i = 0; i < n - 1; i++) {
+      const [x0, y0] = arr[i];
+      const [x1, y1] = arr[i + 1];
+      const h = dx[i] / 3;
+      const cx1 = x0 + h;
+      const cy1 = Math.max(top, Math.min(bottom, y0 + tangents[i] * h));
+      const cx2 = x1 - h;
+      const cy2 = Math.max(top, Math.min(bottom, y1 - tangents[i + 1] * h));
+      parts.push(`C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`);
+    }
+    return parts.join(" ");
+  };
+
   let lineD = "";
   let areaD = "";
   if (coords.length === 1) {
     const [cx, cy] = coords[0];
-    const x0 = Math.max(left, cx - 28).toFixed(1);
-    const x1 = Math.min(right, cx + 28).toFixed(1);
+    const x0 = Math.max(left, cx - 32).toFixed(1);
+    const x1 = Math.min(right, cx + 32).toFixed(1);
     const yStr = cy.toFixed(1);
     lineD = `M ${x0} ${yStr} L ${x1} ${yStr}`;
     areaD = `M ${x0} ${bottom} L ${x0} ${yStr} L ${x1} ${yStr} L ${x1} ${bottom} Z`;
   } else {
-    lineD = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+    lineD = buildSmoothPath(coords);
     const firstX = coords[0][0].toFixed(1);
     const lastX = coords[coords.length - 1][0].toFixed(1);
     areaD = `${lineD} L ${lastX} ${bottom} L ${firstX} ${bottom} Z`;
@@ -210,12 +270,17 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
 
   const secD =
     secCoords.length === 1
-      ? `M ${Math.max(left, secCoords[0][0] - 28).toFixed(1)} ${secCoords[0][1].toFixed(1)} L ${Math.min(right, secCoords[0][0] + 28).toFixed(1)} ${secCoords[0][1].toFixed(1)}`
-      : secCoords.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
+      ? `M ${Math.max(left, secCoords[0][0] - 32).toFixed(1)} ${secCoords[0][1].toFixed(1)} L ${Math.min(right, secCoords[0][0] + 32).toFixed(1)} ${secCoords[0][1].toFixed(1)}`
+      : buildSmoothPath(secCoords);
 
+  const fmtSecAxis = (v) => (isTokensMode ? (v === 0 ? "0" : v.toFixed(1)) : `${Math.round(v * 100)}%`);
   const yLabels = [
-    svgEl("text", { class: "obs-axis-txt", x: String(left - 5), y: String(top + 4), "text-anchor": "end" }, formatCompactCount(maxPrimary)),
-    svgEl("text", { class: "obs-axis-txt", x: String(left - 5), y: String(bottom), "text-anchor": "end" }, "0"),
+    svgEl("text", { class: "obs-axis-txt", x: String(left - 6), y: String(top + 4), "text-anchor": "end" }, formatCompactCount(maxPrimary)),
+    svgEl("text", { class: "obs-axis-txt", x: String(left - 6), y: String((top + bottom) / 2 + 3), "text-anchor": "end" }, formatCompactCount(Math.round(maxPrimary / 2))),
+    svgEl("text", { class: "obs-axis-txt", x: String(left - 6), y: String(bottom), "text-anchor": "end" }, "0"),
+    svgEl("text", { class: "obs-axis-txt-right", x: String(right + 6), y: String(top + 4), "text-anchor": "start" }, fmtSecAxis(maxSecondary)),
+    svgEl("text", { class: "obs-axis-txt-right", x: String(right + 6), y: String((top + bottom) / 2 + 3), "text-anchor": "start" }, fmtSecAxis(maxSecondary / 2)),
+    svgEl("text", { class: "obs-axis-txt-right", x: String(right + 6), y: String(bottom), "text-anchor": "start" }, fmtSecAxis(0)),
   ];
 
   const xLabelIndices = pts.length <= 6
@@ -227,35 +292,32 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
       {
         class: "obs-axis-txt",
         x: xFor(idx).toFixed(1),
-        y: String(bottom + 15),
+        y: String(bottom + 17),
         "text-anchor": idx === 0 && pts.length > 1 ? "start" : idx === pts.length - 1 && pts.length > 1 ? "end" : "middle",
       },
       String(pts[idx]?.label || ""),
     ),
   );
 
-  // Release vertical dashed lines (`▲ v0.5.0`) with 3-track interval collision avoidance
+  // Release vertical dashed lines (`▲ v0.5.0`) with 2-track collision avoidance above plot top
   const markerNodes = [];
-  const trackYs = [3, top + 2, top + 18];
-  const trackIntervals = [[], [], []];
+  const trackYs = [3, 20];
+  const trackIntervals = [[], []];
   const visibleMarkers = markers.slice(-3);
-  for (let mkIdx = 0; mkIdx < visibleMarkers.length; mkIdx++) {
+  for (let mkIdx = visibleMarkers.length - 1; mkIdx >= 0; mkIdx--) {
     const mk = visibleMarkers[mkIdx] || {};
     const rawBucket = Number(mk.bucket_index);
     const safeBucket = Number.isFinite(rawBucket) ? Math.trunc(rawBucket) : 0;
     const bIdx = Math.max(0, Math.min(pts.length - 1, safeBucket));
     const mx = xFor(bIdx);
     const labelText = `\u25B2 v${String(mk.reach_version || "").replace(/^v/, "")}`;
-    const tagW = Math.max(44, labelText.length * 5.8 + 8);
-    const clampedTagX = Math.max(left, Math.min(right - tagW, mx - tagW / 2));
+    const tagW = Math.max(46, labelText.length * 5.9 + 10);
+    const clampedTagX = Math.max(left + 6, Math.min(right - tagW - 2, mx - tagW / 2));
     const xLo = clampedTagX - 3;
     const xHi = clampedTagX + tagW + 3;
-    let chosenTrack = trackIntervals.findIndex((intervals) =>
+    const chosenTrack = trackIntervals.findIndex((intervals) =>
       intervals.every(([lo, hi]) => xHi < lo || xLo > hi),
     );
-    if (chosenTrack < 0) chosenTrack = mkIdx % trackYs.length;
-    trackIntervals[chosenTrack].push([clampedTagX, clampedTagX + tagW]);
-    const tagY = trackYs[chosenTrack];
     markerNodes.push(
       svgEl("line", {
         class: "obs-release-line",
@@ -264,13 +326,18 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
         x2: mx.toFixed(1),
         y2: String(bottom),
       }),
+    );
+    if (chosenTrack < 0) continue;
+    trackIntervals[chosenTrack].push([clampedTagX, clampedTagX + tagW]);
+    const tagY = trackYs[chosenTrack];
+    markerNodes.push(
       svgEl("rect", {
         class: "obs-release-tag-bg",
         x: clampedTagX.toFixed(1),
         y: String(tagY),
         width: tagW.toFixed(1),
         height: "14",
-        rx: "2.5",
+        rx: "3",
       }),
       svgEl(
         "text",
@@ -289,7 +356,7 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
     ? coords.map(([x, y], i) =>
         svgEl(
           "circle",
-          { class: "obs-pt-primary", cx: x.toFixed(1), cy: y.toFixed(1), r: "2.4" },
+          { class: "obs-pt-primary", cx: x.toFixed(1), cy: y.toFixed(1), r: "2.5" },
           svgEl(
             "title",
             {},
@@ -298,6 +365,100 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
         ),
       )
     : [];
+
+  // Native SVG interactive hover crosshair & floating tooltip (zero inline style, 100% CSP safe)
+  const crosshair = svgEl("line", {
+    class: "obs-crosshair",
+    x1: String(left),
+    y1: String(top - 2),
+    x2: String(left),
+    y2: String(bottom),
+  });
+  const hoverHalo = svgEl("circle", { class: "obs-hover-halo", cx: String(left), cy: String(bottom), r: "8" });
+  const hoverDot = svgEl("circle", { class: "obs-hover-dot", cx: String(left), cy: String(bottom), r: "3.6" });
+  const ttH = 48;
+  const ttTitle = svgEl("text", { class: "obs-tooltip-title", x: "9", y: "14" }, "");
+  const ttVal = svgEl("text", { class: "obs-tooltip-val", x: "9", y: "29" }, "");
+  const ttSub = svgEl("text", { class: "obs-tooltip-sub", x: "9", y: "42" }, "");
+  const tooltipBg = svgEl("rect", { class: "obs-tooltip-bg", x: "0", y: "0", width: "120", height: String(ttH), rx: "4" });
+  const tooltipGroup = svgEl(
+    "g",
+    { class: "obs-svg-tooltip", transform: `translate(${left} ${top + 4})` },
+    tooltipBg,
+    ttTitle,
+    ttVal,
+    ttSub,
+  );
+
+  const measureTextW = (s, pxPerChar) => {
+    let w = 0;
+    for (const ch of String(s || "")) w += ch.charCodeAt(0) > 127 ? pxPerChar * 1.65 : pxPerChar;
+    return w;
+  };
+
+  const showPoint = (idx) => {
+    const [cx, cy] = coords[idx];
+    const xStr = cx.toFixed(1);
+    const yStr = cy.toFixed(1);
+    crosshair.setAttribute("x1", xStr);
+    crosshair.setAttribute("x2", xStr);
+    crosshair.setAttribute("class", "obs-crosshair is-active");
+    hoverHalo.setAttribute("cx", xStr);
+    hoverHalo.setAttribute("cy", yStr);
+    hoverHalo.setAttribute("class", "obs-hover-halo is-active");
+    hoverDot.setAttribute("cx", xStr);
+    hoverDot.setAttribute("cy", yStr);
+    hoverDot.setAttribute("class", "obs-hover-dot is-active");
+    const bucketLabel = String(pts[idx]?.label || pts[idx]?.bucket_key || "");
+    const valLabel = isTokensMode
+      ? t("{n} tok", { n: formatCompactCount(primaryVals[idx]) })
+      : t("{n} 次调用", { n: formatCompactCount(primaryVals[idx]) });
+    const subLabel = isTokensMode
+      ? t("{n} ops/cell", { n: secondaryVals[idx].toFixed(2) })
+      : `${t("错误率")} ${formatPercent(secondaryVals[idx])}`;
+    ttTitle.textContent = bucketLabel;
+    ttVal.textContent = valLabel;
+    ttSub.textContent = subLabel;
+    const maxW = Math.max(
+      measureTextW(bucketLabel, 6.2),
+      measureTextW(valLabel, 7.1),
+      measureTextW(subLabel, 6.2),
+    );
+    const ttW = Math.max(108, Math.min(208, Math.ceil(maxW + 22)));
+    tooltipBg.setAttribute("width", String(ttW));
+    const flipLeft = cx + ttW + 14 > right;
+    const tx = Math.max(left + 2, Math.min(right - ttW - 2, flipLeft ? cx - ttW - 10 : cx + 10));
+    const ty = Math.max(top + 4, Math.min(bottom - ttH - 2, cy - ttH / 2));
+    tooltipGroup.setAttribute("transform", `translate(${tx.toFixed(1)} ${ty.toFixed(1)})`);
+    tooltipGroup.setAttribute("class", "obs-svg-tooltip is-active");
+  };
+  const hidePoint = () => {
+    crosshair.setAttribute("class", "obs-crosshair");
+    hoverHalo.setAttribute("class", "obs-hover-halo");
+    hoverDot.setAttribute("class", "obs-hover-dot");
+    tooltipGroup.setAttribute("class", "obs-svg-tooltip");
+  };
+
+  const hitBands = coords.map(([cx], i) => {
+    const prevX = i === 0 ? left : (coords[i - 1][0] + cx) / 2;
+    const nextX = i === coords.length - 1 ? right : (cx + coords[i + 1][0]) / 2;
+    const bandW = Math.max(8, nextX - prevX);
+    const bandX = Math.max(left, Math.min(right - bandW, prevX));
+    const band = svgEl("rect", {
+      class: "obs-hit-band",
+      x: bandX.toFixed(1),
+      y: String(top - 4),
+      width: bandW.toFixed(1),
+      height: String(plotH + 8),
+      tabindex: "0",
+      "aria-label": `${pts[i]?.label || pts[i]?.bucket_key || ""}: ${isTokensMode ? t("{n} tok", { n: formatCompactCount(primaryVals[i]) }) : t("{n} 次调用", { n: formatCompactCount(primaryVals[i]) })}`,
+    });
+    band.addEventListener?.("mouseenter", () => showPoint(i));
+    band.addEventListener?.("focus", () => showPoint(i));
+    band.addEventListener?.("mouseleave", hidePoint);
+    band.addEventListener?.("blur", hidePoint);
+    return band;
+  });
 
   const svg = svgEl(
     "svg",
@@ -310,6 +471,11 @@ export function buildTrendAreaChart(series, releaseMarkers, mode = "calls_err", 
     svgEl("path", { class: "obs-line-primary", d: lineD }),
     ...markerNodes,
     ...pointDots,
+    crosshair,
+    hoverHalo,
+    hoverDot,
+    ...hitBands,
+    tooltipGroup,
     ...yLabels,
     ...xLabels,
   );
@@ -479,8 +645,8 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
     const barSvg = svgEl(
       "svg",
       { class: "bar-svg", viewBox: "0 0 100 10", preserveAspectRatio: "none", "aria-hidden": "true" },
-      svgEl("rect", { class: "bar-svg-track", x: "0", y: "0", width: "100", height: "10", rx: "5" }),
-      svgEl("rect", { class: `bar-svg-fill ${r.layer}`, x: "0", y: "0", width: pct.toFixed(1), height: "10", rx: "5" }),
+      svgEl("rect", { class: "bar-svg-track", x: "0", y: "0", width: "100", height: "10", rx: "1.5" }),
+      svgEl("rect", { class: `bar-svg-fill ${r.layer}`, x: "0", y: "0", width: pct.toFixed(1), height: "10", rx: "1.5" }),
     );
     list.append(
       el(

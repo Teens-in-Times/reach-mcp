@@ -202,6 +202,7 @@ fn router_inner(
         .route("/api/service/upgrade", post(service::upgrade_service))
         .route("/api/service/rollback", post(service::rollback_service))
         .route("/api/service/upgrade/status", get(service::upgrade_status))
+        .route("/api/service/upgrade/check", get(service::upgrade_check))
         .route("/api/metrics", get(metrics::get_metrics))
         .route("/api/metrics/query", get(metrics::query_metrics))
         .route("/api/metrics/compare", get(metrics::compare_metrics))

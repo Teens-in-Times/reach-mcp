@@ -14,18 +14,22 @@ use crate::{
             validate_sha256_hex, write_upgrade_status,
         },
     },
-    util::now_secs,
+    util::{now_ms, now_secs},
 };
 use anyhow::{Context, Result};
-use axum::{Json, extract::State, http::StatusCode};
-use serde::Deserialize;
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -38,6 +42,9 @@ pub(super) type RollbackHook = Arc<dyn Fn(bool, bool) + Send + Sync>;
 pub(super) const DEFAULT_SERVICE_GRACE_DELAY_MS: u64 = 250;
 const RESTART_LEASE_MS: u64 = 30_000;
 const UPGRADE_LEASE_MS: u64 = 120_000;
+const RELEASE_CHECK_TTL_MS: u64 = 5 * 60 * 1000;
+const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const RELEASE_CHECK_MAX_BYTES: usize = 512 * 1024;
 
 fn default_core_only_true() -> bool {
     true
@@ -669,6 +676,199 @@ pub(super) async fn upgrade_status(State(admin): State<Admin>) -> ApiResult {
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct UpgradeCheckQuery {
+    #[serde(default)]
+    force: bool,
+    repo: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct ReleaseCheckInfo {
+    current_version: String,
+    latest_version: String,
+    latest_tag: String,
+    update_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published_at: Option<String>,
+    release_url: String,
+    repo: String,
+    checked_at_ms: u64,
+    cached: bool,
+}
+
+#[derive(Deserialize)]
+struct GithubLatestReleasePayload {
+    tag_name: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+}
+
+type ReleaseCacheEntry = (String, u64, ReleaseCheckInfo);
+
+fn release_check_cache() -> &'static Mutex<Option<ReleaseCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<ReleaseCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, has_pre) = match without_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, !has_pre))
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver_key(current), parse_semver_key(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => {
+            let c = current.trim().trim_start_matches(['v', 'V']);
+            let l = latest.trim().trim_start_matches(['v', 'V']);
+            !l.is_empty() && l != c
+        }
+    }
+}
+
+fn parse_github_release_json(
+    raw: &str,
+    current: &str,
+    repo: &str,
+    checked_at_ms: u64,
+) -> Result<ReleaseCheckInfo> {
+    let parsed: GithubLatestReleasePayload =
+        serde_json::from_str(raw).context("Invalid GitHub release payload")?;
+    let tag = parsed.tag_name.trim().to_owned();
+    validate_release_tag(&tag).context("Invalid release tag from GitHub")?;
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_owned();
+    let expected_prefix = format!("https://github.com/{repo}/");
+    let release_url = parsed
+        .html_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with(&expected_prefix))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{tag}"));
+    let published_at = parsed
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 40)
+        .map(str::to_owned);
+    Ok(ReleaseCheckInfo {
+        current_version: current.to_owned(),
+        update_available: is_newer_version(current, &latest_version),
+        latest_version,
+        latest_tag: tag,
+        published_at,
+        release_url,
+        repo: repo.to_owned(),
+        checked_at_ms,
+        cached: false,
+    })
+}
+
+fn fetch_latest_github_release(
+    repo: &str,
+    current: &str,
+    checked_at_ms: u64,
+) -> Result<ReleaseCheckInfo> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    #[cfg(windows)]
+    let mut cmd = crate::ops::connect_bridge::windows_system32_cmd("curl.exe");
+    #[cfg(not(windows))]
+    let mut cmd = hidden_cmd(Path::new("curl"));
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "18",
+        "--max-filesize",
+        "2097152",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: reach-self-upgrade",
+        "--",
+        &api_url,
+    ]);
+    let out = run_cmd_with_timeout(cmd, RELEASE_CHECK_TIMEOUT, RELEASE_CHECK_MAX_BYTES)
+        .context("Failed to query GitHub Releases")?;
+    if !out.status.success() {
+        let detail = format_cmd_detail(&out.stdout, &out.stderr);
+        if detail.is_empty() {
+            anyhow::bail!("GitHub release check failed (exit {:?})", out.status.code());
+        }
+        anyhow::bail!("GitHub release check failed: {detail}");
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    parse_github_release_json(&body, current, repo, checked_at_ms)
+}
+
+pub(super) async fn upgrade_check(Query(q): Query<UpgradeCheckQuery>) -> ApiResult {
+    let repo = match q.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => {
+            if let Err(err) = validate_github_repo(r) {
+                return Err(fail(StatusCode::BAD_REQUEST, &sanitize_error_summary(&err)));
+            }
+            r.to_owned()
+        }
+        None => DEFAULT_UPGRADE_REPO.to_owned(),
+    };
+    let checked_at_ms = now_ms();
+    if !q.force
+        && let Ok(guard) = release_check_cache().lock()
+        && let Some((cached_repo, cached_at, info)) = guard.as_ref()
+        && *cached_repo == repo
+        && checked_at_ms.saturating_sub(*cached_at) < RELEASE_CHECK_TTL_MS
+    {
+        let mut resp = info.clone();
+        resp.cached = true;
+        return Ok(Json(
+            serde_json::to_value(resp).unwrap_or_else(|_| json!({})),
+        ));
+    }
+
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let repo_bg = repo.clone();
+    let fetched = tokio::task::spawn_blocking(move || {
+        fetch_latest_github_release(&repo_bg, &current, checked_at_ms)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+
+    match fetched {
+        Ok(info) => {
+            if let Ok(mut guard) = release_check_cache().lock() {
+                *guard = Some((repo, checked_at_ms, info.clone()));
+            }
+            Ok(Json(
+                serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+            ))
+        }
+        Err(err) => Err(fail(StatusCode::BAD_GATEWAY, &sanitize_error_summary(&err))),
+    }
+}
+
 const STAGE_UPGRADE_TIMEOUT: Duration = Duration::from_secs(180);
 const STAGE_CMD_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -1212,5 +1412,36 @@ mod service_cmds_tests {
             classify_stage_exit_error("Install directory /opt/reach is not writable", true),
             StagePhaseError::Internal(_)
         ));
+    }
+
+    #[test]
+    fn semver_comparison_detects_upgrades_and_prereleases() {
+        assert!(is_newer_version("0.4.15", "0.4.16"));
+        assert!(is_newer_version("v0.4.15", "v0.5.0"));
+        assert!(is_newer_version("0.4.15-rc.1", "0.4.15"));
+        assert!(!is_newer_version("0.4.15", "0.4.15"));
+        assert!(!is_newer_version("0.4.15", "0.4.14"));
+        assert!(!is_newer_version("0.4.15", "0.4.15-rc.2"));
+    }
+
+    #[test]
+    fn parse_github_release_json_sanitizes_urls_and_computes_update_flag() {
+        let payload = r#"{
+            "tag_name": "v0.5.0",
+            "html_url": "https://evil.example/phish",
+            "published_at": "2026-04-12T10:00:00Z"
+        }"#;
+        let info = parse_github_release_json(payload, "0.4.15", DEFAULT_UPGRADE_REPO, 1234)
+            .expect("valid release payload");
+        assert!(info.update_available);
+        assert_eq!(info.latest_tag, "v0.5.0");
+        assert_eq!(info.latest_version, "0.5.0");
+        assert_eq!(
+            info.release_url,
+            format!("https://github.com/{DEFAULT_UPGRADE_REPO}/releases/tag/v0.5.0")
+        );
+        assert_eq!(info.published_at.as_deref(), Some("2026-04-12T10:00:00Z"));
+        assert_eq!(info.checked_at_ms, 1234);
+        assert!(!info.cached);
     }
 }
