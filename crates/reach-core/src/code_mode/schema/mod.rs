@@ -381,20 +381,31 @@ fn project_op_prose(
         return raw.to_owned();
     }
     let mut out = raw.to_owned();
-    if op == OperationKind::Edit {
-        let p_key = overlay.inner_param(OperationKind::Edit, "path");
-        let old_key = overlay.inner_param(OperationKind::Edit, "old_string");
-        let new_key = overlay.inner_param(OperationKind::Edit, "new_string");
-        if p_key != "path" {
-            out = out.replace("`path`", &format!("`{p_key}`"));
-        }
-        if old_key != "old_string" {
-            out = out
-                .replace("`old_string`", &format!("`{old_key}`"))
-                .replace("(old_string,", &format!("({old_key},"));
-        }
-        if new_key != "new_string" {
-            out = out.replace("`new_string`", &format!("`{new_key}`"));
+    if op == OperationKind::Read && overlay.inner_param(OperationKind::Read, "limit") == "end_line"
+    {
+        out = out.replace(
+            "no offset/range is given, read the last `limit` lines",
+            "no `start_line`/`end_line` range is given, read the trailing lines",
+        );
+    }
+    for canonical in [
+        "path",
+        "cwd",
+        "command",
+        "timeout_ms",
+        "old_string",
+        "new_string",
+        "offset",
+        "limit",
+        "id",
+        "wait_ms",
+    ] {
+        let native = overlay.inner_param(op, canonical);
+        if native != canonical {
+            out = out.replace(&format!("`{canonical}`"), &format!("`{native}`"));
+            if canonical == "old_string" {
+                out = out.replace("(old_string,", &format!("({native},"));
+            }
         }
     }
     out
@@ -584,13 +595,13 @@ fn render_guided_examples(
             );
         }
     }
-    if want_rw && (has_write || has_shell) {
+    if want_rw && has_write && has_shell {
         let _ = writeln!(
             out,
             "// 2) Multiline w/ zero JS quoting via Exec.inputs:\n// Exec({{inputs:{{py:'import os\\n...'}},code:\"await tools.write('tmp/c.py',INPUTS.py);return await tools.shell('python tmp/c.py')\"}})"
         );
     }
-    if want_rw && (has_edit || has_shell) {
+    if want_rw && has_edit && has_shell {
         let _ = writeln!(
             out,
             "// 3) Multi-file edit + cd() + verify in 1 cell:\nawait tools.edit({{files:[{{{p_edit}:'src/a.rs',{old_k}:'f(x)',{new_k}:'f(x,1)'}},{{{p_edit}:'src/b.rs',{old_k}:'f(0)',{new_k}:'f(0,1)'}}]}});\ncd('crates/core'); return await tools.shell({{{cmd_k}:'cargo test -q'}}); // compact:false for raw"
@@ -602,7 +613,7 @@ fn render_guided_examples(
             "// 4) Spill slice (jq/BM25 query) & diff re-read:\nconst e=load('_out_1',{{jq:'.errors[0:5]'}}); // or {{query:'timeout auth',limit:20}}\nconst d=await tools.read({{{p_read}:'src/a.rs',diff:true}});"
         );
     }
-    if want_rw && has_proc {
+    if want_rw && has_proc && has_shell {
         let _ = writeln!(
             out,
             "// 5) Event-driven proc (no blind sleep):\nconst p=await tools.proc_open('npm run dev'); await tools.proc_read({{id:p.id,wait_for:'port:3000',wait_ms:15000}});\nconst r=await tools.shell('curl -s http://127.0.0.1:3000/health'); await tools.proc_send({{id:p.id,close:true}}); return r;"

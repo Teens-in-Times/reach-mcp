@@ -382,7 +382,6 @@ impl Hand {
                 normalize_outer_timeout_s(&mut arguments, "wait_ms", name, p.dialect)?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
                 let target = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let bad_wf = || {
                     attach_signature_for_dialect(
@@ -393,7 +392,7 @@ impl Hand {
                         p.dialect,
                     )
                 };
-                match target {
+                let parsed = match target {
                     None if args.wait_for.is_some() => Err(bad_wf()),
                     None => Ok(OuterOp::WaitList {
                         include_closed: args.include_closed,
@@ -413,7 +412,9 @@ impl Hand {
                         wait_for: args.wait_for,
                     }),
                     Some(id) => Err(invalid_id(id)),
-                }
+                }?;
+                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
+                Ok(parsed)
             }
             "Cancel" => {
                 reject_duplicate_aliases_for_dialect(
@@ -434,15 +435,16 @@ impl Hand {
                     &["cell_id", "proc_id", "session_id"],
                 );
                 let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
-                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
                 let id = args.id.trim();
-                if crate::types::is_cell_id(id) {
-                    Ok(OuterOp::CancelCell(id.to_owned()))
+                let parsed = if crate::types::is_cell_id(id) {
+                    OuterOp::CancelCell(id.to_owned())
                 } else if crate::types::is_proc_id_like(id) {
-                    Ok(OuterOp::CancelProc(id.to_owned()))
+                    OuterOp::CancelProc(id.to_owned())
                 } else {
-                    Err(invalid_id(id))
-                }
+                    return Err(invalid_id(id));
+                };
+                record_outer_param_keys(self.audit.telemetry(), p, name, &used_aliases);
+                Ok(parsed)
             }
             _ => Err(crate::error::Failure::invalid("Unknown tool")),
         }

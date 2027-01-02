@@ -67,7 +67,7 @@ pub(super) fn parse_optional_prompt_style(
     let Some(raw) = raw.map(str::trim) else {
         return Ok(None);
     };
-    if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("inherit") {
+    if raw.eq_ignore_ascii_case("inherit") {
         return Ok(None);
     }
     crate::types::PromptStyle::parse(raw)

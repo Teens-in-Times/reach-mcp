@@ -482,16 +482,26 @@ async fn v8_cd_workdir_and_positional_file_path_harmony() {
                 "code": format!(
                     r#"
                     const rSame = await tools.read("a.rs", {{ file_path: "a.rs" }});
+                    const rSameCanon = await tools.read("a.rs", {{ path: "a.rs" }});
                     let diffRejected = false;
                     try {{
                         await tools.read("a.rs", {{ file_path: "b.rs" }});
                     }} catch (_) {{
                         diffRejected = true;
                     }}
+                    let canonConflictRejected = false;
+                    try {{
+                        await tools.read("a.rs", {{ path: "b.rs" }});
+                    }} catch (_) {{
+                        canonConflictRejected = true;
+                    }}
                     cd("sub");
                     const sh = await tools.shell({{ cmd: {}, workdir: "child" }});
                     const helpEdit = help("edit");
-                    return {{ ok: rSame.ok, diffRejected, out: sh.stdout, helpEdit }};
+                    if (!rSameCanon.ok || !diffRejected || !canonConflictRejected) {{
+                        throw new Error("ergonomics conflict check failed");
+                    }}
+                    return {{ ok: rSame.ok, diffRejected, canonConflictRejected, out: sh.stdout, helpEdit }};
                     "#,
                     serde_json::to_string(pwd_cmd).unwrap()
                 )
@@ -522,6 +532,77 @@ async fn v8_cd_workdir_and_positional_file_path_harmony() {
             .unwrap_or(0)
             >= 2,
         "{snap_after_codex}"
+    );
+
+    // PascalCase `Cwd` under `cd("sub")` merges cleanly without injecting conflicting `cwd`.
+    let (_, pascal_cwd_exec) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-codex-b")],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {
+                "code": format!(
+                    r#"cd("sub"); const r = await tools.shell({{ cmd: {}, Cwd: "child" }}); return r.stdout;"#,
+                    serde_json::to_string(pwd_cmd).unwrap()
+                )
+            }
+        }),
+    )
+    .await;
+    assert_ne!(
+        pascal_cwd_exec["result"]["isError"], true,
+        "{pascal_cwd_exec}"
+    );
+    assert!(
+        pascal_cwd_exec["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("here.txt"),
+        "{pascal_cwd_exec}"
+    );
+    hand.audit.flush();
+    let snap_after_pascal: Value =
+        serde_json::from_str(&fs::read_to_string(home.telemetry_file()).unwrap()).unwrap();
+    let hits_before_invalid = snap_after_pascal["ergonomics"]["dialect_hits"]
+        .as_u64()
+        .unwrap_or(0);
+
+    // Invalid Cancel/Wait arguments must fail closed BEFORE incrementing dialect_hits!
+    let (_, bad_cancel) = mcp_call(
+        &app,
+        "/mcp",
+        &shared_tok,
+        &[("Mcp-Session-Id", "sess-codex-b")],
+        "tools/call",
+        json!({
+            "name": "Cancel",
+            "arguments": { "cell_id": "not_a_valid_id" }
+        }),
+    )
+    .await;
+    assert_eq!(bad_cancel["result"]["isError"], json!(true), "{bad_cancel}");
+    hand.audit.flush();
+    let snap_after_bad_cancel: Value =
+        serde_json::from_str(&fs::read_to_string(home.telemetry_file()).unwrap()).unwrap();
+    assert_eq!(
+        snap_after_bad_cancel["ergonomics"]["dialect_hits"].as_u64(),
+        Some(hits_before_invalid),
+        "failed Cancel validation must not increment dialect_hits: {snap_after_bad_cancel}"
+    );
+
+    // Also verify shared `client-profiles.json` retained Session-A's primary ClaudeCode profile
+    // instead of being clobbered when Session-B initialized concurrently with its own Mcp-Session-Id!
+    let persisted_profiles: Value = serde_json::from_str(
+        &fs::read_to_string(home.state_dir().join("client-profiles.json")).unwrap(),
+    )
+    .unwrap();
+    let persisted_str = persisted_profiles.to_string();
+    assert!(
+        persisted_str.contains("claude_code") && !persisted_str.contains("codex"),
+        "Session-B with explicit Mcp-Session-Id must not clobber primary persisted profile: {persisted_str}"
     );
 
     // Antigravity `help("edit")` on the same shared V8 CodeMode worker pool sees `target` & `replacement` (zero specs_cache bleed!)
@@ -579,5 +660,68 @@ async fn v8_cd_workdir_and_positional_file_path_harmony() {
                 && !wo_txt.contains("seam_preview"),
             "write-only leaked under dialect={dialect_hdr}: {wo_txt}"
         );
+    }
+}
+
+#[test]
+fn five_surface_prose_and_full_ts_signature_have_zero_half_translation() {
+    let defs = Operation::definitions();
+    let claude_specs =
+        reach_core::code_mode::schema::build_specs_for_dialect(&defs, DialectKind::ClaudeCode);
+    let claude_shell = claude_specs
+        .iter()
+        .find(|s| s.js_name == "shell")
+        .expect("claude shell");
+    assert!(
+        claude_shell
+            .full_ts_signature
+            .contains("timeout?:number/*ms;"),
+        "ClaudeCode shell full_ts_signature must preserve ms unit hint: {}",
+        claude_shell.full_ts_signature
+    );
+
+    for dialect in DialectKind::ALL {
+        let overlay = dialect.overlay();
+        let specs = reach_core::code_mode::schema::build_specs_for_dialect(&defs, dialect);
+        for spec in &specs {
+            let op_kind = OperationKind::ALL
+                .iter()
+                .copied()
+                .find(|k| k.name() == spec.op_name)
+                .expect("valid OperationKind");
+            for canonical in [
+                "path",
+                "cwd",
+                "command",
+                "timeout_ms",
+                "old_string",
+                "new_string",
+                "offset",
+                "limit",
+            ] {
+                let native = overlay.inner_param(op_kind, canonical);
+                if native != canonical {
+                    let stale_tick = format!("`{canonical}`");
+                    assert!(
+                        !spec.description.contains(&stale_tick),
+                        "dialect={dialect:?} op={} description leaked stale {stale_tick}: {}",
+                        spec.js_name,
+                        spec.description
+                    );
+                    for (pname, pdoc) in &spec.params {
+                        assert_ne!(
+                            pname, canonical,
+                            "dialect={dialect:?} op={} param name not projected",
+                            spec.js_name
+                        );
+                        assert!(
+                            !pdoc.contains(&stale_tick),
+                            "dialect={dialect:?} op={} param `{pname}` doc leaked stale {stale_tick}: {pdoc}",
+                            spec.js_name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

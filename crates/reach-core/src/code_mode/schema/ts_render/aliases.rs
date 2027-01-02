@@ -374,5 +374,11 @@ pub(super) fn semantic_field_type(
     if let (Some(OperationKind::ProcSend), "key") = (kind, field_name) {
         return format!("{base_ty}/*enter|esc|tab|up|f1..f12|ctrl+c*/");
     }
+    if let (Some(OperationKind::Shell), "timeout") = (kind, field_name) {
+        if let Some(rest) = base_ty.strip_prefix("number/*") {
+            return format!("number/*ms; {rest}");
+        }
+        return format!("{base_ty}/*ms*/");
+    }
     base_ty
 }

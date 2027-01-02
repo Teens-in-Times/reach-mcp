@@ -63,9 +63,25 @@ impl McpServer {
             }
             let is_antigravity = self.hydrate_client_profile(p, ctx);
             let auto_dialect = crate::operation::DialectKind::from_agent(p.client_kind);
-            let locked =
-                self.session_dialects
-                    .insert_if_absent(&p.credential_id, sid, auto_dialect, None);
+            let resolved_agent = super::overrides::AgentTruncProfile {
+                kind: p.client_kind,
+                default_max_output_tokens: p.client_default_max_output_tokens,
+                per_call_cap_tokens: p.client_max_output_tokens_cap,
+                is_antigravity,
+            };
+            let locked = self.session_dialects.insert_if_absent(
+                &p.credential_id,
+                sid,
+                auto_dialect,
+                Some(resolved_agent),
+            );
+            if let Some(agent) = locked.agent {
+                p.client_kind = agent.kind;
+                p.client_default_max_output_tokens = agent.default_max_output_tokens;
+                p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+                self.apply_resolved_dialect_and_style(p, locked.dialect);
+                return agent.is_antigravity;
+            }
             self.apply_resolved_dialect_and_style(p, locked.dialect);
             return is_antigravity;
         }
@@ -283,14 +299,44 @@ impl ServerHandler for McpServer {
         p.client_default_max_output_tokens = agent.default_max_output_tokens;
         p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
         let auto_dialect = crate::operation::DialectKind::from_agent(agent.kind);
-        if let Some(sid) = request_mcp_session_id(&ctx) {
+        let session_id = request_mcp_session_id(&ctx);
+        if let Some(sid) = session_id {
             self.session_dialects
                 .lock_session(&p.credential_id, sid, auto_dialect, Some(agent));
         }
         self.apply_resolved_dialect_and_style(&mut p, auto_dialect);
-        self.client_profiles
-            .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
-            .await;
+        let should_persist_profile = match self.client_profiles.get_and_touch(&p.credential_id) {
+            None => true,
+            Some(existing) => {
+                let existing_specific = existing
+                    .client_kind
+                    .filter(|k| *k != CodingAgentKind::Generic)
+                    .or_else(|| {
+                        existing
+                            .is_antigravity
+                            .then_some(CodingAgentKind::Antigravity)
+                    });
+                let incoming_is_generic =
+                    agent.kind == CodingAgentKind::Generic && !agent.is_antigravity;
+                if incoming_is_generic && existing_specific.is_some() {
+                    false
+                } else if session_id.is_some()
+                    && existing_specific.is_some_and(|ek| ek != agent.kind)
+                {
+                    // Multi-client shared token with distinct `Mcp-Session-Id`s: this session is
+                    // already isolated in `SessionDialectMap`, so preserve the primary persisted
+                    // fallback profile instead of clobbering stateless siblings sharing the token.
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        if should_persist_profile {
+            self.client_profiles
+                .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
+                .await;
+        }
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
@@ -352,6 +398,8 @@ impl ServerHandler for McpServer {
         })
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        // `rmcp::ServerHandler::get_tool` has no `RequestContext`, so per-request dialect
+        // projection happens in `list_tools` and `call_tool` (which both receive `ctx`).
         catalog::code_mode_placeholders()
             .into_iter()
             .find(|t| t.name == name)

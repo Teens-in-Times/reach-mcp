@@ -666,6 +666,22 @@ fn apply_aliases(
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     for &(canonical, aliases) in groups {
+        let has_non_null_canonical = map.get(canonical).is_some_and(|v| !v.is_null());
+        let non_null_aliases: Vec<&str> = aliases
+            .iter()
+            .copied()
+            .filter(|alias| map.get(*alias).is_some_and(|v| !v.is_null()))
+            .collect();
+        if has_non_null_canonical || !non_null_aliases.is_empty() {
+            for &alias in aliases {
+                if map.get(alias).is_some_and(Value::is_null) {
+                    map.remove(alias);
+                }
+            }
+            if !non_null_aliases.is_empty() && map.get(canonical).is_some_and(Value::is_null) {
+                map.remove(canonical);
+            }
+        }
         let has_canonical = map.contains_key(canonical);
         let present: Vec<&str> = aliases
             .iter()

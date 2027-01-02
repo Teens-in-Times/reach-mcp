@@ -79,6 +79,10 @@ fn v05_backup_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn is_transient_persist_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
 fn write_owner_only_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -90,9 +94,22 @@ fn write_owner_only_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Failed to create temp file in {}", parent.display()))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target)
-        .map_err(|e| e.error)
-        .with_context(|| format!("Failed to persist {}", target.display()))?;
+    let delays_ms = [5_u64, 15, 30, 60, 120];
+    let mut attempt = 0_usize;
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => break,
+            Err(err) if attempt < delays_ms.len() && is_transient_persist_error(&err.error) => {
+                tmp = err.file;
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(err.error)
+                    .with_context(|| format!("Failed to persist {}", target.display()));
+            }
+        }
+    }
     #[cfg(unix)]
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
@@ -100,21 +117,35 @@ fn write_owner_only_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn strip_json_file<F>(target: &Path, lock_msg: &'static str, mutator: F) -> Result<bool>
+struct PreparedStrip {
+    target: PathBuf,
+    backup: PathBuf,
+    backup_exists_non_empty: bool,
+    raw_bytes: Vec<u8>,
+    updated_bytes: Vec<u8>,
+    lock: fs::File,
+}
+
+fn prepare_strip_json_file<F>(
+    target: &Path,
+    lock_msg: &'static str,
+    mutator: F,
+) -> Result<Option<PreparedStrip>>
 where
     F: FnOnce(&mut Value) -> bool,
 {
     if !reject_if_symlink_or_non_regular(target)? {
-        return Ok(false);
+        return Ok(None);
     }
     let lock = acquire_file_lock_with_timeout(target, ROLLBACK_STRIP_LOCK_TIMEOUT, lock_msg)?;
     let exists = reject_if_symlink_or_non_regular(target)?;
     if !exists {
         let _ = lock.unlock();
-        return Ok(false);
+        return Ok(None);
     }
     let backup = v05_backup_path(target);
-    let _ = reject_if_symlink_or_non_regular(&backup)?;
+    let backup_exists = reject_if_symlink_or_non_regular(&backup)?;
+    let backup_exists_non_empty = backup_exists && fs::metadata(&backup).is_ok_and(|m| m.len() > 0);
 
     let raw_bytes =
         fs::read(target).with_context(|| format!("Failed to read {}", target.display()))?;
@@ -122,21 +153,31 @@ where
         .with_context(|| format!("Failed to parse JSON in {}", target.display()))?;
     if !mutator(&mut doc) {
         let _ = lock.unlock();
-        return Ok(false);
+        return Ok(None);
     }
+    let mut updated_bytes = serde_json::to_vec_pretty(&doc)?;
+    updated_bytes.push(b'\n');
+    Ok(Some(PreparedStrip {
+        target: target.to_path_buf(),
+        backup,
+        backup_exists_non_empty,
+        raw_bytes,
+        updated_bytes,
+        lock,
+    }))
+}
 
-    write_owner_only_atomic(&backup, &raw_bytes).with_context(|| {
-        format!(
-            "Failed to back up {} to {}",
-            target.display(),
-            backup.display()
-        )
-    })?;
-    let mut updated = serde_json::to_vec_pretty(&doc)?;
-    updated.push(b'\n');
-    write_owner_only_atomic(target, &updated)?;
-    let _ = lock.unlock();
-    Ok(true)
+fn commit_prepared_strip(plan: &PreparedStrip) -> Result<()> {
+    if !plan.backup_exists_non_empty {
+        write_owner_only_atomic(&plan.backup, &plan.raw_bytes).with_context(|| {
+            format!(
+                "Failed to back up {} to {}",
+                plan.target.display(),
+                plan.backup.display()
+            )
+        })?;
+    }
+    write_owner_only_atomic(&plan.target, &plan.updated_bytes)
 }
 
 fn strip_config_doc(doc: &mut Value) -> bool {
@@ -192,12 +233,54 @@ pub fn strip_v05_optional_keys_for_rollback(
         .unwrap_or_else(|| home.config_file());
     let creds_path = home.credentials_file();
 
-    let config_stripped = strip_json_file(&config_path, "Config lock is busy", strip_config_doc)?;
-    let credentials_stripped = strip_json_file(
+    // Phase 1: lock, read, and pre-validate both files in memory before mutating disk.
+    let cfg_plan = prepare_strip_json_file(&config_path, "Config lock is busy", strip_config_doc)?;
+    let creds_plan = match prepare_strip_json_file(
         &creds_path,
         "Credential store is busy",
         strip_credentials_doc,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Some(cfg) = cfg_plan {
+                let _ = cfg.lock.unlock();
+            }
+            return Err(err);
+        }
+    };
+
+    // Phase 2: commit atomically; if credentials write fails after config write, restore config.
+    let mut config_stripped = false;
+    if let Some(ref cfg) = cfg_plan {
+        if let Err(err) = commit_prepared_strip(cfg) {
+            let _ = cfg.lock.unlock();
+            if let Some(creds) = creds_plan {
+                let _ = creds.lock.unlock();
+            }
+            return Err(err);
+        }
+        config_stripped = true;
+    }
+
+    let mut credentials_stripped = false;
+    if let Some(ref creds) = creds_plan {
+        if let Err(err) = commit_prepared_strip(creds) {
+            if let Some(ref cfg) = cfg_plan {
+                let _ = write_owner_only_atomic(&cfg.target, &cfg.raw_bytes);
+                let _ = cfg.lock.unlock();
+            }
+            let _ = creds.lock.unlock();
+            return Err(err);
+        }
+        credentials_stripped = true;
+    }
+
+    if let Some(cfg) = cfg_plan {
+        let _ = cfg.lock.unlock();
+    }
+    if let Some(creds) = creds_plan {
+        let _ = creds.lock.unlock();
+    }
 
     Ok(StripV05Outcome {
         config_stripped,
@@ -414,5 +497,48 @@ mod tests {
         let second = strip_v05_optional_keys_for_rollback(&home, None).expect("second strip no-op");
         assert!(!second.config_stripped);
         assert!(!second.credentials_stripped);
+    }
+
+    #[test]
+    fn rollback_prevalidates_both_files_and_preserves_initial_v05_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).expect("mkdir work");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+
+        let mut cfg = crate::config::Config::for_home(&home, work.clone());
+        cfg.advanced.dialect = crate::operation::dialect::DialectSetting::Codex;
+        crate::ops::config_store::save_config_atomic(&home, &cfg).expect("save v0.5 config");
+        let original_cfg_bytes = fs::read(home.config_file()).expect("read original cfg");
+
+        // Corrupt credentials.json: Phase 1 pre-validation MUST fail before mutating config.json!
+        fs::write(home.credentials_file(), b"{broken json").expect("write corrupt creds");
+        assert!(strip_v05_optional_keys_for_rollback(&home, None).is_err());
+        assert_eq!(
+            fs::read(home.config_file()).expect("config untouched"),
+            original_cfg_bytes,
+            "config.json must not be half-stripped when credentials.json fails pre-validation"
+        );
+        assert!(!v05_backup_path(&home.config_file()).exists());
+
+        // Fix credentials.json, strip once, then re-introduce v0.5 key and strip again:
+        // original `.v05.bak` must not be overwritten.
+        fs::remove_file(home.credentials_file()).expect("rm corrupt creds");
+        let first = strip_v05_optional_keys_for_rollback(&home, None).expect("first strip");
+        assert!(first.config_stripped);
+        let first_bak = fs::read(v05_backup_path(&home.config_file())).expect("read first bak");
+        assert_eq!(first_bak, original_cfg_bytes);
+
+        cfg.advanced.dialect = crate::operation::dialect::DialectSetting::Antigravity;
+        crate::ops::config_store::save_config_atomic(&home, &cfg).expect("save second v0.5 cfg");
+        let again = strip_v05_optional_keys_for_rollback(&home, None).expect("second strip");
+        assert!(again.config_stripped);
+        let preserved_bak =
+            fs::read(v05_backup_path(&home.config_file())).expect("read preserved bak");
+        assert_eq!(
+            preserved_bak, original_cfg_bytes,
+            "existing non-empty .v05.bak must be preserved across repeated rollbacks"
+        );
     }
 }

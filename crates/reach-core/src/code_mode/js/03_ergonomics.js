@@ -25,6 +25,38 @@
       for (let i = 0; i < optKeys.length; i++) {
         const k = own(optKeys, i);
         const v = own(optsArg, k);
+        if (basePath !== undefined && (k === "path" || k === "Path")) {
+          if (v !== undefined && v !== null && v !== basePath) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (baseCmd !== undefined && (k === "command" || k === "Command")) {
+          if (v !== undefined && v !== null && v !== baseCmd) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (basePat !== undefined && (k === "pattern" || k === "Pattern")) {
+          if (v !== undefined && v !== null && v !== basePat) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (baseContent !== undefined && (k === "content" || k === "Content")) {
+          if (v !== undefined && v !== null && v !== baseContent) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
         if (
           basePath !== undefined &&
           v === basePath &&
