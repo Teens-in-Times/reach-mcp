@@ -481,16 +481,15 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
   assert.ok(connectText.includes("primary-ssh"));
   assert.ok(connectText.includes("connected"));
 
-  renderSettingsTab({});
-  const settingsText = collectText(byId.get("panel-settings"));
-  // Verify ALL 7 previously missing v3.2/v3.3 telemetry fields are rendered!
-  assert.ok(settingsText.includes("音频输出 7"), "media_audio_emits missing");
-  assert.ok(settingsText.includes("流式下载 11"), "transfer_downloads missing");
-  assert.ok(settingsText.includes("4.0 KiB"), "shell_compact_bytes_saved missing");
-  assert.ok(settingsText.includes("Proc 游标缺口 5"), "proc_cursor_gap_events missing");
-  assert.ok(settingsText.includes("进度通知 17"), "progress_notifications_sent missing");
-  assert.ok(settingsText.includes("策略 Hook 拦截 3"), "policy_hook_denials missing");
+  // Verify ALL 7 previously missing v3.2/v3.3 telemetry fields are rendered in unified Runtime & Observatory tab!
+  assert.ok(runtimeText.includes("音频输出 7"), "media_audio_emits missing");
+  assert.ok(runtimeText.includes("流式下载 11"), "transfer_downloads missing");
+  assert.ok(runtimeText.includes("4.0 KiB"), "shell_compact_bytes_saved missing");
+  assert.ok(runtimeText.includes("Proc 游标缺口 5"), "proc_cursor_gap_events missing");
+  assert.ok(runtimeText.includes("进度通知 17"), "progress_notifications_sent missing");
+  assert.ok(runtimeText.includes("策略 Hook 拦截 3"), "policy_hook_denials missing");
   assert.ok(byId.get("metrics-reset-btn"), "Reset Metrics button missing");
+  renderSettingsTab({});
 
   // v0.5 M0 Friction Radar: per-agent efficiency table + Top 10 friction leaderboards + Micro-Delta candidates
   store.metrics.raw_output_bytes_total = 20480;
@@ -522,8 +521,8 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
   store.metrics.micro_delta_candidates = [
     { agent: "claude_code", op: "Read", field: "file_path", count: 6 },
   ];
-  renderSettingsTab({});
-  const radarText = collectText(byId.get("panel-settings"));
+  renderRuntimeTab({});
+  const radarText = collectText(byId.get("panel-runtime"));
   assert.ok(radarText.includes("Claude Code"), "per-agent Claude Code label missing");
   assert.ok(radarText.includes("3.50"), "per-agent avg_ops_per_cell missing");
   assert.ok(radarText.includes("file_path"), "top alias rewrite field missing");
@@ -1716,6 +1715,7 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
 
   const { store } = await importWebModule("state.js");
   const { buildMetricsSection } = await importWebModule("metrics.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
   const { renderSettingsTab, serializeConfigForm } = await importWebModule("tab_settings.js");
 
   // 1. Config serialization covers `advanced.telemetry` ("local" default | "off")
@@ -1927,6 +1927,7 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
 
   // REACH_TELEMETRY=off env override surfaces explicit warning in both L1 Command Strip & Settings form
   store.telemetryV2.query = { ...v2Query, telemetry_mode: "off", env_forced_off: true };
+  renderRuntimeTab({});
   renderSettingsTab({}, { force: true });
   assert.ok(
     collectText(byId.get("obs-privacy-badge")).includes("REACH_TELEMETRY=off"),
@@ -1940,15 +1941,15 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
   // Expanded #obs-runtime-details accordion stays open across 5s background polls,
   // AND manually collapsing it is respected on subsequent updates!
   byId.get("obs-runtime-details").open = true;
-  renderSettingsTab({}, { fromPoll: true });
+  renderRuntimeTab({}, { fromPoll: true });
   assert.equal(
     byId.get("obs-runtime-details").open,
     true,
     "#obs-runtime-details open state must survive background poll renders",
   );
   let refreshCalls = 0;
-  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { fromPoll: true });
-  // Manually collapse AFTER renderSettingsTab captured prevRuntimeOpen=true, then trigger a local non-refetch toggle:
+  renderRuntimeTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { fromPoll: true });
+  // Manually collapse AFTER renderRuntimeTab captured prevRuntimeOpen=true, then trigger a local non-refetch toggle:
   byId.get("obs-runtime-details").open = false;
   byId.get("obs-compare-toggle").click();
   assert.equal(
@@ -1959,7 +1960,7 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
 
   // Turning compare OFF, changing filter (invalidates compare cache), and turning compare ON triggers refetch
   store.telemetryV2.compareEnabled = true;
-  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { force: true });
+  renderRuntimeTab({ onRefreshMetrics: () => { refreshCalls += 1; } });
   byId.get("obs-compare-toggle").click();
   assert.equal(store.telemetryV2.compareEnabled, false);
   byId.get("obs-agent-select").change("codex");
@@ -1998,6 +1999,56 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
     "Version A fallback must match backend default (second-to-last version)",
   );
 
+  // Unified 5-Tab routing (#observatory/#metrics/#logs aliases -> runtime), 4 subviews, M1 dialect/prompt_style config form + dirty pill,
+  // and CSP-safe interactive SVG trend hover tooltip
+  const { parseTabFromHash } = await importWebModule("state.js");
+  assert.equal(parseTabFromHash("#observatory"), "runtime");
+  assert.equal(parseTabFromHash("#metrics"), "runtime");
+  assert.equal(parseTabFromHash("#logs"), "runtime");
+  assert.equal(parseTabFromHash("#settings"), "settings");
+  byId.get("runtime-subtab-logs").click();
+  assert.equal(store.runtimeSubView, "logs");
+  assert.equal(byId.get("runtime-view-logs").hidden, false);
+  assert.equal(byId.get("runtime-view-telemetry").hidden, true);
+  byId.get("runtime-subtab-live").click();
+  assert.equal(store.runtimeSubView, "live");
+  assert.equal(byId.get("runtime-view-live").hidden, false);
+  byId.get("runtime-subtab-diagnosis").click();
+  assert.equal(store.runtimeSubView, "diagnosis");
+  const { clearClientSession } = await importWebModule("state.js");
+  store.runtimeSubView = "logs";
+  clearClientSession({ removeItem() {} });
+  assert.equal(store.runtimeSubView, "diagnosis", "clearClientSession must reset runtimeSubView");
+
+  const cfgM1 = serializeConfigForm({
+    listen: "127.0.0.1:42373",
+    default_cwd: "/work",
+    telemetry: "local",
+    dialect: "codex",
+    prompt_style: "lean",
+  });
+  assert.equal(cfgM1.advanced.dialect, "codex");
+  assert.equal(cfgM1.advanced.prompt_style, "lean");
+  assert.equal(byId.get("cfg-dirty-pill").hidden, true);
+  byId.get("config-form").input();
+  assert.equal(byId.get("cfg-dirty-pill").hidden, false, "editing config form must reveal #cfg-dirty-pill");
+
+  const findNodesByClass = (node, cls, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    const c = String(node.getAttribute?.("class") || node.className || "");
+    if (c.split(/\s+/).includes(cls)) out.push(node);
+    for (const ch of node.children || []) findNodesByClass(ch, cls, out);
+    return out;
+  };
+  const hitBands = findNodesByClass(viewANode, "obs-hit-band");
+  const tooltips = findNodesByClass(viewANode, "obs-svg-tooltip");
+  assert.ok(hitBands.length >= 2, "trend chart must render interactive SVG hit bands");
+  assert.equal(tooltips.length, 1, "trend chart must render native SVG floating tooltip group");
+  // Trigger hover on first bucket via event listener if attached
+  const firstBand = hitBands[0];
+  assert.ok(firstBand.getAttribute("tabindex") === "0", "SVG hit bands must be keyboard-focusable");
+  assertZeroInlineStylesInTree(viewANode);
+
   // Malformed duration/calls in outer_tools never produce NaN SVG rect width
   const malformedMetricsNode = buildMetricsSection(
     {
@@ -2008,5 +2059,136 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
   );
   assertZeroInlineStylesInTree(malformedMetricsNode);
 
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("settings 2-col layout, smart on-demand release check, draft preservation, and streamlined MCP modal", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { store, clearClientSession } = await importWebModule("state.js");
+  const { checkLatestRelease } = await importWebModule("api.js");
+  const { renderSettingsTab } = await importWebModule("tab_settings.js");
+  const { openMcpTemplateDialog } = await importWebModule("tab_credentials.js");
+
+  store.session = "a".repeat(64);
+  store.csrf = "b".repeat(64);
+  store.state = {
+    version: "0.4.15",
+    local_mcp: "http://127.0.0.1:42373/mcp",
+    home_dir: "/work/home",
+    upgrade_active: false,
+    upgrade_status: null,
+    rollback_available: false,
+  };
+  store.configData = {
+    home_dir: "/work/home",
+    detected_shells: ["pwsh"],
+    config: {
+      listen: "127.0.0.1:42373",
+      default_cwd: "/work",
+      allowed_hosts: ["pc.example.com"],
+      advanced: {},
+    },
+  };
+  store.upgradeCheck = { loading: false, data: null, error: "" };
+
+  const findAllByClass = (node, cls, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    const classes = String(node.getAttribute?.("class") || node.className || "").split(/\s+/);
+    if (classes.includes(cls)) out.push(node);
+    for (const ch of node.children || []) findAllByClass(ch, cls, out);
+    return out;
+  };
+
+  let checkCalls = [];
+  let upgradePayloads = [];
+  const actions = {
+    onCheckUpgrade: (opts) => checkCalls.push(opts),
+    onUpgradeCore: async (payload) => { upgradePayloads.push(payload); },
+  };
+
+  renderSettingsTab(actions);
+  const panel = byId.get("panel-settings");
+  assert.equal(findAllByClass(panel, "settings-layout").length, 1, "settings must render 2-column .settings-layout");
+  assert.equal(findAllByClass(panel, "settings-main").length, 1);
+  assert.equal(findAllByClass(panel, "settings-aside").length, 1);
+  assert.ok(findAllByClass(panel, "field-label-row").length >= 10, "config fields must use de-noised .field-label-row");
+
+  const customVer = byId.get("upgrade-custom-ver");
+  assert.ok(customVer, "manual version disclosure missing");
+  assert.equal(Boolean(customVer.open), false, "manual version tag must be collapsed by default");
+  assert.ok(byId.get("upgrade-version-input"), "manual version input must remain mounted inside disclosure");
+
+  const submitBtn = byId.get("upgrade-submit-btn");
+  assert.ok(submitBtn.className.includes("quiet"), "upgrade submit should be secondary quiet when no update is detected");
+  byId.get("upgrade-check-btn").click();
+  assert.deepEqual(checkCalls, [{ force: false }]);
+
+  // Dirty config draft must survive smart update check result + poll refresh
+  byId.get("config-form").input();
+  assert.equal(byId.get("cfg-dirty-pill").hidden, false);
+
+  store.upgradeCheck = {
+    loading: false,
+    error: "",
+    data: {
+      current_version: "0.4.15",
+      latest_version: "0.4.16",
+      latest_tag: "v0.4.16",
+      update_available: true,
+      published_at: "2026-04-12T10:00:00Z",
+      release_url: "https://github.com/Teens-in-Times/reach-mcp/releases/tag/v0.4.16",
+    },
+  };
+  store.state.upgrade_status = { operation: "upgrade", phase: "swapping", to_version: "v0.4.16", core_only: true };
+  renderSettingsTab(actions, { fromPoll: true });
+
+  assert.equal(byId.get("cfg-dirty-pill").hidden, false, "update check re-render must preserve dirty config draft");
+  assert.ok(byId.get("upgrade-check-wrap").textContent.includes("v0.4.16"));
+  assert.ok(submitBtn.className.includes("primary"), "detected newer version must promote upgrade CTA to primary");
+  assert.ok(submitBtn.textContent.includes("v0.4.16"));
+  assert.equal(findAllByClass(byId.get("settings-upgrade-status-wrap"), "upgrade-stages").length, 1, "active upgrade must show 3-stage stepper");
+
+  await byId.get("upgrade-form").submit();
+  assert.deepEqual(upgradePayloads, [{ core_only: true, version: "v0.4.16" }]);
+
+  // checkLatestRelease hits the explicit read-only backend route
+  const checkUrls = [];
+  const checkRes = await checkLatestRelease({ force: true }, async (url) => {
+    checkUrls.push(url);
+    return { ok: true, status: 200, json: async () => ({ update_available: false, latest_tag: "v0.4.15" }) };
+  });
+  assert.deepEqual(checkUrls, ["/api/service/upgrade/check?force=1"]);
+  assert.equal(checkRes.latest_tag, "v0.4.15");
+
+  // Streamlined MCP modal: URL presets + collapsed advanced header overrides by default
+  openMcpTemplateDialog({ token: "tok_demo_123" });
+  const advHeaders = byId.get("mcp-adv-headers");
+  assert.ok(advHeaders, "#mcp-adv-headers disclosure missing");
+  assert.equal(Boolean(advHeaders.open), false, "advanced headers must be collapsed when mode/surface are auto");
+
+  const presetChips = findAllByClass(byId.get("token-dialog-body"), "mcp-preset-chip");
+  assert.ok(presetChips.length >= 2, "MCP modal must surface local + configured host URL preset chips");
+  const proxyChip = presetChips.find((c) => c.getAttribute("data-mcp-preset-url") === "https://pc.example.com/mcp");
+  assert.ok(proxyChip, "allowed_hosts entry must appear as one-click URL preset chip");
+  proxyChip.click();
+  assert.equal(byId.get("mcp-custom-url").value, "https://pc.example.com/mcp");
+  assert.ok(byId.get("mcp-config-output").textContent.includes("https://pc.example.com/mcp"));
+
+  // Custom mode/surface auto-expands advanced headers disclosure
+  openMcpTemplateDialog({ token: "tok_demo_123", mode: "remote" });
+  assert.equal(byId.get("mcp-adv-headers").open, true, "custom mode must auto-expand #mcp-adv-headers");
+
+  clearClientSession({ removeItem() {} });
+  assert.equal(store.upgradeCheck.data, null, "clearClientSession must reset upgradeCheck cache");
+  const assertNoStyle = (n) => {
+    if (!n || typeof n !== "object") return;
+    assert.equal(n.getAttribute?.("style") ?? null, null, "strict CSP forbids inline style attributes");
+    for (const ch of n.children || []) assertNoStyle(ch);
+  };
+  assertNoStyle(panel);
+  assertNoStyle(byId.get("token-dialog-body"));
   assert.deepEqual(htmlSinks, []);
 });

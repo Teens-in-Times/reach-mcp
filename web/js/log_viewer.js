@@ -1,5 +1,6 @@
 // Enhanced terminal-grade Log Viewer: window chrome, level colors, line numbers, Audit JSON cards, highlight & export.
 import { $, button, copyText, downloadText, el, pill } from "./dom.js";
+import { icon } from "./icons.js";
 import { t } from "./i18n.js";
 import { store } from "./state.js";
 
@@ -135,6 +136,10 @@ export function renderLogViewportInto(viewport) {
 
 export function buildLogViewerBody(actions = {}) {
   const logState = store.logs;
+  const streamExtFor = (target) => (target === "audit" ? "audit.jsonl" : `${target}.log`);
+  const streamPathEl = el("span", { id: "log-stream-path", class: "term-stream-path" }, `reach://state/${streamExtFor(logState.target)}`);
+  const tailMetaEl = el("span", { id: "log-tail-meta", class: "term-tail-meta" }, `tail -n ${logState.lines || 200}`);
+  const countPill = el("span", { id: "log-count-pill", class: "pill accent" }, t("{n} 行", { n: (logState.entries || []).length }));
 
   const targetBtns = LOG_TARGETS.map((item) =>
     el(
@@ -149,6 +154,7 @@ export function buildLogViewerBody(actions = {}) {
           logState.target = item.id;
           logState.level = "all";
           for (const b of targetBtns) b.setAttribute("aria-pressed", String(b.getAttribute("data-log-target") === logState.target));
+          streamPathEl.textContent = `reach://state/${streamExtFor(logState.target)}`;
           renderSubbar();
           renderLogViewportInto($("log-viewport"));
           actions.onLoadLogs?.();
@@ -162,8 +168,10 @@ export function buildLogViewerBody(actions = {}) {
     "select",
     {
       id: "log-lines-select",
+      "aria-label": t("日志显示行数"),
       onChange: (e) => {
         logState.lines = Number(e.target.value || 200);
+        tailMetaEl.textContent = `tail -n ${logState.lines || 200}`;
         actions.onLoadLogs?.();
       },
     },
@@ -175,6 +183,7 @@ export function buildLogViewerBody(actions = {}) {
     type: "search",
     value: logState.q || "",
     placeholder: t("过滤日志（回车查后端）"),
+    "aria-label": t("过滤日志（回车查后端）"),
     onInput: (e) => {
       logState.q = e.target.value;
       renderLogViewportInto($("log-viewport"));
@@ -195,23 +204,23 @@ export function buildLogViewerBody(actions = {}) {
   function renderSubbar() {
     if (logState.target === "audit") {
       const structuredBtn = el("button", {
-        type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit !== false),
+        type: "button", class: "term-seg-btn", "aria-pressed": String(logState.structuredAudit !== false),
         onClick: () => { logState.structuredAudit = true; syncSubbarState(); renderLogViewportInto($("log-viewport")); },
       }, t("结构化视图"));
       const rawBtn = el("button", {
-        type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit === false),
+        type: "button", class: "term-seg-btn", "aria-pressed": String(logState.structuredAudit === false),
         onClick: () => { logState.structuredAudit = false; syncSubbarState(); renderLogViewportInto($("log-viewport")); },
       }, t("原始 JSONL"));
       subbarButtons = [
         { btn: structuredBtn, active: () => logState.structuredAudit !== false },
         { btn: rawBtn, active: () => logState.structuredAudit === false },
       ];
-      subLeftWrap.replaceChildren(el("div", "seg-bar", structuredBtn, rawBtn));
+      subLeftWrap.replaceChildren(el("div", "term-seg-bar", structuredBtn, rawBtn));
       return;
     }
     const levelBtns = LOG_LEVELS.map((lvl) =>
       el("button", {
-        type: "button", class: "seg-btn", "data-log-level": lvl.id,
+        type: "button", class: "term-seg-btn", "data-log-level": lvl.id,
         "aria-pressed": String((logState.level || "all") === lvl.id),
         onClick: () => {
           logState.level = lvl.id;
@@ -221,7 +230,7 @@ export function buildLogViewerBody(actions = {}) {
       }, t(lvl.label)),
     );
     subbarButtons = LOG_LEVELS.map((lvl, i) => ({ btn: levelBtns[i], active: () => (logState.level || "all") === lvl.id }));
-    subLeftWrap.replaceChildren(el("div", "seg-bar", ...levelBtns));
+    subLeftWrap.replaceChildren(el("div", "term-seg-bar", ...levelBtns));
   }
   renderSubbar();
 
@@ -230,7 +239,7 @@ export function buildLogViewerBody(actions = {}) {
     {
       id: "log-autofollow-btn",
       type: "button",
-      class: "toggle-chip",
+      class: "toggle-chip term-follow-chip",
       "aria-pressed": String(Boolean(logState.autoFollow)),
       onClick: () => {
         logState.autoFollow = !logState.autoFollow;
@@ -247,8 +256,8 @@ export function buildLogViewerBody(actions = {}) {
 
   const toolbar = el(
     "div",
-    "log-toolbar",
-    el("div", "seg-bar", ...targetBtns),
+    "log-toolbar log-console-bar",
+    el("div", "log-source-group", el("div", "seg-bar", ...targetBtns), countPill),
     el(
       "div",
       "log-controls",
@@ -264,19 +273,17 @@ export function buildLogViewerBody(actions = {}) {
     ),
   );
 
-  const streamExt = logState.target === "audit" ? "audit.jsonl" : `${logState.target}.log`;
   const termFrame = el(
     "div",
-    "term-frame",
+    "term-frame log-term-frame",
     el(
       "div",
-      "term-titlebar",
-      el("span", "term-dots", el("span", "term-dot r"), el("span", "term-dot y"), el("span", "term-dot g")),
-      el("span", {}, `reach://state/${streamExt}`),
-      el("span", {}, `tail -n ${logState.lines || 200}`),
+      "term-titlebar log-term-head",
+      el("div", "term-title-left", icon("terminal", "ico"), streamPathEl, el("span", { class: "term-head-sep", "aria-hidden": "true" }), subLeftWrap),
+      el("div", "term-title-meta", tailMetaEl, followBtn),
     ),
     viewport,
   );
 
-  return [toolbar, el("div", "log-subbar", subLeftWrap, followBtn), termFrame];
+  return [toolbar, termFrame];
 }

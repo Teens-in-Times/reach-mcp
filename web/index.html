@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title data-i18n="Reach · 本机控制中心">Reach · 本机控制中心</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%230ea5e9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10 22L22 10M12.5 10H22v9.5' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10' cy='22' r='2.4' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23181d29'/%3E%3Crect x='1' y='1' width='30' height='30' rx='5' fill='none' stroke='%236366f1' stroke-opacity='0.5' stroke-width='1'/%3E%3Cpath d='M6.5 25.5V6.5h8l5.5 5.3v3.5l-3.4 2.7H6.5' fill='none' stroke='%23f8fafc' stroke-width='3' stroke-linecap='square' stroke-linejoin='miter'/%3E%3Cpath d='M15.2 18L23.5 25.5' fill='none' stroke='%23f8fafc' stroke-width='3' stroke-linecap='square'/%3E%3Crect x='21.2' y='5.2' width='5.2' height='5.2' rx='1.2' fill='%2338bdf8'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/web/css/tokens.css">
   <link rel="stylesheet" href="/web/css/layout.css">
   <link rel="stylesheet" href="/web/css/components.css">
@@ -14,60 +14,124 @@
 </head>
 <body>
   <section id="locked" class="locked-screen">
-    <div class="locked-card">
-      <div class="locked-head">
-        <span class="brand-mark brand-mark-lg" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M7 17L17 7"></path>
-            <path d="M9 7h8v8"></path>
-            <circle cx="7" cy="17" r="2"></circle>
-          </svg>
-        </span>
-        <div>
-          <span class="eyebrow">YOUR MACHINE, WITHIN REACH</span>
-          <div class="locked-badges">
-            <span class="local-label">LOCAL ONLY</span>
-            <span class="version-chip">127.0.0.1 LOOPBACK</span>
-            <span id="locked-version" class="version-chip">v…</span>
+    <div class="locked-shell">
+      <header class="locked-topbar">
+        <div class="locked-brand">
+          <span class="brand-mark brand-mark-lg" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M4.5 19.8V4.2h6.1l4.6 4.6v2.8l-2.6 2.2H4.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"></path>
+              <path d="M11.2 13.8L17.8 19.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"></path>
+              <rect class="brand-node" x="16.2" y="3.6" width="3.8" height="3.8" rx="0.9"></rect>
+            </svg>
+          </span>
+          <div class="locked-brand-copy">
+            <strong class="brand-title">Reach</strong>
+            <span class="locked-meta-line">
+              <span>127.0.0.1</span>
+              <span aria-hidden="true">·</span>
+              <span id="locked-version">v…</span>
+            </span>
           </div>
         </div>
-      </div>
-      <div class="locked-lang">
-        <button id="locked-lang-zh" class="lang-btn" type="button" data-lang="zh">中文</button>
-        <button id="locked-lang-en" class="lang-btn" type="button" data-lang="en">EN</button>
-      </div>
-      <h1 data-i18n="从本机，打开控制中心。">从本机，打开控制中心。</h1>
-      <p class="locked-desc" data-i18n="管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：">
-        管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：
-      </p>
-      <div class="locked-cmd">
-        <span class="locked-cmd-text">
-          <span class="locked-cmd-prompt">$</span>
-          <code>reach ui</code>
-        </span>
-        <button id="locked-copy-cmd" class="term-btn" type="button" data-i18n="复制命令">复制命令</button>
-      </div>
-      <p class="muted small" id="login-message" aria-live="polite" data-i18n="登录链接有效 3 分钟，单次兑换后立即销毁。">登录链接有效 3 分钟，单次兑换后立即销毁。</p>
-      <div class="locked-guarantees">
-        <span class="pill ok" data-i18n="回环隔离">回环隔离</span>
-        <span class="pill accent" data-i18n="180s 单次票据">180s 单次票据</span>
-        <span class="pill" data-i18n="HttpOnly + CSRF 防护">HttpOnly + CSRF 防护</span>
+        <div class="locked-controls">
+          <div class="lang-switch" role="group" aria-label="界面语言" data-i18n-aria-label="界面语言">
+            <button id="locked-lang-zh" class="lang-btn" type="button" data-lang="zh">中</button>
+            <button id="locked-lang-en" class="lang-btn" type="button" data-lang="en">EN</button>
+          </div>
+          <button id="locked-theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题" data-i18n-title="切换浅色/深色主题" data-i18n-aria-label="切换浅色/深色主题"></button>
+        </div>
+      </header>
+
+      <div class="locked-grid">
+        <div class="locked-primary">
+          <span class="locked-eyebrow" data-i18n="本地控制平面">LOCAL CONTROL PLANE</span>
+          <h1 data-i18n="从本机，打开控制中心。">从本机，打开控制中心。</h1>
+          <p class="locked-desc" data-i18n="管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：">
+            管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：
+          </p>
+
+          <div class="locked-step">
+            <div class="locked-step-head">
+              <span class="locked-step-num">01</span>
+              <span class="locked-step-label" data-i18n="在本机终端签发一次性登录链接">在本机终端签发一次性登录链接</span>
+            </div>
+            <div class="locked-cmd">
+              <span class="locked-cmd-text">
+                <span class="locked-cmd-prompt">$</span>
+                <code>reach ui</code>
+              </span>
+              <button id="locked-copy-cmd" class="term-btn" type="button" data-i18n="复制命令">复制命令</button>
+            </div>
+          </div>
+
+          <form id="locked-ticket-form" class="locked-step" autocomplete="off">
+            <div class="locked-step-head">
+              <span class="locked-step-num">02</span>
+              <label for="locked-ticket-input" class="locked-step-label" data-i18n="或直接粘贴一次性票据 / 登录链接">或直接粘贴一次性票据 / 登录链接</label>
+            </div>
+            <div class="locked-ticket-row">
+              <input id="locked-ticket-input" class="locked-ticket-input" type="password" spellcheck="false" autocomplete="off" placeholder="粘贴 #ticket=... 或票据串" data-i18n-placeholder="粘贴 #ticket=... 或票据串">
+              <button id="locked-unlock-btn" class="primary" type="submit" data-i18n="解锁进入">解锁进入</button>
+            </div>
+          </form>
+
+          <p class="locked-notice" id="login-message" aria-live="polite" data-i18n="登录链接有效 3 分钟，单次兑换后立即销毁。">登录链接有效 3 分钟，单次兑换后立即销毁。</p>
+        </div>
+
+        <aside class="locked-aside" aria-label="安全架构说明" data-i18n-aria-label="安全架构说明">
+          <div class="locked-aside-head" data-i18n="安全边界">SECURITY POSTURE</div>
+          <ul class="locked-spec-list">
+            <li class="locked-spec-item">
+              <span class="locked-spec-icon" aria-hidden="true">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+              </span>
+              <div class="locked-spec-body">
+                <strong data-i18n="回环隔离">回环隔离</strong>
+                <span data-i18n="仅绑定 127.0.0.1，拒绝局域网与公网直接访问。">仅绑定 127.0.0.1，拒绝局域网与公网直接访问。</span>
+              </div>
+            </li>
+            <li class="locked-spec-item">
+              <span class="locked-spec-icon" aria-hidden="true">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4M18 5l2 2M15 8l2 2"></path></svg>
+              </span>
+              <div class="locked-spec-body">
+                <strong data-i18n="180s 单次票据">180s 单次票据</strong>
+                <span data-i18n="命令行签发的短时效票据兑换一次后立即销毁。">命令行签发的短时效票据兑换一次后立即销毁。</span>
+              </div>
+            </li>
+            <li class="locked-spec-item">
+              <span class="locked-spec-icon" aria-hidden="true">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              </span>
+              <div class="locked-spec-body">
+                <strong data-i18n="HttpOnly + CSRF 防护">HttpOnly + CSRF 防护</strong>
+                <span data-i18n="管理会话与 Agent 凭证隔离，零遥测外发。">管理会话与 Agent 凭证隔离，零遥测外发。</span>
+              </div>
+            </li>
+          </ul>
+          <div class="locked-aside-foot">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span data-i18n="100% 本机控制面 · 零外部依赖">100% 本机控制面 · 零外部依赖</span>
+          </div>
+        </aside>
       </div>
     </div>
   </section>
 
   <div id="workspace" class="app-shell" hidden>
     <header class="titlebar">
+      <button id="sidebar-toggle" class="icon-button" type="button" title="切换侧栏 (Ctrl+B)" aria-label="切换侧栏" data-i18n-title="切换侧栏 (Ctrl+B)" data-i18n-aria-label="切换侧栏">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg>
+      </button>
       <a class="brand" href="#overview">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M7 17L17 7"></path>
-            <path d="M9 7h8v8"></path>
-            <circle cx="7" cy="17" r="2"></circle>
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M4.5 19.8V4.2h6.1l4.6 4.6v2.8l-2.6 2.2H4.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"></path>
+            <path d="M11.2 13.8L17.8 19.8" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"></path>
+            <rect class="brand-node" x="16.2" y="3.6" width="3.8" height="3.8" rx="0.9"></rect>
           </svg>
         </span>
         <strong class="brand-title">Reach</strong>
-        <span class="brand-tag">WORKBENCH</span>
       </a>
       <span id="sidebar-version" class="title-version" data-i18n="本机控制中心">本机控制中心</span>
       <div class="titlebar-spacer"></div>
@@ -75,113 +139,64 @@
         <span class="status-dot pulse" aria-hidden="true"></span>
         <span id="topbar-live-text" data-i18n="实时在线">实时在线</span>
       </span>
-      <span class="local-label">LOCAL ONLY</span>
       <div class="lang-switch" role="group" aria-label="界面语言" data-i18n-aria-label="界面语言">
         <button id="lang-btn-zh" class="lang-btn" type="button" data-lang="zh">中</button>
         <button id="lang-btn-en" class="lang-btn" type="button" data-lang="en">EN</button>
       </div>
-      <button id="sidebar-toggle" class="icon-button" type="button" title="切换侧栏 (Ctrl+B)" aria-label="切换侧栏" data-i18n-title="切换侧栏 (Ctrl+B)" data-i18n-aria-label="切换侧栏">
-        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg>
-      </button>
       <button id="topbar-refresh" class="icon-button" type="button" title="立即刷新当前视图 (R)" aria-label="立即刷新当前视图 (R)" data-i18n-title="立即刷新当前视图 (R)" data-i18n-aria-label="立即刷新当前视图 (R)"></button>
       <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题" data-i18n-title="切换浅色/深色主题" data-i18n-aria-label="切换浅色/深色主题"></button>
       <button id="logout" class="quiet btn-sm" type="button" hidden data-i18n="退出">退出</button>
     </header>
 
     <div class="workbench">
-      <nav class="activity-bar" role="tablist" aria-label="控制台导航" data-i18n-aria-label="控制台导航">
-        <button id="tab-btn-overview" class="nav-item" type="button" role="tab" data-tab="overview" aria-controls="panel-overview" aria-selected="true" title="概览 (1)" data-i18n-title="概览 (1)">
-          <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
-          </span>
-          <span class="nav-label" data-i18n="概览">概览</span>
-          <span class="nav-right"><kbd class="nav-kbd">1</kbd></span>
-        </button>
-
-        <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" data-tab="credentials" aria-controls="panel-credentials" aria-selected="false" title="客户端密钥 (2)" data-i18n-title="客户端密钥 (2)">
-          <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4"></path><path d="M18 5l2 2"></path><path d="M15 8l2 2"></path></svg>
-          </span>
-          <span class="nav-label" data-i18n="客户端密钥">客户端密钥</span>
-          <span class="nav-right">
-            <span id="badge-credentials" class="tab-badge">0</span>
-            <kbd class="nav-kbd">2</kbd>
-          </span>
-        </button>
-
-        <button id="tab-btn-connect" class="nav-item" type="button" role="tab" data-tab="connect" aria-controls="panel-connect" aria-selected="false" title="连接器隧道 (3)" data-i18n-title="连接器隧道 (3)">
-          <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="6" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><path d="M7.3 11l9.4-4"></path><path d="M7.3 13l9.4 4"></path></svg>
-          </span>
-          <span class="nav-label" data-i18n="连接器隧道">连接器隧道</span>
-          <span class="nav-right">
-            <span id="badge-connect" class="tab-badge">--</span>
-            <kbd class="nav-kbd">3</kbd>
-          </span>
-        </button>
-
-        <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" data-tab="runtime" aria-controls="panel-runtime" aria-selected="false" title="运行与日志 (4)" data-i18n-title="运行与日志 (4)">
-          <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M7 10l3 2.5L7 15"></path><path d="M13 15h4"></path></svg>
-          </span>
-          <span class="nav-label" data-i18n="运行与日志">运行与日志</span>
-          <span class="nav-right">
-            <span id="badge-runtime" class="tab-badge">0</span>
-            <kbd class="nav-kbd">4</kbd>
-          </span>
-        </button>
-
-        <button id="tab-btn-settings" class="nav-item" type="button" role="tab" data-tab="settings" aria-controls="panel-settings" aria-selected="false" title="配置与指标 (5)" data-i18n-title="配置与指标 (5)">
-          <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M2 14h4"></path><path d="M10 8h4"></path><path d="M18 16h4"></path></svg>
-          </span>
-          <span class="nav-label" data-i18n="配置与指标">配置与指标</span>
-          <span class="nav-right"><kbd class="nav-kbd">5</kbd></span>
-        </button>
-
-        <div class="activity-spacer"></div>
-        <span class="activity-foot-note">LOCAL</span>
-      </nav>
-
-      <aside id="side-panel" class="side-panel" aria-label="资源管理器" data-i18n-aria-label="资源管理器">
-        <div class="side-panel-head">
-          <span class="side-panel-title" data-i18n="大纲">大纲</span>
-          <button id="sidebar-collapse-btn" class="icon-button btn-xs" type="button" title="折叠侧栏 (Ctrl+B)" aria-label="折叠侧栏" data-i18n-title="折叠侧栏 (Ctrl+B)" data-i18n-aria-label="折叠侧栏">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+      <aside class="nav-sidebar" aria-label="控制台导航" data-i18n-aria-label="控制台导航">
+        <nav class="nav-list" role="tablist" aria-label="控制台导航" data-i18n-aria-label="控制台导航">
+          <button id="tab-btn-overview" class="nav-item" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" title="概览 (1)" data-i18n-title="概览 (1)">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.2"></rect><rect x="14" y="3" width="7" height="5" rx="1.2"></rect><rect x="14" y="12" width="7" height="9" rx="1.2"></rect><rect x="3" y="16" width="7" height="5" rx="1.2"></rect></svg>
+            <span class="nav-label" data-i18n="概览">概览</span>
           </button>
-        </div>
-        <div id="side-outline" class="side-outline"></div>
-        <div class="side-panel-foot">
-          <div class="sidebar-status">
-            <span class="status-dot pulse" id="sidebar-live-dot" aria-hidden="true"></span>
-            <div class="sidebar-status-copy">
-              <strong id="sidebar-host-label" data-i18n="本机节点">本机节点</strong>
-              <span id="sidebar-sync-text" class="small muted" data-i18n="每 5 秒同步">每 5 秒同步</span>
-            </div>
+          <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="panel-credentials" title="客户端密钥 (2)" data-i18n-title="客户端密钥 (2)">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4M18 5l2 2M15 8l2 2"></path></svg>
+            <span class="nav-label" data-i18n="客户端密钥">客户端密钥</span>
+            <span id="badge-credentials" class="nav-badge">0</span>
+          </button>
+          <button id="tab-btn-connect" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="panel-connect" title="连接器 (3)" data-i18n-title="连接器 (3)">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="12" r="2.5"></circle><path d="M7.5 12h9M13 8.5l3.5 3.5-3.5 3.5"></path></svg>
+            <span class="nav-label" data-i18n="连接器">连接器</span>
+            <span id="badge-connect" class="nav-badge">--</span>
+          </button>
+          <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="panel-runtime" title="观测与运行 (4)" data-i18n-title="观测与运行 (4)">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"></polyline></svg>
+            <span class="nav-label" data-i18n="观测与运行">观测与运行</span>
+            <span id="badge-runtime" class="nav-badge">v2</span>
+          </button>
+          <button id="tab-btn-settings" class="nav-item" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" title="系统配置 (5)" data-i18n-title="系统配置 (5)">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path></svg>
+            <span class="nav-label" data-i18n="系统配置">系统配置</span>
+          </button>
+        </nav>
+
+        <div class="nav-sidebar-foot">
+          <div class="nav-host-block">
+            <span class="nav-foot-caption" data-i18n="本机节点">本机节点</span>
+            <strong id="sidebar-host-label" class="nav-host-name">--</strong>
           </div>
-          <div class="kbd-hints">
-            <span><kbd>1</kbd>-<kbd>5</kbd> <span data-i18n="切页">切页</span></span>
-            <span><kbd>/</kbd> <span data-i18n="搜索">搜索</span></span>
+          <div class="nav-shortcuts">
+            <span><kbd>1</kbd>-<kbd>5</kbd> <span data-i18n="切换">切换</span></span>
             <span><kbd>R</kbd> <span data-i18n="刷新">刷新</span></span>
           </div>
         </div>
       </aside>
 
-      <div class="app-main">
-        <div class="tabstrip">
-          <div class="tabstrip-tab">
-            <span class="tabstrip-accent" aria-hidden="true"></span>
-            <h1 id="topbar-title" class="topbar-title" data-i18n="概览">概览</h1>
-          </div>
-          <span class="tabstrip-meta" data-i18n="本机回环">本机回环</span>
-        </div>
-        <div class="breadcrumb">
-          <span class="breadcrumb-root">Reach</span>
-          <span class="breadcrumb-sep" aria-hidden="true">›</span>
-          <span id="topbar-subtitle" class="topbar-sub" data-i18n="Reach Core 与隧道实时拓扑总览">Reach Core 与隧道实时拓扑总览</span>
-        </div>
-
+      <div class="editor-area">
         <main class="content">
+          <header class="page-head">
+            <div class="page-head-copy">
+              <h1 id="topbar-title" class="topbar-title" data-i18n="概览">概览</h1>
+              <span id="topbar-subtitle" class="topbar-sub" data-i18n="Reach Core 与隧道实时拓扑总览">Reach Core 与隧道实时拓扑总览</span>
+            </div>
+          </header>
+
           <div id="restart-banner" class="restart-banner" role="status" aria-live="polite" hidden>
             <div class="restart-banner-copy">
               <strong data-i18n="配置已保存，需要重启 Reach Core 生效">配置已保存，需要重启 Reach Core 生效</strong>
@@ -218,7 +233,7 @@
   <dialog id="issue-dialog" aria-labelledby="issue-dialog-title">
     <div class="dialog-head">
       <h2 id="issue-dialog-title" data-i18n="签发客户端密钥">签发客户端密钥</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="issue-dialog" data-i18n="关闭">关闭</button>
+      <button class="icon-button dialog-close-btn" type="button" data-close-dialog="issue-dialog" title="关闭" aria-label="关闭" data-i18n-title="关闭" data-i18n-aria-label="关闭">×</button>
     </div>
     <form id="issue-form" class="form-grid">
       <div class="field">
@@ -294,7 +309,7 @@
   <dialog id="token-dialog" aria-labelledby="token-dialog-title">
     <div class="dialog-head">
       <h2 id="token-dialog-title" data-i18n="MCP 客户端连接配置">MCP 客户端连接配置</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="token-dialog" data-i18n="关闭">关闭</button>
+      <button class="icon-button dialog-close-btn" type="button" data-close-dialog="token-dialog" title="关闭" aria-label="关闭" data-i18n-title="关闭" data-i18n-aria-label="关闭">×</button>
     </div>
     <div id="token-dialog-body" class="stack"></div>
   </dialog>
@@ -302,7 +317,7 @@
   <dialog id="policy-dialog" aria-labelledby="policy-dialog-title">
     <div class="dialog-head">
       <h2 id="policy-dialog-title" data-i18n="编辑密钥策略">编辑密钥策略</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="policy-dialog" data-i18n="关闭">关闭</button>
+      <button class="icon-button dialog-close-btn" type="button" data-close-dialog="policy-dialog" title="关闭" aria-label="关闭" data-i18n-title="关闭" data-i18n-aria-label="关闭">×</button>
     </div>
     <form id="policy-form" class="form-grid">
       <input id="policy-cred-id" type="hidden">
@@ -344,7 +359,7 @@
       </div>
       <div class="dialog-foot full">
         <button class="quiet" type="button" data-close-dialog="policy-dialog" data-i18n="取消">取消</button>
-        <button class="primary" type="submit" data-i18n="保存策略">保存策略</button>
+        <button id="policy-submit" class="primary" type="submit" data-i18n="保存策略">保存策略</button>
       </div>
     </form>
   </dialog>
@@ -352,7 +367,7 @@
   <dialog id="endpoint-dialog" aria-labelledby="endpoint-dialog-title">
     <div class="dialog-head">
       <h2 id="endpoint-dialog-title" data-i18n="配置隧道端点">配置隧道端点</h2>
-      <button class="quiet btn-sm" type="button" data-close-dialog="endpoint-dialog" data-i18n="关闭">关闭</button>
+      <button class="icon-button dialog-close-btn" type="button" data-close-dialog="endpoint-dialog" title="关闭" aria-label="关闭" data-i18n-title="关闭" data-i18n-aria-label="关闭">×</button>
     </div>
     <form id="endpoint-form" class="stack"></form>
   </dialog>
@@ -360,7 +375,7 @@
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
     <div class="dialog-head">
       <h2 id="confirm-dialog-title" data-i18n="确认操作">确认操作</h2>
-      <button id="confirm-close-btn" class="quiet btn-sm" type="button" data-i18n="关闭">关闭</button>
+      <button id="confirm-close-btn" class="icon-button dialog-close-btn" type="button" title="关闭" aria-label="关闭" data-i18n-title="关闭" data-i18n-aria-label="关闭">×</button>
     </div>
     <p id="confirm-dialog-message" class="confirm-message"></p>
     <div class="dialog-foot">

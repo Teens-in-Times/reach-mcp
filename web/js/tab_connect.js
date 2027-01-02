@@ -9,7 +9,7 @@ import {
   upsertEndpointInConfig,
 } from "./connect_editor.js";
 import { $, button, confirmAction, copyText, dataTable, el, emptyBox, pill, pillDot, sectionCard, segBar, showToast } from "./dom.js";
-import { t } from "./i18n.js";
+import { getLocale, t } from "./i18n.js";
 import { MCP_CLIENTS, generateMcpConfig } from "./mcp_templates.js";
 import { store } from "./state.js";
 
@@ -65,11 +65,65 @@ function summarizeEndpoint(ep) {
   return parts;
 }
 
-function renderStatusTable(snap) {
-  if (!snap || !Array.isArray(snap.endpoints) || snap.endpoints.length === 0) {
-    return emptyBox(t("当前没有活跃的连接器端点快照。"));
+function buildHealthFact(label, val, tone = "") {
+  return el(
+    "span",
+    "connect-health-fact",
+    el("span", "connect-health-k", label),
+    el("code", tone ? `connect-health-v ${tone}` : "connect-health-v", val),
+  );
+}
+
+function renderStatusTable(snap, { binAvail = true, endpoints = [], target = "" } = {}) {
+  const snapEps = Array.isArray(snap?.endpoints) ? snap.endpoints : [];
+  const onlineCount = snapEps.filter((e) => e.state === "connected" || e.state === "listening").length;
+  const resolvedTarget = snap?.target || target || store.state?.listen || "--";
+
+  let statusBadge;
+  if (!binAvail) {
+    statusBadge = pill(t("未检测到二进制"), "warn");
+  } else if (!snap) {
+    statusBadge = pill(t("守护进程未运行"), "");
+  } else if (snap.stale) {
+    statusBadge = pill(t("快照过期 ({n}s)", { n: snap.age_secs }), "warn");
+  } else {
+    statusBadge = pillDot(
+      t("运行中 · {a}/{b} 在线", { a: onlineCount, b: snapEps.length }),
+      onlineCount > 0 ? "ok" : "warn",
+      onlineCount > 0,
+    );
   }
-  const rows = snap.endpoints.map((ep) => {
+
+  const facts = [
+    buildHealthFact(t("二进制"), binAvail ? t("可用") : t("未安装"), binAvail ? "ok" : "warn"),
+    buildHealthFact(t("已配置端点"), t("{n} 个", { n: endpoints.length })),
+    buildHealthFact(t("转发目标"), resolvedTarget),
+  ];
+  if (snap?.pid != null) {
+    facts.push(buildHealthFact("PID", String(snap.pid)));
+  }
+
+  const idleHint =
+    snapEps.length === 0
+      ? el(
+          "span",
+          "connect-health-hint",
+          binAvail ? t("点击右上角“启动”拉起远端隧道守护进程") : t("请安装 reach-connect 后重试"),
+        )
+      : null;
+
+  const healthStrip = el(
+    "div",
+    "connect-health-strip",
+    el("div", "connect-health-main", statusBadge, el("div", "connect-health-facts", ...facts)),
+    idleHint,
+  );
+
+  if (snapEps.length === 0) {
+    return healthStrip;
+  }
+
+  const rows = snapEps.map((ep) => {
     const tone = stateTone(ep.state);
     return el(
       "tr",
@@ -82,7 +136,7 @@ function renderStatusTable(snap) {
       el("td", {}, snap.stale ? pill(t("过期 {n}s", { n: snap.age_secs }), "warn") : pillDot(t("实时"), "ok", false)),
     );
   });
-  return dataTable([t("名称"), t("协议"), t("状态"), t("地址 / 详情"), t("重连次数"), t("新鲜度")], rows);
+  return el("div", "stack", healthStrip, dataTable([t("名称"), t("协议"), t("状态"), t("地址 / 详情"), t("重连次数"), t("新鲜度")], rows));
 }
 
 function buildKeygenSection(actions, binAvail) {
@@ -118,6 +172,7 @@ function buildKeygenSection(actions, binAvail) {
   });
   const sanWrap = el("div", { class: "field", hidden: kind !== "self_signed" }, el("label", { for: "keygen-san" }, t("SAN 域名")), sanInput);
   const daysWrap = el("div", { class: "field", hidden: kind !== "self_signed" }, el("label", { for: "keygen-days" }, t("有效天数")), daysInput);
+  const extraGrid = el("div", { class: "keygen-extra-grid", hidden: kind !== "self_signed" }, sanWrap, daysWrap);
 
   const renderKeygenResult = (res) => {
     if (!res) {
@@ -154,12 +209,13 @@ function buildKeygenSection(actions, binAvail) {
       kg.kind = next;
       sanWrap.hidden = kind !== "self_signed";
       daysWrap.hidden = kind !== "self_signed";
+      extraGrid.hidden = kind !== "self_signed";
     },
   );
 
   const runBtn = button(
     t("生成密钥 / 证书"),
-    "primary",
+    "primary btn-sm",
     async () => {
       if (runBtn.disabled) return;
       const epoch = store.authEpoch;
@@ -193,13 +249,21 @@ function buildKeygenSection(actions, binAvail) {
     [
       el(
         "div",
-        "form-grid",
-        el("div", "field", el("label", { for: "keygen-name" }, t("名称标识 ([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})")), nameInput),
-        sanWrap,
-        daysWrap,
-        el("div", "field", el("label", "checkbox-row", forceInput, el("span", {}, t("允许覆盖已有同名文件 (force)")))),
+        "keygen-studio",
+        el(
+          "div",
+          "keygen-primary-grid",
+          el("div", "field", el("label", { for: "keygen-name" }, t("名称标识（字母/数字开头，支持 _ 与 -）")), nameInput),
+          el("div", "upgrade-check-wrap", el("label", "checkbox-row", forceInput, el("span", {}, t("允许覆盖已有同名文件 (force)")))),
+        ),
+        extraGrid,
+        el(
+          "div",
+          "keygen-action-bar",
+          runBtn,
+          el("span", "keygen-path-hint", t("输出目录："), el("code", {}, "<REACH_HOME>/keys/")),
+        ),
       ),
-      el("div", "dialog-foot", runBtn),
       resultBox,
     ],
   );
@@ -494,8 +558,9 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     }
   };
 
+  const statusCtx = { binAvail, endpoints, target: cfg.target };
   if (fromPoll && $("connect-status-table-wrap")) {
-    $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap));
+    $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap, statusCtx));
     // Update only live gateway peer health blocks on 5s polls, preserving MCP template <select>/selection.
     const liveMap = new Map(
       (store.gatewayStatus?.gateways || []).map((g) => [String(g.name || "").toLowerCase(), g]),
@@ -516,9 +581,9 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     t("连接器隧道状态"),
     binAvail ? t("管理 reach-connect 守护进程并实时监控各隧道端点状态。") : t("未检测到 reach-connect 可执行文件（已禁用写入与启停）。"),
     [
-      button(t("启动"), "primary btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
+      button(t("启动"), "quiet btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
       button(t("重启"), "quiet btn-sm", () => actions.onConnectAction?.("restart"), { disabled: !binAvail, iconName: "rotate" }),
-      button(t("停止"), "danger btn-sm", async () => {
+      button(t("停止"), "danger danger-quiet btn-sm", async () => {
         const ok = await confirmAction({
           title: t("停止 reach-connect"),
           message: t("确定停止连接器进程？正在使用的远端隧道连接将被中断。"),
@@ -528,10 +593,14 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
         if (ok) actions.onConnectAction?.("stop");
       }, { disabled: !binAvail, iconName: "stop" }),
     ],
-    [el("div", { id: "connect-status-table-wrap" }, renderStatusTable(snap))],
+    [el("div", { id: "connect-status-table-wrap" }, renderStatusTable(snap, statusCtx))],
   );
 
   const gatewayCard = buildGatewayGovernanceSection(cfg, endpoints, saveConfig, { binAvail, editable });
+
+  const liveEpByName = new Map(
+    (Array.isArray(snap?.endpoints) ? snap.endpoints : []).map((e) => [String(e.name || "").toLowerCase(), e]),
+  );
 
   let epRows;
   if (!loaded) {
@@ -544,18 +613,29 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     epRows = endpoints.map((ep, idx) => {
       const tone = kindTone(ep.kind);
       const kvPairs = summarizeEndpoint(ep);
+      const liveEp = liveEpByName.get(String(ep.name || "").toLowerCase()) || null;
+      const liveTone = liveEp ? stateTone(liveEp.state) : "";
+      const liveBadge = liveEp
+        ? pillDot(liveEp.state || "--", liveTone, liveTone === "ok")
+        : pill(t("待启动"), "");
       return el(
         "div",
-        tone === "accent" ? "row-card" : `row-card tone-${tone}`,
+        `row-card endpoint-row tone-${tone}`,
         el(
           "div",
           "row-main",
-          el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill((ep.kind || "unknown").toUpperCase(), tone)),
           el(
             "div",
-            "row-meta",
+            "row-title",
+            el("span", "row-name mono", ep.name || `endpoint-${idx}`),
+            pill((ep.kind || "unknown").toUpperCase(), tone),
+            liveBadge,
+          ),
+          el(
+            "div",
+            "row-meta endpoint-meta",
             ...(kvPairs.length > 0
-              ? kvPairs.map(([k, v]) => el("span", "meta-tag", `${k}: `, el("code", {}, v)))
+              ? kvPairs.map(([k, v]) => el("span", "kv-chip", el("span", "kv-chip-k", k), el("code", "kv-chip-v", v)))
               : [el("code", "small", JSON.stringify(ep))]),
           ),
         ),
@@ -563,7 +643,8 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
           "div",
           "row-actions",
           button(t("编辑"), "quiet btn-sm", () => openEndpointModal(idx, ep, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), { disabled: !binAvail || !editable, iconName: "edit" }),
-          button(t("删除"), "danger btn-sm", async () => {
+          el("span", { class: "action-sep", "aria-hidden": "true" }),
+          button(t("删除"), "danger danger-quiet btn-sm", async () => {
             const ok = await confirmAction({
               title: t("删除端点：{name}", { name: ep.name || `endpoint-${idx}` }),
               message: t("删除后将通过 reach-connect check 重新校验并写回 connect.json，确定删除？"),
@@ -578,6 +659,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
   }
 
   const rawJsonText = JSON.stringify(cfg, null, 2);
+  const rawLineCount = rawJsonText.split("\n").length;
   const editorCard = sectionCard(
     t("connect.json 端点配置"),
     t("保存前通过 reach-connect check 严格校验（fail-closed）并自动备份 connect.json.bak。"),
@@ -589,11 +671,15 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
       }),
     ],
     [
-      el("div", "stack", ...epRows),
+      el("div", epRows.length > 0 && endpoints.length > 0 ? "row-list" : "stack", ...epRows),
       el(
         "details",
-        { id: "connect-raw-details", class: "accordion" },
-        el("summary", {}, t("查看当前 connect.json 原始预览")),
+        { id: "connect-raw-details", class: "accordion accordion-subtle" },
+        el(
+          "summary",
+          {},
+          el("span", "accordion-summary-main", el("span", {}, t("查看当前 connect.json 原始预览")), el("span", "accordion-meta mono", t("{n} 行", { n: rawLineCount }))),
+        ),
         el(
           "div",
           "code-frame",
@@ -604,24 +690,33 @@ export function renderConnectTab(actions = {}, { fromPoll = false, force = false
     ],
   );
 
-  if (!force && $("connect-status-wrap") && $("connect-gateway-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
+  const curLocale = getLocale();
+  const keygenWrap = $("connect-keygen-wrap");
+  if (!force && $("connect-status-wrap") && $("connect-gateway-wrap") && $("connect-editor-wrap") && keygenWrap) {
     const prevOpen = Boolean($("connect-raw-details")?.open);
     $("connect-status-wrap").replaceChildren(statusCard);
     if (gatewayCard) $("connect-gateway-wrap").replaceChildren(gatewayCard);
     else $("connect-gateway-wrap").replaceChildren();
     $("connect-editor-wrap").replaceChildren(editorCard);
     if (prevOpen && $("connect-raw-details")) $("connect-raw-details").open = true;
-    const keygenBtn = $("keygen-submit-btn");
-    if (keygenBtn) {
-      keygenBtn.dataset.binAvail = binAvail ? "1" : "0";
-      if (keygenBtn.dataset.busy !== "1") keygenBtn.disabled = !binAvail;
+    if (keygenWrap.dataset?.locale !== curLocale) {
+      keygenWrap.dataset.locale = curLocale;
+      keygenWrap.replaceChildren(buildKeygenSection(actions, binAvail));
+    } else {
+      const keygenBtn = $("keygen-submit-btn");
+      if (keygenBtn) {
+        keygenBtn.dataset.binAvail = binAvail ? "1" : "0";
+        if (keygenBtn.dataset.busy !== "1") keygenBtn.disabled = !binAvail;
+      }
     }
     return;
   }
+  const nextKeygenWrap = el("div", { id: "connect-keygen-wrap" }, buildKeygenSection(actions, binAvail));
+  nextKeygenWrap.dataset.locale = curLocale;
   root.replaceChildren(
     el("div", { id: "connect-status-wrap" }, statusCard),
     el("div", { id: "connect-gateway-wrap" }, gatewayCard),
     el("div", { id: "connect-editor-wrap" }, editorCard),
-    el("div", { id: "connect-keygen-wrap" }, buildKeygenSection(actions, binAvail)),
+    nextKeygenWrap,
   );
 }

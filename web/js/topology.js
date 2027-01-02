@@ -7,10 +7,10 @@ import { formatTerminalBackend, isEndpointOnline } from "./state.js";
 function flowLink(mode = "active") {
   const svg = svgEl(
     "svg",
-    { viewBox: "0 0 40 28", "aria-hidden": "true" },
-    svgEl("path", { class: "topo-link-track", d: "M 2 14 L 34 14" }),
-    svgEl("path", { class: "topo-link-flow", d: "M 2 14 L 34 14" }),
-    svgEl("polygon", { class: "topo-link-arrow", points: "31,9.5 39,14 31,18.5" }),
+    { viewBox: "0 0 40 24", "aria-hidden": "true" },
+    svgEl("path", { class: "topo-link-track", d: "M 2 12 L 32 12" }),
+    svgEl("path", { class: "topo-link-flow", d: "M 2 12 L 32 12" }),
+    svgEl("polygon", { class: "topo-link-arrow", points: "30,8.2 38,12 30,15.8" }),
   );
   return el("div", `topo-link ${mode}`, svg);
 }
@@ -35,10 +35,15 @@ function topoNode({ stage, title, iconName, badge, metric, sub, extra = [], vari
     el(
       "div",
       "topo-node-head",
-      el("span", "topo-node-title", el("span", "topo-node-icon", icon(iconName, "ico")), title),
+      el("span", "topo-node-title", el("span", "topo-node-icon", icon(iconName, "ico")), el("span", "topo-node-name", title)),
+      onClick ? el("span", "topo-node-jump", icon("arrowUpRight", "ico")) : null,
     ),
-    metric !== undefined ? el("div", "topo-node-metric", String(metric)) : null,
-    sub ? el("div", "topo-node-sub", sub) : null,
+    el(
+      "div",
+      "topo-node-body",
+      metric !== undefined ? el("div", "topo-node-metric", String(metric)) : null,
+      sub ? el("div", "topo-node-sub", sub) : null,
+    ),
     ...extra,
   );
 }
@@ -133,7 +138,7 @@ export function buildTopologyCard(state, connectData, { onSelectTab } = {}) {
         badge: pill(state?.shell || "--", "accent"),
         metric: t("{a} 任务 · {b} 终端", { a: state?.active_tasks ?? 0, b: state?.active_terminals ?? 0 }),
         sub: `${state?.os || "--"} · ${formatTerminalBackend(state?.terminal_backend)}`,
-        onClick: () => onSelectTab?.("runtime"),
+        onClick: () => onSelectTab?.("runtime", { subView: "live" }),
       }),
     ),
   );

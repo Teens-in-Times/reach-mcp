@@ -61,7 +61,7 @@ function formatAgentLabel(kind) {
 
 function formatDeltaBadge(val, suffix = "%", invertGood = false) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) {
-    return el("span", "obs-delta-badge", "\u0394 --");
+    return null;
   }
   const n = Number(val);
   if (Math.abs(n) < 0.05) {
@@ -170,26 +170,14 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
   );
   agentSelect.value = String(selectedAgent);
 
-  const privacyBadge = el(
-    "span",
-    {
-      id: "obs-privacy-badge",
-      class: telOff ? "obs-privacy-badge off" : "obs-privacy-badge",
-    },
-    el("span", "dot"),
-    envForcedOff
-      ? t("遥测已关闭（REACH_TELEMETRY=off 覆盖）")
-      : telOff
-        ? t("遥测已关闭 · 零落盘")
-        : t("本地 SQLite · 零外发"),
-  );
-
-  const exportBtn = button(t("导出脱敏 JSON"), "quiet btn-sm", () => onExport?.(), {
+  const exportBtn = button(t("导出"), "quiet btn-sm", () => onExport?.(), {
     id: "metrics-export-btn",
     iconName: "download",
+    title: t("导出脱敏 JSON"),
   });
-  const refreshBtn = button(t("刷新指标"), "quiet btn-sm", () => onRefresh?.(), {
+  const refreshBtn = button(t("刷新"), "quiet btn-sm", () => onRefresh?.(), {
     iconName: "refresh",
+    title: t("刷新指标"),
   });
   const clearBtn = button(
     t("清空"),
@@ -210,7 +198,7 @@ function buildCommandStrip(v2State, v2Query, { onQueryChange, onExport, onRefres
     "div",
     { id: "obs-command-strip", class: "obs-cmd-strip" },
     el("div", "obs-cmd-group", verSelect, compareBtn, windowBar, agentSelect),
-    el("div", "obs-cmd-group", privacyBadge, exportBtn, refreshBtn, clearBtn),
+    el("div", "obs-cmd-group", exportBtn, refreshBtn, clearBtn),
   );
 }
 
@@ -405,7 +393,16 @@ function buildVersionDiffCard(v2State, v2Compare, v2Query, onQueryChange) {
     );
   }
 
-  const list = el("div", "obs-diff-list");
+  const diffHeader = el(
+    "div",
+    "obs-diff-head",
+    el("span", {}, t("指标")),
+    el("span", "obs-diff-col-num", aLabel),
+    el("span", {}, t("分布对比")),
+    el("span", "obs-diff-col-num", bLabel),
+    el("span", "obs-diff-col-num", t("变化 Δ")),
+  );
+  const list = el("div", "obs-diff-list", diffHeader);
   for (const row of diffs) {
     const isPct = row.unit === "pct";
     const fmtVal = (v) => (isPct ? formatPercent(Number(v || 0)) : Number(v || 0).toFixed(2));
@@ -496,13 +493,23 @@ function buildErrorAndRecoveryMatrix(v2Query) {
     el(
       "div",
       "metrics-card",
-      el("div", "metrics-card-title", t("二级错误根因分布（受控零原文枚举）")),
+      el(
+        "div",
+        "metrics-card-head",
+        el("div", "metrics-card-title", t("二级错误根因分布（受控零原文枚举）")),
+        pill(t("{n} 类", { n: errors.length }), errors.length > 0 ? "err" : ""),
+      ),
       errBody,
     ),
     el(
       "div",
       "metrics-card",
-      el("div", "metrics-card-title", t("恢复提示 (tip_emitted) 与 1-Turn 自愈率")),
+      el(
+        "div",
+        "metrics-card-head",
+        el("div", "metrics-card-title", t("恢复提示 (tip_emitted) 与 1-Turn 自愈率")),
+        pill(t("{n} 项", { n: tips.length }), tips.length > 0 ? "accent" : ""),
+      ),
       tipBody,
     ),
   );
@@ -532,24 +539,39 @@ function buildSequenceMotifsCard(v2Query) {
     );
   }
   const maxCount = Math.max(1, ...seqs.map((s) => num(s.count)));
-  const rows = seqs.map((s) => {
-    const errPct = formatPercent(num(s.error_rate));
+  const rows = seqs.map((s, idx) => {
+    const errRate = num(s.error_rate);
+    const errPct = formatPercent(errRate);
     return el(
       "div",
       "obs-seq-row",
-      renderSequenceChips(s.seq_motif),
-      buildInlineRatioBar(num(s.count) / maxCount, "accent", num(s.error_rate)),
       el(
         "div",
-        "obs-row-stat",
-        `${num(s.count)}x · ${formatDurationMs(Math.round(num(s.avg_dur_ms)))} · ${errPct} err`,
+        "obs-seq-lead",
+        el("span", "obs-seq-rank", String(idx + 1).padStart(2, "0")),
+        renderSequenceChips(s.seq_motif),
+      ),
+      buildInlineRatioBar(num(s.count) / maxCount, "accent", errRate),
+      el(
+        "div",
+        "obs-row-stat obs-seq-stats",
+        el("span", "obs-stat-strong", `${num(s.count)}x`),
+        el("span", "obs-stat-sep", "·"),
+        el("span", {}, formatDurationMs(Math.round(num(s.avg_dur_ms)))),
+        el("span", "obs-stat-sep", "·"),
+        el("span", errRate >= 0.15 ? "text-err" : errRate > 0 ? "text-warn" : "", `${errPct} err`),
       ),
     );
   });
   return el(
     "div",
     { id: "obs-seq-motifs", class: "metrics-card" },
-    el("div", "metrics-card-title", t("Top 工具编排序列流 (Collapsed Motifs)")),
+    el(
+      "div",
+      "metrics-card-head",
+      el("div", "metrics-card-title", t("Top 工具编排序列流 (Collapsed Motifs)")),
+      pill(t("Top {n} 序列", { n: seqs.length }), "accent"),
+    ),
     el("div", "obs-seq-list", ...rows),
   );
 }
@@ -590,8 +612,7 @@ function buildParamHeatmapCard(v2State, v2Query, onQueryChange) {
   }
 
   const totalOpCalls = num(paramRows[0]?.total_calls);
-  const body = el("div", "obs-heat-table");
-  for (const row of paramRows) {
+  const buildHeatRow = (row) => {
     const present = num(row.present_calls);
     const usage = num(row.usage_rate);
     const errCalls = num(row.error_calls);
@@ -615,30 +636,52 @@ function buildParamHeatmapCard(v2State, v2Query, onQueryChange) {
       );
     });
 
-    body.append(
+    return el(
+      "div",
+      "obs-heat-row",
       el(
         "div",
-        "obs-heat-row",
-        el(
-          "div",
-          isUnused ? "obs-heat-param unused" : "obs-heat-param",
-          el("code", {}, row.param_key),
-          isUnused ? pill(t("0 使用"), "") : null,
-          isRisky ? pill(t("高危"), "err") : null,
-        ),
-        buildInlineRatioBar(usage, isRisky ? "warn" : "accent", errRate),
-        el(
-          "div",
-          "obs-row-stat",
-          `${formatPercent(usage)} (${present}/${totalOpCalls})${errCalls > 0 ? ` · ${formatPercent(errRate)} err` : ""}`,
-        ),
-        el(
-          "div",
-          "obs-heat-agents",
-          ...(agentCells.length > 0 ? agentCells : [el("span", "muted small", "--")]),
-        ),
+        isUnused ? "obs-heat-param unused" : "obs-heat-param",
+        el("code", {}, row.param_key),
+        isUnused ? pill(t("0 使用"), "") : null,
+        isRisky ? pill(t("高危"), "err") : null,
+      ),
+      buildInlineRatioBar(usage, isRisky ? "warn" : "accent", errRate),
+      el(
+        "div",
+        "obs-row-stat",
+        `${formatPercent(usage)} (${present}/${totalOpCalls})${errCalls > 0 ? ` · ${formatPercent(errRate)} err` : ""}`,
+      ),
+      el(
+        "div",
+        "obs-heat-agents",
+        ...(agentCells.length > 0 ? agentCells : [el("span", "muted small", "--")]),
       ),
     );
+  };
+  const usedRows = paramRows.filter((r) => !(totalOpCalls > 0 && num(r.present_calls) === 0));
+  const unusedRows = paramRows.filter((r) => totalOpCalls > 0 && num(r.present_calls) === 0);
+  const heatHead = el(
+    "div",
+    "obs-heat-head",
+    el("span", {}, t("参数键名")),
+    el("span", {}, t("调用占比")),
+    el("span", "obs-heat-head-num", t("覆盖 / 错误")),
+    el("span", "obs-heat-head-num", t("分宿主分布")),
+  );
+  const body = el("div", "obs-heat-table", heatHead);
+  if (usedRows.length > 0 && unusedRows.length > 0) {
+    for (const row of usedRows) body.append(buildHeatRow(row));
+    body.append(
+      el(
+        "details",
+        "obs-unused-params",
+        el("summary", {}, t("展开其余 {n} 个未触发参数 (0 使用)", { n: unusedRows.length })),
+        ...unusedRows.map(buildHeatRow),
+      ),
+    );
+  } else {
+    for (const row of paramRows) body.append(buildHeatRow(row));
   }
 
   return el(
@@ -676,17 +719,23 @@ function buildIdiomAdoptionCard(v2Query) {
       ? emptyBox(t("等待 Code Mode JS 编排特征采样。"))
       : el(
           "div",
-          "obs-matrix-list",
+          "obs-idiom-grid",
           ...items.map((it) => {
             const label = Object.hasOwn(IDIOM_LABELS, it.id) ? t(IDIOM_LABELS[it.id]) : it.id;
             const isAntiPattern = it.id === "unpack" || it.id === "fence";
-            const tone = isAntiPattern ? (num(it.count) > 0 ? "warn" : "muted") : "ok";
+            const rate = num(it.rate);
+            const cnt = num(it.count);
+            const tone = isAntiPattern ? (cnt > 0 ? "warn" : "muted") : rate > 0 ? "ok" : "muted";
             return el(
               "div",
-              "obs-matrix-row",
-              el("div", "obs-diff-name", label),
-              buildInlineRatioBar(num(it.rate), tone),
-              el("div", "obs-row-stat", `${formatPercent(num(it.rate))} (${num(it.count)}/${totalCells})`),
+              cnt > 0 ? "obs-idiom-item active" : "obs-idiom-item",
+              el(
+                "div",
+                "obs-idiom-top",
+                el("span", "obs-idiom-name", label),
+                el("span", "obs-row-stat", `${formatPercent(rate)} (${cnt}/${totalCells})`),
+              ),
+              buildInlineRatioBar(rate, tone),
             );
           }),
         );
@@ -709,7 +758,7 @@ function buildIdiomAdoptionCard(v2Query) {
 function buildAgentEfficiencyTable(byAgent) {
   const entries = Object.entries(byAgent || {});
   if (entries.length === 0) {
-    return emptyBox(t("暂无分宿主编排统计。"));
+    return el("div", "empty-inline", el("span", "dot"), el("span", {}, t("暂无分宿主编排统计。")));
   }
   entries.sort((a, b) => num(b[1]?.inner_ops_total) - num(a[1]?.inner_ops_total) || num(b[1]?.cells_total) - num(a[1]?.cells_total));
 
@@ -884,15 +933,34 @@ function buildFrictionTable(friction) {
 
 // ── Top-Level Observatory Entry ──────────────────────────────────────────────
 
+export function buildPrivacyBadge(v2Query) {
+  const envForcedOff = Boolean(v2Query?.env_forced_off);
+  const telOff = envForcedOff || v2Query?.telemetry_mode === "off";
+  return el(
+    "span",
+    {
+      id: "obs-privacy-badge",
+      class: telOff ? "obs-privacy-badge off" : "obs-privacy-badge",
+    },
+    el("span", "dot"),
+    envForcedOff
+      ? t("遥测已关闭（REACH_TELEMETRY=off 覆盖）")
+      : telOff
+        ? t("遥测已关闭 · 零落盘")
+        : t("本地 SQLite · 零外发"),
+  );
+}
+
 export function buildMetricsSection(
   m,
-  { v2, onReset, onRefresh, onExport, onQueryChange, onChangeChartMetric } = {},
+  { v2, onReset, onRefresh, onExport, onQueryChange, onChangeChartMetric, embedded = false } = {},
 ) {
   const v2State = v2 || store.telemetryV2 || {};
   const v2Query = v2State.query || null;
   const v2Compare = v2State.compare || null;
 
   const headerActions = [
+    buildPrivacyBadge(v2Query),
     el(
       "span",
       { id: "metrics-uptime", class: "pill accent" },
@@ -908,9 +976,12 @@ export function buildMetricsSection(
   });
 
   if (!m && !v2Query) {
+    if (embedded) {
+      return el("div", "obs-embedded-body", commandStrip, emptyBox(t("暂无指标数据。")));
+    }
     return sectionCard(
       t("Telemetry v2 本地观测台 & 摩擦雷达"),
-      t("100% 本地 SQLite 版本化可观测性与零 PII 诊断（不记录路径、文件内容、代码、参数值或凭证）。"),
+      t("本地 SQLite 版本化可观测性与零 PII 诊断。"),
       headerActions,
       [commandStrip, emptyBox(t("暂无指标数据。"))],
     );
@@ -1009,36 +1080,53 @@ export function buildMetricsSection(
     ),
   );
 
-  const frictionRadarGrid = el(
-    "div",
-    "metrics-grid-2",
-    buildTopFrictionRankCard(
-      "metrics-top-aliases",
-      t("Top 10 回退别名重写榜"),
-      mSafe.top_alias_rewrites,
-      t("暂无未公布别名重写记录。"),
-      "warn",
-    ),
-    buildTopFrictionRankCard(
-      "metrics-top-unknown-fields",
-      t("Top 10 未知字段摩擦榜（零 PII 脱敏）"),
-      mSafe.top_unknown_fields,
-      t("暂无未知字段报错记录。"),
-      "err",
-    ),
-  );
+  const hasAliasFriction = Array.isArray(mSafe.top_alias_rewrites) && mSafe.top_alias_rewrites.length > 0;
+  const hasUnknownFriction = Array.isArray(mSafe.top_unknown_fields) && mSafe.top_unknown_fields.length > 0;
+  const frictionRadarGrid =
+    hasAliasFriction || hasUnknownFriction
+      ? el(
+          "div",
+          "metrics-grid-2",
+          buildTopFrictionRankCard(
+            "metrics-top-aliases",
+            t("Top 10 回退别名重写榜"),
+            mSafe.top_alias_rewrites,
+            t("暂无未公布别名重写记录。"),
+            "warn",
+          ),
+          buildTopFrictionRankCard(
+            "metrics-top-unknown-fields",
+            t("Top 10 未知字段摩擦榜（零 PII 脱敏）"),
+            mSafe.top_unknown_fields,
+            t("暂无未知字段报错记录。"),
+            "err",
+          ),
+        )
+      : el(
+          "div",
+          "obs-zero-friction",
+          el("span", "status-dot"),
+          el("span", {}, t("零摩擦信号：当前统计周期无回退别名重写与未知字段报错。")),
+        );
 
   const runtimeDetails = el(
     "details",
-    { id: "obs-runtime-details", class: "accordion" },
-    el("summary", {}, t("展开进程内存快照、原语耗时明细与最近摩擦队列")),
+    { id: "obs-runtime-details", class: "accordion accordion-subtle" },
+    el(
+      "summary",
+      {},
+      el(
+        "span",
+        "accordion-summary-main",
+        el("span", {}, t("展开进程内存快照、原语耗时明细与最近摩擦队列")),
+        el("span", "accordion-meta", t("内存 · 原语耗时 · 摩擦队列")),
+      ),
+    ),
     buildGaugesRow(mSafe, totalCalls, cellsTotal, occTotal),
     el("div", "metrics-grid-2", cellCard, ergCard),
     buildToolsBarChart(outerEntries, innerEntries, store.chartMetric || "calls", onChangeChartMetric),
-    el("h3", {}, t("工具与原语明细")),
-    buildToolsTable(outerEntries, innerEntries),
-    el("h3", {}, t("最近摩擦事件")),
-    buildFrictionTable(mSafe.recent_friction),
+    el("div", "metrics-card", el("div", "metrics-card-title", t("工具与原语明细")), buildToolsTable(outerEntries, innerEntries)),
+    el("div", "metrics-card", el("div", "metrics-card-title", t("最近摩擦事件")), buildFrictionTable(mSafe.recent_friction)),
   );
 
   const subViewNodes =
@@ -1055,14 +1143,22 @@ export function buildMetricsSection(
           buildErrorAndRecoveryMatrix(v2Query),
           buildMicroDeltaCandidatesCard(mSafe.micro_delta_candidates),
           frictionRadarGrid,
-          el("h3", {}, t("分宿主编排效率对比")),
-          buildAgentEfficiencyTable(mSafe.by_agent),
+          el("div", "metrics-card", el("div", "metrics-card-title", t("分宿主编排效率对比")), buildAgentEfficiencyTable(mSafe.by_agent)),
           runtimeDetails,
         ];
 
+  if (embedded) {
+    return el(
+      "div",
+      "obs-embedded-body",
+      commandStrip,
+      activeSubView === "preferences" ? null : hero,
+      ...subViewNodes,
+    );
+  }
   return sectionCard(
     t("Telemetry v2 本地观测台 & 摩擦雷达"),
-    t("100% 本地 SQLite 版本化可观测性与零 PII 诊断（不记录路径、文件内容、代码、参数值或凭证）。"),
+    t("本地 SQLite 版本化可观测性与零 PII 诊断。"),
     headerActions,
     [commandStrip, hero, subViewBar, ...subViewNodes],
   );

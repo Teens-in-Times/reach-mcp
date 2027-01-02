@@ -146,6 +146,11 @@ export async function triggerCoreRestartAndWait(
   }
 }
 
+export function checkLatestRelease({ force = false } = {}, fetchFn = globalThis.fetch) {
+  const qs = force ? "?force=1" : "";
+  return apiRequest(`/api/service/upgrade/check${qs}`, {}, fetchFn);
+}
+
 export async function triggerCoreUpgradeAndWait(
   payload = { core_only: true },
   { onProgress, maxAttempts = 60, delayMs = 1000 } = {},

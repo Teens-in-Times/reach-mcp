@@ -4,11 +4,11 @@ import { t } from "./i18n.js";
 export const TABS = ["overview", "credentials", "connect", "runtime", "settings"];
 
 export const TAB_META = {
-  overview: { title: "概览", subtitle: "Reach Core 与隧道实时拓扑总览" },
-  credentials: { title: "客户端密钥", subtitle: "签发、轮换与目录/模式权限策略管理" },
-  connect: { title: "连接器隧道", subtitle: "reach-connect 端点状态、配置与密钥生成" },
-  runtime: { title: "运行与日志", subtitle: "持久终端、活跃任务与多源实时日志查看" },
-  settings: { title: "配置与指标", subtitle: "Core 配置、原生遥测图表与 AI 友好度诊断" },
+  overview: { title: "概览", subtitle: "本机服务状态、实时链路拓扑与接入入口" },
+  credentials: { title: "客户端密钥", subtitle: "多客户端凭证签发、轮换与目录/模式策略" },
+  connect: { title: "连接器", subtitle: "远程隧道端点、路由治理与密钥生成" },
+  runtime: { title: "观测与运行", subtitle: "Telemetry v2 遥测诊断、实时进程与多源日志" },
+  settings: { title: "系统配置", subtitle: "版本自升级回滚与 Reach Core config.json 配置" },
 };
 
 export const SCOPE_PRESETS = {
@@ -53,6 +53,7 @@ export const store = {
     subView: "diagnosis",
     paramOp: "read",
   },
+  runtimeSubView: "diagnosis",
   recentChanges: [],
   rollbackInFlight: false,
   logs: {
@@ -80,12 +81,14 @@ export const store = {
   restartChangedFields: [],
   restarting: false,
   upgrading: false,
+  upgradeCheck: { loading: false, data: null, error: "" },
   pollTimer: null,
 };
 
 export function parseTabFromHash(hash) {
   const raw = String(hash || "").replace(/^#/, "").trim().toLowerCase();
   if (raw.startsWith("ticket=")) return "overview";
+  if (raw === "observatory" || raw === "metrics" || raw === "telemetry" || raw === "logs") return "runtime";
   return TABS.includes(raw) ? raw : "overview";
 }
 
@@ -217,12 +220,14 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.telemetryV2.trendMode = "calls_err";
   store.telemetryV2.subView = "diagnosis";
   store.telemetryV2.paramOp = "read";
+  store.runtimeSubView = "diagnosis";
   store.recentChanges = [];
   store.rollbackInFlight = false;
   store.restartPending = false;
   store.restartChangedFields = [];
   store.restarting = false;
   store.upgrading = false;
+  store.upgradeCheck = { loading: false, data: null, error: "" };
   store.activeTab = "overview";
   store.logs.target = "core";
   store.logs.lines = 200;
