@@ -485,6 +485,7 @@ pub(super) fn normalize_aliases_for_dialect(
                 &cc,
                 stats,
             )?;
+            normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcSend => {
             apply_aliases(

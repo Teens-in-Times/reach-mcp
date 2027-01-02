@@ -496,6 +496,7 @@ fn known_fields_and_aliases_for_op(op_name: &str) -> &'static [&'static str] {
             "encoding",
             "settle_ms",
             "wait_for",
+            "compact",
         ],
         "ProcSend" | "proc_send" => &[
             "id",

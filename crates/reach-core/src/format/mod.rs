@@ -284,6 +284,10 @@ fn render_proc_read(r: &ReadReceipt) -> String {
     if r.terminal.output_closed {
         out.push_str(" output_closed");
     }
+    if let Some(tp) = tasks::format_proc_wait_throughput(r.waited_ms, r.delta_bytes, r.delta_lines)
+    {
+        out.push_str(&tp);
+    }
     out.push_str("]\n");
     if let Some(s) = &r.screen {
         render_proc_screen(&mut out, s);

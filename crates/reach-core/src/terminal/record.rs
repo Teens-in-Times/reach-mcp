@@ -286,6 +286,15 @@ pub struct ReadReceipt {
     pub dropped_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_matched: Option<bool>,
+    /// Wall-clock wait duration in ms (populated when `>= 5,000` ms for throughput headers).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub waited_ms: u64,
+    /// Raw (pre-fold) stream/output bytes delivered in this read window (populated with `waited_ms`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_bytes: u64,
+    /// Raw (pre-fold) line count delivered in this read window (populated with `waited_ms`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_lines: u64,
     #[serde(skip)]
     pub terminal: Record,
     #[serde(skip)]

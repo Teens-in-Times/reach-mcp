@@ -624,6 +624,9 @@ fn reply_proc_read_execution_failed_on_error_or_interrupted() {
         dropped_bytes: 0,
         end_cursor: 0,
         wait_for_matched: None,
+        waited_ms: 0,
+        delta_bytes: 0,
+        delta_lines: 0,
         error,
         terminal: crate::terminal::Record {
             terminal_id: uuid::Uuid::nil(),

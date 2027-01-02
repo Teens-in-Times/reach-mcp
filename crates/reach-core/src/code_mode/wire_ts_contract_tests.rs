@@ -590,12 +590,21 @@ fn wire_proc_rec_matches_ts_declaration() {
         dropped_bytes: 0,
         end_cursor: 0,
         wait_for_matched: Some(true),
+        waited_ms: 6_000,
+        delta_bytes: 4_198,
+        delta_lines: 84,
     };
     assert_wire_matches_ts_allowing_cold(
         "ProcReadRes",
         &serde_json::to_value(&read_receipt).unwrap(),
         &read_fields,
-        &["idle_ms", "dropped_bytes"],
+        &[
+            "idle_ms",
+            "dropped_bytes",
+            "waited_ms",
+            "delta_bytes",
+            "delta_lines",
+        ],
     );
 
     // Zero `any` allowed in proc_open / proc_read / proc_send signatures and aliases.

@@ -650,6 +650,9 @@ pub struct ProcReadArgs {
     /// Stop waiting early when matched: `"@exit"` (process exit), `"port:<N>"` (local TCP port ready), `"/regex/ims"` (<=4096B), or literal substring (<=256B).
     #[serde(default)]
     pub wait_for: Option<String>,
+    /// When false, disable automatic repetitive progress-line folding on large (>= 2 KiB) text stream reads.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

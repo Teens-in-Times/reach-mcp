@@ -1,3 +1,12 @@
+  function formatHumanBytes(b) {
+    if (typeof b !== "number" || !numberIsFinite(b) || b <= 0) return "0B";
+    return b < 1024
+      ? `${mathFloor(b)}B`
+      : b < 1048576
+        ? `${apply(numberToFixed, b / 1024, [1])}KB`
+        : `${apply(numberToFixed, b / 1048576, [1])}MB`;
+  }
+
   function formatNativeToolResult(toolName, r) {
     if (!r || typeof r !== "object") return undefined;
     if (toolName === "shell") return formatShellResult(r);
@@ -36,11 +45,8 @@
               const mb = own(m, "bytes");
               const mt = own(m, "mtime_unix");
               const mParts = newArr();
-              if (typeof mb === "number") {
-                pushNull(
-                  mParts,
-                  mb < 1024 ? `${mb}B` : mb < 1048576 ? `${(mb / 1024).toFixed(1)}KB` : `${(mb / 1048576).toFixed(1)}MB`,
-                );
+              if (typeof mb === "number" && numberIsFinite(mb)) {
+                pushNull(mParts, formatHumanBytes(mb));
               }
               if (typeof mt === "number" && mt >= 0) {
                 const diff = nowSec >= mt ? nowSec - mt : -1;
@@ -339,8 +345,19 @@
           pushNull(hdrTags, `cursor=${nextC}/${endC}`);
         }
       }
+      let hdrLine = apply(arrJoin, hdrTags, [" "]);
+      const waitedMs = own(r, "waited_ms");
+      if (typeof waitedMs === "number" && numberIsFinite(waitedMs) && waitedMs >= 5000) {
+        const dbRaw = own(r, "delta_bytes");
+        const dlRaw = own(r, "delta_lines");
+        const db = typeof dbRaw === "number" && numberIsFinite(dbRaw) && dbRaw >= 0 ? dbRaw : 0;
+        const dl = typeof dlRaw === "number" && numberIsFinite(dlRaw) && dlRaw >= 0 ? mathFloor(dlRaw) : 0;
+        const dbStr = formatHumanBytes(db);
+        const secs = mathFloor((waitedMs + 500) / 1000);
+        hdrLine += ` | +${dbStr} / ${dl}L in ${secs}s`;
+      }
       const parts = newArr();
-      pushNull(parts, `[${apply(arrJoin, hdrTags, [" "])}]`);
+      pushNull(parts, `[${hdrLine}]`);
       let hasBody = false;
       if (screenObj !== null) {
         const sb = own(screenObj, "scrollback");

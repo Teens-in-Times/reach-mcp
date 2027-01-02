@@ -283,17 +283,30 @@ fn build_conpty_command_line(resolved: &Path, argv: &[OsString]) -> Result<(Path
     );
     Ok((exe_path, command_line))
 }
-fn build_env_block_from_pairs<'a>(
+fn build_env_block_from_pairs_with_defaults<'a>(
     pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    inject_python_utf8: bool,
 ) -> Result<Vec<u16>> {
     let mut merged: std::collections::BTreeMap<String, (&'a str, &'a str)> =
         std::collections::BTreeMap::new();
     for (k, v) in pairs {
+        // Skip inherited Windows cmd/conhost hidden pseudo-variables (`=C:`, `=ExitCode`).
+        if k.starts_with('=') {
+            continue;
+        }
         ensure!(
             !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
             "Invalid environment variable"
         );
         merged.insert(k.to_uppercase(), (k, v));
+    }
+    if inject_python_utf8 {
+        merged
+            .entry("PYTHONUTF8".into())
+            .or_insert(("PYTHONUTF8", "1"));
+        merged
+            .entry("PYTHONIOENCODING".into())
+            .or_insert(("PYTHONIOENCODING", "utf-8"));
     }
     let mut block = Vec::new();
     if merged.is_empty() {
@@ -307,8 +320,14 @@ fn build_env_block_from_pairs<'a>(
     block.push(0);
     Ok(block)
 }
+#[cfg(test)]
+fn build_env_block_from_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<u16>> {
+    build_env_block_from_pairs_with_defaults(pairs, false)
+}
 fn build_conpty_env_block(cmd: &CommandBuilder) -> Result<Vec<u16>> {
-    build_env_block_from_pairs(cmd.iter_full_env_as_str())
+    build_env_block_from_pairs_with_defaults(cmd.iter_full_env_as_str(), true)
 }
 impl SlavePty for Slave {
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>> {
@@ -404,7 +423,64 @@ impl Child for Process {
 
 #[cfg(test)]
 mod tests {
-    use super::build_env_block_from_pairs;
+    use super::{build_env_block_from_pairs, build_env_block_from_pairs_with_defaults};
+
+    #[test]
+    fn conpty_env_block_injects_weak_python_utf8_defaults_without_overriding_caller() {
+        let block = build_env_block_from_pairs_with_defaults([("FOO", "bar")], true)
+            .expect("valid env block");
+        let entries: Vec<String> = String::from_utf16(&block)
+            .expect("valid utf16")
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(entries.contains(&"PYTHONUTF8=1".to_owned()), "{entries:?}");
+        assert!(
+            entries.contains(&"PYTHONIOENCODING=utf-8".to_owned()),
+            "{entries:?}"
+        );
+
+        let custom = build_env_block_from_pairs_with_defaults(
+            [("pythonutf8", "0"), ("PythonIoEncoding", "gbk")],
+            true,
+        )
+        .expect("valid env block");
+        let custom_entries: Vec<String> = String::from_utf16(&custom)
+            .expect("valid utf16")
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(
+            custom_entries.contains(&"pythonutf8=0".to_owned()),
+            "{custom_entries:?}"
+        );
+        assert!(
+            custom_entries.contains(&"PythonIoEncoding=gbk".to_owned()),
+            "{custom_entries:?}"
+        );
+        assert!(!custom_entries.iter().any(|e| e == "PYTHONUTF8=1"));
+
+        // Windows `=C:` / `=ExitCode` pseudo-env entries must be skipped cleanly instead of failing.
+        let with_pseudo = build_env_block_from_pairs_with_defaults(
+            [
+                ("=G:", r"G:\Project"),
+                ("=ExitCode", "00000000"),
+                ("OK", "1"),
+            ],
+            true,
+        )
+        .expect("pseudo env vars skipped");
+        let pseudo_entries: Vec<String> = String::from_utf16(&with_pseudo)
+            .expect("valid utf16")
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert!(pseudo_entries.contains(&"OK=1".to_owned()));
+        assert!(!pseudo_entries.iter().any(|e| e.starts_with('=')));
+    }
 
     #[test]
     fn env_block_deduplicates_case_insensitively_keeping_last() {

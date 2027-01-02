@@ -511,7 +511,9 @@ pub(in crate::terminal::session) fn spawn_piped(
     let lifecycle = lock_or_recover(&s.lifecycle);
     ensure_starting(&s, "Process creation was cancelled")?;
     let spawned = if let Some(argv) = argv {
-        let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+        let mut args_tail: Vec<String> = argv[1..].to_vec();
+        crate::process::maybe_inject_python_isolated_utf8(&argv[0], &mut args_tail, env);
+        let rest: Vec<&str> = args_tail.iter().map(String::as_str).collect();
         crate::windows_pty::spawn_piped_in_job(
             &argv[0],
             crate::windows_pty::CommandLine::Args(&rest),

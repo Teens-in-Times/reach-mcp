@@ -226,7 +226,13 @@ impl Terminals {
                 return Err(Failure::invalid("Invalid argv for proc_open"));
             }
             let mut command = CommandBuilder::new(&argv[0]);
-            command.args(&argv[1..]);
+            if cfg!(windows) {
+                let mut args_tail: Vec<String> = argv[1..].to_vec();
+                crate::process::maybe_inject_python_isolated_utf8(&argv[0], &mut args_tail, &a.env);
+                command.args(&args_tail);
+            } else {
+                command.args(&argv[1..]);
+            }
             command.cwd(cwd);
             command.env("TERM", "xterm-256color");
             for (k, v) in &a.env {

@@ -1770,3 +1770,46 @@ test("r2 chaos: tools.edit and tools.ls resist throwing setters on Array.prototy
   ]);
   assert.deepEqual(calls[1], ["read", { path: "src" }]);
 });
+
+test("v0.6 m1a chaos: proc_read throughput and glob byte formatting resist Number.prototype.toFixed pollution", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      async proc_read() {
+        return {
+          id: "p_6f0335",
+          state: "running",
+          waited_ms: 300000,
+          delta_bytes: 4198,
+          delta_lines: 84,
+          stream: { text: "step ok", next_cursor: 4198, end_cursor: 4198 },
+        };
+      },
+      async glob() {
+        return {
+          matches: [{ path: "bundle.js", bytes: 2621440 }],
+        };
+      },
+    },
+  });
+  exports.wrapTools([]);
+
+  vm.runInContext(
+    `
+    Number.prototype.toFixed = function () {
+      throw new Error("POISONED_NUMBER_TOFIXED");
+    };
+    `,
+    context,
+  );
+
+  const procRes = await context.tools.proc_read({ id: "p_6f0335" });
+  context.text(procRes);
+  assert.equal(
+    emittedText.pop(),
+    "[p_6f0335 running cursor=4198/4198 | +4.1KB / 84L in 300s]\nstep ok",
+  );
+
+  const globRes = await context.tools.glob("*.js");
+  context.text(globRes);
+  assert.equal(emittedText.pop(), "bundle.js  (2.5MB)");
+});
