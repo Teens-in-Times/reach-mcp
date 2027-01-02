@@ -1417,10 +1417,12 @@ fn t3_telemetry_db_fast_path_skips_window_sort_and_preserves_legacy_null_fallbac
     })
     .expect("24h filter");
     let t0 = std::time::Instant::now();
-    let fast_resp = query_telemetry_db(&db_path, TelemetryMode::Local, 0, &h24_filter)
-        .expect("fast 24h query");
+    let fast_resp =
+        query_telemetry_db(&db_path, TelemetryMode::Local, 0, &h24_filter).expect("fast 24h query");
     let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("[T-3 bench] 20k-row 24h query (non-null prior_saved_tok fast path): {fast_ms:.2} ms");
+    eprintln!(
+        "[T-3 bench] 20k-row 24h query (non-null prior_saved_tok fast path): {fast_ms:.2} ms"
+    );
     assert_eq!(fast_resp.hero.events_total, 200);
     assert!(fast_resp.hero.context_replay_tokens_saved_floor > 0);
 }

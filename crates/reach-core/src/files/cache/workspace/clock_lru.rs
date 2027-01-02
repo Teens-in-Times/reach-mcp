@@ -900,7 +900,7 @@ impl ContentShard {
     pub(crate) fn peek_text_and_sha256_by_key(
         &self,
         key: &str,
-    ) -> Option<(Arc<str>, Arc<str>, Option<Arc<Path>>)> {
+    ) -> Option<super::CachedTextWithSha> {
         let (text, existing_sha, orig_path, gen_num) = {
             let guard = rwlock_read_or_recover(&self.lru);
             let entry = guard.map.get(key)?;

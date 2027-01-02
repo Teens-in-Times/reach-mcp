@@ -75,8 +75,7 @@ impl CachedSnapshot {
         let mut crlf = 0usize;
         let mut lone_cr = 0usize;
         let est_lines = (body_bytes.len() / 36).clamp(16, 131_072);
-        let mut line_offsets =
-            Vec::with_capacity(if full_text.is_empty() { 0 } else { est_lines });
+        let mut line_offsets = Vec::with_capacity(if full_text.is_empty() { 0 } else { est_lines });
         if !full_text.is_empty() {
             line_offsets.push(0u32);
         }

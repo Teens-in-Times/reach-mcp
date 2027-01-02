@@ -51,19 +51,14 @@ fn is_high_entropy_lead_delim(b: u8) -> bool {
 
 #[inline]
 fn is_high_entropy_trail_delim(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']'
-        )
+    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'`' | b',' | b';' | b')' | b'}' | b']')
 }
 
 static PATTERNS: LazyLock<Option<RedactionPatterns>> = LazyLock::new(|| {
     const P_PEM: &str =
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----";
     const P_PEM_TRUNC: &str = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*";
-    const P_JWT: &str =
-        r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b";
+    const P_JWT: &str = r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b";
     const P_REACH: &str = r"\breach_[0-9a-fA-F]{32}\.[0-9a-fA-F]{64}\b";
     const P_GITHUB: &str = r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{12,}\b";
     const P_SK: &str = r"\bsk[-_](?:proj-|ant-|svcacct-|live-|test-)?[A-Za-z0-9_-]{12,}\b";
@@ -72,7 +67,8 @@ static PATTERNS: LazyLock<Option<RedactionPatterns>> = LazyLock::new(|| {
     const P_GOOGLE: &str = r"\bAIza[0-9A-Za-z_-]{20,}\b";
     const P_AWS: &str = r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b";
     const P_URL: &str = r"(?i)((?:https?|postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?|smtps?|ftps?)://)([^/\s@]*:[^/\s@]+|[^/\s@:]{6,})@";
-    const P_QUERY: &str = r#"(?i)([?&](?:token|access_token|api_key|apikey|secret|password|csrf|auth)=)([^&\s#'"]+)"#;
+    const P_QUERY: &str =
+        r#"(?i)([?&](?:token|access_token|api_key|apikey|secret|password|csrf|auth)=)([^&\s#'"]+)"#;
     const P_AUTH: &str = r"(?i)\b(Bearer|Basic|Token|ApiKey)\s+([A-Za-z0-9._~+/=-]{8,})";
     const P_HEADER: &str = r#"(?i)(["']?(?:x-(?:antigravity|codeium)-csrf-token|authorization|x-api-key)["']?\s*[:=]\s*)("(?:\\.|[^"\\\n]){4,}"|'(?:\\.|[^'\\\n]){4,}'|(?:[A-Za-z][A-Za-z0-9_-]{1,20}[ \t]+)?[^\s,;'"}\]]{4,})"#;
     const P_KV: &str = r##"(?i)(["']?\b([A-Za-z0-9_-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|CSRF[_-]?TOKEN)[A-Za-z0-9_-]*)\b["']?\s*[:=]\s*)((?:b|r#*)?"(?:\\.|[^"\\\n]){4,}"#*|(?:b)?'(?:\\.|[^'\\\n]){4,}'|[^\s'"`;,}{)\]]{6,})"##;

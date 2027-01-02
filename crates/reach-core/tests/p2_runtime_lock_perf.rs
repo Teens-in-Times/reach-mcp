@@ -445,9 +445,9 @@ async fn m1_worker_warm_spill_delta_sync_eliminates_multi_mib_retransmit() {
             );
         }
         assert!(
-            out.items
-                .iter()
-                .any(|i| matches!(i, OutputItem::Text { text } if text.contains("1:250007:250007"))),
+            out.items.iter().any(
+                |i| matches!(i, OutputItem::Text { text } if text.contains("1:250007:250007"))
+            ),
             "warm worker must retain all prior spills and manual store keys across cells: {:?}",
             out.items
         );

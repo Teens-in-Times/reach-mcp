@@ -344,16 +344,20 @@ impl Context<'_> {
         {
             return (None, Vec::new());
         }
-        let mut hint =
-            crate::context::diagnose_shell_error(effective_shell, cmd_text, exit_code, &streams.stderr)
-                .or_else(|| {
-                    shell_hints::diagnose_dialect_misuse(
-                        effective_shell,
-                        cmd_text,
-                        exit_code,
-                        &streams.stderr,
-                    )
-                });
+        let mut hint = crate::context::diagnose_shell_error(
+            effective_shell,
+            cmd_text,
+            exit_code,
+            &streams.stderr,
+        )
+        .or_else(|| {
+            shell_hints::diagnose_dialect_misuse(
+                effective_shell,
+                cmd_text,
+                exit_code,
+                &streams.stderr,
+            )
+        });
         if hint.is_none() {
             hint = self.check_port_in_use_hint(streams);
         }
@@ -426,7 +430,10 @@ fn spill_shell_stream_with_ctx(ctx: &ShellFinalizeCtx, raw: &str) -> Option<Stri
     } else {
         std::borrow::Cow::Borrowed(raw)
     };
-    let key = ctx.hand.code_mode.spill_text(&ctx.credential_id, &scrubbed)?;
+    let key = ctx
+        .hand
+        .code_mode
+        .spill_text(&ctx.credential_id, &scrubbed)?;
     ctx.hand.audit.telemetry().record_spill_to_store();
     Some(key)
 }

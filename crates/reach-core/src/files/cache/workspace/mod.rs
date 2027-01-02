@@ -3,6 +3,8 @@
 //! and Win32 `ReadDirectoryChangesW` (`DirectoryId` + `Ping` barrier) / Unix metadata validator.
 
 pub mod clock_lru;
+
+pub(crate) type CachedTextWithSha = (Arc<str>, Arc<str>, Option<Arc<Path>>);
 mod paths;
 pub mod tree;
 #[cfg(not(windows))]
@@ -862,7 +864,7 @@ impl WorkspaceCache {
         &self,
         path: &Path,
         trust: &SearchTrust,
-    ) -> Option<(Arc<str>, Arc<str>, Option<Arc<Path>>)> {
+    ) -> Option<CachedTextWithSha> {
         if !self.is_enabled() {
             return None;
         }

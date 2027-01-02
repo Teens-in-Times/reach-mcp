@@ -147,7 +147,8 @@ fn format_snippet_from_str(
             let shown = shown_override
                 .map(std::borrow::Cow::Borrowed)
                 .unwrap_or_else(|| truncate_chars_cow(raw_line, 1500).0);
-            let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(">{ln:>width$}: {shown}"));
+            let _ =
+                std::fmt::Write::write_fmt(&mut snippet, format_args!(">{ln:>width$}: {shown}"));
         } else {
             let (l, _) = truncate_chars_cow(&text[s..e], 500);
             let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" {ln:>width$}: {l}"));

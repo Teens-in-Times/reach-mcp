@@ -42,8 +42,6 @@ const WORKER_IDLE_TTL: Duration = Duration::from_secs(120);
 const MAX_WORKER_REUSE_AGE: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_WARM_SPAWNS: usize = 2;
 
-
-
 pub(super) struct WarmWorker {
     cmd_tx: tokio_mpsc::Sender<WriterCmd>,
     attach_tx: Option<std_mpsc::SyncSender<Option<AttachPayload>>>,

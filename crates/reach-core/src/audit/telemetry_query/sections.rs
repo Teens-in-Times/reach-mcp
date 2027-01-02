@@ -398,7 +398,10 @@ pub(super) fn query_errors_and_tips(
     let extra_fail = if clause.where_sql.is_empty() {
         "WHERE e.ok = 0 AND e.err_cat IS NOT NULL".to_owned()
     } else {
-        format!("{} AND e.ok = 0 AND e.err_cat IS NOT NULL", clause.where_sql)
+        format!(
+            "{} AND e.ok = 0 AND e.err_cat IS NOT NULL",
+            clause.where_sql
+        )
     };
     let err_sql = format!(
         "WITH filtered AS (
