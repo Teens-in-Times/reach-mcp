@@ -920,6 +920,9 @@ fn normalize_end_line(
             "`end_line` must be a positive integer (>= 1)",
         ));
     };
+    if map.get("offset").is_some_and(Value::is_null) {
+        map.remove("offset");
+    }
     let start = match map.get("offset") {
         None => 1,
         Some(v) => match v.as_u64().filter(|&n| n >= 1) {

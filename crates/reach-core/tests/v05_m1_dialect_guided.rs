@@ -739,6 +739,14 @@ fn five_surface_prose_and_full_ts_signature_have_zero_half_translation() {
                             spec.js_name
                         );
                     }
+                    if let Some(ref ex) = spec.example {
+                        let stale_obj_key = format!(" {canonical}:");
+                        assert!(
+                            !ex.contains(&stale_obj_key),
+                            "dialect={dialect:?} op={} example leaked stale key `{canonical}:`: {ex}",
+                            spec.js_name
+                        );
+                    }
                 }
             }
         }
@@ -802,6 +810,19 @@ fn guided_exceeding_byte_budget_auto_downgrades_to_lean_and_clamps_null_aliases(
     assert_eq!(st_clamped.dialect_hits, 1);
     if let Operation::Read(r) = op_clamped {
         assert_eq!(serde_json::to_value(&r).unwrap()["offset"], json!(1));
+    } else {
+        panic!("expected Read");
+    }
+
+    // `start_line: null` + `end_line: 50` treats null start_line as omitted (1..=50 -> limit=50)
+    let (op_null_sl, _) = Operation::decode_with_stats_for_dialect(
+        "Read",
+        DialectKind::Antigravity,
+        json!({ "path": "a.rs", "start_line": null, "end_line": 50 }),
+    )
+    .expect("start_line:null + end_line:50 must decode cleanly");
+    if let Operation::Read(r) = op_null_sl {
+        assert_eq!(serde_json::to_value(&r).unwrap()["limit"], json!(50));
     } else {
         panic!("expected Read");
     }
