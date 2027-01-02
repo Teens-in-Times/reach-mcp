@@ -491,6 +491,11 @@ fn secure_wal_sidecars_post_open(db_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Return the current UTC epoch timestamp in milliseconds using the same clock as `telemetry_events.ts_ms`.
+pub fn telemetry_now_ms() -> i64 {
+    clamp_i64(now_ms())
+}
+
 /// Write an owner-only `<state_dir>/telemetry.reset` marker file consumed by an online `reach serve`
 /// daemon to advance `reset_epoch` and rotate `SessionLedger` salt.
 pub fn write_external_reset_marker(state_dir: &Path) -> io::Result<()> {
@@ -499,6 +504,54 @@ pub fn write_external_reset_marker(state_dir: &Path) -> io::Result<()> {
     ensure_not_symlink_or_reparse(&marker)?;
     let mut f = crate::auth::open_append_private_file(&marker)?;
     writeln!(f, "{}", now_ms())
+}
+
+/// Delete only rows recorded at or before `cutoff_ts_ms` from an active online `telemetry.db`
+/// without touching newer post-clear events or unlinking the daemon's WAL inode.
+pub fn clear_sqlite_db_up_to_ms(db_path: &Path, cutoff_ts_ms: i64) -> anyhow::Result<bool> {
+    ensure_not_symlink_or_reparse(db_path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        ensure_not_symlink_or_reparse(&sidecar_path(db_path, suffix))?;
+    }
+    if !db_path.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(Duration::from_millis(2500));
+    conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN IMMEDIATE;")?;
+    let tx_res: rusqlite::Result<usize> = (|| {
+        let mut deleted = conn.execute(
+            "DELETE FROM telemetry_op_calls WHERE event_id IN (SELECT id FROM telemetry_events WHERE ts_ms <= ?1);",
+            params![cutoff_ts_ms],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM telemetry_events WHERE ts_ms <= ?1;",
+            params![cutoff_ts_ms],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM telemetry_daily_rollups WHERE NOT EXISTS (SELECT 1 FROM telemetry_events WHERE ts_ms > ?1);",
+            params![cutoff_ts_ms],
+        )?;
+        Ok(deleted)
+    })();
+    match tx_res {
+        Ok(deleted) => {
+            conn.execute_batch("COMMIT;")?;
+            if deleted > 0 {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            Ok(deleted > 0)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            anyhow::bail!(
+                "Failed to drain pre-clear telemetry.db rows while Reach Core is running ({err}); use Workbench Clear or POST /api/metrics/reset"
+            );
+        }
+    }
 }
 
 /// Clear an existing `telemetry.db` on disk without unlinking an online daemon's WAL inode.

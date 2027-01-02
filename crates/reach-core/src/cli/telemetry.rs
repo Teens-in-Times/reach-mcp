@@ -5,7 +5,10 @@ use anyhow::{Result, bail};
 use reach_core::{
     Config, ReachHome, TelemetryMode,
     audit::{
-        telemetry_db::{clear_sqlite_db_on_disk_with_policy, write_external_reset_marker},
+        telemetry_db::{
+            clear_sqlite_db_on_disk_with_policy, clear_sqlite_db_up_to_ms, telemetry_now_ms,
+            write_external_reset_marker,
+        },
         telemetry_query::{
             RawMetricsCompareParams, RawMetricsQueryParams, TelemetryQueryFilter,
             compare_telemetry_db, format_cli_summary, query_telemetry_db,
@@ -85,6 +88,7 @@ pub(crate) fn cmd_telemetry(
             } else if reset_marker.exists() {
                 let _ = std::fs::remove_file(&reset_marker);
             }
+            let clear_cutoff_ms = telemetry_now_ms();
             if json_path.exists() {
                 std::fs::remove_file(&json_path)?;
                 cleared_any = true;
@@ -92,10 +96,12 @@ pub(crate) fn cmd_telemetry(
             if clear_sqlite_db_on_disk_with_policy(&db_path, !daemon_online)? {
                 cleared_any = true;
             }
-            if daemon_online && db_path.exists() {
-                // Drain any in-flight 500 ms writer batch queued right before `clear` ran.
+            if daemon_online && db_path.exists() && reset_marker.exists() {
+                // Drain any in-flight 500 ms writer batch queued right before `clear` ran,
+                // without deleting newer post-clear events if the daemon already consumed
+                // the reset marker or recorded fresh calls during the sleep window.
                 std::thread::sleep(std::time::Duration::from_millis(550));
-                if clear_sqlite_db_on_disk_with_policy(&db_path, false)? {
+                if reset_marker.exists() && clear_sqlite_db_up_to_ms(&db_path, clear_cutoff_ms)? {
                     cleared_any = true;
                 }
             }

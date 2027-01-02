@@ -247,7 +247,14 @@ pub fn strip_v05_optional_keys_for_pre_05_rollback(
         let mut bak_os = cfg_path.as_os_str().to_os_string();
         bak_os.push(".v05.bak");
         let bak_path = std::path::PathBuf::from(bak_os);
-        let _ = write_bytes_atomic(lock_dir, &bak_path, &bytes);
+        reject_if_symlink(&bak_path)?;
+        write_bytes_atomic(lock_dir, &bak_path, &bytes).with_context(|| {
+            format!(
+                "Failed to back up {} to {}",
+                cfg_path.display(),
+                bak_path.display()
+            )
+        })?;
         let mut payload = serde_json::to_vec_pretty(&root)?;
         payload.push(b'\n');
         write_bytes_atomic(lock_dir, &cfg_path, &payload)?;
@@ -356,5 +363,25 @@ mod tests {
         let err = save_config_atomic_with_timeout(&home, &cfg, Duration::from_millis(120))
             .expect_err("must time out when lock is held");
         assert!(err.to_string().contains("busy"), "unexpected err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_v05_advanced_keys_rejects_symlinked_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+        let cfg_path = home.config_file();
+        fs::write(&cfg_path, r#"{"advanced":{"telemetry":"local"}}"#).expect("write cfg");
+
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "keep-me").expect("write victim");
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+        std::os::unix::fs::symlink(&victim, &bak_path).expect("symlink v05 bak");
+
+        assert!(strip_v05_advanced_keys_for_rollback(&home, None, "0.4.13").is_err());
+        assert_eq!(fs::read_to_string(&victim).expect("read victim"), "keep-me");
     }
 }

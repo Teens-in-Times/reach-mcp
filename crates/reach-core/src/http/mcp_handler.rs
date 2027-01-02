@@ -460,13 +460,15 @@ impl ServerHandler for McpServer {
         };
         let dur_ms = started.elapsed().as_millis() as u64;
         self.hand.audit.try_record(&p, &name, started, !error);
+        if self.hand.audit.check_and_apply_external_reset() {
+            self.hand.code_mode.reset_v2_overflows();
+        }
         self.hand
             .audit
             .telemetry()
             .record_outer_tool(&p.id, &name, !error, dur_ms, outer_err_code);
 
         if v2_enabled {
-            self.hand.audit.check_and_apply_external_reset();
             use crate::audit::telemetry_db::TelemetryEventInsert;
             use crate::audit::telemetry_v2::{
                 IDIOM_LOAD_SPILL, TurnAdvanceInput, build_seq_motif, classify_js_error,
@@ -518,7 +520,7 @@ impl ServerHandler for McpServer {
             } else {
                 (
                     Some(crate::audit::telemetry_v2::ErrorCategory::ExecAndCapacity),
-                    Some(crate::audit::telemetry_v2::ErrorSubkind::ShellNonzeroExit),
+                    Some(crate::audit::telemetry_v2::ErrorSubkind::ExecutionError),
                     v2_cap.cell_delta.last_tip_emitted,
                 )
             };

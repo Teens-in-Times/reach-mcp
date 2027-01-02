@@ -1115,8 +1115,247 @@ async fn telemetry_v2_archival_conservation_online_clear_yield_wait_and_modal_ti
     drop(conn2);
 
     std::fs::write(st2.join("telemetry.reset"), b"1\n").expect("write reset marker");
-    audit2.check_and_apply_external_reset();
+    assert!(audit2.check_and_apply_external_reset());
     let after_marker = query_telemetry_db(&db2, TelemetryMode::Local, 0, &all_filter)
         .expect("query after external reset marker");
     assert_eq!(after_marker.hero.events_total, 0);
+}
+
+#[tokio::test]
+async fn telemetry_v2_review_wave3_external_reset_export_sha_and_filters() {
+    use crate::audit::telemetry_db::{clear_sqlite_db_up_to_ms, telemetry_now_ms};
+
+    let fx = v2_full_fixture(TelemetryMode::Local).await;
+
+    // 1. Record an initial MCP call, drop external reset marker, and hit `/api/metrics/export`
+    //    first: BOTH M0 aggregates and V2 hero must reflect the post-reset zero state (no split-brain).
+    let (st1, _v1) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[("user-agent", "claude-code/2.1.0")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "Explore",
+                "arguments": { "code": "return 1;" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    fx.hand.audit.flush();
+
+    std::fs::write(fx.home.state_dir().join("telemetry.reset"), b"1\n")
+        .expect("write external reset marker");
+    let (exp_st, exp_json) = admin_get(&fx, "/api/metrics/export?window=all").await;
+    assert_eq!(exp_st, StatusCode::OK);
+    assert_eq!(
+        exp_json["v2"]["hero"]["events_total"].as_u64(),
+        Some(0),
+        "export V2 must be empty after external reset: {exp_json}"
+    );
+    let m0_calls_sum: u64 = exp_json["m0_aggregates"]["outer_tools"]
+        .as_object()
+        .map(|m| {
+            m.values()
+                .filter_map(|v| v.get("calls").and_then(serde_json::Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        m0_calls_sum, 0,
+        "export M0 snapshot must be taken AFTER external reset (no split-brain): {exp_json}"
+    );
+
+    // 2. Drop another external reset marker, then send a fresh MCP call:
+    //    external reset must apply BEFORE M0 records the new call, so M0 and V2 both count 1.
+    std::fs::write(fx.home.state_dir().join("telemetry.reset"), b"2\n")
+        .expect("write second external reset marker");
+    let (st2, _v2) = mcp_call_with_headers(
+        &fx.mcp_app,
+        &fx.mcp_token,
+        &[("user-agent", "codex-cli/0.9.0")],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "Explore",
+                "arguments": { "code": "return 2;" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    fx.hand.audit.flush();
+
+    let (m0_st, m0_json) = admin_get(&fx, "/api/metrics").await;
+    assert_eq!(m0_st, StatusCode::OK);
+    let m0_explore_calls = m0_json["outer_tools"]["Explore"]["calls"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(
+        m0_explore_calls, 1,
+        "post-reset MCP call must survive in M0 gauges: {m0_json}"
+    );
+    let (q_st, q_json) = admin_get(&fx, "/api/metrics/query?window=all").await;
+    assert_eq!(q_st, StatusCode::OK);
+    assert_eq!(q_json["hero"]["events_total"].as_u64(), Some(1));
+
+    // 3. `clear_sqlite_db_up_to_ms` must remove pre-clear rows without wiping newer post-clear rows.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let st_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&st_dir).expect("mkdir state");
+    let audit = crate::audit::Audit::open_with_full_options(
+        &st_dir,
+        1024 * 1024,
+        Duration::from_secs(60),
+        TelemetryMode::Local,
+        RetentionLimits::default(),
+    )
+    .expect("open audit");
+    let db_path = st_dir.join("telemetry.db");
+    let cutoff = telemetry_now_ms();
+    let make_ev = |ts_ms: i64, ver: &str, sha: &str, sess: &str| TelemetryEventInsert {
+        ts_ms: ts_ms.max(0) as u64,
+        reach_version: ver.to_owned(),
+        git_sha: sha.to_owned(),
+        profile_tag: "code_only:guided:canonical".to_owned(),
+        agent_kind: CodingAgentKind::ClaudeCode,
+        sess_hash: sess.to_owned(),
+        turn_idx: 1,
+        outer_tool: "Explore",
+        outer_keys_json: "[\"code\"]".to_owned(),
+        max_tok_req: None,
+        max_tok_eff: Some(4000),
+        inner_ops_count: 1,
+        seq_motif: "Read".to_owned(),
+        idioms_mask: 0,
+        dur_ms: 10,
+        raw_bytes: 800,
+        out_bytes: 400,
+        shell_saved_bytes: 0,
+        turns_saved: 0,
+        ctx_floor_tokens: 1_600,
+        prior_saved_tok: Some(0),
+        ok: true,
+        err_cat: None,
+        err_sub: None,
+        tip_emitted: None,
+        recovered_prev: false,
+        op_calls: Vec::new(),
+    };
+    audit.telemetry_db().try_record(make_ev(
+        cutoff - 1_000,
+        "0.5.0",
+        "1111111",
+        "aaaaaaaaaaaaaaaa",
+    ));
+    audit.telemetry_db().try_record(make_ev(
+        cutoff + 1_000,
+        "0.5.0",
+        "2222222",
+        "bbbbbbbbbbbbbbbb",
+    ));
+    audit.flush();
+    assert!(
+        clear_sqlite_db_up_to_ms(&db_path, cutoff).expect("bounded clear"),
+        "pre-clear row must be deleted"
+    );
+    let all_filter = TelemetryQueryFilter::from_raw(&RawMetricsQueryParams {
+        window: Some("all".into()),
+        ..Default::default()
+    })
+    .expect("all filter");
+    let after_bounded =
+        query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter).expect("query bounded");
+    assert_eq!(
+        after_bounded.hero.events_total, 1,
+        "post-clear event (ts_ms > cutoff) must survive bounded online drain"
+    );
+
+    // 4. `load_versions_and_profiles` must prefer real SHAs over `"unknown"` and pick latest `last_ts`.
+    let now = telemetry_now_ms();
+    let day_ms = 86_400_000i64;
+    audit.telemetry_db().try_record(make_ev(
+        now - 2 * day_ms,
+        "0.4.13",
+        "aaaa111",
+        "cccccccccccccccc",
+    ));
+    audit.telemetry_db().try_record(make_ev(
+        cutoff + 10_000,
+        "0.5.0",
+        "unknown",
+        "dddddddddddddddd",
+    ));
+    audit.telemetry_db().try_record(make_ev(
+        now - 10_000,
+        "0.5.0",
+        "0000111",
+        "eeeeeeeeeeeeeeee",
+    ));
+    audit.telemetry_db().try_record(make_ev(
+        cutoff + 5_000,
+        "0.5.0",
+        "0000222",
+        "ffffffffffffffff",
+    ));
+    audit.flush();
+
+    let all_resp =
+        query_telemetry_db(&db_path, TelemetryMode::Local, 0, &all_filter).expect("query sha");
+    let v050 = all_resp
+        .available_versions
+        .iter()
+        .find(|v| v.reach_version == "0.5.0")
+        .expect("0.5.0 version summary");
+    assert_eq!(
+        v050.git_sha, "0000222",
+        "real latest SHA must win over lexicographically larger `unknown` and older SHAs"
+    );
+
+    // 5a. `release_markers` must respect `filter.version` and NOT pin future versions onto old charts.
+    let v0413_filter = TelemetryQueryFilter::from_raw(&RawMetricsQueryParams {
+        window: Some("all".into()),
+        version: Some("0.4.13".into()),
+        ..Default::default()
+    })
+    .expect("v0413 filter");
+    let v0413_resp =
+        query_telemetry_db(&db_path, TelemetryMode::Local, 0, &v0413_filter).expect("query 0.4.13");
+    assert_eq!(v0413_resp.release_markers.len(), 1);
+    assert_eq!(v0413_resp.release_markers[0].reach_version, "0.4.13");
+
+    // 5b. `24h` hourly trend must include same-day `telemetry_daily_rollups` so Hero and chart agree.
+    let conn = rusqlite::Connection::open(&db_path).expect("open db");
+    let today_utc: String = conn
+        .query_row("SELECT strftime('%Y-%m-%d', 'now');", [], |r| r.get(0))
+        .expect("today utc");
+    conn.execute(
+        "INSERT INTO telemetry_daily_rollups (
+            day_utc, reach_version, git_sha, profile_tag, agent_kind,
+            events_total, events_ok, recovered_1turn_total,
+            cells_total, cells_ok, inner_ops_total, turns_saved,
+            raw_bytes_total, out_bytes_total, replay_tok_saved
+         ) VALUES (?1, '0.5.0', '0000222', 'code_only:guided:canonical', 'claude_code', 12, 11, 1, 12, 11, 24, 12, 4800, 1200, 900);",
+        rusqlite::params![today_utc],
+    )
+    .expect("insert same-day rollup");
+    drop(conn);
+
+    let h24_filter = TelemetryQueryFilter::from_raw(&RawMetricsQueryParams {
+        window: Some("24h".into()),
+        ..Default::default()
+    })
+    .expect("24h filter");
+    let h24_resp =
+        query_telemetry_db(&db_path, TelemetryMode::Local, 0, &h24_filter).expect("query 24h");
+    let series_calls: u64 = h24_resp.series.iter().map(|pt| pt.calls).sum();
+    assert_eq!(
+        series_calls, h24_resp.hero.events_total,
+        "24h hourly trend total calls must match Hero events_total when same-day rollups exist"
+    );
 }

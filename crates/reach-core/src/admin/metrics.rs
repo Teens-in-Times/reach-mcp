@@ -12,8 +12,11 @@ use serde_json::json;
 
 pub(super) async fn get_metrics(State(admin): State<Admin>) -> ApiResult {
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
+    let code_mode = std::sync::Arc::clone(&admin.hand.code_mode);
     let snapshot = tokio::task::spawn_blocking(move || {
-        audit_handle.check_and_apply_external_reset();
+        if audit_handle.check_and_apply_external_reset() {
+            code_mode.reset_v2_overflows();
+        }
         audit_handle.telemetry().snapshot()
     })
     .await
@@ -29,14 +32,16 @@ pub(super) async fn query_metrics(
         raw_query.map_err(|_| fail(StatusCode::BAD_REQUEST, "Invalid metrics query parameters"))?;
     let filter = TelemetryQueryFilter::from_raw(&raw).map_err(fail_from)?;
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
-    let cell_overflows = admin.hand.code_mode.v2_delta_overflows();
+    let code_mode = std::sync::Arc::clone(&admin.hand.code_mode);
     let resp = tokio::task::spawn_blocking(move || {
-        audit_handle.check_and_apply_external_reset();
+        if audit_handle.check_and_apply_external_reset() {
+            code_mode.reset_v2_overflows();
+        }
         audit_handle.telemetry_db().flush();
         let dropped = audit_handle
             .telemetry_db()
             .dropped_count()
-            .saturating_add(cell_overflows);
+            .saturating_add(code_mode.v2_delta_overflows());
         query_telemetry_db(
             audit_handle.telemetry_db().db_path(),
             audit_handle.telemetry_mode(),
@@ -61,8 +66,11 @@ pub(super) async fn compare_metrics(
         )
     })?;
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
+    let code_mode = std::sync::Arc::clone(&admin.hand.code_mode);
     let resp = tokio::task::spawn_blocking(move || {
-        audit_handle.check_and_apply_external_reset();
+        if audit_handle.check_and_apply_external_reset() {
+            code_mode.reset_v2_overflows();
+        }
         audit_handle.telemetry_db().flush();
         compare_telemetry_db(audit_handle.telemetry_db().db_path(), &raw)
     })
@@ -78,16 +86,18 @@ pub(super) async fn export_metrics(
 ) -> ApiResult {
     let Query(raw) = raw_query
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "Invalid metrics export parameters"))?;
-    let m0_snap = admin.hand.audit.telemetry().snapshot();
     let audit_handle = std::sync::Arc::clone(&admin.hand.audit);
-    let cell_overflows = admin.hand.code_mode.v2_delta_overflows();
+    let code_mode = std::sync::Arc::clone(&admin.hand.code_mode);
     let resp = tokio::task::spawn_blocking(move || {
-        audit_handle.check_and_apply_external_reset();
+        if audit_handle.check_and_apply_external_reset() {
+            code_mode.reset_v2_overflows();
+        }
         audit_handle.telemetry_db().flush();
+        let m0_snap = audit_handle.telemetry().snapshot();
         let dropped = audit_handle
             .telemetry_db()
             .dropped_count()
-            .saturating_add(cell_overflows);
+            .saturating_add(code_mode.v2_delta_overflows());
         build_redacted_export(
             audit_handle.telemetry_db().db_path(),
             audit_handle.telemetry_mode(),

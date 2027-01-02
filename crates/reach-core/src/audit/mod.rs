@@ -451,11 +451,14 @@ impl Audit {
 
     /// Consume an external `telemetry.reset` marker dropped by CLI `reach telemetry clear`
     /// while `reach serve` was online, atomically advancing `reset_epoch` and rotating `SessionLedger`.
-    pub fn check_and_apply_external_reset(&self) {
+    /// Returns `true` when an external reset marker was actually consumed and applied.
+    pub fn check_and_apply_external_reset(&self) -> bool {
         if self.reset_marker_path.exists() && std::fs::remove_file(&self.reset_marker_path).is_ok()
         {
             self.reset_telemetry();
+            return true;
         }
+        false
     }
 
     /// Atomically increment `reset_epoch`, clear in-memory telemetry + session ledger,

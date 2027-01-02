@@ -825,7 +825,7 @@ fn classify_reply_failure_v2(
         ),
         _ => (
             ErrorCategory::ExecAndCapacity,
-            ErrorSubkind::FileNotFound,
+            ErrorSubkind::ExecutionError,
             None,
         ),
     }

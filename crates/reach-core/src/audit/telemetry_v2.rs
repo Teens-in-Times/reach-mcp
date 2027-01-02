@@ -98,6 +98,8 @@ pub enum ErrorSubkind {
     FileNotFound,
     PolicyDenied,
     EaddrInUse,
+    TimeoutOther,
+    ExecutionError,
 }
 
 impl ErrorSubkind {
@@ -131,6 +133,8 @@ impl ErrorSubkind {
             Self::FileNotFound => "file_not_found",
             Self::PolicyDenied => "policy_denied",
             Self::EaddrInUse => "eaddrinuse",
+            Self::TimeoutOther => "timeout_other",
+            Self::ExecutionError => "execution_error",
         }
     }
 
@@ -163,7 +167,9 @@ impl ErrorSubkind {
             | Self::ShellNonzeroExit
             | Self::FileNotFound
             | Self::PolicyDenied
-            | Self::EaddrInUse => ErrorCategory::ExecAndCapacity,
+            | Self::EaddrInUse
+            | Self::TimeoutOther
+            | Self::ExecutionError => ErrorCategory::ExecAndCapacity,
         }
     }
 }
@@ -936,10 +942,16 @@ pub fn classify_structured_failure(
                     ErrorSubkind::ShellNonzeroExit,
                     tip,
                 )
+            } else if lower_msg.contains("timed out") || lower_msg.contains("timeout") {
+                (
+                    ErrorCategory::ExecAndCapacity,
+                    ErrorSubkind::TimeoutOther,
+                    tip,
+                )
             } else {
                 (
                     ErrorCategory::ExecAndCapacity,
-                    ErrorSubkind::FileNotFound,
+                    ErrorSubkind::ExecutionError,
                     tip,
                 )
             }
@@ -1241,5 +1253,48 @@ impl SessionLedger {
         };
         guard.entries.push_back(entry);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_structured_failure_does_not_mislabel_generic_errors_as_file_not_found() {
+        let (cat, sub, _) =
+            classify_structured_failure(None, Code::Internal, "internal failure", "", false);
+        assert_eq!(cat, ErrorCategory::ExecAndCapacity);
+        assert_eq!(sub, ErrorSubkind::ExecutionError);
+
+        let (cat, sub, _) = classify_structured_failure(
+            Some(OperationKind::ProcSend),
+            Code::InvalidState,
+            "process already exited",
+            "",
+            false,
+        );
+        assert_eq!(cat, ErrorCategory::ExecAndCapacity);
+        assert_eq!(sub, ErrorSubkind::ExecutionError);
+
+        let (cat, sub, _) = classify_structured_failure(
+            Some(OperationKind::ProcRead),
+            Code::Interrupted,
+            "wait timed out waiting for output",
+            "",
+            false,
+        );
+        assert_eq!(cat, ErrorCategory::ExecAndCapacity);
+        assert_eq!(sub, ErrorSubkind::TimeoutOther);
+
+        let (cat, sub, _) = classify_structured_failure(
+            Some(OperationKind::Read),
+            Code::NotFound,
+            "no such file or directory",
+            "",
+            false,
+        );
+        assert_eq!(cat, ErrorCategory::ExecAndCapacity);
+        assert_eq!(sub, ErrorSubkind::FileNotFound);
     }
 }

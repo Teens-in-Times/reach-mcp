@@ -68,15 +68,38 @@ fn read_sha_from_git_files(git_dir: &Path, common_dir: &Path) -> Option<String> 
     let trimmed = head.trim();
     if let Some(ref_rel) = trimmed.strip_prefix("ref:") {
         let ref_rel = ref_rel.trim();
+        let mut emitted_loose = false;
         for base in [git_dir, common_dir] {
             let ref_path = base.join(ref_rel);
             if ref_path.is_file() {
                 println!("cargo:rerun-if-changed={}", ref_path.display());
+                emitted_loose = true;
                 if let Ok(contents) = fs::read_to_string(&ref_path)
                     && let Some(sha) = sanitize_sha7(&contents)
                 {
                     return Some(sha);
                 }
+            }
+        }
+        if !emitted_loose {
+            // When the branch ref currently lives only in `packed-refs`, watch existing paths
+            // that git updates upon creating the loose ref (reflog + nearest existing parent dir)
+            // without registering a non-existent file that would force Cargo to rerun every build.
+            let reflog = git_dir.join("logs").join("HEAD");
+            if reflog.is_file() {
+                println!("cargo:rerun-if-changed={}", reflog.display());
+            }
+            let loose_target = common_dir.join(ref_rel);
+            let mut ancestor = loose_target.parent();
+            while let Some(dir) = ancestor {
+                if dir.is_dir() {
+                    println!("cargo:rerun-if-changed={}", dir.display());
+                    break;
+                }
+                if dir == common_dir {
+                    break;
+                }
+                ancestor = dir.parent();
             }
         }
         let packed = common_dir.join("packed-refs");

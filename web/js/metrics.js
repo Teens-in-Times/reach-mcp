@@ -326,8 +326,12 @@ function buildVersionDiffCard(v2State, v2Compare, v2Query, onQueryChange) {
 
   let selectors;
   if (availVersions.length >= 2) {
+    const defaultVerA =
+      availVersions[availVersions.length - 2]?.reach_version ||
+      availVersions[0]?.reach_version ||
+      "";
     const selValA = String(
-      v2State.verA || v2Compare?.cohort_a?.version || availVersions[0]?.reach_version || "",
+      v2State.verA || v2Compare?.cohort_a?.version || defaultVerA,
     );
     const selValB = String(
       v2State.verB ||

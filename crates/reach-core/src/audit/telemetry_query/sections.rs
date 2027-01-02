@@ -30,6 +30,23 @@ pub(super) fn query_trend_series(
     );
 
     if hourly {
+        const MS_PER_HOUR: i64 = 3_600_000;
+        #[derive(Default)]
+        struct HourAcc {
+            label: String,
+            calls: u64,
+            cells_total: u64,
+            errors: u64,
+            ops: u64,
+            d_tok: u64,
+            r_tok: u64,
+        }
+        let format_hour_utc_ms = |ts_ms: i64| -> String {
+            let hr = (ts_ms.max(0) / MS_PER_HOUR).rem_euclid(24);
+            format!("{hr:02}:00")
+        };
+
+        let mut by_hour: BTreeMap<i64, HourAcc> = BTreeMap::new();
         let sql = format!(
             "WITH sess_ranked AS (
                 SELECT
@@ -61,45 +78,117 @@ pub(super) fn query_trend_series(
             ORDER BY bucket_ts ASC;",
             ev_clause.where_sql
         );
-        let mut pts = Vec::new();
         if let Ok(mut stmt) = conn.prepare(&sql)
             && let Ok(rows) = stmt.query_map(params_from_iter(ev_clause.params.iter()), |r| {
-                let ts_ms = r.get::<_, i64>(0).unwrap_or(0);
-                let label = r.get::<_, String>(1).unwrap_or_default();
-                let calls = r.get::<_, i64>(2).unwrap_or(0).max(0) as u64;
-                let cells_total = r.get::<_, i64>(3).unwrap_or(0).max(0) as u64;
-                let errors = r.get::<_, i64>(4).unwrap_or(0).max(0) as u64;
-                let inner_ops = r.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
-                let direct_tok = r.get::<_, i64>(6).unwrap_or(0).max(0) as u64;
-                let replay_tok = r.get::<_, i64>(7).unwrap_or(0).max(0) as u64;
-                Ok(TrendPoint {
-                    bucket_key: ts_ms.to_string(),
-                    label,
-                    ts_ms,
-                    calls,
-                    cells_total,
-                    errors,
-                    error_rate: if calls > 0 {
-                        errors as f64 / calls as f64
-                    } else {
-                        0.0
-                    },
-                    direct_tokens_saved: direct_tok,
-                    replay_tokens_saved: replay_tok,
-                    tokens_saved: direct_tok.saturating_add(replay_tok),
-                    avg_ops_per_cell: if cells_total > 0 {
-                        inner_ops as f64 / cells_total as f64
-                    } else {
-                        0.0
-                    },
-                })
+                Ok((
+                    r.get::<_, i64>(0).unwrap_or(0),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                ))
             })
         {
-            for p in rows.flatten() {
-                pts.push(p);
+            for (ts_ms, label, calls, cells, errs, ops, d_tok, r_tok) in rows.flatten() {
+                let e = by_hour.entry(ts_ms).or_insert_with(|| HourAcc {
+                    label: if label.is_empty() {
+                        format_hour_utc_ms(ts_ms)
+                    } else {
+                        label
+                    },
+                    ..Default::default()
+                });
+                e.calls = e.calls.saturating_add(calls);
+                e.cells_total = e.cells_total.saturating_add(cells);
+                e.errors = e.errors.saturating_add(errs);
+                e.ops = e.ops.saturating_add(ops);
+                e.d_tok = e.d_tok.saturating_add(d_tok);
+                e.r_tok = e.r_tok.saturating_add(r_tok);
             }
         }
-        return pts;
+
+        // Merge same-window daily rollups (created if high-volume 100k-row archival ran within 24h)
+        // so the 24h trend series stays consistent with `query_hero_for_range`.
+        let min_day = min_ts.map(format_day_utc_ms);
+        let min_hour_ts = min_ts
+            .map(|m| (m.max(0) / MS_PER_HOUR) * MS_PER_HOUR)
+            .unwrap_or(0);
+        let ro_clause = build_rollups_where(
+            min_day.as_deref(),
+            None,
+            filter.version.as_deref(),
+            filter.agent,
+            filter.profile.as_deref(),
+        );
+        let ro_sql = format!(
+            "SELECT
+                CAST(strftime('%s', day_utc) AS INTEGER) * 1000,
+                COALESCE(SUM(CASE WHEN events_total > 0 THEN events_total ELSE cells_total END), 0),
+                COALESCE(SUM(cells_total), 0),
+                COALESCE(SUM(CASE WHEN events_total > 0 THEN MAX(0, events_total - events_ok) ELSE MAX(0, cells_total - cells_ok) END), 0),
+                COALESCE(SUM(inner_ops_total), 0),
+                COALESCE(SUM(MAX(0, raw_bytes_total - out_bytes_total) / 4), 0),
+                COALESCE(SUM(replay_tok_saved), 0)
+             FROM telemetry_daily_rollups
+             {}
+             GROUP BY day_utc;",
+            ro_clause.where_sql
+        );
+        if let Ok(mut stmt) = conn.prepare(&ro_sql)
+            && let Ok(rows) = stmt.query_map(params_from_iter(ro_clause.params.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0).unwrap_or(0),
+                    r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
+                    r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                ))
+            })
+        {
+            for (day_ts, calls, cells, errs, ops, d_tok, r_tok) in rows.flatten() {
+                let bucket_ts = (day_ts.max(min_hour_ts) / MS_PER_HOUR) * MS_PER_HOUR;
+                let e = by_hour.entry(bucket_ts).or_insert_with(|| HourAcc {
+                    label: format_hour_utc_ms(bucket_ts),
+                    ..Default::default()
+                });
+                e.calls = e.calls.saturating_add(calls);
+                e.cells_total = e.cells_total.saturating_add(cells);
+                e.errors = e.errors.saturating_add(errs);
+                e.ops = e.ops.saturating_add(ops);
+                e.d_tok = e.d_tok.saturating_add(d_tok);
+                e.r_tok = e.r_tok.saturating_add(r_tok);
+            }
+        }
+
+        return by_hour
+            .into_iter()
+            .map(|(ts_ms, acc)| TrendPoint {
+                bucket_key: ts_ms.to_string(),
+                label: acc.label,
+                ts_ms,
+                calls: acc.calls,
+                cells_total: acc.cells_total,
+                errors: acc.errors,
+                error_rate: if acc.calls > 0 {
+                    acc.errors as f64 / acc.calls as f64
+                } else {
+                    0.0
+                },
+                direct_tokens_saved: acc.d_tok,
+                replay_tokens_saved: acc.r_tok,
+                tokens_saved: acc.d_tok.saturating_add(acc.r_tok),
+                avg_ops_per_cell: if acc.cells_total > 0 {
+                    acc.ops as f64 / acc.cells_total as f64
+                } else {
+                    0.0
+                },
+            })
+            .collect();
     }
 
     #[derive(Default)]

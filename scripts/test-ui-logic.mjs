@@ -1969,6 +1969,35 @@ test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
   assert.equal(store.telemetryV2.compareEnabled, true);
   assert.equal(refreshCalls, prevRefreshes + 1, "re-enabling compare must refetch fresh A vs B data");
 
+  // When 3+ versions exist and compare cache is not loaded yet, Version A dropdown defaults
+  // to the second-to-last version (matching backend default `len - 2` vs `len - 1`).
+  const threeVersNode = buildMetricsSection(store.metrics, {
+    v2: {
+      ...store.telemetryV2,
+      compareEnabled: true,
+      compare: null,
+      verA: "",
+      verB: "",
+      query: {
+        ...v2Query,
+        available_versions: [
+          { reach_version: "0.4.11", git_sha: "1111111", first_ts_ms: 1, last_ts_ms: 2, events_count: 5, cells_total: 5 },
+          { reach_version: "0.4.12", git_sha: "2222222", first_ts_ms: 3, last_ts_ms: 4, events_count: 5, cells_total: 5 },
+          { reach_version: "0.5.0", git_sha: "3333333", first_ts_ms: 5, last_ts_ms: 6, events_count: 5, cells_total: 5 },
+        ],
+      },
+    },
+  });
+  const selANode = byId.get("obs-compare-ver-a");
+  const selectedOptA = (selANode?.children || []).find(
+    (o) => typeof o?.getAttribute === "function" && o.getAttribute("selected") !== null,
+  );
+  assert.equal(
+    selectedOptA?.value,
+    "0.4.12",
+    "Version A fallback must match backend default (second-to-last version)",
+  );
+
   // Malformed duration/calls in outer_tools never produce NaN SVG rect width
   const malformedMetricsNode = buildMetricsSection(
     {

@@ -633,13 +633,7 @@ pub(super) fn load_versions_and_profiles(
 ) -> (Vec<VersionSummaryEntry>, Vec<String>) {
     let mut versions: Vec<VersionSummaryEntry> = Vec::new();
     let sql = "
-        SELECT reach_version,
-               MAX(git_sha) AS git_sha,
-               MIN(first_ts) AS first_ts,
-               MAX(last_ts) AS last_ts,
-               SUM(ev_cnt) AS ev_cnt,
-               SUM(cells_cnt) AS cells_cnt
-        FROM (
+        WITH combined AS (
             SELECT reach_version,
                    git_sha,
                    MIN(ts_ms) AS first_ts,
@@ -656,9 +650,37 @@ pub(super) fn load_versions_and_profiles(
                    CASE WHEN events_total > 0 THEN events_total ELSE cells_total END AS ev_cnt,
                    cells_total AS cells_cnt
             FROM telemetry_daily_rollups
+        ),
+        ranked_sha AS (
+            SELECT reach_version,
+                   git_sha,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY reach_version
+                       ORDER BY CASE WHEN git_sha != '' AND git_sha != 'unknown' THEN 0 ELSE 1 END ASC,
+                                MAX(last_ts) DESC,
+                                git_sha DESC
+                   ) AS rn
+            FROM combined
+            GROUP BY reach_version, git_sha
+        ),
+        agg AS (
+            SELECT reach_version,
+                   MIN(first_ts) AS first_ts,
+                   MAX(last_ts) AS last_ts,
+                   SUM(ev_cnt) AS ev_cnt,
+                   SUM(cells_cnt) AS cells_cnt
+            FROM combined
+            GROUP BY reach_version
         )
-        GROUP BY reach_version
-        ORDER BY first_ts ASC, reach_version ASC;";
+        SELECT a.reach_version,
+               COALESCE(r.git_sha, 'unknown') AS git_sha,
+               a.first_ts,
+               a.last_ts,
+               a.ev_cnt,
+               a.cells_cnt
+        FROM agg a
+        LEFT JOIN ranked_sha r ON r.reach_version = a.reach_version AND r.rn = 1
+        ORDER BY a.first_ts ASC, a.reach_version ASC;";
     if let Ok(mut stmt) = conn.prepare(sql)
         && let Ok(rows) = stmt.query_map([], |r| {
             Ok(VersionSummaryEntry {
@@ -997,25 +1019,34 @@ pub fn query_telemetry_db(
     let hourly = matches!(filter.window, TimeWindow::Hours24);
     let series = query_trend_series(&conn, filter, min_ts, hourly);
     let mut release_markers = Vec::new();
-    if !series.is_empty() {
+    if let Some(last_pt) = series.last() {
         for v in &available_versions {
-            let key = if hourly {
+            if let Some(ref wanted_ver) = filter.version
+                && v.reach_version != *wanted_ver
+            {
+                continue;
+            }
+            if v.first_ts_ms < min_ts.unwrap_or(0) {
+                continue;
+            }
+            let idx_opt = if hourly {
                 let hr_ts = (v.first_ts_ms / MS_PER_HOUR) * MS_PER_HOUR;
-                hr_ts.to_string()
+                if hr_ts > last_pt.ts_ms {
+                    None
+                } else {
+                    series.iter().position(|pt| pt.ts_ms >= hr_ts)
+                }
             } else {
-                format_day_utc_ms(v.first_ts_ms)
+                let key = format_day_utc_ms(v.first_ts_ms);
+                if key.as_str() > last_pt.bucket_key.as_str() {
+                    None
+                } else {
+                    series
+                        .iter()
+                        .position(|pt| pt.bucket_key.as_str() >= key.as_str())
+                }
             };
-            let idx = series
-                .iter()
-                .position(|pt| {
-                    if hourly {
-                        pt.ts_ms >= (v.first_ts_ms / MS_PER_HOUR) * MS_PER_HOUR
-                    } else {
-                        pt.bucket_key.as_str() >= key.as_str()
-                    }
-                })
-                .unwrap_or(series.len().saturating_sub(1));
-            if v.first_ts_ms >= min_ts.unwrap_or(0) {
+            if let Some(idx) = idx_opt {
                 release_markers.push(ReleaseMarker {
                     reach_version: v.reach_version.clone(),
                     git_sha: v.git_sha.clone(),
