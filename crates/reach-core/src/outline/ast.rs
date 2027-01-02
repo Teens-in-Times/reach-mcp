@@ -176,6 +176,21 @@ pub(super) fn parse_tree_with_timeout(
     ts_lang: &tree_sitter::Language,
     source: &str,
 ) -> Result<tree_sitter::Tree> {
+    parse_tree_with_deadline(ts_lang, source, std::time::Instant::now() + PARSE_TIMEOUT)
+}
+
+pub(super) fn parse_tree_with_deadline(
+    ts_lang: &tree_sitter::Language,
+    source: &str,
+    deadline: std::time::Instant,
+) -> Result<tree_sitter::Tree> {
+    if std::time::Instant::now() >= deadline {
+        return Err(Failure::new(
+            Code::Internal,
+            "AST parse timed out",
+            "Read the file directly instead.",
+        ));
+    }
     TS_PARSER.with(|cell| {
         let mut parser = cell.borrow_mut();
         parser.set_language(ts_lang).map_err(|e| {
@@ -185,7 +200,6 @@ pub(super) fn parse_tree_with_timeout(
                 "Read the file directly instead.",
             )
         })?;
-        let deadline = std::time::Instant::now() + PARSE_TIMEOUT;
         let mut timed_out = false;
         let src_bytes = source.as_bytes();
         let mut input = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
@@ -253,11 +267,11 @@ pub(super) fn outline_ts(
     ))
 }
 
-fn node_text<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
+pub(super) fn node_text<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
-fn child_name<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
+pub(super) fn child_name<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
     if let Some(n) = node.child_by_field_name("name") {
         return node_text(n, src).trim();
     }
@@ -273,7 +287,7 @@ fn child_name<'a>(node: tree_sitter::Node<'_>, src: &'a [u8]) -> &'a str {
     ""
 }
 
-fn field_unqualified_type<'a>(
+pub(super) fn field_unqualified_type<'a>(
     node: tree_sitter::Node<'_>,
     field: &str,
     src: &'a [u8],

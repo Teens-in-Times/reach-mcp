@@ -229,6 +229,7 @@ impl PrincipalSpec {
             client_default_max_output_tokens: None,
             client_max_output_tokens_cap: None,
             client_kind: reach_core::types::CodingAgentKind::Generic,
+            ..Default::default()
         }
     }
 
@@ -255,6 +256,8 @@ impl PrincipalSpec {
             default_cwd,
             mode: None,
             surface: None,
+            dialect: None,
+            prompt_style: None,
             max_output_tokens: None,
             created_at: reach_core::auth::now(),
             expires_at: None,

@@ -409,6 +409,40 @@ impl PromptMode {
     }
 }
 
+/// Prompt density and 1-shot orchestration guidance level, orthogonal to [`PromptMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptStyle {
+    /// Default high-leverage mode: Lean input-whitelist skeleton + 5 1-shot orchestration patterns.
+    #[default]
+    Guided,
+    /// Minimal token mode: 100% input TS whitelist types, folded read-only return fields, 0 examples.
+    Lean,
+}
+
+impl PromptStyle {
+    pub const ALL: [Self; 2] = [Self::Guided, Self::Lean];
+
+    pub const fn is_guided(&self) -> bool {
+        matches!(self, Self::Guided)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Guided => "guided",
+            Self::Lean => "lean",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "guided" => Some(Self::Guided),
+            "lean" => Some(Self::Lean),
+            _ => None,
+        }
+    }
+}
+
 /// Exposed outer MCP tool surface (`split` 4-tool approval surface vs `unified` 3-tool YOLO surface).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,

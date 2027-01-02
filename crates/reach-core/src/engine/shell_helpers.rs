@@ -367,10 +367,38 @@ fn strip_ansi_sgr(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
 }
 
+pub(super) fn tail_utf8_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 pub(super) fn last_n_lines(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = lines[start..].join("\n");
+    if n == 0 || s.is_empty() {
+        return String::new();
+    }
+    let body = s
+        .strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return String::new();
+    }
+    let tail_start = memchr::memrchr_iter(b'\n', body.as_bytes())
+        .nth(n - 1)
+        .map_or(0, |idx| idx + 1);
+    let mut out = String::with_capacity(body.len().saturating_sub(tail_start) + 1);
+    for (idx, line) in body[tail_start..].lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
     if s.ends_with('\n') && !out.is_empty() {
         out.push('\n');
     }
@@ -638,5 +666,15 @@ mod tests {
     fn strip_ansi_preserves_multibyte_utf8() {
         let s = "héllo \x1b[32m世界\x1b[0m \x1b]8;;https://ex.com/🚀\x07日本語\x1b]8;;\x07!";
         assert_eq!(strip_ansi_sgr(s), "héllo 世界 日本語!");
+    }
+
+    #[test]
+    fn last_n_lines_normalizes_trailing_crlf_and_preserves_intraline_cr() {
+        assert_eq!(last_n_lines("a\r\nb\r\nc\r\n", 2), "b\nc\n");
+        assert_eq!(last_n_lines("\r\n", 1), "");
+        assert_eq!(
+            last_n_lines("Running...\rtest result: ok\r\n", 1),
+            "Running...\rtest result: ok\n"
+        );
     }
 }

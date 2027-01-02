@@ -162,6 +162,7 @@ impl PrincipalBuilder {
                 client_default_max_output_tokens: None,
                 client_max_output_tokens_cap: None,
                 client_kind: crate::types::CodingAgentKind::Generic,
+                ..Default::default()
             },
         }
     }

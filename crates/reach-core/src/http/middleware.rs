@@ -13,10 +13,12 @@ use std::{
 };
 
 use super::overrides::{
-    RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestMaxOutputTokens,
-    RequestPromptMode, RequestToolSurface, extract_request_call_limit_ms,
-    extract_request_context_tokens, extract_request_default_cwd, extract_request_max_output_tokens,
-    extract_request_prompt_mode, extract_request_tool_surface,
+    RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestDialect,
+    RequestMaxOutputTokens, RequestMcpSessionId, RequestPromptMode, RequestPromptStyle,
+    RequestToolSurface, extract_request_call_limit_ms, extract_request_context_tokens,
+    extract_request_default_cwd, extract_request_dialect, extract_request_max_output_tokens,
+    extract_request_mcp_session_id, extract_request_prompt_mode, extract_request_prompt_style,
+    extract_request_tool_surface,
 };
 
 /// RFC 7235 authentication schemes are case-insensitive.
@@ -552,6 +554,18 @@ pub(super) async fn authenticate(
         Ok(toks) => toks,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let req_dialect = match extract_request_dialect(request.headers(), request.uri()) {
+        Ok(dialect) => dialect,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
+    let req_prompt_style = match extract_request_prompt_style(request.headers(), request.uri()) {
+        Ok(style) => style,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
+    let req_mcp_session_id = match extract_request_mcp_session_id(request.headers()) {
+        Ok(sid) => sid,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
     let effective_mode = guard.config.resolve_prompt_mode(req_mode, p.prompt_mode);
     let path = request.uri().path();
     let is_mcp_path = path == "/mcp" || path.starts_with("/mcp/");
@@ -576,6 +590,13 @@ pub(super) async fn authenticate(
     request
         .extensions_mut()
         .insert(RequestCallLimitMs(req_call_limit_ms));
+    request.extensions_mut().insert(RequestDialect(req_dialect));
+    request
+        .extensions_mut()
+        .insert(RequestPromptStyle(req_prompt_style));
+    request
+        .extensions_mut()
+        .insert(RequestMcpSessionId(req_mcp_session_id));
     request.extensions_mut().insert(p);
     let mut response = next.run(request).await;
     if close_h1_mcp {

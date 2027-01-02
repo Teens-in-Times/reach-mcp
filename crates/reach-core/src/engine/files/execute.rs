@@ -127,15 +127,29 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
     if !suppress_recovery_flag {
         tracked.recovery.store(true, Ordering::Release);
     }
-    let mut out_receipt = committed.receipt.clone();
-    if !can_read {
-        scrub_write_only_receipt(&mut out_receipt, work, false);
-    }
-    let output = TaskOutput::Files(out_receipt);
     sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
     if let Some(ws) = snapshots.workspace_cache() {
         invalidate_workspace_after_commit(&ws, work, &changes, &committed.receipt);
     }
+    let mut out_receipt = committed.receipt.clone();
+    if can_read
+        && committed.receipt.success
+        && committed.recording_error.is_none()
+        && matches!(work, Work::Mutation(Mutation::Edit(_)))
+    {
+        let _ = super::impact::populate_edit_impact_hints(
+            &mut out_receipt,
+            &changes,
+            cwd,
+            policy,
+            owner,
+            snapshots,
+        );
+    }
+    if !can_read {
+        scrub_write_only_receipt(&mut out_receipt, work, false);
+    }
+    let output = TaskOutput::Files(out_receipt);
     if committed.receipt.success
         && let Work::Recover { group_ids, .. } = work
     {

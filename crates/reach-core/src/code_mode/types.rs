@@ -207,7 +207,7 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// `c_*`/`p_*` ID (omit to list).
+    /// Cell (`c_*`) or proc (`p_*`) ID (omit to list).
     #[serde(default, alias = "cell_id", alias = "proc_id", alias = "session_id")]
     pub id: Option<String>,
     /// Wait ms (<=300000).
@@ -245,6 +245,17 @@ pub struct CellOutput {
 impl CellOutput {
     /// Render the concise text header + collected text output, plus separate native image items.
     pub fn render(&self) -> (String, Vec<(String, String)>) {
+        self.render_for_dialect(crate::operation::dialect::DialectKind::Canonical)
+    }
+
+    /// Dialect-aware variant of [`Self::render`] that interpolates the active `Wait`/`Cancel` handle parameter name.
+    pub fn render_for_dialect(
+        &self,
+        dialect: crate::operation::dialect::DialectKind,
+    ) -> (String, Vec<(String, String)>) {
+        let overlay = dialect.overlay();
+        let wait_id = overlay.outer_param(crate::operation::dialect::OuterToolKind::Wait, "id");
+        let cancel_id = overlay.outer_param(crate::operation::dialect::OuterToolKind::Cancel, "id");
         let header = if self.already_finished {
             format!(
                 "Cell {} already finished (already_finished: true, status: {:?})",
@@ -253,7 +264,7 @@ impl CellOutput {
         } else {
             match self.status {
                 CellStatus::Yielded => format!(
-                    "Script running with id {}. Call Wait({{ id: \"{}\" }}) or Cancel({{ id: \"{}\" }}).",
+                    "Script running with id {}. Call Wait({{ {wait_id}: \"{}\" }}) or Cancel({{ {cancel_id}: \"{}\" }}).",
                     self.cell_id, self.cell_id, self.cell_id
                 ),
                 CellStatus::Completed => "Script succeeded".to_string(),

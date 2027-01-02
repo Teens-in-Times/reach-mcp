@@ -296,7 +296,7 @@ impl Hand {
     }
 
     pub async fn execute_for(&self, p: &Principal, name: &str, args: Value) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)
+        let (op, stats) = Operation::decode_for_principal(p, name, args)
             .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
         self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation(p, op).await
@@ -312,7 +312,7 @@ impl Hand {
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
     ) -> Result<Reply> {
-        let (op, stats) = Operation::decode_with_stats(name, args)
+        let (op, stats) = Operation::decode_for_principal(p, name, args)
             .inspect_err(|e| self.record_decode_failure(p.client_kind, name, e))?;
         self.record_normalize_stats(p.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
@@ -334,9 +334,10 @@ impl Hand {
         call: crate::code_mode::CancellableRawCall<'_>,
     ) -> Result<Reply> {
         let (op, stats) =
-            Operation::decode_str_with_stats(call.name, call.args_json).inspect_err(|e| {
-                self.record_decode_failure(call.principal.client_kind, call.name, e)
-            })?;
+            Operation::decode_str_for_principal(call.principal, call.name, call.args_json)
+                .inspect_err(|e| {
+                    self.record_decode_failure(call.principal.client_kind, call.name, e)
+                })?;
         self.record_normalize_stats(call.principal.client_kind, op.name(), stats);
         self.execute_operation_inner(DispatchRequest {
             principal: call.principal,
@@ -462,7 +463,11 @@ impl Hand {
         };
 
         let raw_backup = raw_val.clone();
-        let (norm_val, stats) = match crate::normalize::normalize_args_with_stats(k, raw_val) {
+        let (norm_val, stats) = match crate::normalize::normalize_args_with_stats_for_dialect(
+            k,
+            call.principal.dialect,
+            raw_val,
+        ) {
             Ok(pair) => pair,
             Err(err) => {
                 self.record_decode_failure(call.principal.client_kind, call.name, &err);
@@ -510,52 +515,54 @@ impl Hand {
         };
 
         let norm_snapshot = norm_val.clone();
-        let op = match Operation::decode_pre_normalized(k, norm_val) {
-            Ok(op) => op,
-            Err(err) => {
-                self.record_decode_failure(call.principal.client_kind, call.name, &err);
-                let meta = sanitize_inner_op_meta(
-                    Some(k),
-                    positional,
-                    Some(&norm_snapshot),
-                    &stats.rewritten_keys,
-                    &stats.clamped_keys,
-                    Some(&err.message),
-                    self.config.shell,
-                );
-                let (cat, sub, tip) = classify_structured_failure(
-                    Some(k),
-                    err.code,
-                    &err.message,
-                    &err.recovery,
-                    false,
-                );
-                let row = TelemetryOpCallInsert {
-                    ts_ms,
-                    op_name: meta.op_name,
-                    call_form: meta.call_form,
-                    keys_json: meta.keys_json,
-                    aliases_json: meta.aliases_json,
-                    unknown_keys_json: meta.unknown_keys_json,
-                    clamps_json: meta.clamps_json,
-                    shell_flavor: meta.shell_flavor,
-                    compact_mode: meta.compact_mode,
-                    dur_ms: started.elapsed().as_millis() as u64,
-                    ok: false,
-                    err_cat: Some(cat),
-                    err_sub: Some(sub),
-                };
-                return (
-                    Err(err),
-                    crate::code_mode::InnerCallV2Outcome {
-                        op_pascal,
-                        op_call: Some(row),
-                        shell_saved_bytes: 0,
-                        tip_emitted: tip,
-                    },
-                );
-            }
-        };
+        let op =
+            match Operation::decode_pre_normalized_for_dialect(k, call.principal.dialect, norm_val)
+            {
+                Ok(op) => op,
+                Err(err) => {
+                    self.record_decode_failure(call.principal.client_kind, call.name, &err);
+                    let meta = sanitize_inner_op_meta(
+                        Some(k),
+                        positional,
+                        Some(&norm_snapshot),
+                        &stats.rewritten_keys,
+                        &stats.clamped_keys,
+                        Some(&err.message),
+                        self.config.shell,
+                    );
+                    let (cat, sub, tip) = classify_structured_failure(
+                        Some(k),
+                        err.code,
+                        &err.message,
+                        &err.recovery,
+                        false,
+                    );
+                    let row = TelemetryOpCallInsert {
+                        ts_ms,
+                        op_name: meta.op_name,
+                        call_form: meta.call_form,
+                        keys_json: meta.keys_json,
+                        aliases_json: meta.aliases_json,
+                        unknown_keys_json: meta.unknown_keys_json,
+                        clamps_json: meta.clamps_json,
+                        shell_flavor: meta.shell_flavor,
+                        compact_mode: meta.compact_mode,
+                        dur_ms: started.elapsed().as_millis() as u64,
+                        ok: false,
+                        err_cat: Some(cat),
+                        err_sub: Some(sub),
+                    };
+                    return (
+                        Err(err),
+                        crate::code_mode::InnerCallV2Outcome {
+                            op_pascal,
+                            op_call: Some(row),
+                            shell_saved_bytes: 0,
+                            tip_emitted: tip,
+                        },
+                    );
+                }
+            };
 
         let meta = sanitize_inner_op_meta(
             Some(k),

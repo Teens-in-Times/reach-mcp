@@ -610,6 +610,120 @@ enum ParsedGatewayRequest {
     BadRequest(String),
 }
 
+fn parse_canonical_fleet_dialect_token(raw: &str, allow_http_ows: bool) -> Option<&'static str> {
+    if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return None;
+    }
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        raw
+    };
+    match token.to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "canonical" => Some("canonical"),
+        "claude_code" => Some("claude_code"),
+        "codex" => Some("codex"),
+        "antigravity" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+fn parse_canonical_fleet_prompt_style_token(
+    raw: &str,
+    allow_http_ows: bool,
+) -> Option<&'static str> {
+    if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return None;
+    }
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        raw
+    };
+    match token.to_ascii_lowercase().as_str() {
+        "guided" => Some("guided"),
+        "lean" => Some("lean"),
+        _ => None,
+    }
+}
+
+fn percent_decode_ascii_query_token(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push((hex(hi)? << 4) | hex(lo)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_fleet_override_query(
+    query: &str,
+) -> std::result::Result<(Option<&'static str>, Option<&'static str>), &'static str> {
+    let mut dialect: Option<&'static str> = None;
+    let mut style: Option<&'static str> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(decoded_k) = percent_decode_ascii_query_token(k) else {
+            return Err("invalid percent-encoding in /fleet/mcp query parameter name");
+        };
+        if decoded_k != decoded_k.trim()
+            && (decoded_k.trim().eq_ignore_ascii_case("dialect")
+                || decoded_k.trim().eq_ignore_ascii_case("prompt_style"))
+        {
+            return Err("whitespace-padded override query parameter name on /fleet/mcp");
+        }
+        if decoded_k.eq_ignore_ascii_case("dialect") {
+            if dialect.is_some() {
+                return Err("duplicate dialect query parameter on /fleet/mcp");
+            }
+            let Some(decoded_v) = percent_decode_ascii_query_token(v) else {
+                return Err("invalid dialect query parameter on /fleet/mcp");
+            };
+            let Some(parsed) = parse_canonical_fleet_dialect_token(&decoded_v, false) else {
+                return Err(
+                    "invalid dialect query parameter on /fleet/mcp; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'",
+                );
+            };
+            dialect = Some(parsed);
+        } else if decoded_k.eq_ignore_ascii_case("prompt_style") {
+            if style.is_some() {
+                return Err("duplicate prompt_style query parameter on /fleet/mcp");
+            }
+            let Some(decoded_v) = percent_decode_ascii_query_token(v) else {
+                return Err("invalid prompt_style query parameter on /fleet/mcp");
+            };
+            let Some(parsed) = parse_canonical_fleet_prompt_style_token(&decoded_v, false) else {
+                return Err(
+                    "invalid prompt_style query parameter on /fleet/mcp; expected 'guided' or 'lean'",
+                );
+            };
+            style = Some(parsed);
+        }
+    }
+    Ok((dialect, style))
+}
+
 fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
     let Ok(head_str) = std::str::from_utf8(head_bytes) else {
         return ParsedGatewayRequest::BadRequest("non-UTF-8 HTTP request head".to_owned());
@@ -855,10 +969,48 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
         let mut forward_headers = Vec::new();
         let mut mcp_session_id: Option<String> = None;
         let mut user_agent: Option<String> = None;
+        let mut header_dialect: Option<&'static str> = None;
+        let mut header_prompt_style: Option<&'static str> = None;
+        let mut seen_other_x_reach = std::collections::HashSet::<String>::new();
         for (lower, line) in &raw_headers {
             // `/fleet/mcp` owns its outer tool surface (`fleet.surface`), so strip client
             // `X-Reach-Surface` overrides to prevent desyncing Split/Unified enforcement.
-            if matches!(
+            if lower == "x-reach-dialect" {
+                if header_dialect.is_some() {
+                    return ParsedGatewayRequest::BadRequest(
+                        "duplicate X-Reach-Dialect header".to_owned(),
+                    );
+                }
+                let Some((_, val)) = line.split_once(':') else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "malformed HTTP header line".to_owned(),
+                    );
+                };
+                let Some(canonical) = parse_canonical_fleet_dialect_token(val, true) else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid X-Reach-Dialect header; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'".to_owned(),
+                    );
+                };
+                header_dialect = Some(canonical);
+            } else if lower == "x-reach-prompt-style" {
+                if header_prompt_style.is_some() {
+                    return ParsedGatewayRequest::BadRequest(
+                        "duplicate X-Reach-Prompt-Style header".to_owned(),
+                    );
+                }
+                let Some((_, val)) = line.split_once(':') else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "malformed HTTP header line".to_owned(),
+                    );
+                };
+                let Some(canonical) = parse_canonical_fleet_prompt_style_token(val, true) else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid X-Reach-Prompt-Style header; expected 'guided' or 'lean'"
+                            .to_owned(),
+                    );
+                };
+                header_prompt_style = Some(canonical);
+            } else if matches!(
                 lower.as_str(),
                 "x-reach-mode"
                     | "x-reach-cwd"
@@ -866,15 +1018,46 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                     | "x-reach-call-limit-ms"
             ) && let Some((name, val)) = line.split_once(':')
             {
-                forward_headers.push((name.trim().to_owned(), val.trim().to_owned()));
-            } else if lower == "mcp-session-id"
-                && mcp_session_id.is_none()
-                && let Some((_, val)) = line.split_once(':')
-            {
-                let v = val.trim();
-                if !v.is_empty() && v.len() <= 256 && v.bytes().all(|b| b > 0x20 && b < 0x7f) {
-                    mcp_session_id = Some(v.to_owned());
+                if !seen_other_x_reach.insert(lower.clone()) {
+                    return ParsedGatewayRequest::BadRequest(format!(
+                        "duplicate {} header",
+                        name.trim()
+                    ));
                 }
+                if val.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid control character in forwarded X-Reach-* header".to_owned(),
+                    );
+                }
+                let v = val.trim_matches(' ');
+                if !connection_nominated.contains(lower.as_str()) {
+                    forward_headers.push((name.trim().to_owned(), v.to_owned()));
+                }
+            } else if lower == "mcp-session-id" {
+                if mcp_session_id.is_some() {
+                    return ParsedGatewayRequest::BadRequest(
+                        "duplicate Mcp-Session-Id header".to_owned(),
+                    );
+                }
+                let Some((_, val)) = line.split_once(':') else {
+                    return ParsedGatewayRequest::BadRequest(
+                        "malformed HTTP header line".to_owned(),
+                    );
+                };
+                if val.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid Mcp-Session-Id header; expected visible ASCII (1..=256 bytes)"
+                            .to_owned(),
+                    );
+                }
+                let v = val.trim_matches(' ');
+                if v.is_empty() || v.len() > 256 || !v.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                    return ParsedGatewayRequest::BadRequest(
+                        "invalid Mcp-Session-Id header; expected visible ASCII (1..=256 bytes)"
+                            .to_owned(),
+                    );
+                }
+                mcp_session_id = Some(v.to_owned());
             } else if lower == "user-agent"
                 && user_agent.is_none()
                 && let Some((_, val)) = line.split_once(':')
@@ -884,6 +1067,53 @@ fn parse_and_rewrite_request_head(head_bytes: &[u8]) -> ParsedGatewayRequest {
                     user_agent = Some(v.to_owned());
                 }
             }
+        }
+        let mut query_dialect: Option<&'static str> = None;
+        let mut query_prompt_style: Option<&'static str> = None;
+        if let Some(q) = query {
+            match parse_fleet_override_query(q) {
+                Ok((q_dialect, q_style)) => {
+                    if let Some(qd) = q_dialect {
+                        if let Some(hd) = header_dialect
+                            && hd != qd
+                        {
+                            return ParsedGatewayRequest::BadRequest(
+                                "conflicting X-Reach-Dialect header and dialect query parameter"
+                                    .to_owned(),
+                            );
+                        }
+                        query_dialect = Some(qd);
+                    }
+                    if let Some(qs) = q_style {
+                        if let Some(hs) = header_prompt_style
+                            && hs != qs
+                        {
+                            return ParsedGatewayRequest::BadRequest(
+                                "conflicting X-Reach-Prompt-Style header and prompt_style query parameter"
+                                    .to_owned(),
+                            );
+                        }
+                        query_prompt_style = Some(qs);
+                    }
+                }
+                Err(msg) => return ParsedGatewayRequest::BadRequest(msg.to_owned()),
+            }
+        }
+        let effective_dialect = query_dialect.or_else(|| {
+            (!connection_nominated.contains("x-reach-dialect"))
+                .then_some(header_dialect)
+                .flatten()
+        });
+        let effective_prompt_style = query_prompt_style.or_else(|| {
+            (!connection_nominated.contains("x-reach-prompt-style"))
+                .then_some(header_prompt_style)
+                .flatten()
+        });
+        if let Some(d) = effective_dialect {
+            forward_headers.push(("X-Reach-Dialect".to_owned(), d.to_owned()));
+        }
+        if let Some(s) = effective_prompt_style {
+            forward_headers.push(("X-Reach-Prompt-Style".to_owned(), s.to_owned()));
         }
         return ParsedGatewayRequest::Fleet(FleetHttpRequest {
             method: method.to_owned(),
@@ -2256,5 +2486,78 @@ Content-Length: 2\r\n\r\n";
         gw_stop.cancel();
         let _ = gw_task.await;
         let _ = broken_task.await;
+    }
+
+    #[test]
+    fn fleet_gateway_validates_dialect_and_prompt_style_headers() {
+        // 1. Valid closed-enum headers (case-insensitive) normalize cleanly into forward_headers.
+        let ok_raw = b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nX-Reach-Dialect: CoDeX\r\nX-Reach-Prompt-Style: LEAN\r\nContent-Length: 2\r\n\r\n";
+        match parse_and_rewrite_request_head(ok_raw) {
+            ParsedGatewayRequest::Fleet(req) => {
+                assert!(
+                    req.forward_headers
+                        .contains(&("X-Reach-Dialect".to_owned(), "codex".to_owned())),
+                    "{:?}",
+                    req.forward_headers
+                );
+                assert!(
+                    req.forward_headers
+                        .contains(&("X-Reach-Prompt-Style".to_owned(), "lean".to_owned())),
+                    "{:?}",
+                    req.forward_headers
+                );
+            }
+            other => panic!("expected Fleet, got {other:?}"),
+        }
+
+        // 2. Invalid enum values, control chars (tab/CR/LF/NUL/DEL), and duplicate/conflicting headers or query params return BadRequest (HTTP 400).
+        let bad_cases: &[&[u8]] = &[
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: cursor_magic\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Prompt-Style: auto\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\t\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\nInjected: 1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\rInjected: 1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\x7f\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\r\nX-Reach-Dialect: claude_code\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\r\nX-Reach-Dialect: codex\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Prompt-Style: guided\r\nX-Reach-Prompt-Style: lean\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp?dialect=codex HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: claude_code\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp?dialect=codex%0d%0aX-Test:1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\x00\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: \r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Dialect: codex\x80\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp?dialect=codex&dialect=claude_code HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp?%20dialect=codex HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp?dialect=%20codex HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Mode: code\r\nX-Reach-Mode: remote\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Reach-Mode: \tremote\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: sess-a\r\nMcp-Session-Id: sess-b\r\nContent-Length: 2\r\n\r\n",
+            b"POST /fleet/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: bad id\r\nContent-Length: 2\r\n\r\n",
+        ];
+        for (idx, raw) in bad_cases.iter().enumerate() {
+            assert!(
+                matches!(
+                    parse_and_rewrite_request_head(raw),
+                    ParsedGatewayRequest::BadRequest(_)
+                ),
+                "bad case #{idx} should fail closed with 400 BadRequest"
+            );
+        }
+
+        // 3. `Connection: x-reach-dialect` strips only hop-by-hop header, preserving explicit URL `?dialect=codex`.
+        let query_with_conn = b"POST /fleet/mcp?dialect=codex HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: x-reach-dialect\r\nContent-Length: 2\r\n\r\n";
+        match parse_and_rewrite_request_head(query_with_conn) {
+            ParsedGatewayRequest::Fleet(req) => {
+                assert!(
+                    req.forward_headers
+                        .contains(&("X-Reach-Dialect".to_owned(), "codex".to_owned())),
+                    "{:?}",
+                    req.forward_headers
+                );
+            }
+            other => {
+                panic!("expected Fleet for query override with Connection header, got {other:?}")
+            }
+        }
     }
 }

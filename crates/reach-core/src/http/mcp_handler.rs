@@ -1,9 +1,10 @@
-use super::client_profiles::{ClientProfile, ClientProfileStore};
+use super::client_profiles::{ClientProfile, ClientProfileStore, SessionDialectMap};
 use super::deadline::HostDeadlinePolicy;
 use super::outer_op::OuterV2Capture;
 use super::overrides::{
-    CodingAgentKind, RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd,
-    RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface, detect_agent_profile,
+    CodingAgentKind, RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestDialect,
+    RequestMaxOutputTokens, RequestMcpSessionId, RequestPromptMode, RequestPromptStyle,
+    RequestToolSurface, detect_agent_profile,
 };
 use super::progress::{ProgressStageSlot, spawn_progress_keepalive};
 use crate::{auth::Principal, catalog, engine::Hand};
@@ -15,14 +16,80 @@ use std::{borrow::Cow, sync::Arc, time::Instant};
 pub(super) struct McpServer {
     hand: Hand,
     client_profiles: ClientProfileStore,
+    session_dialects: SessionDialectMap,
 }
 
 impl McpServer {
-    pub(super) fn new(hand: Hand, client_profiles: ClientProfileStore) -> Self {
+    pub(super) fn new(
+        hand: Hand,
+        client_profiles: ClientProfileStore,
+        session_dialects: SessionDialectMap,
+    ) -> Self {
         Self {
             hand,
             client_profiles,
+            session_dialects,
         }
+    }
+
+    fn apply_resolved_dialect_and_style(
+        &self,
+        p: &mut Principal,
+        auto_dialect: crate::operation::DialectKind,
+    ) {
+        let setting = self
+            .hand
+            .config
+            .resolve_dialect_setting(p.request_dialect, p.configured_dialect);
+        p.dialect = setting.as_explicit_kind().unwrap_or(auto_dialect);
+        p.prompt_style = self
+            .hand
+            .config
+            .resolve_prompt_style(p.request_prompt_style, p.configured_prompt_style);
+    }
+
+    fn hydrate_request_context(&self, p: &mut Principal, ctx: &RequestContext<RoleServer>) -> bool {
+        if let Some(sid) = request_mcp_session_id(ctx) {
+            if let Some(locked) = self.session_dialects.get_and_touch(&p.credential_id, sid) {
+                let is_antigravity = if let Some(agent) = locked.agent {
+                    p.client_kind = agent.kind;
+                    p.client_default_max_output_tokens = agent.default_max_output_tokens;
+                    p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+                    agent.is_antigravity
+                } else {
+                    self.hydrate_client_profile(p, ctx)
+                };
+                self.apply_resolved_dialect_and_style(p, locked.dialect);
+                return is_antigravity;
+            }
+            let is_antigravity = self.hydrate_client_profile(p, ctx);
+            let auto_dialect = crate::operation::DialectKind::from_agent(p.client_kind);
+            let resolved_agent = super::overrides::AgentTruncProfile {
+                kind: p.client_kind,
+                default_max_output_tokens: p.client_default_max_output_tokens,
+                per_call_cap_tokens: p.client_max_output_tokens_cap,
+                is_antigravity,
+            };
+            let locked = self.session_dialects.insert_if_absent(
+                &p.credential_id,
+                sid,
+                auto_dialect,
+                Some(resolved_agent),
+            );
+            if let Some(agent) = locked.agent {
+                p.client_kind = agent.kind;
+                p.client_default_max_output_tokens = agent.default_max_output_tokens;
+                p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
+                self.apply_resolved_dialect_and_style(p, locked.dialect);
+                return agent.is_antigravity;
+            }
+            self.apply_resolved_dialect_and_style(p, locked.dialect);
+            return is_antigravity;
+        }
+        let is_antigravity = self.hydrate_client_profile(p, ctx);
+        let auto_dialect = crate::operation::DialectKind::from_agent(p.client_kind);
+        self.apply_resolved_dialect_and_style(p, auto_dialect);
+        is_antigravity
     }
 
     /// Hydrate `p`'s coding-agent truncation profile for a request and return whether the
@@ -87,6 +154,21 @@ fn request_user_agent(ctx: &RequestContext<RoleServer>) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
+fn request_mcp_session_id(ctx: &RequestContext<RoleServer>) -> Option<&str> {
+    let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
+    if let Some(ext) = parts.extensions.get::<RequestMcpSessionId>() {
+        return ext.0.as_deref();
+    }
+    parts
+        .headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty() && v.len() <= 256 && v.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        })
+}
+
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let parts = ctx
         .extensions
@@ -125,6 +207,16 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
         .and_then(|t| t.0)
     {
         p.request_max_output_tokens = Some(req_tokens);
+    }
+    if let Some(req_dialect) = parts.extensions.get::<RequestDialect>().and_then(|d| d.0) {
+        p.request_dialect = Some(req_dialect);
+    }
+    if let Some(req_style) = parts
+        .extensions
+        .get::<RequestPromptStyle>()
+        .and_then(|s| s.0)
+    {
+        p.request_prompt_style = Some(req_style);
     }
     let ua = request_user_agent(ctx);
     if let Some(peer_info) = ctx.peer.peer_info() {
@@ -207,9 +299,37 @@ impl ServerHandler for McpServer {
         p.client_kind = agent.kind;
         p.client_default_max_output_tokens = agent.default_max_output_tokens;
         p.client_max_output_tokens_cap = agent.per_call_cap_tokens;
-        self.client_profiles
-            .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
-            .await;
+        let auto_dialect = crate::operation::DialectKind::from_agent(agent.kind);
+        let session_id = request_mcp_session_id(&ctx);
+        if let Some(sid) = session_id {
+            self.session_dialects
+                .lock_session(&p.credential_id, sid, auto_dialect, Some(agent));
+        }
+        self.apply_resolved_dialect_and_style(&mut p, auto_dialect);
+        let should_persist_profile = match self.client_profiles.get_and_touch(&p.credential_id) {
+            None => true,
+            Some(existing) => {
+                let existing_specific = existing
+                    .client_kind
+                    .filter(|k| *k != CodingAgentKind::Generic)
+                    .or_else(|| {
+                        existing
+                            .is_antigravity
+                            .then_some(CodingAgentKind::Antigravity)
+                    });
+                // Multi-client shared token with an explicit `Mcp-Session-Id`: this session is
+                // already isolated in `SessionDialectMap`, so preserve an existing specific
+                // persisted profile instead of clobbering sibling sessions sharing the token.
+                // In stateless HTTP mode (`session_id.is_none()`), `client_profiles` is the sole
+                // cross-request carrier and must reflect the latest `initialize`.
+                !(session_id.is_some() && existing_specific.is_some_and(|ek| ek != agent.kind))
+            }
+        };
+        if should_persist_profile {
+            self.client_profiles
+                .upsert_and_persist(p.credential_id.clone(), ClientProfile::from_agent(agent))
+                .await;
+        }
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
@@ -238,7 +358,7 @@ impl ServerHandler for McpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let mut p = principal(&ctx)?;
-        let _ = self.hydrate_client_profile(&mut p, &ctx);
+        let _ = self.hydrate_request_context(&mut p, &ctx);
         let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
             .hand
@@ -250,23 +370,29 @@ impl ServerHandler for McpServer {
             .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
         let host_label = (mode == crate::config::PromptMode::Remote)
             .then(|| self.hand.config.effective_host_label());
+        let rendered = catalog::exposed_catalog(
+            &p,
+            default_cwd.as_deref(),
+            self.hand.config.shell,
+            mode,
+            host_label.as_deref(),
+            surface,
+            self.hand.config.advanced.default_max_output_tokens,
+        );
+        if rendered.downgraded_to_lean {
+            self.hand.audit.telemetry().record_bound_clamps(1);
+        }
         // `rmcp` already defines `ListToolsResult.ttl_ms`, `cache_scope`, and
         // `ProtocolVersion::V_2026_07_28`, but we intentionally leave `ttl_ms` / `cache_scope`
         // as `None` until Reach advertises `ProtocolVersion::V_2026_07_28`.
         Ok(ListToolsResult {
-            tools: catalog::exposed_with_env_mode_surface_and_default_tokens(
-                &p,
-                default_cwd.as_deref(),
-                self.hand.config.shell,
-                mode,
-                host_label.as_deref(),
-                surface,
-                self.hand.config.advanced.default_max_output_tokens,
-            ),
+            tools: rendered.tools,
             ..Default::default()
         })
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        // `rmcp::ServerHandler::get_tool` has no `RequestContext`, so per-request dialect
+        // projection happens in `list_tools` and `call_tool` (which both receive `ctx`).
         catalog::code_mode_placeholders()
             .into_iter()
             .find(|t| t.name == name)
@@ -277,7 +403,7 @@ impl ServerHandler for McpServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let mut p = principal(&ctx)?;
-        let is_antigravity = self.hydrate_client_profile(&mut p, &ctx);
+        let is_antigravity = self.hydrate_request_context(&mut p, &ctx);
         let explicit_call_limit = ctx
             .extensions
             .get::<axum::http::request::Parts>()
@@ -552,7 +678,7 @@ impl ServerHandler for McpServer {
                     ts_ms: at_ms,
                     reach_version: env!("CARGO_PKG_VERSION").to_owned(),
                     git_sha: reach_git_sha_or_unknown().to_owned(),
-                    profile_tag: format_profile_tag(surface),
+                    profile_tag: format_profile_tag(surface, p.prompt_style, p.dialect),
                     sess_hash: turn.sess_hash,
                     turn_idx: turn.turn_idx,
                     agent_kind: p.client_kind,

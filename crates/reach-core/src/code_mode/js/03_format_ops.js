@@ -275,6 +275,8 @@
           if (typeof fDiff === "string" && fDiff.length > 0) pushNull(parts, fDiff);
           const fSeam = own(f, "seam_preview");
           if (typeof fSeam === "string" && fSeam.length > 0) pushNull(parts, fSeam);
+          const fImpact = own(f, "impact_hint");
+          if (typeof fImpact === "string" && fImpact.length > 0) pushNull(parts, `[impact] ${fImpact}`);
           if (own(f, "diff_truncated") === true) pushNull(parts, "[diff truncated]");
           const fErrMsg = own(own(f, "error"), "message");
           if (typeof fErrMsg === "string" && fErrMsg.length > 0) {

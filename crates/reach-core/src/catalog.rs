@@ -2,41 +2,114 @@
 
 const CANCEL_DESCRIPTION: &str = "Stop running cell (c_*) or close proc/PTY (p_*).";
 
+pub use crate::code_mode::format_display_cwd;
 pub use crate::operation::{outer_typed_tool, typed_tool};
 pub use crate::types::format_mode_tag;
 use crate::{
     auth::Principal,
-    code_mode::{self, ExecArgs, ToolSpecEntry, WaitArgs},
-    operation::{CancelArgs, Operation, OperationKind},
+    code_mode::{self, DISPLAY_CWD_MAX_BYTES, ExecArgs, ToolSpecEntry, WaitArgs},
+    operation::{
+        CancelArgs, Operation, OperationKind,
+        dialect::{DialectKind, OuterToolKind},
+    },
+    types::{PromptStyle, ToolSurface},
 };
 use rmcp::model::Tool;
 use serde_json::Value;
 use std::{fmt::Write, sync::LazyLock};
 
+pub const UNIFIED_PROMPT_BYTE_BUDGET: usize = 7_000;
+pub const SPLIT_PROMPT_BYTE_BUDGET: usize = 8_000;
+
+pub const fn prompt_byte_budget(surface: ToolSurface) -> usize {
+    match surface {
+        ToolSurface::Unified => UNIFIED_PROMPT_BYTE_BUDGET,
+        ToolSurface::Split => SPLIT_PROMPT_BYTE_BUDGET,
+    }
+}
+
+/// Rendered outer tool catalog along with the effective [`PromptStyle`] (after runtime budget guard).
+pub struct ExposedCatalog {
+    pub tools: Vec<Tool>,
+    pub effective_style: PromptStyle,
+    pub downgraded_to_lean: bool,
+}
+
+const fn dialect_index(dialect: DialectKind) -> usize {
+    match dialect {
+        DialectKind::Canonical => 0,
+        DialectKind::ClaudeCode => 1,
+        DialectKind::Codex => 2,
+        DialectKind::Antigravity => 3,
+    }
+}
+
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(Operation::definitions);
-static ALL_SPECS: LazyLock<Vec<ToolSpecEntry>> =
-    LazyLock::new(|| code_mode::schema::build_specs(&TOOLS));
+static SPECS_BY_DIALECT: LazyLock<[Vec<ToolSpecEntry>; 4]> = LazyLock::new(|| {
+    [
+        code_mode::schema::build_specs_for_dialect(&TOOLS, DialectKind::Canonical),
+        code_mode::schema::build_specs_for_dialect(&TOOLS, DialectKind::ClaudeCode),
+        code_mode::schema::build_specs_for_dialect(&TOOLS, DialectKind::Codex),
+        code_mode::schema::build_specs_for_dialect(&TOOLS, DialectKind::Antigravity),
+    ]
+});
 
 pub fn tools() -> Vec<Tool> {
     TOOLS.clone()
 }
 
-pub(crate) fn spec_by_name(name: &str) -> Option<&'static ToolSpecEntry> {
-    ALL_SPECS.iter().find(|s| s.op_name == name)
+pub(crate) fn spec_by_name_for_dialect(
+    name: &str,
+    dialect: DialectKind,
+) -> Option<&'static ToolSpecEntry> {
+    SPECS_BY_DIALECT[dialect_index(dialect)]
+        .iter()
+        .find(|s| s.op_name == name)
 }
 
 pub(crate) fn has_mutating_scope(p: &Principal) -> bool {
-    ALL_SPECS
+    SPECS_BY_DIALECT[0]
         .iter()
         .any(|s| !s.read_only && p.allows(&s.op_name))
 }
 
 fn specs_for(p: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
-    ALL_SPECS
+    SPECS_BY_DIALECT[dialect_index(p.dialect)]
         .iter()
         .filter(|s| p.allows(&s.op_name) && (!read_only || s.read_only))
         .cloned()
         .collect()
+}
+
+pub fn project_outer_tool_schema(tool: &mut Tool, dialect: DialectKind) {
+    let Some(outer_kind) = OuterToolKind::from_name(&tool.name) else {
+        return;
+    };
+    let overlay = dialect.overlay();
+    if overlay.rules.is_empty() {
+        return;
+    }
+    let schema_map = std::sync::Arc::make_mut(&mut tool.input_schema);
+    if let Some(Value::Object(props)) = schema_map.get_mut("properties") {
+        let mut next = serde_json::Map::with_capacity(props.len());
+        for (k, v) in std::mem::take(props) {
+            let mapped = overlay
+                .outer_native_for(outer_kind, &k)
+                .map(str::to_owned)
+                .unwrap_or(k);
+            next.insert(mapped, v);
+        }
+        *props = next;
+    }
+    if let Some(Value::Array(req)) = schema_map.get_mut("required") {
+        for item in req.iter_mut() {
+            if let Value::String(s) = item
+                && let Some(native) = overlay.outer_native_for(outer_kind, s)
+            {
+                *s = native.to_owned();
+            }
+        }
+    }
 }
 
 static CODE_MODE_PLACEHOLDERS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
@@ -58,8 +131,19 @@ pub fn code_mode_placeholders() -> Vec<Tool> {
     CODE_MODE_PLACEHOLDERS.clone()
 }
 
+pub fn code_mode_placeholders_for_dialect(dialect: DialectKind) -> Vec<Tool> {
+    let mut list = CODE_MODE_PLACEHOLDERS.clone();
+    for t in &mut list {
+        if t.name == "Wait" {
+            t.description = Some(code_mode::render_wait_description_for_dialect(dialect).into());
+        }
+        project_outer_tool_schema(t, dialect);
+    }
+    list
+}
+
 fn has_readonly_scope(p: &Principal) -> bool {
-    ALL_SPECS
+    SPECS_BY_DIALECT[0]
         .iter()
         .any(|s| s.read_only && p.allows(&s.op_name))
 }
@@ -83,14 +167,7 @@ pub fn exposed_with_env_and_mode(
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
 ) -> Vec<Tool> {
-    exposed_with_env_mode_and_surface(
-        p,
-        default_cwd,
-        shell,
-        mode,
-        host_label,
-        crate::types::ToolSurface::Split,
-    )
+    exposed_with_env_mode_and_surface(p, default_cwd, shell, mode, host_label, ToolSurface::Split)
 }
 
 fn annotate_max_output_tokens_schema(tool: &mut Tool, p: &Principal, server_default: usize) {
@@ -113,7 +190,7 @@ pub fn exposed_with_env_mode_and_surface(
     shell: crate::ShellKind,
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
-    surface: crate::types::ToolSurface,
+    surface: ToolSurface,
 ) -> Vec<Tool> {
     exposed_with_env_mode_surface_and_default_tokens(
         p,
@@ -126,25 +203,27 @@ pub fn exposed_with_env_mode_and_surface(
     )
 }
 
-pub fn exposed_with_env_mode_surface_and_default_tokens(
+#[allow(clippy::too_many_arguments)]
+fn build_exposed_for_style(
     p: &Principal,
     default_cwd: Option<&std::path::Path>,
     shell: crate::ShellKind,
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
-    surface: crate::types::ToolSurface,
+    surface: ToolSurface,
     default_max_output_tokens: usize,
+    style: PromptStyle,
 ) -> Vec<Tool> {
     let mut out = Vec::new();
     let has_code_mode = match surface {
-        crate::types::ToolSurface::Split => {
+        ToolSurface::Split => {
             let ro_specs = specs_for(p, true);
             let has_explore = !ro_specs.is_empty();
             let has_exec = has_mutating_scope(p);
             if has_explore {
                 out.push(outer_typed_tool::<ExecArgs>(
                     "Explore",
-                    &code_mode::render_tool_description_with_env_and_mode(
+                    &code_mode::render_tool_description_with_options(
                         "Explore",
                         &ro_specs,
                         true,
@@ -152,6 +231,9 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
                         shell,
                         mode,
                         host_label,
+                        p.dialect,
+                        style,
+                        true,
                     ),
                     true,
                     false,
@@ -162,7 +244,7 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
                 let open_world = p.allows(OperationKind::Shell.as_str())
                     || p.allows(OperationKind::ProcOpen.as_str());
                 let exec_desc = if ro_specs.is_empty() {
-                    code_mode::render_tool_description_with_env_and_mode(
+                    code_mode::render_tool_description_with_options(
                         "Exec",
                         &rw_specs,
                         false,
@@ -170,10 +252,15 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
                         shell,
                         mode,
                         host_label,
+                        p.dialect,
+                        style,
+                        true,
                     )
                 } else {
                     let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
-                    code_mode::render_exec_incremental_description(&rw_only, &ro_specs, shell)
+                    code_mode::render_exec_incremental_description_with_style(
+                        &rw_only, &ro_specs, shell, p.dialect, style,
+                    )
                 };
                 out.push(outer_typed_tool::<ExecArgs>(
                     "Exec", &exec_desc, false, open_world,
@@ -181,7 +268,7 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
             }
             has_explore || has_exec
         }
-        crate::types::ToolSurface::Unified => {
+        ToolSurface::Unified => {
             let all_specs = specs_for(p, false);
             let has_any = !all_specs.is_empty();
             if has_any {
@@ -190,7 +277,7 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
                 let open_world = has_rw
                     && (p.allows(OperationKind::Shell.as_str())
                         || p.allows(OperationKind::ProcOpen.as_str()));
-                let exec_desc = code_mode::render_tool_description_with_env_and_mode(
+                let exec_desc = code_mode::render_tool_description_with_options(
                     "Exec",
                     &all_specs,
                     read_only,
@@ -198,6 +285,9 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
                     shell,
                     mode,
                     host_label,
+                    p.dialect,
+                    style,
+                    false,
                 );
                 out.push(outer_typed_tool::<ExecArgs>(
                     "Exec", &exec_desc, read_only, open_world,
@@ -210,7 +300,7 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
     if has_code_mode {
         out.push(outer_typed_tool::<WaitArgs>(
             "Wait",
-            &code_mode::render_wait_description_for_surface(surface),
+            &code_mode::render_wait_description_for_dialect(p.dialect),
             true,
             false,
         ));
@@ -223,26 +313,124 @@ pub fn exposed_with_env_mode_surface_and_default_tokens(
     }
     for tool in &mut out {
         annotate_max_output_tokens_schema(tool, p, default_max_output_tokens);
+        project_outer_tool_schema(tool, p.dialect);
     }
     out
 }
 
+/// Build the outer MCP catalog for `p`, automatically downgrading `PromptStyle::Guided`
+/// to `PromptStyle::Lean` if total serialized bytes (`guide + tools`) exceed the surface budget.
+pub fn exposed_catalog(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    surface: ToolSurface,
+    default_max_output_tokens: usize,
+) -> ExposedCatalog {
+    exposed_catalog_with_budget(
+        p,
+        default_cwd,
+        shell,
+        mode,
+        host_label,
+        surface,
+        default_max_output_tokens,
+        prompt_byte_budget(surface),
+    )
+}
+
+/// Same as [`exposed_catalog`] with an explicit byte ceiling `budget` (used by runtime budget
+/// enforcement and deterministic downgrade tests).
+#[allow(clippy::too_many_arguments)]
+pub fn exposed_catalog_with_budget(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    surface: ToolSurface,
+    default_max_output_tokens: usize,
+    budget: usize,
+) -> ExposedCatalog {
+    let tools = build_exposed_for_style(
+        p,
+        default_cwd,
+        shell,
+        mode,
+        host_label,
+        surface,
+        default_max_output_tokens,
+        p.prompt_style,
+    );
+    if p.prompt_style == PromptStyle::Guided {
+        let guide_cwd = default_cwd.unwrap_or_else(|| std::path::Path::new(""));
+        let guide_len =
+            guide_with_mode_and_surface(p, guide_cwd, shell, mode, host_label, surface).len();
+        let tools_len = serde_json::to_string(&tools).map_or(0, |s| s.len());
+        if guide_len.saturating_add(tools_len) > budget {
+            let lean_tools = build_exposed_for_style(
+                p,
+                default_cwd,
+                shell,
+                mode,
+                host_label,
+                surface,
+                default_max_output_tokens,
+                PromptStyle::Lean,
+            );
+            return ExposedCatalog {
+                tools: lean_tools,
+                effective_style: PromptStyle::Lean,
+                downgraded_to_lean: true,
+            };
+        }
+    }
+    ExposedCatalog {
+        tools,
+        effective_style: p.prompt_style,
+        downgraded_to_lean: false,
+    }
+}
+
+pub fn exposed_with_env_mode_surface_and_default_tokens(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    surface: ToolSurface,
+    default_max_output_tokens: usize,
+) -> Vec<Tool> {
+    exposed_catalog(
+        p,
+        default_cwd,
+        shell,
+        mode,
+        host_label,
+        surface,
+        default_max_output_tokens,
+    )
+    .tools
+}
+
 /// Hot-path membership test that mirrors `exposed()` without materializing tool descriptions.
 pub fn exposes(p: &Principal, name: &str) -> bool {
-    exposes_with_surface(p, crate::types::ToolSurface::Split, name)
+    exposes_with_surface(p, ToolSurface::Split, name)
 }
 
 /// Hot-path membership test that mirrors `exposed_with_env_mode_and_surface()` without materializing descriptions.
-pub fn exposes_with_surface(p: &Principal, surface: crate::types::ToolSurface, name: &str) -> bool {
+pub fn exposes_with_surface(p: &Principal, surface: ToolSurface, name: &str) -> bool {
     let any_code = has_readonly_scope(p) || has_mutating_scope(p);
     match surface {
-        crate::types::ToolSurface::Split => match name {
+        ToolSurface::Split => match name {
             "Explore" => has_readonly_scope(p),
             "Exec" => has_mutating_scope(p),
             "Wait" | "Cancel" => any_code,
             _ => false,
         },
-        crate::types::ToolSurface::Unified => match name {
+        ToolSurface::Unified => match name {
             "Explore" => false,
             "Exec" | "Wait" | "Cancel" => any_code,
             _ => false,
@@ -278,10 +466,14 @@ pub fn signature_for_tool(tool: &Tool) -> String {
 }
 
 pub fn signature(name: &str) -> Option<String> {
-    CODE_MODE_PLACEHOLDERS
-        .iter()
+    signature_for_dialect(name, DialectKind::Canonical)
+}
+
+pub fn signature_for_dialect(name: &str, dialect: DialectKind) -> Option<String> {
+    code_mode_placeholders_for_dialect(dialect)
+        .into_iter()
         .find(|t| t.name == name)
-        .map(signature_for_tool)
+        .map(|t| signature_for_tool(&t))
 }
 
 pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> String {
@@ -295,14 +487,7 @@ pub fn guide_with_mode(
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
 ) -> String {
-    guide_with_mode_and_surface(
-        p,
-        cwd,
-        shell,
-        mode,
-        host_label,
-        crate::types::ToolSurface::Split,
-    )
+    guide_with_mode_and_surface(p, cwd, shell, mode, host_label, ToolSurface::Split)
 }
 
 pub fn guide_with_mode_and_surface(
@@ -311,14 +496,14 @@ pub fn guide_with_mode_and_surface(
     shell: crate::ShellKind,
     mode: crate::config::PromptMode,
     host_label: Option<&str>,
-    surface: crate::types::ToolSurface,
+    surface: ToolSurface,
 ) -> String {
     let resolved = shell.resolve();
     let header_tag = format_mode_tag(mode, host_label, "NOT the client machine");
     let cwd_note = if cwd.as_os_str().is_empty() {
         String::new()
     } else {
-        format!(", cwd={}", cwd.display())
+        format!(", cwd={}", format_display_cwd(cwd, DISPLAY_CWD_MAX_BYTES))
     };
     let mut out = format!(
         "Reach {} ({header_tag}): {}, shell={}{}, id={}.\n",
@@ -515,6 +700,7 @@ mod tests {
             default_cwd: None,
             request_default_cwd: None,
             client_kind: crate::types::CodingAgentKind::Generic,
+            ..Default::default()
         }
     }
 

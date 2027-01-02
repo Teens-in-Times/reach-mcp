@@ -135,6 +135,7 @@ fn append_ts_signature(
     recovery: Option<String>,
     hand: &dyn CodeModeHost,
     op_name: &str,
+    dialect: crate::operation::dialect::DialectKind,
 ) -> Option<String> {
     if recovery
         .as_deref()
@@ -142,7 +143,10 @@ fn append_ts_signature(
     {
         return recovery;
     }
-    let Some(sig) = hand.code_mode().ts_signature_for_op(op_name) else {
+    let Some(sig) = hand
+        .code_mode()
+        .ts_signature_for_op_in_dialect(op_name, dialect)
+    else {
         return recovery;
     };
     let sig_hint = format!("Signature: tools.{sig}");
@@ -352,6 +356,10 @@ pub(super) async fn execute_nested_tool_call(
         p.request_default_cwd = Some(cwd.clone());
     }
     p.client_kind = call.fallback_principal.client_kind;
+    p.request_dialect = call.fallback_principal.request_dialect;
+    p.dialect = call.fallback_principal.dialect;
+    p.request_prompt_style = call.fallback_principal.request_prompt_style;
+    p.prompt_style = call.fallback_principal.prompt_style;
     if !p.allows(&call.op_name)
         || (call.read_only && !call.hand.code_mode().is_read_only_op(&call.op_name))
     {
@@ -464,7 +472,8 @@ pub(super) async fn execute_nested_tool_call(
             );
             let (code, mut recovery) = reply_failure_meta(&reply);
             if code.as_deref() == Some("invalid_arguments") {
-                recovery = append_ts_signature(recovery, call.hand.as_ref(), &call.op_name);
+                recovery =
+                    append_ts_signature(recovery, call.hand.as_ref(), &call.op_name, p.dialect);
             }
             let _ = call.tx.send_error(call.id, formatted, code, recovery).await;
         }
@@ -492,7 +501,8 @@ pub(super) async fn execute_nested_tool_call(
             );
             let (code, mut recovery) = failure_code_and_recovery(&err);
             if err.code == Code::InvalidArguments {
-                recovery = append_ts_signature(recovery, call.hand.as_ref(), &call.op_name);
+                recovery =
+                    append_ts_signature(recovery, call.hand.as_ref(), &call.op_name, p.dialect);
             }
             let _ = call.tx.send_error(call.id, formatted, code, recovery).await;
         }

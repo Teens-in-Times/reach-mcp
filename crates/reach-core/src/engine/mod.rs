@@ -5,6 +5,7 @@ mod recover;
 mod schedule;
 mod shell;
 mod shell_helpers;
+pub(crate) mod test_delta;
 mod transfer;
 
 use crate::{
@@ -43,6 +44,7 @@ pub struct Hand {
     pub(crate) snapshots: Arc<file_ops::SnapshotCache>,
     pub(crate) edit_drafts: Arc<file_ops::EditDraftStore>,
     pub(crate) pwsh_pool: Arc<crate::process::PwshPool>,
+    pub(crate) test_deltas: Arc<test_delta::TestDeltaStore>,
     pub(crate) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
 }
 
@@ -99,6 +101,7 @@ impl Hand {
             snapshots,
             edit_drafts,
             pwsh_pool,
+            test_deltas: Arc::new(test_delta::TestDeltaStore::new()),
             transfer_tickets: Arc::new(crate::transfer::TransferTicketStore::new()),
         })
     }

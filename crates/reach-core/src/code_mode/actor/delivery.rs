@@ -811,6 +811,7 @@ mod tests {
             default_cwd: None,
             request_default_cwd: None,
             client_kind: crate::types::CodingAgentKind::Generic,
+            ..Default::default()
         };
         let (mut actor, _event_rx, req_rx) = CellActor::new(CellActorArgs {
             cell_id: cell_id.into(),
@@ -977,6 +978,7 @@ mod tests {
             default_cwd: None,
             request_default_cwd: None,
             client_kind: crate::types::CodingAgentKind::Generic,
+            ..Default::default()
         };
         let (mut actor, _event_rx, mut req_rx) = CellActor::new(CellActorArgs {
             cell_id: "cell-bug08".into(),

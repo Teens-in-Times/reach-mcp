@@ -222,14 +222,18 @@ impl CodeMode {
     }
 
     pub(super) fn is_read_only_op(&self, op_name: &str) -> bool {
-        self.all_specs
+        self.specs_by_dialect[0]
             .iter()
             .find(|s| s.op_name == op_name)
             .is_some_and(|s| s.read_only)
     }
 
-    pub(super) fn ts_signature_for_op(&self, op_name: &str) -> Option<&str> {
-        self.all_specs
+    pub(super) fn ts_signature_for_op_in_dialect(
+        &self,
+        op_name: &str,
+        dialect: crate::operation::dialect::DialectKind,
+    ) -> Option<&str> {
+        self.specs_for_dialect(dialect)
             .iter()
             .find(|s| s.op_name == op_name)
             .map(|s| {

@@ -17,7 +17,12 @@ use std::{
     sync::LazyLock,
 };
 
-pub use crate::types::{Durability, ExecLimits, PromptMode, ShellKind, TelemetryMode, ToolSurface};
+pub use crate::{
+    operation::dialect::{DialectKind, DialectSetting},
+    types::{
+        Durability, ExecLimits, PromptMode, PromptStyle, ShellKind, TelemetryMode, ToolSurface,
+    },
+};
 
 pub const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42373));
@@ -313,6 +318,29 @@ impl Config {
         request_surface
             .or(credential_surface)
             .unwrap_or(self.tool_surface)
+    }
+
+    /// Resolve effective prompt style with 3-tier precedence:
+    /// per-request (`X-Reach-Prompt-Style` / `?prompt_style=`) > per-credential (`Credential.prompt_style`) > server `Config.advanced.prompt_style`.
+    pub fn resolve_prompt_style(
+        &self,
+        request_style: Option<PromptStyle>,
+        credential_style: Option<PromptStyle>,
+    ) -> PromptStyle {
+        request_style
+            .or(credential_style)
+            .unwrap_or(self.advanced.prompt_style)
+    }
+
+    /// Resolve the configured `DialectSetting` across request > credential > `Config.advanced.dialect`.
+    pub fn resolve_dialect_setting(
+        &self,
+        request_dialect: Option<DialectSetting>,
+        credential_dialect: Option<DialectSetting>,
+    ) -> DialectSetting {
+        request_dialect
+            .or(credential_dialect)
+            .unwrap_or(self.advanced.dialect)
     }
 
     /// Human-readable host identifier displayed in `Remote` prompt mode.

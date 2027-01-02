@@ -1,6 +1,11 @@
 //! Typed operation definitions, cold/hot classification, and cleaned JSON schemas.
 mod args;
+pub mod dialect;
 pub use args::*;
+pub use dialect::{
+    CWD_OPS, DeltaRule, DeltaTarget, DialectKind, DialectSetting, HarnessDeltaOverlay,
+    MAX_DELTAS_PER_HARNESS, OuterToolKind,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -36,6 +36,8 @@ export function serializeConfigForm(values) {
       telemetry: values.telemetry === "off" ? "off" : "local",
     },
   };
+  if (values.dialect) cfg.advanced.dialect = String(values.dialect);
+  if (values.prompt_style) cfg.advanced.prompt_style = String(values.prompt_style);
   if (hostLabel) cfg.host_label = hostLabel;
   return cfg;
 }
@@ -126,6 +128,8 @@ function buildConfigCard(actions) {
           max_memory_mb: maxMemEl.value,
           durability: durEl.value,
           telemetry: telEl.value,
+          dialect: adv.dialect,
+          prompt_style: adv.prompt_style,
           protect_sensitive_paths: sensEl.checked,
           protect_sensitive_reads: sensReadEl.checked,
           redact_secrets: redactEl.checked,

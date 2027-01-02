@@ -1,5 +1,8 @@
 //! Optional power-user tuning tier (`config.json` -> `advanced`).
-use crate::types::{DEFAULT_MAX_OUTPUT_TOKENS, Durability, ExecLimits, TelemetryMode};
+use crate::{
+    operation::dialect::DialectSetting,
+    types::{DEFAULT_MAX_OUTPUT_TOKENS, Durability, ExecLimits, PromptStyle, TelemetryMode},
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 600;
@@ -54,6 +57,10 @@ pub struct AdvancedConfig {
     pub redact_secrets: bool,
     #[serde(default, skip_serializing_if = "TelemetryMode::is_default")]
     pub telemetry: TelemetryMode,
+    #[serde(default, skip_serializing_if = "DialectSetting::is_auto")]
+    pub dialect: DialectSetting,
+    #[serde(default, skip_serializing_if = "PromptStyle::is_guided")]
+    pub prompt_style: PromptStyle,
 }
 
 impl Default for AdvancedConfig {
@@ -69,6 +76,8 @@ impl Default for AdvancedConfig {
             protect_sensitive_reads: false,
             redact_secrets: false,
             telemetry: TelemetryMode::Local,
+            dialect: DialectSetting::Auto,
+            prompt_style: PromptStyle::Guided,
         }
     }
 }

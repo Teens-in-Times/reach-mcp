@@ -89,20 +89,26 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
                 .unwrap(),
         )
         .unwrap();
-        let expected_str = crate::policy::clean_path(expected_cwd)
-            .to_string_lossy()
-            .into_owned();
+        let cleaned_expected = crate::policy::clean_path(expected_cwd);
+        let expected_str = cleaned_expected.to_string_lossy().into_owned();
+        let expected_display = crate::catalog::format_display_cwd(
+            &cleaned_expected,
+            crate::code_mode::DISPLAY_CWD_MAX_BYTES,
+        );
         let instructions = init_body["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains(&format!("cwd={expected_str}")),
-            "expected default cwd={expected_str} in instructions: {instructions}"
+            instructions.contains(&format!("cwd={expected_display}")),
+            "expected default cwd={expected_display} in instructions: {instructions}"
         );
         if let Some(secret_dir) = must_not_leak {
-            let secret_str = crate::policy::clean_path(secret_dir)
-                .to_string_lossy()
-                .into_owned();
+            let cleaned_secret = crate::policy::clean_path(secret_dir);
+            let secret_str = cleaned_secret.to_string_lossy().into_owned();
+            let secret_display = crate::catalog::format_display_cwd(
+                &cleaned_secret,
+                crate::code_mode::DISPLAY_CWD_MAX_BYTES,
+            );
             assert!(
-                !instructions.contains(&secret_str),
+                !instructions.contains(&secret_str) && !instructions.contains(&secret_display),
                 "initialize instructions leaked forbidden default_cwd {secret_str}: {instructions}"
             );
         }
@@ -139,15 +145,18 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
         let explore_line1 = explore_desc.lines().next().unwrap_or("");
         assert!(
             explore_line1.starts_with("Read-only. Env (local Code Mode): ")
-                && explore_line1.contains(&format!("cwd={expected_str}")),
-            "expected Explore line-1 env anchor with cwd={expected_str}, got: {explore_line1}"
+                && explore_line1.contains(&format!("cwd={expected_display}")),
+            "expected Explore line-1 env anchor with cwd={expected_display}, got: {explore_line1}"
         );
         if let Some(secret_dir) = must_not_leak {
-            let secret_str = crate::policy::clean_path(secret_dir)
-                .to_string_lossy()
-                .into_owned();
+            let cleaned_secret = crate::policy::clean_path(secret_dir);
+            let secret_str = cleaned_secret.to_string_lossy().into_owned();
+            let secret_display = crate::catalog::format_display_cwd(
+                &cleaned_secret,
+                crate::code_mode::DISPLAY_CWD_MAX_BYTES,
+            );
             assert!(
-                !explore_desc.contains(&secret_str),
+                !explore_desc.contains(&secret_str) && !explore_desc.contains(&secret_display),
                 "Explore description leaked forbidden default_cwd {secret_str}: {explore_desc}"
             );
         }

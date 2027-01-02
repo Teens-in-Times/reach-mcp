@@ -67,12 +67,26 @@ pub(super) async fn send_upstream_mcp_json(
         broker_token.header_line()
     );
     if let Some(sid) = session_id {
+        ensure!(
+            sid.bytes().all(|b| (0x21..0x7f).contains(&b)),
+            "invalid control or whitespace byte in upstream Mcp-Session-Id"
+        );
         head.push_str(&format!("Mcp-Session-Id: {sid}\r\n"));
     }
     if let Some(ua) = user_agent {
+        ensure!(
+            ua.bytes().all(|b| (0x20..0x7f).contains(&b)),
+            "invalid control byte in upstream User-Agent"
+        );
         head.push_str(&format!("User-Agent: {ua}\r\n"));
     }
     for (k, v) in forward_headers {
+        ensure!(
+            !k.is_empty()
+                && k.bytes().all(|b| b > 0x20 && b < 0x7f && b != b':')
+                && v.bytes().all(|b| (0x20..0x7f).contains(&b)),
+            "invalid control byte in forwarded header"
+        );
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");

@@ -23,7 +23,7 @@ use super::shell_helpers::{
     SH_INLINE_STREAM_LIMIT, SH_JSON_COMPACT_EXEMPT_LIMIT, SH_JSON_INLINE_LIMIT,
     SH_QUIET_TAIL_LINES, combine_spill_streams, head_tail_truncate, is_port_in_use_error,
     is_valid_json_stdout, is_valid_ndjson_stdout, last_n_lines, strip_powershell_posix_env_prefix,
-    tail_utf8,
+    tail_utf8, tail_utf8_slice,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,8 @@ impl Drop for WatcherGuard {
 struct FormattedStreams {
     stdout: String,
     stderr: String,
+    raw_stdout_tail: String,
+    raw_stderr_tail: String,
     stdout_tail: Option<String>,
     stderr_tail: Option<String>,
     spill_key: Option<String>,
@@ -113,7 +115,7 @@ impl Context<'_> {
             prepared.compact_mode,
             compact_hint,
         );
-        let (hint, error_context) = self
+        let (mut hint, error_context) = self
             .collect_failure_diagnostics(
                 &outcome,
                 prepared.effective_shell,
@@ -122,6 +124,33 @@ impl Context<'_> {
                 &streams,
             )
             .await;
+        if !outcome.cancelled
+            && !outcome.timed_out
+            && let Some((norm_cmd, parsed_run)) = super::test_delta::parse_test_run_tail(
+                compact_hint,
+                outcome.exit_code,
+                &streams.raw_stdout_tail,
+                &streams.raw_stderr_tail,
+            )
+        {
+            let store = Arc::clone(&self.hand.test_deltas);
+            let owner_id = self.principal.id.clone();
+            let cwd_c = prepared.cwd.clone();
+            if let Ok(Some(delta_line)) = blocking(move || {
+                Ok(store.record_parsed_run(&owner_id, &cwd_c, norm_cmd, parsed_run))
+            })
+            .await
+            {
+                let had_hint = hint.is_some();
+                hint = Some(match hint {
+                    Some(existing) => format!("{existing}\n{delta_line}"),
+                    None => delta_line,
+                });
+                if !had_hint {
+                    self.hand.audit.telemetry().record_shell_hint();
+                }
+            }
+        }
         let error = map_outcome_error(
             outcome.timed_out,
             outcome.cancelled,
@@ -220,6 +249,14 @@ impl Context<'_> {
     ) -> FormattedStreams {
         let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
         let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
+        let raw_stdout_tail = last_n_lines(
+            tail_utf8_slice(&raw_stdout, super::test_delta::MAX_TEST_DELTA_TAIL_BYTES),
+            super::test_delta::MAX_TEST_DELTA_TAIL_LINES,
+        );
+        let raw_stderr_tail = last_n_lines(
+            tail_utf8_slice(&raw_stderr, super::test_delta::MAX_TEST_DELTA_TAIL_BYTES),
+            super::test_delta::MAX_TEST_DELTA_TAIL_LINES,
+        );
 
         let mut stdout = if raw_ansi {
             raw_stdout.clone()
@@ -312,6 +349,7 @@ impl Context<'_> {
                     && co.compacted
                 {
                     stdout = co.text;
+                    rewrite_diag_fold_spill_placeholder(&mut stdout, spill_key.as_deref(), false);
                     if let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stdout.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
@@ -321,7 +359,8 @@ impl Context<'_> {
                 }
                 if comp_err.compacted {
                     stderr = comp_err.text;
-                    if !out_compacted && let Some(ref key) = spill_key {
+                    rewrite_diag_fold_spill_placeholder(&mut stderr, spill_key.as_deref(), true);
+                    if let Some(ref key) = spill_key {
                         let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
                         if stderr.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
                             stderr.push_str(&hint_line);
@@ -390,6 +429,8 @@ impl Context<'_> {
         FormattedStreams {
             stdout,
             stderr,
+            raw_stdout_tail,
+            raw_stderr_tail,
             stdout_tail,
             stderr_tail,
             spill_key,
@@ -564,6 +605,35 @@ fn spawn_cancel_watcher(
     (cancel_ct, guard)
 }
 
+fn rewrite_diag_fold_spill_placeholder(
+    stream: &mut String,
+    spill_key: Option<&str>,
+    is_stderr: bool,
+) {
+    if !stream.contains("[compact: omitted ") || !stream.contains("load(\"_out_N\")") {
+        return;
+    }
+    let mut out = String::with_capacity(stream.len() + 32);
+    for seg in stream.split_inclusive('\n') {
+        if seg.starts_with("[compact: omitted ") && seg.contains("load(\"_out_N\")") {
+            let rewritten = match (spill_key, is_stderr) {
+                (Some(key), true) => {
+                    seg.replace("raw_stdout / load(\"_out_N\")", &format!("load(\"{key}\")"))
+                }
+                (Some(key), false) => seg.replace("load(\"_out_N\")", &format!("load(\"{key}\")")),
+                (None, _) => seg.replace(
+                    "; full output in raw_stdout / load(\"_out_N\")",
+                    "; full output truncated",
+                ),
+            };
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    *stream = out;
+}
+
 fn apply_inline_stream_limit(
     stream: &mut String,
     tail: &mut Option<String>,
@@ -665,4 +735,27 @@ fn validate_sh_args(a: &ShellArgs) -> Result<()> {
         return Err(Failure::invalid("stdin exceeds 256 KiB"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod diag_fold_rewrite_tests {
+    use super::rewrite_diag_fold_spill_placeholder;
+
+    #[test]
+    fn rewrite_only_mutates_compact_omitted_lines() {
+        let mut s = concat!(
+            "448 | let msg = \"load(\\\"_out_N\\\")\";\n",
+            "[compact: omitted 2 cascading error(s) in src/a.rs; full output in raw_stdout / load(\"_out_N\")]\n",
+        )
+        .to_owned();
+        rewrite_diag_fold_spill_placeholder(&mut s, Some("_out_7"), true);
+        assert!(
+            s.contains("448 | let msg = \"load(\\\"_out_N\\\")\";\n"),
+            "{s}"
+        );
+        assert!(
+            s.contains("[compact: omitted 2 cascading error(s) in src/a.rs; full output in load(\"_out_7\")]\n"),
+            "{s}"
+        );
+    }
 }

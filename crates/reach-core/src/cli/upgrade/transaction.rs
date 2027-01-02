@@ -359,7 +359,7 @@ pub(super) fn execute_rollback_transaction<FStop, FPost>(
 ) -> Result<RollbackOutcome>
 where
     FStop: FnMut(bool) -> Result<()>,
-    FPost: FnMut(&Path, bool) -> Result<()>,
+    FPost: FnMut(&Path, bool, &RollbackMetadata) -> Result<()>,
 {
     ensure_dir_writable(install_dir)?;
     let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
@@ -484,7 +484,15 @@ where
         }
         restored.push(clean_rel.clone());
     }
-    post_restore(install_dir, effective_core_only)?;
+    if let Err(err) = post_restore(install_dir, effective_core_only, &meta) {
+        for r in &restored {
+            let _ = rename_with_retry(&install_dir.join(r), &rollback_dir.join(r));
+        }
+        for m in &moved_aside {
+            let _ = rename_with_retry(&failed_dir.join(m), &install_dir.join(m));
+        }
+        return Err(err);
+    }
     let _ = fs::remove_dir_all(&rollback_dir);
     Ok(RollbackOutcome {
         meta,

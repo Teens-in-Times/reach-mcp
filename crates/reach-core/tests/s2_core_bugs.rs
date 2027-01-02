@@ -61,6 +61,7 @@ fn make_principal(root: &Path, default_cwd: &Path, id: &str) -> Principal {
         client_default_max_output_tokens: None,
         client_max_output_tokens_cap: None,
         client_kind: reach_core::types::CodingAgentKind::Generic,
+        ..Default::default()
     }
 }
 
@@ -138,6 +139,7 @@ fn open_worker_hand(dir: &Path) -> (Hand, Principal) {
         default_cwd: None,
         request_default_cwd: None,
         client_kind: reach_core::types::CodingAgentKind::Generic,
+        ..Default::default()
     };
     (hand, rw)
 }

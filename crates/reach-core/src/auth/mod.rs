@@ -69,6 +69,10 @@ pub struct Credential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::types::ToolSurface>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<crate::operation::dialect::DialectSetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_style: Option<crate::types::PromptStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<usize>,
     pub created_at: u64,
     pub expires_at: Option<u64>,
@@ -106,6 +110,15 @@ impl Credential {
             request_prompt_mode: None,
             tool_surface: self.surface,
             request_tool_surface: None,
+            configured_dialect: self.dialect,
+            request_dialect: None,
+            dialect: self
+                .dialect
+                .and_then(|d| d.as_explicit_kind())
+                .unwrap_or_default(),
+            configured_prompt_style: self.prompt_style,
+            request_prompt_style: None,
+            prompt_style: self.prompt_style.unwrap_or_default(),
             max_output_tokens: self.max_output_tokens,
             request_max_output_tokens: None,
             client_default_max_output_tokens: None,
@@ -135,6 +148,12 @@ pub struct Principal {
     pub request_prompt_mode: Option<crate::types::PromptMode>,
     pub tool_surface: Option<crate::types::ToolSurface>,
     pub request_tool_surface: Option<crate::types::ToolSurface>,
+    pub configured_dialect: Option<crate::operation::dialect::DialectSetting>,
+    pub request_dialect: Option<crate::operation::dialect::DialectSetting>,
+    pub dialect: crate::operation::dialect::DialectKind,
+    pub configured_prompt_style: Option<crate::types::PromptStyle>,
+    pub request_prompt_style: Option<crate::types::PromptStyle>,
+    pub prompt_style: crate::types::PromptStyle,
     pub max_output_tokens: Option<usize>,
     pub request_max_output_tokens: Option<usize>,
     pub client_default_max_output_tokens: Option<usize>,
@@ -231,19 +250,7 @@ impl Principal {
             id: id.into(),
             scopes: vec!["*".into()],
             path_mode: PathMode::All,
-            roots: vec![],
-            denied_paths: vec![],
-            default_cwd: None,
-            request_default_cwd: None,
-            prompt_mode: None,
-            request_prompt_mode: None,
-            tool_surface: None,
-            request_tool_surface: None,
-            max_output_tokens: None,
-            request_max_output_tokens: None,
-            client_default_max_output_tokens: None,
-            client_max_output_tokens_cap: None,
-            client_kind: crate::types::CodingAgentKind::Generic,
+            ..Self::default()
         }
     }
 
@@ -254,19 +261,7 @@ impl Principal {
             id: id.into(),
             scopes: vec!["*".into()],
             path_mode: PathMode::All,
-            roots: vec![],
-            denied_paths: vec![],
-            default_cwd: None,
-            request_default_cwd: None,
-            prompt_mode: None,
-            request_prompt_mode: None,
-            tool_surface: None,
-            request_tool_surface: None,
-            max_output_tokens: None,
-            request_max_output_tokens: None,
-            client_default_max_output_tokens: None,
-            client_max_output_tokens_cap: None,
-            client_kind: crate::types::CodingAgentKind::Generic,
+            ..Self::default()
         }
     }
 }
@@ -422,6 +417,8 @@ impl Store {
                 default_cwd: None,
                 mode: None,
                 surface: None,
+                dialect: None,
+                prompt_style: None,
                 max_output_tokens: None,
                 created_at: now(),
                 expires_at,

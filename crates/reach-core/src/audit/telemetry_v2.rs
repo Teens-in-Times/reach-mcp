@@ -213,8 +213,17 @@ pub fn reach_git_sha_or_unknown() -> &'static str {
 }
 
 /// Format `<surface>:<prompt_style>:<dialect>` profile tag strictly from controlled enums.
-pub fn format_profile_tag(surface: ToolSurface) -> String {
-    format!("{}:guided:canonical", surface.as_str())
+pub fn format_profile_tag(
+    surface: ToolSurface,
+    prompt_style: crate::types::PromptStyle,
+    dialect: crate::operation::DialectKind,
+) -> String {
+    format!(
+        "{}:{}:{}",
+        surface.as_str(),
+        prompt_style.as_str(),
+        dialect.as_str()
+    )
 }
 
 /// Validate a `profile_tag` string against `[a-z0-9_:-]` (`1..=64` bytes).
@@ -847,6 +856,7 @@ pub fn classify_structured_failure(
             } else if lower_msg.contains("conflicting")
                 || lower_msg.contains("mutually exclusive")
                 || lower_msg.contains("not both")
+                || lower_msg.contains("cannot be combined")
             {
                 (
                     ErrorCategory::ArgValidation,
@@ -1296,5 +1306,15 @@ mod tests {
         );
         assert_eq!(cat, ErrorCategory::ExecAndCapacity);
         assert_eq!(sub, ErrorSubkind::FileNotFound);
+
+        let (cat, sub, _) = classify_structured_failure(
+            Some(OperationKind::Shell),
+            Code::InvalidArguments,
+            "`shell` override cannot be combined with direct `argv` execution",
+            "Omit `shell` for direct `argv` execution",
+            false,
+        );
+        assert_eq!(cat, ErrorCategory::ArgValidation);
+        assert_eq!(sub, ErrorSubkind::ConflictingArgs);
     }
 }

@@ -27,6 +27,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
             cold: false,
             ts_signature: "proc_open(a?:any): Promise<ProcRec>".into(),
             full_ts_signature: "proc_open(a?:any): Promise<ProcRec>".into(),
+            example: None,
             params: vec![],
         });
     }
