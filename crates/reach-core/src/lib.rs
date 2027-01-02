@@ -16,7 +16,7 @@ pub(crate) mod jobs;
 pub(crate) mod journal;
 pub(crate) mod media;
 pub(crate) mod normalize;
-pub(crate) mod operation;
+pub mod operation;
 pub mod ops;
 pub(crate) mod outline;
 pub mod policy;
@@ -33,6 +33,8 @@ mod windows_pty;
 pub use config::{
     AdvancedConfig, Config, Durability, PromptMode, ReachHome, ShellKind, ToolSurface,
 };
+pub use operation::dialect::{DialectKind, DialectSetting};
+pub use types::PromptStyle;
 #[cfg(windows)]
 pub use windows_pty::{DetachedProcess, spawn_detached_with_stdio};
 #[cfg(test)]

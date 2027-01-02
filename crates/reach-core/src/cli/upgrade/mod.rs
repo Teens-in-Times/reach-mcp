@@ -84,16 +84,29 @@ pub(crate) fn cmd_rollback(
             signal_tray_exit(home);
             Ok(())
         },
-        |dir, effective_core_only| {
+        |dir, effective_core_only, meta| {
             status.core_only = effective_core_only;
             status.transition(UpgradePhase::Verifying, None, None);
             let _ = write_upgrade_status(home, &status);
-            if no_restart {
-                return Ok(());
-            }
             let config_path = config
                 .map(|c| c.config_file.as_path())
                 .filter(|p| !p.as_os_str().is_empty());
+            let target_pre_v05 =
+                if reach_core::ops::upgrade::parse_major_minor(&meta.from_version).is_some() {
+                    reach_core::ops::upgrade::is_version_pre_v05(&meta.from_version)
+                } else {
+                    // Fail-safe when rollback metadata lacks a parseable version: probe `--version`,
+                    // and if probing also fails, conservatively strip v0.5 optional keys (saving
+                    // `.v05.bak`) so `< 0.5.0` `#[serde(deny_unknown_fields)]` cannot prevent startup.
+                    helpers::query_binary_version(&dir.join(archive::primary_bin_rel()))
+                        .is_none_or(|v| reach_core::ops::upgrade::is_version_pre_v05_or_unknown(&v))
+                };
+            if target_pre_v05 {
+                reach_core::ops::upgrade::strip_v05_optional_keys_for_rollback(home, config_path)?;
+            }
+            if no_restart {
+                return Ok(());
+            }
             helpers::verify_and_restart_installed(
                 dir,
                 home,

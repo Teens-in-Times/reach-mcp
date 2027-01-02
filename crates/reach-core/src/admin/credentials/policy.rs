@@ -42,6 +42,44 @@ pub(super) fn parse_optional_tool_surface(
         })
 }
 
+pub(super) fn parse_optional_dialect(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::operation::dialect::DialectSetting>, ApiError> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    crate::operation::dialect::DialectSetting::parse(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Invalid dialect (use inherit, auto, canonical, claude_code, codex, or antigravity)",
+            )
+        })
+}
+
+pub(super) fn parse_optional_prompt_style(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::types::PromptStyle>, ApiError> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    crate::types::PromptStyle::parse(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Invalid prompt style (use inherit, guided, or lean)",
+            )
+        })
+}
+
 pub(super) fn parse_optional_max_output_tokens(
     raw: Option<usize>,
 ) -> std::result::Result<Option<usize>, ApiError> {
@@ -88,23 +126,10 @@ pub(super) fn validate_default_cwd_for_policy(
         ));
     }
     let temp_principal = auth::Principal {
-        credential_id: String::new(),
-        id: String::new(),
-        scopes: Vec::new(),
         path_mode,
         roots: roots.to_vec(),
         denied_paths: denied_paths.to_vec(),
-        default_cwd: None,
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-        client_max_output_tokens_cap: None,
-        client_kind: crate::types::CodingAgentKind::Generic,
+        ..Default::default()
     };
     let pol = crate::policy::Policy::with_base(base_policy, config, &temp_principal)
         .map_err(fail_from)?;
@@ -240,6 +265,8 @@ pub(super) fn mutate_credential_store<T>(
 pub(super) struct ParsedRootsUpdate {
     pub(super) mode_update: Option<Option<crate::config::PromptMode>>,
     pub(super) surface_update: Option<Option<crate::types::ToolSurface>>,
+    pub(super) dialect_update: Option<Option<crate::operation::dialect::DialectSetting>>,
+    pub(super) prompt_style_update: Option<Option<crate::types::PromptStyle>>,
     pub(super) default_cwd_update: Option<Option<PathBuf>>,
     pub(super) max_output_tokens_update: Option<Option<usize>>,
     pub(super) has_path_update: bool,
@@ -286,22 +313,54 @@ pub(super) fn parse_update_roots_inputs(
         Some(None) => Some(None),
         Some(Some(v)) => Some(parse_optional_max_output_tokens(Some(v))?),
     };
+    let dialect_update = match &input.dialect {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid dialect (use inherit, null, auto, canonical, claude_code, codex, or antigravity)",
+                ));
+            }
+            Some(parse_optional_dialect(Some(trimmed))?)
+        }
+    };
+    let prompt_style_update = match &input.prompt_style {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid prompt style (use inherit, null, guided, or lean)",
+                ));
+            }
+            Some(parse_optional_prompt_style(Some(trimmed))?)
+        }
+    };
     let has_path_update =
         input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
     if !has_path_update
         && default_cwd_update.is_none()
         && mode_update.is_none()
         && surface_update.is_none()
+        && dialect_update.is_none()
+        && prompt_style_update.is_none()
         && max_output_tokens_update.is_none()
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Provide a path policy, default_cwd, prompt mode, tool surface, or max_output_tokens update",
+            "Provide a path policy, default_cwd, prompt mode, tool surface, dialect, prompt_style, or max_output_tokens update",
         ));
     }
     Ok(ParsedRootsUpdate {
         mode_update,
         surface_update,
+        dialect_update,
+        prompt_style_update,
         default_cwd_update,
         max_output_tokens_update,
         has_path_update,

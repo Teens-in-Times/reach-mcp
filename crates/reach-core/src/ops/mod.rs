@@ -4,4 +4,5 @@
 pub mod config_store;
 pub mod connect_bridge;
 pub mod logs;
+pub mod upgrade;
 pub mod upgrade_status;

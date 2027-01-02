@@ -173,12 +173,18 @@
             copy[k] = payload[k];
           }
           const existingCwd = copy.cwd;
+          const existingPascalCwd = copy.Cwd;
           const existingWorkdir = copy.workdir;
           const existingPascalWorkdir = copy.Workdir;
           const hasCwd = existingCwd !== undefined && existingCwd !== null;
+          const hasPascalCwd = existingPascalCwd !== undefined && existingPascalCwd !== null;
           const hasWorkdir = existingWorkdir !== undefined && existingWorkdir !== null;
           const hasPascalWorkdir = existingPascalWorkdir !== undefined && existingPascalWorkdir !== null;
-          const workdirCount = (hasCwd ? 1 : 0) + (hasWorkdir ? 1 : 0) + (hasPascalWorkdir ? 1 : 0);
+          const workdirCount =
+            (hasCwd ? 1 : 0) +
+            (hasPascalCwd ? 1 : 0) +
+            (hasWorkdir ? 1 : 0) +
+            (hasPascalWorkdir ? 1 : 0);
           if (workdirCount === 0) {
             copy.cwd = cellCwd;
           } else if (workdirCount === 1) {
@@ -188,6 +194,9 @@
             } else if (hasPascalWorkdir && typeof existingPascalWorkdir === "string") {
               const trimmed = apply(strTrim, existingPascalWorkdir, []);
               copy.Workdir = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
+            } else if (hasPascalCwd && typeof existingPascalCwd === "string") {
+              const trimmed = apply(strTrim, existingPascalCwd, []);
+              copy.Cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
             } else if (hasCwd && typeof existingCwd === "string") {
               const trimmed = apply(strTrim, existingCwd, []);
               copy.cwd = trimmed === "" ? cellCwd : joinDir(cellCwd, trimmed);
@@ -305,11 +314,34 @@
                       const k = own(keys, i);
                       cloned[k] = own(first, k);
                     }
-                    if (
-                      !apply(hasOwn, cloned, ["path"]) ||
-                      own(cloned, "path") === undefined ||
-                      own(cloned, "path") === null
-                    ) {
+                    const pathAliasKeys = [
+                      "path",
+                      "Path",
+                      "file_path",
+                      "filePath",
+                      "FilePath",
+                      "file",
+                      "File",
+                      "target_file",
+                      "targetFile",
+                      "TargetFile",
+                      "absolute_path",
+                      "absolutePath",
+                      "AbsolutePath",
+                    ];
+                    let hasAnyPath = false;
+                    for (let i = 0; i < pathAliasKeys.length; i++) {
+                      const pk = pathAliasKeys[i];
+                      if (
+                        apply(hasOwn, cloned, [pk]) &&
+                        own(cloned, pk) !== undefined &&
+                        own(cloned, pk) !== null
+                      ) {
+                        hasAnyPath = true;
+                        break;
+                      }
+                    }
+                    if (!hasAnyPath) {
                       cloned.path = ".";
                     }
                     const nextArgs = setPrototypeOf([cloned], null);

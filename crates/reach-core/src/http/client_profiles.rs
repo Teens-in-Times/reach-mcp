@@ -224,6 +224,99 @@ impl ClientProfileStore {
     }
 }
 
+pub(super) const MAX_SESSION_DIALECTS: usize = 256;
+pub(super) const MAX_SESSIONS_PER_CREDENTIAL: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SessionDialectEntry {
+    pub(super) dialect: crate::operation::DialectKind,
+    pub(super) agent: Option<AgentTruncProfile>,
+}
+
+/// Bounded 256-slot LRU locking an MCP session (`(credential_id, mcp_session_id)`) to a single
+/// static [`crate::operation::DialectKind`] across turns so client prompt prefix caches never
+/// invalidate and concurrent clients sharing one credential never cross-contaminate dialects.
+#[derive(Clone)]
+pub(super) struct SessionDialectMap {
+    inner: Arc<Mutex<hashlink::LruCache<(String, String), SessionDialectEntry>>>,
+}
+
+impl SessionDialectMap {
+    pub(super) fn new() -> Self {
+        Self::with_capacity(MAX_SESSION_DIALECTS)
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(hashlink::LruCache::new(capacity.max(1)))),
+        }
+    }
+
+    fn evict_credential_oldest_if_at_quota(
+        guard: &mut hashlink::LruCache<(String, String), SessionDialectEntry>,
+        credential_id: &str,
+    ) {
+        let mut oldest_key: Option<(String, String)> = None;
+        let mut count = 0_usize;
+        for (k, _) in guard.iter() {
+            if k.0 == credential_id {
+                if oldest_key.is_none() {
+                    oldest_key = Some(k.clone());
+                }
+                count += 1;
+            }
+        }
+        if count >= MAX_SESSIONS_PER_CREDENTIAL
+            && let Some(victim) = oldest_key
+        {
+            guard.remove(&victim);
+        }
+    }
+
+    pub(super) fn lock_session(
+        &self,
+        credential_id: &str,
+        session_id: &str,
+        dialect: crate::operation::DialectKind,
+        agent: Option<AgentTruncProfile>,
+    ) {
+        let mut guard = crate::util::lock_or_recover(&self.inner);
+        let key = (credential_id.to_owned(), session_id.to_owned());
+        if !guard.contains_key(&key) {
+            Self::evict_credential_oldest_if_at_quota(&mut guard, credential_id);
+        }
+        guard.insert(key, SessionDialectEntry { dialect, agent });
+    }
+
+    pub(super) fn get_and_touch(
+        &self,
+        credential_id: &str,
+        session_id: &str,
+    ) -> Option<SessionDialectEntry> {
+        crate::util::lock_or_recover(&self.inner)
+            .get(&(credential_id.to_owned(), session_id.to_owned()))
+            .copied()
+    }
+
+    pub(super) fn insert_if_absent(
+        &self,
+        credential_id: &str,
+        session_id: &str,
+        dialect: crate::operation::DialectKind,
+        agent: Option<AgentTruncProfile>,
+    ) -> SessionDialectEntry {
+        let mut guard = crate::util::lock_or_recover(&self.inner);
+        let key = (credential_id.to_owned(), session_id.to_owned());
+        if let Some(existing) = guard.get(&key).copied() {
+            return existing;
+        }
+        Self::evict_credential_oldest_if_at_quota(&mut guard, credential_id);
+        let entry = SessionDialectEntry { dialect, agent };
+        guard.insert(key, entry);
+        entry
+    }
+}
+
 fn write_profiles_atomic(path: &Path, data: &PersistedClientProfiles) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;

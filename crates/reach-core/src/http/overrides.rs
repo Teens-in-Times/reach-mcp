@@ -18,6 +18,15 @@ pub(super) struct RequestCallLimitMs(
     pub(super) Option<Option<super::deadline::HostDeadlinePolicy>>,
 );
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RequestDialect(pub(super) Option<crate::operation::DialectSetting>);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RequestPromptStyle(pub(super) Option<crate::types::PromptStyle>);
+
+#[derive(Clone, Debug)]
+pub(super) struct RequestMcpSessionId(pub(super) Option<String>);
+
 /// Extract a single named query parameter with strict fail-closed key matching:
 /// percent-decodes every query key (rejecting malformed `%` escapes with `key_err`) and compares
 /// case-insensitively (`%6dode=`, `Mode=`, `MODE=` all match `"mode"` and trigger duplicate or
@@ -297,6 +306,181 @@ pub(super) fn extract_request_call_limit_ms(
     Ok(None)
 }
 
+fn extract_strict_query_param<'a>(
+    uri: &'a axum::http::Uri,
+    target_lower: &str,
+    dup_err: &'static str,
+    key_err: &'static str,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    let Some(query) = uri.query() else {
+        return Ok(None);
+    };
+    let mut found: Option<&'a str> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode_utf8(k).map_err(|_| key_err)?;
+        if decoded_key != decoded_key.trim()
+            && decoded_key.trim().eq_ignore_ascii_case(target_lower)
+        {
+            return Err(key_err);
+        }
+        if decoded_key.eq_ignore_ascii_case(target_lower) {
+            if found.is_some() {
+                return Err(dup_err);
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
+fn parse_strict_request_dialect(
+    raw: &str,
+    allow_http_ows: bool,
+    err_msg: &'static str,
+) -> std::result::Result<crate::operation::DialectSetting, &'static str> {
+    if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return Err(err_msg);
+    }
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        if raw.contains(' ') {
+            return Err(err_msg);
+        }
+        raw
+    };
+    if token.is_empty() {
+        return Err(err_msg);
+    }
+    crate::operation::DialectSetting::parse(token).ok_or(err_msg)
+}
+
+pub(super) fn extract_request_dialect(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<crate::operation::DialectSetting>, &'static str> {
+    const HEADER_ERR: &str = "Invalid X-Reach-Dialect header; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'";
+    const QUERY_ERR: &str = "Invalid dialect query parameter; expected 'auto', 'canonical', 'claude_code', 'codex', or 'antigravity'";
+    const DUP_ERR: &str = "Duplicate dialect query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid query parameter name for dialect override";
+
+    let mut header_values = headers.get_all("x-reach-dialect").iter();
+    let header_parsed = if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Dialect header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        Some(parse_strict_request_dialect(s, true, HEADER_ERR)?)
+    } else {
+        None
+    };
+
+    let query_parsed =
+        if let Some(v) = extract_strict_query_param(uri, "dialect", DUP_ERR, KEY_ERR)? {
+            let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+            Some(parse_strict_request_dialect(&decoded, false, QUERY_ERR)?)
+        } else {
+            None
+        };
+
+    if let (Some(h), Some(q)) = (header_parsed, query_parsed)
+        && h != q
+    {
+        return Err("Conflicting X-Reach-Dialect header and dialect query parameter");
+    }
+    Ok(header_parsed.or(query_parsed))
+}
+
+fn parse_strict_request_prompt_style(
+    raw: &str,
+    allow_http_ows: bool,
+    err_msg: &'static str,
+) -> std::result::Result<crate::types::PromptStyle, &'static str> {
+    if raw.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return Err(err_msg);
+    }
+    let token = if allow_http_ows {
+        raw.trim_matches(' ')
+    } else {
+        if raw.contains(' ') {
+            return Err(err_msg);
+        }
+        raw
+    };
+    if token.is_empty() {
+        return Err(err_msg);
+    }
+    crate::types::PromptStyle::parse(token).ok_or(err_msg)
+}
+
+pub(super) fn extract_request_prompt_style(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<crate::types::PromptStyle>, &'static str> {
+    const HEADER_ERR: &str = "Invalid X-Reach-Prompt-Style header; expected 'guided' or 'lean'";
+    const QUERY_ERR: &str = "Invalid prompt_style query parameter; expected 'guided' or 'lean'";
+    const DUP_ERR: &str = "Duplicate prompt_style query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid query parameter name for prompt_style override";
+
+    let mut header_values = headers.get_all("x-reach-prompt-style").iter();
+    let header_parsed = if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Prompt-Style header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        Some(parse_strict_request_prompt_style(s, true, HEADER_ERR)?)
+    } else {
+        None
+    };
+
+    let query_parsed =
+        if let Some(v) = extract_strict_query_param(uri, "prompt_style", DUP_ERR, KEY_ERR)? {
+            let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+            Some(parse_strict_request_prompt_style(
+                &decoded, false, QUERY_ERR,
+            )?)
+        } else {
+            None
+        };
+
+    if let (Some(h), Some(q)) = (header_parsed, query_parsed)
+        && h != q
+    {
+        return Err("Conflicting X-Reach-Prompt-Style header and prompt_style query parameter");
+    }
+    Ok(header_parsed.or(query_parsed))
+}
+
+pub(super) fn extract_request_mcp_session_id(
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<Option<String>, &'static str> {
+    const HEADER_ERR: &str =
+        "Invalid Mcp-Session-Id header; expected visible ASCII (1..=256 bytes)";
+    let mut header_values = headers.get_all("mcp-session-id").iter();
+    let Some(first) = header_values.next() else {
+        return Ok(None);
+    };
+    if header_values.next().is_some() {
+        return Err("Duplicate Mcp-Session-Id header; provide at most one value");
+    }
+    let s = first.to_str().map_err(|_| HEADER_ERR)?;
+    if s.bytes().any(|b| !(0x20..0x7f).contains(&b)) {
+        return Err(HEADER_ERR);
+    }
+    let trimmed = s.trim_matches(' ');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err(HEADER_ERR);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 pub(crate) use crate::types::CodingAgentKind;
 
 /// Differentiated default output budget and automatic LLM per-call ceiling for a coding agent.
@@ -400,31 +584,34 @@ pub(super) fn client_default_max_output_tokens(
     detect_agent_profile(client_name, client_title, None).default_max_output_tokens
 }
 
-pub(super) fn attach_signature(
+pub(super) fn attach_signature_for_dialect(
     mut err: crate::error::Failure,
     name: &str,
+    dialect: crate::operation::DialectKind,
 ) -> crate::error::Failure {
-    if let Some(sig) = crate::catalog::signature(name) {
+    if let Some(sig) = crate::catalog::signature_for_dialect(name, dialect) {
         err.recovery = format!("Signature: {sig}");
     }
     err
 }
 
-pub(super) fn reject_duplicate_aliases(
+pub(super) fn reject_duplicate_aliases_for_dialect(
     arguments: &mut serde_json::Value,
     pairs: &[(&str, &str)],
     tool_name: &str,
+    dialect: crate::operation::DialectKind,
 ) -> crate::error::Result<()> {
     if let Some(obj) = arguments.as_object_mut() {
         for &(canonical, alias) in pairs {
             let has_canonical = obj.get(canonical).is_some_and(|v| !v.is_null());
             let has_alias = obj.get(alias).is_some_and(|v| !v.is_null());
             if has_canonical && has_alias {
-                return Err(attach_signature(
+                return Err(attach_signature_for_dialect(
                     crate::error::Failure::invalid(format!(
                         "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
                     )),
                     tool_name,
+                    dialect,
                 ));
             }
         }

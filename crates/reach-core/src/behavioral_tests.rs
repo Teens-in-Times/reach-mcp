@@ -101,6 +101,7 @@ impl Harness {
             default_cwd: None,
             request_default_cwd: None,
             client_kind: crate::types::CodingAgentKind::Generic,
+            ..Default::default()
         }
     }
 

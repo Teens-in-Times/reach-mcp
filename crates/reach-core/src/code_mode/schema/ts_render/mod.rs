@@ -12,7 +12,7 @@
 mod aliases;
 mod type_render;
 
-use crate::operation::OperationKind;
+use crate::operation::{OperationKind, dialect::DialectKind};
 use serde_json::Value;
 
 pub(super) use aliases::{AliasNeeds, extract_param_docs};
@@ -24,16 +24,19 @@ pub(super) fn format_signature(
     schema: &Value,
     ts_ret: &str,
     hoist_common: bool,
+    dialect: DialectKind,
 ) -> String {
+    let overlay = dialect.overlay();
     let omit: &[&str] = if hoist_common {
-        &["cwd", "preview", "operation_id"]
+        &["cwd", "workdir", "preview", "operation_id"]
     } else {
         &[]
     };
     if hoist_common {
         match kind {
             Some(OperationKind::Read) => {
-                return format!("{js_name}(a:string|({{path:string}}&ReadOpts)):Promise<{ts_ret}>");
+                let p = overlay.inner_param(OperationKind::Read, "path");
+                return format!("{js_name}(a:string|({{{p}:string}}&ReadOpts)):Promise<{ts_ret}>");
             }
             Some(OperationKind::Glob) => {
                 return format!(
@@ -46,16 +49,23 @@ pub(super) fn format_signature(
                 );
             }
             Some(OperationKind::Shell) => {
+                let tmo_key = overlay.inner_param(OperationKind::Shell, "timeout_ms");
+                let tmo_decl = if tmo_key == "timeout" {
+                    "timeout?:number/*ms*/"
+                } else {
+                    "timeout_ms?:number"
+                };
                 return format!(
-                    "{js_name}(a:string|string[]|(Cmd&{{stdin?:string;timeout_ms?:number;compact?:boolean/*more: help()*/}})):Promise<{ts_ret}>"
+                    "{js_name}(a:string|string[]|(Cmd&{{stdin?:string;{tmo_decl};compact?:boolean/*more: help()*/}})):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::Edit) => {
                 return format!("{js_name}(a:FileEdit|{{files:FileEdit[]}}):Promise<{ts_ret}>");
             }
             Some(OperationKind::Delete) => {
+                let p = overlay.inner_param(OperationKind::Delete, "path");
                 return format!(
-                    "{js_name}(a:string|{{path:string;expected_sha256?:string;empty_dir?:boolean;if_exists?:boolean}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|{{{p}:string;expected_sha256?:string;empty_dir?:boolean;if_exists?:boolean}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcOpen) => {

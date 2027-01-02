@@ -47,10 +47,13 @@ use uuid::Uuid;
 
 pub use common::OutputItem;
 pub use schema::{
-    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
-    parse_exec_source_with_default, render_exec_incremental_description, render_tool_description,
-    render_tool_description_with_env, render_tool_description_with_env_and_mode,
-    render_wait_description, render_wait_description_for_surface,
+    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, DISPLAY_CWD_MAX_BYTES, ToolSpecEntry,
+    format_display_cwd, parse_exec_source, parse_exec_source_with_default,
+    render_exec_incremental_description, render_exec_incremental_description_with_style,
+    render_tool_description, render_tool_description_with_env,
+    render_tool_description_with_env_and_mode, render_tool_description_with_options,
+    render_wait_description, render_wait_description_for_dialect,
+    render_wait_description_for_surface,
 };
 pub(crate) use stage::CellStageTracker;
 pub(crate) use types::BYTES_PER_TOKEN;
@@ -86,8 +89,9 @@ pub struct CodeMode {
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     stores: Arc<std::sync::RwLock<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
-    all_specs: Vec<ToolSpecEntry>,
-    specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
+    specs_by_dialect: [Vec<ToolSpecEntry>; 4],
+    specs_cache:
+        Mutex<HashMap<(u8, bool, crate::operation::dialect::DialectKind), Arc<CachedSpecs>>>,
     backend: RuntimeBackend,
     default_max_output_tokens: usize,
     redact_secrets: bool,
@@ -162,7 +166,14 @@ impl CodeMode {
     }
 
     fn with_backend(backend: RuntimeBackend) -> Self {
-        let all_specs = schema::build_specs(crate::operation::tool_definitions());
+        use crate::operation::dialect::DialectKind;
+        let defs = crate::operation::tool_definitions();
+        let specs_by_dialect = [
+            schema::build_specs_for_dialect(defs, DialectKind::Canonical),
+            schema::build_specs_for_dialect(defs, DialectKind::ClaudeCode),
+            schema::build_specs_for_dialect(defs, DialectKind::Codex),
+            schema::build_specs_for_dialect(defs, DialectKind::Antigravity),
+        ];
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
             twin_index: Arc::new(Mutex::new(HashMap::new())),
@@ -170,7 +181,7 @@ impl CodeMode {
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             stores: Arc::new(std::sync::RwLock::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
-            all_specs,
+            specs_by_dialect,
             specs_cache: Mutex::new(HashMap::new()),
             backend,
             default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
@@ -183,14 +194,31 @@ impl CodeMode {
         }
     }
 
+    pub(super) const fn dialect_slot(dialect: crate::operation::dialect::DialectKind) -> usize {
+        match dialect {
+            crate::operation::dialect::DialectKind::Canonical => 0,
+            crate::operation::dialect::DialectKind::ClaudeCode => 1,
+            crate::operation::dialect::DialectKind::Codex => 2,
+            crate::operation::dialect::DialectKind::Antigravity => 3,
+        }
+    }
+
+    pub(super) fn specs_for_dialect(
+        &self,
+        dialect: crate::operation::dialect::DialectKind,
+    ) -> &[ToolSpecEntry] {
+        &self.specs_by_dialect[Self::dialect_slot(dialect)]
+    }
+
     fn cached_specs(&self, principal: &Principal, read_only: bool) -> Arc<CachedSpecs> {
-        let key = (scopes_mask(&principal.scopes), read_only);
+        let key = (scopes_mask(&principal.scopes), read_only, principal.dialect);
         if let Some(hit) = lock_or_recover(&self.specs_cache).get(&key).cloned() {
             return hit;
         }
-        let mut list = Vec::with_capacity(self.all_specs.len());
+        let dialect_specs = self.specs_for_dialect(principal.dialect);
+        let mut list = Vec::with_capacity(dialect_specs.len());
         let mut mask = 0u64;
-        for (i, s) in self.all_specs.iter().enumerate() {
+        for (i, s) in dialect_specs.iter().enumerate() {
             if principal.allows(&s.op_name) && (!read_only || s.read_only) {
                 if i < 64 {
                     mask |= 1u64 << i;
@@ -211,7 +239,7 @@ impl CodeMode {
     }
 
     pub(super) fn op_bit(&self, op_name: &str) -> u64 {
-        self.all_specs
+        self.specs_by_dialect[0]
             .iter()
             .position(|s| s.op_name == op_name)
             .filter(|&i| i < 64)
@@ -315,7 +343,7 @@ impl CodeMode {
 
     /// Filter cached tool specs to those permitted by `principal` (and optionally read-only).
     pub fn enabled_specs(&self, principal: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
-        self.all_specs
+        self.specs_for_dialect(principal.dialect)
             .iter()
             .filter(|s| principal.allows(&s.op_name) && (!read_only || s.read_only))
             .cloned()

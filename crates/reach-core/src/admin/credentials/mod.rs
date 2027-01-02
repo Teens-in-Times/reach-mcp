@@ -9,10 +9,10 @@ use axum::{
     http::StatusCode,
 };
 use policy::{
-    mutate_credential_store, parse_optional_default_cwd_raw, parse_optional_max_output_tokens,
-    parse_optional_prompt_mode, parse_optional_tool_surface, parse_update_roots_inputs,
-    resolve_next_default_cwd, resolve_next_path_policy, resolve_path_policy,
-    validate_default_cwd_for_policy,
+    mutate_credential_store, parse_optional_default_cwd_raw, parse_optional_dialect,
+    parse_optional_max_output_tokens, parse_optional_prompt_mode, parse_optional_prompt_style,
+    parse_optional_tool_surface, parse_update_roots_inputs, resolve_next_default_cwd,
+    resolve_next_path_policy, resolve_path_policy, validate_default_cwd_for_policy,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,6 +41,10 @@ pub(super) struct Issue {
     mode: Option<String>,
     #[serde(default)]
     surface: Option<String>,
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    prompt_style: Option<String>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
     #[serde(default)]
@@ -84,6 +88,8 @@ struct IssuedPolicy {
     default_cwd: Option<PathBuf>,
     mode: Option<crate::config::PromptMode>,
     surface: Option<crate::types::ToolSurface>,
+    dialect: Option<crate::operation::dialect::DialectSetting>,
+    prompt_style: Option<crate::types::PromptStyle>,
     max_output_tokens: Option<usize>,
 }
 
@@ -98,6 +104,8 @@ fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<
         "default_cwd": policy.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
         "mode": policy.mode,
         "surface": policy.surface,
+        "dialect": policy.dialect,
+        "prompt_style": policy.prompt_style,
         "max_output_tokens": policy.max_output_tokens,
         "config": {
             "mcpServers": {
@@ -134,6 +142,8 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
     let resolved_scopes = resolve_issue_scopes(input.preset.as_deref(), input.scopes)?;
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
     let tool_surface = parse_optional_tool_surface(input.surface.as_deref())?;
+    let dialect = parse_optional_dialect(input.dialect.as_deref())?;
+    let prompt_style = parse_optional_prompt_style(input.prompt_style.as_deref())?;
     let max_output_tokens = parse_optional_max_output_tokens(input.max_output_tokens)?;
     let requested_default_cwd = parse_optional_default_cwd_raw(input.default_cwd.as_deref());
     let auth_file = admin.hand.config.auth_file.clone();
@@ -203,6 +213,8 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                 cred.denied_paths = denied_paths;
                 cred.mode = prompt_mode;
                 cred.surface = tool_surface;
+                cred.dialect = dialect;
+                cred.prompt_style = prompt_style;
                 cred.max_output_tokens = max_output_tokens;
                 let policy = IssuedPolicy {
                     scopes: cred.scopes.clone(),
@@ -212,6 +224,8 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                     default_cwd: cred.default_cwd.clone(),
                     mode: cred.mode,
                     surface: cred.surface,
+                    dialect: cred.dialect,
+                    prompt_style: cred.prompt_style,
                     max_output_tokens: cred.max_output_tokens,
                 };
                 Ok((id, token, policy))
@@ -290,6 +304,8 @@ pub(super) async fn rotate(
                 new_cred.default_cwd = old.default_cwd;
                 new_cred.mode = old.mode;
                 new_cred.surface = old.surface;
+                new_cred.dialect = old.dialect;
+                new_cred.prompt_style = old.prompt_style;
                 new_cred.max_output_tokens = old.max_output_tokens;
                 let policy = IssuedPolicy {
                     scopes: new_cred.scopes.clone(),
@@ -299,6 +315,8 @@ pub(super) async fn rotate(
                     default_cwd: new_cred.default_cwd.clone(),
                     mode: new_cred.mode,
                     surface: new_cred.surface,
+                    dialect: new_cred.dialect,
+                    prompt_style: new_cred.prompt_style,
                     max_output_tokens: new_cred.max_output_tokens,
                 };
                 store
@@ -347,6 +365,10 @@ pub(super) struct UpdateRoots {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     surface: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
+    dialect: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    prompt_style: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     max_output_tokens: Option<Option<usize>>,
 }
 
@@ -357,6 +379,8 @@ struct UpdatedPolicy {
     default_cwd: Option<PathBuf>,
     mode: Option<crate::config::PromptMode>,
     surface: Option<crate::types::ToolSurface>,
+    dialect: Option<crate::operation::dialect::DialectSetting>,
+    prompt_style: Option<crate::types::PromptStyle>,
     max_output_tokens: Option<usize>,
 }
 
@@ -450,6 +474,12 @@ pub(super) async fn update_roots(
                     if let Some(s) = parsed.surface_update {
                         cred.surface = s;
                     }
+                    if let Some(d) = parsed.dialect_update {
+                        cred.dialect = d;
+                    }
+                    if let Some(ps) = parsed.prompt_style_update {
+                        cred.prompt_style = ps;
+                    }
                     if let Some(t) = parsed.max_output_tokens_update {
                         cred.max_output_tokens = t;
                     }
@@ -460,6 +490,8 @@ pub(super) async fn update_roots(
                         default_cwd: cred.default_cwd.clone(),
                         mode: cred.mode,
                         surface: cred.surface,
+                        dialect: cred.dialect,
+                        prompt_style: cred.prompt_style,
                         max_output_tokens: cred.max_output_tokens,
                     })
                 })?;
@@ -478,6 +510,8 @@ pub(super) async fn update_roots(
         "default_cwd": updated.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
         "mode": updated.mode,
         "surface": updated.surface,
+        "dialect": updated.dialect,
+        "prompt_style": updated.prompt_style,
         "max_output_tokens": updated.max_output_tokens
     })))
 }

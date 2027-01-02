@@ -1,6 +1,6 @@
 use super::NormalizeStats;
 use crate::error::{Failure, Result};
-use crate::operation::OperationKind;
+use crate::operation::{OperationKind, dialect::DialectKind};
 use serde_json::{Map, Value};
 
 fn camel_to_snake(key: &str) -> Option<String> {
@@ -48,22 +48,52 @@ fn normalize_camel_case_keys(
         return Ok(rewritten_targets);
     }
     let prefix = context.map_or_else(String::new, |c| format!("{c}: "));
+    // Prune null-valued camelCase shadow keys when a sibling snake_case or another camelCase key exists.
+    let mut filtered_rewrites = Vec::with_capacity(rewrites.len());
+    for (camel, snake) in rewrites {
+        let camel_is_null = map.get(&camel).is_some_and(Value::is_null);
+        let snake_exists = map.contains_key(&snake);
+        let snake_is_null = map.get(&snake).is_some_and(Value::is_null);
+        if camel_is_null && snake_exists {
+            map.remove(&camel);
+            continue;
+        }
+        if !camel_is_null && snake_is_null {
+            map.remove(&snake);
+        }
+        filtered_rewrites.push((camel, snake));
+    }
     let mut seen_targets: std::collections::HashMap<String, String> =
-        std::collections::HashMap::with_capacity(rewrites.len());
-    for (camel, snake) in &rewrites {
-        if let Some(prev_camel) = seen_targets.get(snake) {
+        std::collections::HashMap::with_capacity(filtered_rewrites.len());
+    let mut active_rewrites = Vec::with_capacity(filtered_rewrites.len());
+    for (camel, snake) in filtered_rewrites {
+        if let Some(prev_camel) = seen_targets.get(&snake) {
+            let prev_is_null = map.get(prev_camel).is_some_and(Value::is_null);
+            let cur_is_null = map.get(&camel).is_some_and(Value::is_null);
+            if cur_is_null {
+                map.remove(&camel);
+                continue;
+            }
+            if prev_is_null {
+                map.remove(prev_camel);
+                active_rewrites.retain(|(c, _)| c != prev_camel);
+                seen_targets.insert(snake.clone(), camel.clone());
+                active_rewrites.push((camel, snake));
+                continue;
+            }
             return Err(Failure::invalid(format!(
                 "{prefix}Conflicting arguments: both `{prev_camel}` and `{camel}` normalize to `{snake}`"
             )));
         }
-        if map.contains_key(snake) {
+        if map.contains_key(&snake) {
             return Err(Failure::invalid(format!(
                 "{prefix}Conflicting arguments: both `{snake}` and `{camel}` were provided"
             )));
         }
         seen_targets.insert(snake.clone(), camel.clone());
+        active_rewrites.push((camel, snake));
     }
-    for (camel, snake) in rewrites {
+    for (camel, snake) in active_rewrites {
         if let Some(val) = map.remove(&camel) {
             map.insert(snake.clone(), val);
             rewritten_targets.insert(snake);
@@ -76,6 +106,7 @@ fn normalize_camel_case_keys(
 fn normalize_edit_items(
     edits: &mut [Value],
     prefix: &str,
+    dialect: DialectKind,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     for (idx, item) in edits.iter_mut().enumerate() {
@@ -85,6 +116,8 @@ fn normalize_edit_items(
         let ctx = format!("{prefix}[{idx}]");
         let cc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
         apply_aliases(
+            OperationKind::Edit,
+            dialect,
             obj,
             &[
                 (
@@ -278,21 +311,33 @@ fn normalize_grep_line_numbers_flag(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn normalize_aliases(
     kind: OperationKind,
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    normalize_aliases_for_dialect(kind, DialectKind::Canonical, map, stats)
+}
+
+pub(super) fn normalize_aliases_for_dialect(
+    kind: OperationKind,
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     let cc = normalize_camel_case_keys(map, None, stats)?;
     match kind {
         OperationKind::Read => {
-            if !map.contains_key("start_line")
+            if !map.get("start_line").is_some_and(|v| !v.is_null())
                 && map.get("offset").and_then(Value::as_u64) == Some(0)
             {
                 map.insert("offset".to_owned(), Value::from(1u64));
                 stats.bound_clamps += 1;
             }
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -323,10 +368,12 @@ pub(super) fn normalize_aliases(
                 map.insert("tail".to_owned(), Value::Bool(true));
                 map.insert("limit".to_owned(), Value::Number(n.into()));
             }
-            normalize_end_line(map, &cc, stats)?;
+            normalize_end_line(dialect, map, &cc, stats)?;
             normalize_read_encoding(map, &cc, stats)?;
         }
         OperationKind::Glob => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 ("pattern", &["glob"]),
@@ -349,6 +396,8 @@ pub(super) fn normalize_aliases(
         )?,
         OperationKind::Grep => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     ("pattern", &["query", "regex"]),
@@ -385,17 +434,21 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::Shell => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
                 None,
                 &cc,
                 stats,
             )?;
-            normalize_shell_timeout(map, &cc, stats)?;
+            normalize_shell_timeout(dialect, map, &cc, stats)?;
             normalize_shell_compact(map, &cc, stats)?;
         }
         OperationKind::ProcOpen => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[("command", &["cmd", "command_line"]), ("cwd", &["workdir"])],
                 None,
@@ -406,6 +459,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::ProcRead => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -427,6 +482,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::ProcSend => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -449,6 +506,8 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::Edit => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -479,7 +538,7 @@ pub(super) fn normalize_aliases(
                 stats,
             )?;
             if let Some(Value::Array(edits)) = map.get_mut("edits") {
-                normalize_edit_items(edits, "edits", stats)?;
+                normalize_edit_items(edits, "edits", dialect, stats)?;
             }
             if let Some(Value::Array(files)) = map.get_mut("files") {
                 for (fidx, item) in files.iter_mut().enumerate() {
@@ -489,6 +548,8 @@ pub(super) fn normalize_aliases(
                     let ctx = format!("files[{fidx}]");
                     let fcc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
                     apply_aliases(
+                        kind,
+                        dialect,
                         obj,
                         &[
                             (
@@ -519,13 +580,15 @@ pub(super) fn normalize_aliases(
                     )?;
                     if let Some(Value::Array(edits)) = obj.get_mut("edits") {
                         let ectx = format!("files[{fidx}].edits");
-                        normalize_edit_items(edits, &ectx, stats)?;
+                        normalize_edit_items(edits, &ectx, dialect, stats)?;
                     }
                 }
             }
         }
         OperationKind::Write => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     (
@@ -543,6 +606,8 @@ pub(super) fn normalize_aliases(
             normalize_write_overwrite(map, &cc, stats)?;
         }
         OperationKind::Delete => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 (
@@ -558,6 +623,8 @@ pub(super) fn normalize_aliases(
         )?,
         OperationKind::Recover => {
             apply_aliases(
+                kind,
+                dialect,
                 map,
                 &[
                     ("id", &["source_task_id", "task_id"]),
@@ -569,6 +636,8 @@ pub(super) fn normalize_aliases(
             )?;
         }
         OperationKind::Transfer => apply_aliases(
+            kind,
+            dialect,
             map,
             &[
                 (
@@ -595,6 +664,10 @@ fn normalize_write_overwrite(
         return Ok(());
     };
     match raw {
+        Value::Null => {
+            map.remove("overwrite");
+            Ok(())
+        }
         Value::Bool(true) => {
             // Silently accept harmless `overwrite: true` (models routinely pass it from other
             // file tools) while keeping strict OCC enforcement completely intact downstream.
@@ -618,6 +691,8 @@ fn normalize_write_overwrite(
 }
 
 fn apply_aliases(
+    kind: OperationKind,
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     groups: &[(&str, &[&str])],
     context: Option<&str>,
@@ -625,6 +700,37 @@ fn apply_aliases(
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     for &(canonical, aliases) in groups {
+        let has_non_null_canonical = map.get(canonical).is_some_and(|v| !v.is_null());
+        let non_null_aliases: Vec<&str> = aliases
+            .iter()
+            .copied()
+            .filter(|alias| map.get(*alias).is_some_and(|v| !v.is_null()))
+            .collect();
+        if has_non_null_canonical || !non_null_aliases.is_empty() {
+            for &alias in aliases {
+                if map.get(alias).is_some_and(Value::is_null) {
+                    map.remove(alias);
+                }
+            }
+            if !non_null_aliases.is_empty() && map.get(canonical).is_some_and(Value::is_null) {
+                map.remove(canonical);
+            }
+        } else {
+            // All present keys in this group are `Value::Null`. If multiple synonymous keys are
+            // `null`, collapse duplicate null aliases so outer/inner behavior is symmetric while
+            // preserving a single `canonical: null` (or single alias -> canonical: null) for serde.
+            let canonical_present = map.contains_key(canonical);
+            let mut kept_one = canonical_present;
+            for &alias in aliases {
+                if map.contains_key(alias) {
+                    if kept_one {
+                        map.remove(alias);
+                    } else {
+                        kept_one = true;
+                    }
+                }
+            }
+        }
         let has_canonical = map.contains_key(canonical);
         let present: Vec<&str> = aliases
             .iter()
@@ -654,7 +760,7 @@ fn apply_aliases(
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
             if !camel_rewritten.contains(alias) {
-                stats.record_alias(alias);
+                stats.record_key_for_dialect(kind, dialect, alias);
             }
         }
     }
@@ -662,6 +768,7 @@ fn apply_aliases(
 }
 
 fn normalize_shell_timeout(
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
@@ -711,9 +818,23 @@ fn normalize_shell_timeout(
             )));
         };
         if ms_key == "timeout" && ms < 100 {
+            let ms_hint = if dialect
+                .overlay()
+                .inner_param(OperationKind::Shell, "timeout_ms")
+                == "timeout"
+            {
+                format!(
+                    "pass milliseconds via `timeout` (e.g. {})",
+                    ms.saturating_mul(1_000)
+                )
+            } else {
+                format!(
+                    "pass `timeout_ms` (e.g. {}) for milliseconds",
+                    ms.saturating_mul(1_000)
+                )
+            };
             return Err(Failure::invalid(format!(
-                "`timeout` is in milliseconds (>= 100 ms, got {ms}); pass `timeout_ms` (e.g. {}) for milliseconds or `timeout_s` (e.g. {ms}) for seconds.",
-                ms.saturating_mul(1_000)
+                "`timeout` is in milliseconds (>= 100 ms, got {ms}); {ms_hint} or `timeout_s` (e.g. {ms}) for seconds."
             )));
         }
         if ms > 86_400_000 {
@@ -725,7 +846,7 @@ fn normalize_shell_timeout(
             map.remove(ms_key);
             map.insert("timeout_ms".to_owned(), Value::from(ms));
             if !camel_rewritten.contains(ms_key) {
-                stats.record_alias(ms_key);
+                stats.record_key_for_dialect(OperationKind::Shell, dialect, ms_key);
             }
         }
         return Ok(());
@@ -791,6 +912,7 @@ fn normalize_shell_compact(
 }
 
 fn normalize_end_line(
+    dialect: DialectKind,
     map: &mut Map<String, Value>,
     camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
@@ -812,14 +934,18 @@ fn normalize_end_line(
             "`end_line` must be a positive integer (>= 1)",
         ));
     };
+    if map.get("offset").is_some_and(Value::is_null) {
+        map.remove("offset");
+    }
+    let start_key = dialect.overlay().inner_param(OperationKind::Read, "offset");
     let start = match map.get("offset") {
         None => 1,
         Some(v) => match v.as_u64().filter(|&n| n >= 1) {
             Some(n) => n,
             None => {
-                return Err(Failure::invalid(
-                    "`offset` must be a positive integer (>= 1) when used with `end_line`",
-                ));
+                return Err(Failure::invalid(format!(
+                    "`{start_key}` must be a positive integer (>= 1) when used with `end_line`"
+                )));
             }
         },
     };
@@ -832,7 +958,7 @@ fn normalize_end_line(
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
     if !camel_rewritten.contains("end_line") {
-        stats.record_alias("end_line");
+        stats.record_key_for_dialect(OperationKind::Read, dialect, "end_line");
     }
     Ok(())
 }

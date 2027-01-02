@@ -22,7 +22,7 @@ mod overrides;
 mod progress;
 mod transfer;
 
-use client_profiles::ClientProfileStore;
+use client_profiles::{ClientProfileStore, SessionDialectMap};
 #[cfg(test)]
 pub(crate) use deadline::{HostDeadlineOverride, HostDeadlinePolicy};
 use mcp_handler::McpServer;
@@ -52,8 +52,15 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
     let hand_for_files = hand.clone();
     let hand_for_ticket = hand.clone();
     let profiles = ClientProfileStore::open(hand.config.state_dir.join("client-profiles.json"));
+    let session_dialects = SessionDialectMap::new();
     let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(McpServer::new(hand.clone(), profiles.clone())),
+        move || {
+            Ok(McpServer::new(
+                hand.clone(),
+                profiles.clone(),
+                session_dialects.clone(),
+            ))
+        },
         Default::default(),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

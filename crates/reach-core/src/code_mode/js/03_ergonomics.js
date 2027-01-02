@@ -25,6 +25,38 @@
       for (let i = 0; i < optKeys.length; i++) {
         const k = own(optKeys, i);
         const v = own(optsArg, k);
+        if (basePath !== undefined && (k === "path" || k === "Path")) {
+          if (v !== undefined && v !== null && v !== basePath) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (baseCmd !== undefined && (k === "command" || k === "Command")) {
+          if (v !== undefined && v !== null && v !== baseCmd) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (basePat !== undefined && (k === "pattern" || k === "Pattern")) {
+          if (v !== undefined && v !== null && v !== basePat) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
+        if (baseContent !== undefined && (k === "content" || k === "Content")) {
+          if (v !== undefined && v !== null && v !== baseContent) {
+            throw new NativeTypeError(
+              `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+            );
+          }
+          continue;
+        }
         if (
           basePath !== undefined &&
           v === basePath &&
@@ -79,7 +111,52 @@
     const baseKeys = objectKeys(base);
     for (let i = 0; i < baseKeys.length; i++) {
       const k = own(baseKeys, i);
-      merged[k] = own(base, k);
+      const baseVal = own(base, k);
+      if (apply(hasOwn, merged, [k])) {
+        const existingVal = merged[k];
+        if (existingVal !== undefined && existingVal !== null && existingVal !== baseVal) {
+          throw new NativeTypeError(
+            `tools.${toolName}() received conflicting '${k}' in positional argument and options object`,
+          );
+        }
+      }
+      const caseVariants =
+        k === "path"
+          ? ["Path"]
+          : k === "command"
+            ? ["Command"]
+            : k === "pattern"
+              ? ["Pattern"]
+              : k === "content"
+                ? ["Content"]
+                : k === "id"
+                  ? ["Id"]
+                  : k === "text"
+                    ? ["Text"]
+                    : k === "old_string"
+                      ? ["oldString", "OldString"]
+                      : k === "new_string"
+                        ? ["newString", "NewString"]
+                        : null;
+      if (caseVariants !== null) {
+        for (let j = 0; j < caseVariants.length; j++) {
+          const vk = caseVariants[j];
+          if (apply(hasOwn, merged, [vk])) {
+            const existingVariant = merged[vk];
+            if (
+              existingVariant !== undefined &&
+              existingVariant !== null &&
+              existingVariant !== baseVal
+            ) {
+              throw new NativeTypeError(
+                `tools.${toolName}() received conflicting '${vk}' in positional argument and options object`,
+              );
+            }
+            delete merged[vk];
+          }
+        }
+      }
+      merged[k] = baseVal;
     }
     return merged;
   }
@@ -346,7 +423,13 @@
         }
       }
     }
-    const example = typeof name === "string" ? own(TOOL_EXAMPLES, name) : undefined;
+    const specExample = own(t, "example");
+    const example =
+      typeof specExample === "string" && specExample.length > 0
+        ? specExample
+        : typeof name === "string"
+          ? own(TOOL_EXAMPLES, name)
+          : undefined;
     if (typeof example === "string") {
       out += `\n  Example: ${example}`;
     }

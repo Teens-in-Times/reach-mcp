@@ -277,10 +277,14 @@ async fn telemetry_zero_pii_blocks_env_keys_secrets_and_freeform_maps() {
     assert!(!disk_json.contains("recent_friction"), "{disk_json}");
     assert!(!disk_json.contains("alice"), "{disk_json}");
 
-    // Verify positive Friction Radar signal survived intact for ClaudeCode!
+    // Verify positive Friction Radar signal survived intact for ClaudeCode (with Read.file_path now counted under dialect_hits)!
+    assert!(
+        fx.hand.audit.telemetry().snapshot().ergonomics.dialect_hits >= 1,
+        "ClaudeCode Read.file_path must count as dialect_hit: {mem_json}"
+    );
     for expected in [
         "claude_code",
-        "file_path",
+        "inputs",
         "file_paht",
         "replacemnt",
         "dangerouslyDisableSandbox",

@@ -1021,3 +1021,62 @@ fn every_inner_tool_property_has_param_doc_and_prunes_legacy_duplicates() {
     let non_js_fence = parse_exec_source("```json\n{\"a\": 1}\n```", None, None).unwrap();
     assert!(non_js_fence.code.starts_with("```json"));
 }
+
+#[test]
+fn wire_ts_contract_holds_across_all_dialects_and_lean_skeleton() {
+    use crate::operation::dialect::DialectKind;
+    use crate::types::PromptStyle;
+
+    let defs = Operation::definitions();
+    for dialect in DialectKind::ALL {
+        let specs = super::build_specs_for_dialect(&defs, dialect);
+        assert_eq!(specs.len(), OperationKind::ALL.len());
+        let overlay = dialect.overlay();
+
+        for style in [PromptStyle::Guided, PromptStyle::Lean] {
+            let rendered = super::render_tool_description_with_options(
+                "Exec",
+                &specs,
+                false,
+                None,
+                crate::ShellKind::Auto,
+                PromptMode::Code,
+                None,
+                dialect,
+                style,
+                false,
+            );
+            assert!(rendered.contains("Params match native tools; Reach extensions below."));
+            let cwd_field = overlay.inner_param(OperationKind::Shell, "cwd");
+            assert!(
+                rendered.contains(&format!("// All: {cwd_field}?.")),
+                "missing hoisted cwd comment for {dialect:?}: {rendered}"
+            );
+            let cmd_field = overlay.inner_param(OperationKind::Shell, "command");
+            assert!(
+                rendered.contains(&format!("type Cmd={{{cmd_field}?:string;")),
+                "missing projected Cmd alias for {dialect:?}: {rendered}"
+            );
+            let old_field = overlay.inner_param(OperationKind::Edit, "old_string");
+            let new_field = overlay.inner_param(OperationKind::Edit, "new_string");
+            assert!(
+                rendered.contains(&format!("type EditOp={{{old_field}?:string;"))
+                    && rendered.contains(&format!("{new_field}:string;")),
+                "missing projected EditOp alias for {dialect:?}: {rendered}"
+            );
+            let path_field = overlay.inner_param(OperationKind::Edit, "path");
+            assert!(
+                rendered.contains(&format!(
+                    "type FileEdit=Partial<EditOp>&{{{path_field}:string;"
+                )),
+                "missing projected FileEdit alias for {dialect:?}: {rendered}"
+            );
+            if style == PromptStyle::Guided {
+                assert!(rendered.contains("// 1) Fan-out"));
+                assert!(rendered.contains("// 5) Event-driven proc"));
+            } else {
+                assert!(!rendered.contains("// 1) Fan-out"));
+            }
+        }
+    }
+}

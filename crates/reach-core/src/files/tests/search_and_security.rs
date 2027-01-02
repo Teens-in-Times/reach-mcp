@@ -326,6 +326,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         default_cwd: None,
         request_default_cwd: None,
         client_kind: crate::types::CodingAgentKind::Generic,
+        ..Default::default()
     };
     let policy = Policy::new(&cfg, &principal).unwrap();
 

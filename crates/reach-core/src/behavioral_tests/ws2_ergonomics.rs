@@ -73,6 +73,7 @@ async fn persistent_occ_survives_hand_restart_and_detects_external_mutation() {
         default_cwd: None,
         request_default_cwd: None,
         client_kind: crate::types::CodingAgentKind::Generic,
+        ..Default::default()
     };
 
     // 1. Read file via hand1 -> records principal-scoped sha256.
