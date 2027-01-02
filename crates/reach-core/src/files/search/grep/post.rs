@@ -694,24 +694,33 @@ mod tests {
                 .is_none(),
             "non-UTF-8 overwrite must invalidate stale cached UTF-8 text and SHA-256"
         );
+        // Drop the watched `WorkspaceCache` so its background `DirWatcher` thread stops and cannot
+        // asynchronously purge subsequent writes during the unwatched test cases below.
+        drop(trust);
+        drop(trust_after_utf16);
+        drop(ws);
 
-        // Case 1b (unwatched direct miss): Re-warm unwatched, overwrite with UTF-16LE, and verify
-        // `read_for_search` explicitly purges the stale UTF-8 entry even without a DirWatcher.
+        // Case 1b (unwatched direct miss): Use a fresh watcher-free `WorkspaceCache`, warm with
+        // UTF-8, overwrite with UTF-16LE, and verify `read_for_search` explicitly purges the stale
+        // UTF-8 entry even without a DirWatcher.
+        let ws_unwatched = crate::files::cache::WorkspaceCache::default();
         std::fs::write(&file_b, old_src).expect("rewrite old beta.rs for unwatched utf16 test");
-        let _ = ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+        let _ = ws_unwatched.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
         assert!(
-            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+            ws_unwatched
+                .peek_cached_text_and_sha256(&file_b, &unwatched)
                 .is_some()
         );
         std::fs::write(&file_b, &utf16_bytes).expect("overwrite utf16 unwatched");
         let res_utf16_unwatched =
-            ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+            ws_unwatched.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
         assert!(matches!(
             res_utf16_unwatched,
             crate::files::cache::workspace::SearchReadResult::Uncached(_)
         ));
         assert!(
-            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+            ws_unwatched
+                .peek_cached_text_and_sha256(&file_b, &unwatched)
                 .is_none(),
             "unwatched non-UTF-8 read_for_search must purge stale UTF-8 entry"
         );
@@ -720,12 +729,13 @@ mod tests {
         // Under unwatched trust (as on Linux/Unix), `peek_cached_text_and_sha256` must revalidate
         // against disk and NEVER serve stale text or stale SHA-256.
         std::fs::write(&file_b, old_src).expect("rewrite old beta.rs");
-        let warm2 = ws.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
+        let warm2 =
+            ws_unwatched.read_for_search(&file_b, None, 4 * 1024 * 1024, 8 * 1024, &unwatched);
         assert!(matches!(
             warm2,
             crate::files::cache::workspace::SearchReadResult::Text(_)
         ));
-        let (_, old_sha, _) = ws
+        let (_, old_sha, _) = ws_unwatched
             .peek_cached_text_and_sha256(&file_b, &unwatched)
             .expect("freshly warmed unwatched entry must revalidate cleanly");
 
@@ -734,13 +744,15 @@ mod tests {
         std::fs::write(&file_b, new_src).expect("overwrite same-length new beta.rs");
 
         assert!(
-            ws.peek_cached_text_and_sha256(&file_b, &unwatched)
+            ws_unwatched
+                .peek_cached_text_and_sha256(&file_b, &unwatched)
                 .is_none(),
             "same-length external overwrite must invalidate stale entry on unwatched peek"
         );
 
         // MatchedFileLoader must fall back to disk and observe the NEW content & NEW SHA-256.
-        let mut loader = MatchedFileLoader::new(&root, &root, Some(&ws), &unwatched, None);
+        let mut loader =
+            MatchedFileLoader::new(&root, &root, Some(&ws_unwatched), &unwatched, None);
         let mut kept = vec![SearchMatch {
             path: PathBuf::from("beta.rs"),
             line: Some(2),
