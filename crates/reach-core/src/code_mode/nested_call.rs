@@ -119,8 +119,10 @@ pub(super) struct NestedToolCall {
     pub(super) default_cwd: Option<PathBuf>,
     pub(super) active_live_tail: Arc<Mutex<Vec<Arc<LiveTail>>>>,
     pub(super) stage: Arc<crate::code_mode::stage::CellStageTracker>,
+    pub(super) positional: bool,
     pub(super) is_durable_task: bool,
     pub(super) recorded_calls: Arc<Mutex<Vec<crate::code_mode::telemetry::InnerToolCallStat>>>,
+    pub(super) telemetry_store: Arc<crate::code_mode::telemetry::CellTelemetryStore>,
 }
 
 fn failure_code_and_recovery(f: &Failure) -> (Option<String>, Option<String>) {
@@ -416,19 +418,31 @@ pub(super) async fn execute_nested_tool_call(
 
     let stage_guard = op_kind.map(|kind| call.stage.enter(kind, live_tail.clone()));
 
-    let res = call
+    let (res, v2_out) = call
         .hand
-        .execute_for_cancellable_raw(crate::code_mode::CancellableRawCall {
-            principal: &p,
-            name: &call.op_name,
-            args_json: call.input.get(),
-            cancel: Arc::clone(&call.cancelled),
-            internal_task_id,
-            default_cwd: call.default_cwd.as_deref(),
-            live_tail,
-            cell_id: Some(call.cell_id.as_str()),
-        })
+        .execute_for_cancellable_raw_v2(
+            crate::code_mode::CancellableRawCall {
+                principal: &p,
+                name: &call.op_name,
+                args_json: call.input.get(),
+                cancel: Arc::clone(&call.cancelled),
+                internal_task_id,
+                default_cwd: call.default_cwd.as_deref(),
+                live_tail,
+                cell_id: Some(call.cell_id.as_str()),
+            },
+            call.positional,
+        )
         .await;
+    if let Some(op_row) = v2_out.op_call {
+        call.telemetry_store.push_v2_op(
+            &call.cell_id,
+            v2_out.op_pascal,
+            op_row,
+            v2_out.shell_saved_bytes,
+            v2_out.tip_emitted,
+        );
+    }
     drop(stage_guard);
     drop(_live_tail_guard);
     drop(_input_res);

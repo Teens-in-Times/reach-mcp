@@ -751,6 +751,71 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
 }
 
 #[test]
+fn rollback_strips_v05_optional_keys() {
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pre05AdvancedSchema {
+        requests_per_minute: u32,
+        default_max_output_tokens: usize,
+        #[serde(default)]
+        redact_secrets: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pre05ConfigSchema {
+        listen: String,
+        default_cwd: String,
+        advanced: Pre05AdvancedSchema,
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = reach_core::ReachHome::new(tmp.path().join("home"));
+    fs::create_dir_all(home.root()).expect("mkdir home");
+    let cfg_path = home.config_file();
+    fs::write(
+        &cfg_path,
+        r#"{
+  "listen": "127.0.0.1:42373",
+  "default_cwd": "G:\\Project",
+  "advanced": {
+    "requests_per_minute": 600,
+    "default_max_output_tokens": 10000,
+    "redact_secrets": true,
+    "telemetry": "off",
+    "dialect": "claude_code",
+    "prompt_style": "lean"
+  }
+}"#,
+    )
+    .expect("write v0.5 config.json");
+
+    use reach_core::ops::config_store::{
+        is_version_lt_0_5_0, strip_v05_optional_keys_for_pre_05_rollback,
+    };
+    assert!(is_version_lt_0_5_0("0.4.13"));
+    assert!(is_version_lt_0_5_0("v0.4.99"));
+    assert!(!is_version_lt_0_5_0("0.5.0"));
+    assert!(!is_version_lt_0_5_0("v0.5.1"));
+
+    let stripped = strip_v05_optional_keys_for_pre_05_rollback(&home, None, "0.4.13")
+        .expect("strip v0.5 keys for pre-0.5.0 rollback");
+    assert!(stripped);
+
+    let cleaned = fs::read_to_string(&cfg_path).expect("read cleaned config.json");
+    let parsed: Pre05ConfigSchema = serde_json::from_str(&cleaned)
+        .expect("strict pre-0.5.0 deny_unknown_fields schema must deserialize cleanly");
+    assert_eq!(parsed.listen, "127.0.0.1:42373");
+    assert_eq!(parsed.default_cwd, "G:\\Project");
+    assert_eq!(parsed.advanced.requests_per_minute, 600);
+    assert_eq!(parsed.advanced.default_max_output_tokens, 10000);
+    assert!(parsed.advanced.redact_secrets);
+    assert!(!cleaned.contains("\"telemetry\""));
+}
+
+#[test]
 fn rollback_post_restore_error_restores_live_binaries_and_rollback_slot() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let install_dir = tmp.path().join("install");

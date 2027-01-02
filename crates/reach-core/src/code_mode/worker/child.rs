@@ -481,12 +481,17 @@ fn runtime_event_to_worker_msg(cell_seq: u64, ev: RuntimeEvent) -> WorkerMsg {
         RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated { cell_seq },
         RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested { cell_seq },
         RuntimeEvent::ToolCall {
-            id, op_name, input, ..
+            id,
+            op_name,
+            input,
+            positional,
+            ..
         } => WorkerMsg::ToolCall {
             cell_seq,
             id,
             op_name,
             input,
+            positional,
         },
         RuntimeEvent::ToolAck { id } => WorkerMsg::ToolAck { cell_seq, id },
         RuntimeEvent::Result {

@@ -33,6 +33,14 @@ pub(super) const REPLY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CELL_MISSING_RECOVERY: &str =
     "Only active yielded cells owned by your principal can be accessed.";
 
+#[derive(Clone, Debug, Default)]
+pub struct InnerCallV2Outcome {
+    pub op_pascal: Option<&'static str>,
+    pub op_call: Option<crate::audit::telemetry_db::TelemetryOpCallInsert>,
+    pub shell_saved_bytes: u64,
+    pub tip_emitted: Option<crate::audit::telemetry_v2::TipEmitted>,
+}
+
 pub struct CancellableRawCall<'a> {
     pub principal: &'a Principal,
     pub name: &'a str,
@@ -74,6 +82,21 @@ pub trait CodeModeHost: Send + Sync + 'static {
         &'a self,
         call: CancellableRawCall<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<crate::results::Reply>> + Send + 'a>>;
+
+    fn execute_for_cancellable_raw_v2<'a>(
+        &'a self,
+        call: CancellableRawCall<'a>,
+        _positional: bool,
+    ) -> Pin<
+        Box<dyn Future<Output = (Result<crate::results::Reply>, InnerCallV2Outcome)> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            (
+                self.execute_for_cancellable_raw(call).await,
+                InnerCallV2Outcome::default(),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

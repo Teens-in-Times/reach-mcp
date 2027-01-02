@@ -72,6 +72,9 @@ pub fn diff_config_fields(old: &Config, new: &Config) -> (Vec<String>, bool) {
     if old.advanced.redact_secrets != new.advanced.redact_secrets {
         changed.push("advanced.redact_secrets".to_owned());
     }
+    if old.advanced.telemetry != new.advanced.telemetry {
+        changed.push("advanced.telemetry".to_owned());
+    }
     if old.advanced.dialect != new.advanced.dialect {
         changed.push("advanced.dialect".to_owned());
     }
@@ -170,6 +173,100 @@ fn save_config_atomic_with_timeout(
         changed_fields,
         restart_required,
     })
+}
+
+/// Returns `true` when `version` parses as a pre-`0.5.0` SemVer release (`0.<0..=4>.x`).
+pub fn is_version_lt_0_5_0(version: &str) -> bool {
+    let trimmed = version.trim();
+    let bare = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let mut parts = bare.split('.');
+    let Some(major_raw) = parts.next() else {
+        return false;
+    };
+    let Some(minor_raw) = parts.next() else {
+        return false;
+    };
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let (Ok(major), Ok(minor)) = (major_raw.parse::<u64>(), minor_digits.parse::<u64>()) else {
+        return false;
+    };
+    major == 0 && minor < 5
+}
+
+/// Atomically strip v0.5+ optional keys (`advanced.telemetry`) from `config.json` before
+/// restarting a rolled-back `< 0.5.0` Reach binary whose `#[serde(deny_unknown_fields)]` schema
+/// pre-dates `0.5.0`.
+pub fn strip_v05_optional_keys_for_pre_05_rollback(
+    home: &ReachHome,
+    config_override: Option<&Path>,
+    target_version: &str,
+) -> Result<bool> {
+    if !is_version_lt_0_5_0(target_version) {
+        return Ok(false);
+    }
+    let cfg_path = config_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.config_file());
+    let lock_dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| home.root());
+    if !cfg_path.exists() {
+        return Ok(false);
+    }
+    let lock_file =
+        acquire_file_lock_with_timeout(&cfg_path, CONFIG_LOCK_TIMEOUT, "Config lock is busy")?;
+    reject_if_symlink(&cfg_path)?;
+    let bytes = match fs::read(&cfg_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = lock_file.unlock();
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        let _ = lock_file.unlock();
+        return Ok(false);
+    };
+    let mut modified = false;
+    if let Some(obj) = root.as_object_mut()
+        && let Some(adv_val) = obj.get_mut("advanced")
+        && let Some(adv_obj) = adv_val.as_object_mut()
+    {
+        for key in ["telemetry", "dialect", "prompt_style"] {
+            if adv_obj.remove(key).is_some() {
+                modified = true;
+            }
+        }
+        if modified && adv_obj.is_empty() {
+            obj.remove("advanced");
+        }
+    }
+    if modified {
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+        reject_if_symlink(&bak_path)?;
+        write_bytes_atomic(lock_dir, &bak_path, &bytes).with_context(|| {
+            format!(
+                "Failed to back up {} to {}",
+                cfg_path.display(),
+                bak_path.display()
+            )
+        })?;
+        let mut payload = serde_json::to_vec_pretty(&root)?;
+        payload.push(b'\n');
+        write_bytes_atomic(lock_dir, &cfg_path, &payload)?;
+    }
+    let _ = lock_file.unlock();
+    Ok(modified)
 }
 
 #[cfg(test)]
@@ -272,5 +369,50 @@ mod tests {
         let err = save_config_atomic_with_timeout(&home, &cfg, Duration::from_millis(120))
             .expect_err("must time out when lock is held");
         assert!(err.to_string().contains("busy"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn strip_v05_optional_keys_for_pre_05_rollback_backs_up_and_strips_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+        let cfg_path = home.config_file();
+        fs::write(
+            &cfg_path,
+            r#"{"advanced":{"telemetry":"local","max_processes":8}}"#,
+        )
+        .expect("write cfg");
+
+        assert!(
+            strip_v05_optional_keys_for_pre_05_rollback(&home, None, "0.4.13")
+                .expect("strip rollback")
+        );
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_path).expect("read updated")).expect("json");
+        assert!(updated["advanced"].get("telemetry").is_none());
+        assert_eq!(updated["advanced"]["max_processes"].as_u64(), Some(8));
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        assert!(std::path::PathBuf::from(bak_os).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_v05_optional_keys_for_pre_05_rollback_rejects_symlinked_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+        let cfg_path = home.config_file();
+        fs::write(&cfg_path, r#"{"advanced":{"telemetry":"local"}}"#).expect("write cfg");
+
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "keep-me").expect("write victim");
+        let mut bak_os = cfg_path.as_os_str().to_os_string();
+        bak_os.push(".v05.bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+        std::os::unix::fs::symlink(&victim, &bak_path).expect("symlink v05 bak");
+
+        assert!(strip_v05_optional_keys_for_pre_05_rollback(&home, None, "0.4.13").is_err());
+        assert_eq!(fs::read_to_string(&victim).expect("read victim"), "keep-me");
     }
 }

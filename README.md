@@ -210,7 +210,7 @@ reach restart
 | `host_label` | `null`（回退 OS 主机名） | `remote` 模式下展示给客户端的主机名标识（1..=64 可打印字符） |
 | `allowed_hosts` | `[]` | 允许的额外 `Host` 头白名单（供反代域名或 `tls-direct` 场景使用） |
 | `protected_paths` | `[]`（自动叠加 `REACH_HOME`） | 禁止所有文件工具访问的额外路径列表（所有目录模式下均强制生效） |
-| `advanced` | *可选省略* | 高级调优块：`durability`、`default_max_output_tokens`、`requests_per_minute`、`terminal_idle_s`、`exec_limits`、`connect_status_file` |
+| `advanced` | *可选省略* | 高级调优块：`telemetry`（`"local"` 默认 \| `"off"`）、`durability`、`default_max_output_tokens`、`requests_per_minute`、`terminal_idle_s`、`max_processes`、`max_memory_mb`、`protect_sensitive_paths`、`protect_sensitive_reads`、`redact_secrets` |
 
 ---
 
@@ -249,6 +249,29 @@ reach token list
 reach token update <CRED_ID> [--path-mode all|allow|deny] [--root <DIR> | --add <DIR> | --remove <DIR> | --deny-path <PATH>] [--mode auto|code|remote] [--surface auto|split|unified] [--default-cwd <ABS_PATH|auto|clear>]
 reach token revoke <CRED_ID>
 ```
+
+---
+
+## Local-Only Telemetry & Privacy
+
+> **100% Local-Only, Zero Phone-Home.**
+> Reach 二进制内不含任何第三方遥测 SDK、无任何远程上报域名、无任何后台外联请求。所有指标仅保存在本机 `REACH_HOME/state/{telemetry.db,telemetry.json}`（Owner-Only 私有文件权限），供你自己在本地终端或本机回环管理台检视跨版本编排效率与报错自愈率。多机离线对比时，只需将 `state/telemetry.db` 复制到本地通过 SQLite `ATTACH DATABASE` 合并查询即可。
+
+| 类别 | 具体字段与范围 |
+| :--- | :--- |
+| **本地记录项（纯结构化枚举与计数）** | 外层与内层工具种类及折叠调用序列（如 `Read+->Edit->Shell`）、白名单参数存在性与调用形态（`pos` / `obj`）、三层零 PII 过滤后的安全别名/未知参数名、受控二级错误分类枚举（`err_cat` / `err_sub`）与恢复提示枚举（`tip_emitted`）、1-Turn 自愈标记、真实原始/投递字节数与压缩量、节省轮次与会话上下文重放 Token 保守下界、耗时、`reach_version` + 7 位构建 `git_sha`、以及进程内随机盐生成的不可逆短会话哈希 `sess_hash`（重启自动轮换）。 |
+| **绝不记录项（类型级硬隔离）** | **绝不记录**任何文件路径、工作目录路径、文件内容、源代码片段、参数值、`Exec` JS 脚本代码、命令原文、`stdout` / `stderr` 输出、`inputs` / `env` 自定义字典键名、环境变量、Bearer Token / 密钥或未脱敏原始报错文本。 |
+
+**关闭与一键彻底清空：**
+
+- **环境变量最高优先级关闭**（零建库、零写盘）：启动前设置 `REACH_TELEMETRY=off`。
+- **配置文件持久关闭**：在 `config.json` 中设置 `"advanced": { "telemetry": "off" }`（默认 `"local"`；执行 `reach rollback` 回退至 `< 0.5.0` 旧版本时会自动剥离该可选键以保持旧版兼容）。
+- **终端检视与一键清空**：
+  ```powershell
+  reach telemetry summary [--version <v>] [--compare <v1>..<v2>] [--days 7]
+  reach telemetry clear
+  ```
+  也可在本机 Web 管理台「配置与指标」页点击 **清空**（调用 `POST /api/metrics/reset`），同步清零内存计数、`state/telemetry.json` 与 `state/telemetry.db`。
 
 ---
 

@@ -164,6 +164,7 @@ pub(crate) enum RuntimeEvent {
         op_name: String,
         input: Box<RawValue>,
         input_bytes: usize,
+        positional: bool,
     },
     ToolAck {
         id: String,

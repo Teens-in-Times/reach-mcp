@@ -15,6 +15,13 @@ use serde_json::Value;
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct OuterV2Capture {
+    pub(super) max_tok_eff: Option<u64>,
+    pub(super) cell_delta: crate::code_mode::telemetry::CellV2TelemetryDelta,
+    pub(super) cell_error: Option<String>,
+}
+
 pub(super) enum OuterOp {
     Exec {
         read_only: bool,
@@ -464,7 +471,7 @@ impl Hand {
         host_deadline: Option<HostDeadlinePolicy>,
         call_started: Instant,
         progress_slot: Option<&Arc<ProgressStageSlot>>,
-    ) -> crate::error::Result<(String, bool, Vec<ContentBlock>)> {
+    ) -> crate::error::Result<(String, bool, Vec<ContentBlock>, OuterV2Capture)> {
         let host_max_wait_ms =
             host_deadline.map(|d| d.effective_max_wait_ms(call_started.elapsed()));
         match outer_op {
@@ -511,14 +518,32 @@ impl Hand {
                                         && c.wall_time_ms.saturating_add(25) >= cap
                             );
                             let cell_id = c.cell_id.clone();
-                            let (mut text, is_err, media) =
-                                render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect);
+                            let cell_error = c.error.clone();
+                            let cell_delta = if c.status == crate::code_mode::CellStatus::Yielded {
+                                crate::code_mode::telemetry::CellV2TelemetryDelta::default()
+                            } else {
+                                self.code_mode.take_v2_delta(&cell_id)
+                            };
+                            let (mut text, is_err, media) = render_cell_outcome_for_dialect(
+                                c,
+                                self.audit.telemetry(),
+                                p.dialect,
+                            );
                             if hit_host_deadline && let Some(policy) = host_deadline {
                                 let notice =
                                     policy.format_not_finished_notice_for_dialect(&cell_id, p.dialect);
                                 text = append_deadline_notice_bounded(text, exec_effective_tokens, &notice);
                             }
-                            (text, is_err, media)
+                            (
+                                text,
+                                is_err,
+                                media,
+                                OuterV2Capture {
+                                    max_tok_eff: Some(exec_effective_tokens as u64),
+                                    cell_delta,
+                                    cell_error,
+                                },
+                            )
                         })
                     }
                     _ = request_ct.cancelled() => {
@@ -556,7 +581,15 @@ impl Hand {
                     false,
                     None,
                 );
-                Ok((rendered, false, Vec::new()))
+                Ok((
+                    rendered,
+                    false,
+                    Vec::new(),
+                    OuterV2Capture {
+                        max_tok_eff: Some(effective_tokens as u64),
+                        ..Default::default()
+                    },
+                ))
             }
             OuterOp::WaitCell {
                 id,
@@ -595,14 +628,32 @@ impl Hand {
                                         && c.wall_time_ms.saturating_add(25) >= cap
                             );
                             let cell_id = c.cell_id.clone();
-                            let (mut text, is_err, media) =
-                                render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect);
+                            let cell_error = c.error.clone();
+                            let cell_delta = if c.status == crate::code_mode::CellStatus::Yielded {
+                                crate::code_mode::telemetry::CellV2TelemetryDelta::default()
+                            } else {
+                                self.code_mode.take_v2_delta(&cell_id)
+                            };
+                            let (mut text, is_err, media) = render_cell_outcome_for_dialect(
+                                c,
+                                self.audit.telemetry(),
+                                p.dialect,
+                            );
                             if hit_host_deadline && let Some(policy) = host_deadline {
                                 let notice =
                                     policy.format_not_finished_notice_for_dialect(&cell_id, p.dialect);
                                 text = append_deadline_notice_bounded(text, wait_effective_tokens, &notice);
                             }
-                            (text, is_err, media)
+                            (
+                                text,
+                                is_err,
+                                media,
+                                OuterV2Capture {
+                                    max_tok_eff: Some(wait_effective_tokens as u64),
+                                    cell_delta,
+                                    cell_error,
+                                },
+                            )
                         })
                     }
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
@@ -688,15 +739,36 @@ impl Hand {
                                 is_pty,
                                 deadline_notice.as_deref(),
                             );
-                            (text, is_error, images)
+                            (
+                                text,
+                                is_error,
+                                images,
+                                OuterV2Capture {
+                                    max_tok_eff: Some(effective_tokens as u64),
+                                    ..Default::default()
+                                },
+                            )
                         })
                 }
             }
-            OuterOp::CancelCell(cell_id) => self
-                .code_mode
-                .cancel_cell(p, &cell_id)
-                .await
-                .map(|c| render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect)),
+            OuterOp::CancelCell(cell_id) => {
+                self.code_mode.cancel_cell(p, &cell_id).await.map(|c| {
+                    let cell_error = c.error.clone();
+                    let cell_delta = self.code_mode.take_v2_delta(&c.cell_id);
+                    let (text, is_err, media) =
+                        render_cell_outcome_for_dialect(c, self.audit.telemetry(), p.dialect);
+                    (
+                        text,
+                        is_err,
+                        media,
+                        OuterV2Capture {
+                            max_tok_eff: None,
+                            cell_delta,
+                            cell_error,
+                        },
+                    )
+                })
+            }
             OuterOp::CancelProc(raw_id) => {
                 if !p.allows("ProcSend") {
                     Err(crate::error::Failure::new(
@@ -743,10 +815,11 @@ impl Hand {
                                         )
                                     })?
                                     .map(|rec| {
-                                        render_reply_outcome(
+                                        let (t, is_err, m) = render_reply_outcome(
                                             crate::results::Reply::ProcOpen(rec),
                                             self.audit.telemetry(),
-                                        )
+                                        );
+                                        (t, is_err, m, OuterV2Capture::default())
                                     })
                             }
                         }

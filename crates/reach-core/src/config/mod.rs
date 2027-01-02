@@ -19,7 +19,9 @@ use std::{
 
 pub use crate::{
     operation::dialect::{DialectKind, DialectSetting},
-    types::{Durability, ExecLimits, PromptMode, PromptStyle, ShellKind, ToolSurface},
+    types::{
+        Durability, ExecLimits, PromptMode, PromptStyle, ShellKind, TelemetryMode, ToolSurface,
+    },
 };
 
 pub const DEFAULT_LISTEN: SocketAddr =
@@ -285,6 +287,11 @@ impl Config {
 
     pub fn exec_limits(&self) -> ExecLimits {
         self.advanced.exec_limits()
+    }
+
+    /// Resolve effective local telemetry mode, honoring `REACH_TELEMETRY` highest-precedence override.
+    pub fn effective_telemetry_mode(&self) -> TelemetryMode {
+        crate::types::resolve_effective_telemetry_mode(self.advanced.telemetry)
     }
 
     pub fn connect_status_file(&self) -> PathBuf {

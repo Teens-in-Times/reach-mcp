@@ -181,6 +181,85 @@ impl Durability {
     }
 }
 
+/// Environment variable overriding `config.json -> advanced.telemetry` with highest precedence.
+pub const ENV_REACH_TELEMETRY: &str = "REACH_TELEMETRY";
+
+/// Compile-time 7-character build Git commit SHA injected by `build.rs` (or `"unknown"`).
+pub const fn reach_git_sha() -> &'static str {
+    match option_env!("REACH_GIT_SHA") {
+        Some(sha) if !sha.is_empty() => sha,
+        _ => "unknown",
+    }
+}
+
+/// Local-only telemetry persistence mode (`config.json -> advanced.telemetry`).
+///
+/// Reach never phones home or transmits telemetry over any network; `"local"` persists
+/// privacy-preserving structural metrics to `<state_dir>/telemetry.db` and `telemetry.json`,
+/// whereas `"off"` disables database creation and all telemetry disk persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryMode {
+    #[default]
+    Local,
+    Off,
+}
+
+impl TelemetryMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Local
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" | "on" | "1" | "true" | "enabled" => Some(Self::Local),
+            "off" | "0" | "false" | "disabled" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Pure resolver applying `REACH_TELEMETRY` highest-precedence override over `configured`.
+///
+/// If `REACH_TELEMETRY=off` (or `0`/`false`/`disabled`/`none`), forces [`TelemetryMode::Off`].
+/// If `REACH_TELEMETRY=local` (or `on`/`1`/`true`/`enabled`), selects [`TelemetryMode::Local`].
+pub fn resolve_telemetry_mode_with_env(
+    configured: TelemetryMode,
+    env_val: Option<&str>,
+) -> TelemetryMode {
+    if let Some(raw) = env_val
+        && let Some(parsed) = TelemetryMode::parse(raw)
+    {
+        return parsed;
+    }
+    configured
+}
+
+/// Resolve effective [`TelemetryMode`] reading `REACH_TELEMETRY` from process environment.
+pub fn resolve_effective_telemetry_mode(configured: TelemetryMode) -> TelemetryMode {
+    let env_val = std::env::var(ENV_REACH_TELEMETRY).ok();
+    resolve_telemetry_mode_with_env(configured, env_val.as_deref())
+}
+
+/// Returns `true` when `REACH_TELEMETRY` explicitly disables telemetry in the environment.
+pub fn is_telemetry_env_forced_off() -> bool {
+    std::env::var(ENV_REACH_TELEMETRY)
+        .ok()
+        .and_then(|v| TelemetryMode::parse(&v))
+        == Some(TelemetryMode::Off)
+}
+
 /// Identified MCP coding-agent family for host-specific telemetry, output budgeting, and dialect defaults.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,

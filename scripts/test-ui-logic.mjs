@@ -1707,3 +1707,306 @@ test("Gateway v2 governance UI, Fleet modal preservation, Runtime cell telemetry
   assert.equal(store.runtimeCells, null);
   assert.deepEqual(htmlSinks, []);
 });
+
+
+test("telemetry_v2_ui_csp_zero_inline_style_and_zero_html_sink", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { store } = await importWebModule("state.js");
+  const { buildMetricsSection } = await importWebModule("metrics.js");
+  const { renderSettingsTab, serializeConfigForm } = await importWebModule("tab_settings.js");
+
+  // 1. Config serialization covers `advanced.telemetry` ("local" default | "off")
+  const cfgDefault = serializeConfigForm({ listen: "127.0.0.1:42373", default_cwd: "/work" });
+  assert.equal(cfgDefault.advanced.telemetry, "local");
+  const cfgOff = serializeConfigForm({ listen: "127.0.0.1:42373", default_cwd: "/work", telemetry: "off" });
+  assert.equal(cfgOff.advanced.telemetry, "off");
+
+  // 2. Populate rich Telemetry v2 query + A-vs-B comparison payload
+  const v2Query = {
+    telemetry_mode: "local",
+    env_forced_off: false,
+    current_version: "0.5.0",
+    current_git_sha: "509833c",
+    db_exists: true,
+    dropped_events: 0,
+    available_versions: [
+      { reach_version: "0.4.13", git_sha: "e13b073", first_ts_ms: 1700000000000, last_ts_ms: 1700086400000, events_count: 40, cells_total: 35 },
+      { reach_version: "0.5.0", git_sha: "509833c", first_ts_ms: 1700172800000, last_ts_ms: 1700259200000, events_count: 60, cells_total: 50 },
+    ],
+    hero: {
+      events_total: 60,
+      cells_total: 50,
+      cells_ok: 48,
+      inner_ops_total: 165,
+      turns_saved: 115,
+      direct_tokens_saved: 18400,
+      context_replay_tokens_saved_floor: 94200,
+      total_tokens_saved_floor: 112600,
+      avg_ops_per_cell: 3.3,
+      cell_success_rate: 0.96,
+      op_success_rate: 0.975,
+      failed_events_total: 4,
+      recovered_1turn_total: 3,
+      recovery_1turn_rate: 0.75,
+      raw_bytes_total: 98000,
+      out_bytes_total: 24400,
+      compression_savings_ratio: 0.751,
+      delta: {
+        basis: "prev_version",
+        basis_label: "vs v0.4.13",
+        turns_saved_pct: 42.5,
+        tokens_saved_pct: 68.0,
+        ops_per_cell_diff: 0.85,
+        success_rate_pp: 4.2,
+        recovery_rate_pp: 25.0,
+      },
+    },
+    series: [
+      { bucket_key: "2027-01-01", label: "01-01", ts_ms: 1700000000000, calls: 40, cells_total: 35, errors: 4, error_rate: 0.1, tokens_saved: 42000, avg_ops_per_cell: 2.45 },
+      { bucket_key: "2027-01-02", label: "01-02", ts_ms: 1700172800000, calls: 60, cells_total: 50, errors: 2, error_rate: 0.033, tokens_saved: 112600, avg_ops_per_cell: 3.3 },
+    ],
+    release_markers: [
+      { reach_version: "0.4.13", git_sha: "e13b073", first_ts_ms: 1700000000000, bucket_index: 0 },
+      { reach_version: "0.5.0", git_sha: "509833c", first_ts_ms: 1700172800000, bucket_index: 1 },
+    ],
+    errors: [
+      { err_cat: "edit_failure", err_sub: "occ_unread_required", count: 3, share: 0.75, primary_tip: "occ_read_first", recovered_count: 3, recovery_1turn_rate: 1.0 },
+      { err_cat: "js_syntax", err_sub: "multiline_write_quote_escape", count: 1, share: 0.25, primary_tip: "inputs_multiline", recovered_count: 0, recovery_1turn_rate: 0.0 },
+    ],
+    tips: [
+      { tip_emitted: "occ_read_first", emitted_count: 3, recovered_count: 3, recovery_1turn_rate: 1.0 },
+    ],
+    sequences: [
+      { seq_motif: "Read+->Edit->Shell", count: 22, share: 0.55, avg_dur_ms: 410, error_rate: 0.045, avg_ops: 4.2 },
+    ],
+    param_matrix: {
+      read: [
+        {
+          param_key: "path",
+          total_calls: 40,
+          present_calls: 40,
+          usage_rate: 1.0,
+          error_calls: 1,
+          error_rate: 0.025,
+          by_agent: { claude_code: { total_calls: 40, present_calls: 40, usage_rate: 1.0, error_calls: 1, error_rate: 0.025 } },
+        },
+        {
+          param_key: "byte_offset",
+          total_calls: 40,
+          present_calls: 0,
+          usage_rate: 0.0,
+          error_calls: 0,
+          error_rate: 0.0,
+          by_agent: {},
+        },
+        {
+          param_key: "since_sha256",
+          total_calls: 40,
+          present_calls: 4,
+          usage_rate: 0.1,
+          error_calls: 2,
+          error_rate: 0.5,
+          by_agent: { codex: { total_calls: 10, present_calls: 4, usage_rate: 0.4, error_calls: 2, error_rate: 0.5 } },
+        },
+      ],
+    },
+    idioms: {
+      exec_cells_total: 50,
+      op_calls_total: 165,
+      pos_calls: 99,
+      obj_calls: 66,
+      pos_rate: 0.6,
+      shell_flavors: { pwsh: 18, bash: 6 },
+      items: [
+        { id: "promise_all", count: 25, rate: 0.5 },
+        { id: "inputs", count: 20, rate: 0.4 },
+        { id: "raw_obj", count: 40, rate: 0.8 },
+      ],
+    },
+  };
+
+  const v2Compare = {
+    ready: true,
+    available_versions: v2Query.available_versions,
+    cohort_a: { label: "v0.4.13", version: "0.4.13", cells_total: 35 },
+    cohort_b: { label: "v0.5.0", version: "0.5.0", cells_total: 50 },
+    diffs: [
+      { metric_id: "avg_ops_per_cell", unit: "ratio", higher_is_better: true, val_a: 2.45, val_b: 3.3, delta: 0.85, improved: true },
+      { metric_id: "error_rate", unit: "pct", higher_is_better: false, val_a: 0.1, val_b: 0.033, delta: -0.067, improved: true },
+      { metric_id: "recovery_1turn_rate", unit: "pct", higher_is_better: true, val_a: 0.5, val_b: 0.75, delta: 0.25, improved: true },
+    ],
+  };
+
+  function assertZeroInlineStylesInTree(node) {
+    if (!node || typeof node !== "object") return;
+    assert.equal(node.getAttribute?.("style") ?? null, null, `unexpected inline style on <${node.tagName}>`);
+    for (const attr of ["d", "x", "y", "width", "height", "x1", "y1", "x2", "y2", "cx", "cy"]) {
+      const v = node.getAttribute?.(attr);
+      if (v !== null && v !== undefined) {
+        assert.ok(!String(v).includes("NaN") && !String(v).includes("Infinity"), `invalid SVG ${attr}=${v}`);
+      }
+    }
+    for (const child of node.children || []) {
+      assertZeroInlineStylesInTree(child);
+    }
+  }
+
+  // View A (Diagnosis + Version A vs B Diff + SVG Release Vertical Markers)
+  store.telemetryV2 = {
+    query: v2Query,
+    compare: v2Compare,
+    window: "30d",
+    version: "all",
+    agent: "all",
+    compareEnabled: true,
+    verA: "0.4.13",
+    verB: "0.5.0",
+    trendMode: "calls_err",
+    subView: "diagnosis",
+    paramOp: "read",
+  };
+  store.metrics = { uptime_ms: 5000, code_mode: { cells_total: 50, inner_ops_total: 165 }, ergonomics: {} };
+  store.configData = { home_dir: "/home/u/.reach", config: { listen: "127.0.0.1:42373", default_cwd: "/w", advanced: { telemetry: "off" } } };
+
+  renderSettingsTab({}, { force: true });
+  assert.equal(byId.get("cfg-telemetry").value, "off");
+
+  const viewANode = buildMetricsSection(store.metrics, { v2: store.telemetryV2 });
+  assertZeroInlineStylesInTree(viewANode);
+  const viewAText = collectText(viewANode);
+  assert.ok(viewAText.includes("本地 SQLite · 零外发"));
+  assert.ok(viewAText.includes("112.6k"), `expected 112.6k total tokens saved: ${viewAText}`);
+  assert.ok(viewAText.includes("\u25B2 v0.5.0"), "missing SVG vertical release marker ▲ v0.5.0");
+  assert.ok(viewAText.includes("Version A vs B 并排演进对比"));
+  assert.ok(viewAText.includes("occ_unread_required"));
+  assert.ok(viewAText.includes("occ_read_first"));
+
+  // View B (Sequence Chip Flow + Parameter Presence Heatmap + Idiom Bars)
+  const viewBNode = buildMetricsSection(store.metrics, {
+    v2: { ...store.telemetryV2, subView: "preferences", trendMode: "tokens_ops" },
+  });
+  assertZeroInlineStylesInTree(viewBNode);
+  const viewBText = collectText(viewBNode);
+  assert.ok(viewBText.includes("Read+"), `expected Read+ sequence chip: ${viewBText}`);
+  assert.ok(viewBText.includes("byte_offset") && viewBText.includes("0 使用"), "expected unused parameter tag");
+  assert.ok(viewBText.includes("since_sha256") && viewBText.includes("高危"), "expected high-error parameter tag");
+  assert.ok(viewBText.includes("Promise.all 并发编排"));
+  assert.ok(viewBText.includes("shell:pwsh (18)"));
+
+  // Single-point, colliding markers, NaN bucket_index & B/T compact tier checks (zero NaN/Infinity)
+  const { formatCompactCount } = await importWebModule("charts.js");
+  assert.equal(formatCompactCount(2_500_000_000), "2.50B");
+  assert.equal(formatCompactCount(1_250_000_000_000), "1.25T");
+  const collidingNode = buildMetricsSection(store.metrics, {
+    v2: {
+      ...store.telemetryV2,
+      query: {
+        ...v2Query,
+        series: [v2Query.series[0]],
+        release_markers: [
+          { reach_version: "0.4.11", git_sha: "1111111", first_ts_ms: 1, bucket_index: 0 },
+          { reach_version: "0.4.12", git_sha: "2222222", first_ts_ms: 2, bucket_index: 0 },
+          { reach_version: "0.4.13", git_sha: "3333333", first_ts_ms: 3, bucket_index: Number.NaN },
+        ],
+      },
+    },
+  });
+  assertZeroInlineStylesInTree(collidingNode);
+
+  // Toggling compareEnabled=false MUST hide #obs-version-diff even when v2Compare.ready === true
+  const compareOffNode = buildMetricsSection(store.metrics, {
+    v2: { ...store.telemetryV2, compareEnabled: false },
+  });
+  assert.ok(
+    !collectText(compareOffNode).includes("Version A vs B 并排演进对比"),
+    "compareEnabled=false must hide Version A vs B diff card even when compare cache is ready",
+  );
+
+  // REACH_TELEMETRY=off env override surfaces explicit warning in both L1 Command Strip & Settings form
+  store.telemetryV2.query = { ...v2Query, telemetry_mode: "off", env_forced_off: true };
+  renderSettingsTab({}, { force: true });
+  assert.ok(
+    collectText(byId.get("obs-privacy-badge")).includes("REACH_TELEMETRY=off"),
+    "L1 privacy badge must indicate REACH_TELEMETRY=off override",
+  );
+  assert.ok(
+    collectText(byId.get("config-form")).includes("REACH_TELEMETRY=off"),
+    "Settings config form must indicate REACH_TELEMETRY=off override",
+  );
+
+  // Expanded #obs-runtime-details accordion stays open across 5s background polls,
+  // AND manually collapsing it is respected on subsequent updates!
+  byId.get("obs-runtime-details").open = true;
+  renderSettingsTab({}, { fromPoll: true });
+  assert.equal(
+    byId.get("obs-runtime-details").open,
+    true,
+    "#obs-runtime-details open state must survive background poll renders",
+  );
+  let refreshCalls = 0;
+  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { fromPoll: true });
+  // Manually collapse AFTER renderSettingsTab captured prevRuntimeOpen=true, then trigger a local non-refetch toggle:
+  byId.get("obs-runtime-details").open = false;
+  byId.get("obs-compare-toggle").click();
+  assert.equal(
+    byId.get("obs-runtime-details").open,
+    false,
+    "manually collapsed #obs-runtime-details must NOT reopen on local subview/compare toggle",
+  );
+
+  // Turning compare OFF, changing filter (invalidates compare cache), and turning compare ON triggers refetch
+  store.telemetryV2.compareEnabled = true;
+  renderSettingsTab({ onRefreshMetrics: () => { refreshCalls += 1; } }, { force: true });
+  byId.get("obs-compare-toggle").click();
+  assert.equal(store.telemetryV2.compareEnabled, false);
+  byId.get("obs-agent-select").change("codex");
+  assert.equal(store.telemetryV2.compare, null, "changing filter must invalidate stale compare cache");
+  const prevRefreshes = refreshCalls;
+  byId.get("obs-compare-toggle").click();
+  assert.equal(store.telemetryV2.compareEnabled, true);
+  assert.equal(refreshCalls, prevRefreshes + 1, "re-enabling compare must refetch fresh A vs B data");
+
+  // When 3+ versions exist and compare cache is not loaded yet, Version A dropdown defaults
+  // to the second-to-last version (matching backend default `len - 2` vs `len - 1`).
+  const threeVersNode = buildMetricsSection(store.metrics, {
+    v2: {
+      ...store.telemetryV2,
+      compareEnabled: true,
+      compare: null,
+      verA: "",
+      verB: "",
+      query: {
+        ...v2Query,
+        available_versions: [
+          { reach_version: "0.4.11", git_sha: "1111111", first_ts_ms: 1, last_ts_ms: 2, events_count: 5, cells_total: 5 },
+          { reach_version: "0.4.12", git_sha: "2222222", first_ts_ms: 3, last_ts_ms: 4, events_count: 5, cells_total: 5 },
+          { reach_version: "0.5.0", git_sha: "3333333", first_ts_ms: 5, last_ts_ms: 6, events_count: 5, cells_total: 5 },
+        ],
+      },
+    },
+  });
+  const selANode = byId.get("obs-compare-ver-a");
+  const selectedOptA = (selANode?.children || []).find(
+    (o) => typeof o?.getAttribute === "function" && o.getAttribute("selected") !== null,
+  );
+  assert.equal(
+    selectedOptA?.value,
+    "0.4.12",
+    "Version A fallback must match backend default (second-to-last version)",
+  );
+
+  // Malformed duration/calls in outer_tools never produce NaN SVG rect width
+  const malformedMetricsNode = buildMetricsSection(
+    {
+      ...store.metrics,
+      outer_tools: { Exec: { calls: 5, errors: -1, total_duration_ms: Number.NaN } },
+    },
+    { v2: store.telemetryV2 },
+  );
+  assertZeroInlineStylesInTree(malformedMetricsNode);
+
+  assert.deepEqual(htmlSinks, []);
+});

@@ -63,7 +63,8 @@ impl CellActor {
                 op_name,
                 input,
                 input_bytes,
-            }) => self.handle_tool_call(id, op_name, input, input_bytes),
+                positional,
+            }) => self.handle_tool_call(id, op_name, input, input_bytes, positional),
             Some(common::RuntimeEvent::Result {
                 stored_writes,
                 error_text,
@@ -84,6 +85,7 @@ impl CellActor {
         op_name: String,
         input: Box<RawValue>,
         input_bytes: usize,
+        positional: bool,
     ) {
         let started = Instant::now();
         let audit_op = format!("code:{op_name}");
@@ -151,8 +153,10 @@ impl CellActor {
             default_cwd: self.cell_cwd.clone(),
             active_live_tail: Arc::clone(&self.active_live_tail),
             stage: Arc::clone(&self.stage),
+            positional,
             is_durable_task,
             recorded_calls: Arc::clone(&self.recorded_calls),
+            telemetry_store: Arc::clone(&self.telemetry),
         };
         self.tool_tasks.retain(|t| !t.is_finished());
         self.tool_tasks.push(tokio::spawn(execute_nested_tool_call(
@@ -168,6 +172,8 @@ impl CellActor {
         spill_reads: u64,
     ) {
         if spill_reads > 0 {
+            self.telemetry
+                .add_v2_delivery_meta(&self.cell_id, 0, spill_reads);
             self.hand
                 .audit()
                 .telemetry()
@@ -280,6 +286,8 @@ impl CellActor {
                     Ok(()) => {
                         self.record_delivered_bytes(bytes, pending_spill.is_some());
                         self.commit_pending_spill(pending_spill);
+                        self.telemetry
+                            .add_v2_delivery_meta(&self.cell_id, saved_bytes, 0);
                         self.hand
                             .audit()
                             .telemetry()
@@ -324,6 +332,8 @@ impl CellActor {
                 Ok(()) => {
                     self.record_delivered_bytes(bytes, pending_spill.is_some());
                     self.commit_pending_spill(pending_spill);
+                    self.telemetry
+                        .add_v2_delivery_meta(&self.cell_id, saved_bytes, 0);
                     let tel = self.hand.audit().telemetry();
                     tel.record_cell_delivery_for_agent(
                         self.initial_principal.client_kind,

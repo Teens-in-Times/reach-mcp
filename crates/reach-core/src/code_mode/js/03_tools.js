@@ -6,6 +6,17 @@
         apply(setAdd, MUTATING_OR_EXEC_TOOLS, [mutatingOrExecTools[i]]);
       }
     }
+    const markCallForm =
+      typeof globalThis.__reach_mark_call_form === "function"
+        ? globalThis.__reach_mark_call_form
+        : null;
+    if (markCallForm !== null) {
+      try {
+        delete globalThis.__reach_mark_call_form;
+      } catch {
+        // Non-configurable host test harness; ignore.
+      }
+    }
     const rawTools = globalThis.tools;
     const rawMap = setPrototypeOf({}, null);
     if (rawTools && typeof rawTools === "object") {
@@ -225,7 +236,19 @@
                   ? sl3
                   : undefined;
       }
-      const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      const isPositional =
+        args.length > 0 && (typeof own(args, 0) === "string" || isArray(own(args, 0)));
+      let promise;
+      if (markCallForm !== null) {
+        markCallForm(isPositional);
+      }
+      try {
+        promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      } finally {
+        if (markCallForm !== null) {
+          markCallForm(false);
+        }
+      }
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
         (res) => {
           if (targetName === "read") {

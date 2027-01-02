@@ -180,10 +180,33 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    /// Inspect or clear local-only Telemetry v2 SQLite summaries (100% offline, zero phone-home).
+    Telemetry {
+        #[command(subcommand)]
+        command: TelemetryCommand,
+    },
     /// Validate config.json and credential store.
     Check,
     /// Print the exposed MCP tool catalog JSON.
     Catalog,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TelemetryCommand {
+    /// Print an offline summary or A-vs-B version comparison from `<state_dir>/telemetry.db`.
+    Summary {
+        /// Filter to a single Reach version (e.g. `0.5.0` or `current`).
+        #[arg(long)]
+        version: Option<String>,
+        /// Compare two Reach versions side-by-side (`<v1>..<v2>`).
+        #[arg(long)]
+        compare: Option<String>,
+        /// Restrict lookback window to the last N days (`1..=3650`).
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// Clear all local telemetry files (`telemetry.db` and `telemetry.json`).
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -491,6 +514,38 @@ mod tests {
             )),
             _ => panic!("expected token command"),
         }
+
+        let tel_sum = Args::try_parse_from([
+            "reach",
+            "telemetry",
+            "summary",
+            "--version",
+            "0.5.0",
+            "--compare",
+            "0.4.13..0.5.0",
+            "--days",
+            "7",
+        ])
+        .expect("telemetry summary");
+        assert!(matches!(
+            tel_sum.command,
+            Command::Telemetry {
+                command: TelemetryCommand::Summary {
+                    version: Some(_),
+                    compare: Some(_),
+                    days: Some(7),
+                }
+            }
+        ));
+
+        let tel_clr =
+            Args::try_parse_from(["reach", "telemetry", "clear"]).expect("telemetry clear");
+        assert!(matches!(
+            tel_clr.command,
+            Command::Telemetry {
+                command: TelemetryCommand::Clear
+            }
+        ));
 
         // Legacy `doctor`, `token roots`, and `--js-engine` are rejected.
         assert!(Args::try_parse_from(["reach", "doctor"]).is_err());

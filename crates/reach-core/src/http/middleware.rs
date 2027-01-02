@@ -13,11 +13,12 @@ use std::{
 };
 
 use super::overrides::{
-    RequestCallLimitMs, RequestDefaultCwd, RequestDialect, RequestMaxOutputTokens,
-    RequestMcpSessionId, RequestPromptMode, RequestPromptStyle, RequestToolSurface,
-    extract_request_call_limit_ms, extract_request_default_cwd, extract_request_dialect,
-    extract_request_max_output_tokens, extract_request_mcp_session_id, extract_request_prompt_mode,
-    extract_request_prompt_style, extract_request_tool_surface,
+    RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestDialect,
+    RequestMaxOutputTokens, RequestMcpSessionId, RequestPromptMode, RequestPromptStyle,
+    RequestToolSurface, extract_request_call_limit_ms, extract_request_context_tokens,
+    extract_request_default_cwd, extract_request_dialect, extract_request_max_output_tokens,
+    extract_request_mcp_session_id, extract_request_prompt_mode, extract_request_prompt_style,
+    extract_request_tool_surface,
 };
 
 /// RFC 7235 authentication schemes are case-insensitive.
@@ -549,6 +550,10 @@ pub(super) async fn authenticate(
         Ok(limit) => limit,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let req_context_tokens = match extract_request_context_tokens(request.headers()) {
+        Ok(toks) => toks,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
     let req_dialect = match extract_request_dialect(request.headers(), request.uri()) {
         Ok(dialect) => dialect,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
@@ -579,6 +584,9 @@ pub(super) async fn authenticate(
     request
         .extensions_mut()
         .insert(RequestMaxOutputTokens(req_max_output_tokens));
+    request
+        .extensions_mut()
+        .insert(RequestContextTokens(req_context_tokens));
     request
         .extensions_mut()
         .insert(RequestCallLimitMs(req_call_limit_ms));

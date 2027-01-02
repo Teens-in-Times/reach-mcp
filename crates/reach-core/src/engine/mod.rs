@@ -71,7 +71,10 @@ impl Hand {
             &config.state_dir,
             config.advanced.durability,
         )?);
-        let audit = Arc::new(Audit::open(&config.state_dir)?);
+        let audit = Arc::new(Audit::open_with_telemetry_mode(
+            &config.state_dir,
+            config.effective_telemetry_mode(),
+        )?);
         let terminals = crate::terminal::Terminals::open_with_config(
             &config.state_dir,
             config.shell,
@@ -196,6 +199,20 @@ impl crate::code_mode::CodeModeHost for Hand {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send + 'a>> {
         Box::pin(Hand::execute_for_cancellable_raw(self, call))
     }
+
+    fn execute_for_cancellable_raw_v2<'a>(
+        &'a self,
+        call: crate::code_mode::CancellableRawCall<'a>,
+        positional: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = (Result<Reply>, crate::code_mode::InnerCallV2Outcome)>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(Hand::execute_for_cancellable_raw_v2(self, call, positional))
+    }
 }
 
 pub(crate) struct Context<'a> {
@@ -207,6 +224,7 @@ pub(crate) struct Context<'a> {
     pub(super) default_cwd: Option<&'a Path>,
     pub(super) live_tail: Option<Arc<LiveTail>>,
     pub(super) cell_id: Option<String>,
+    pub(super) shell_saved_bytes: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Context<'_> {

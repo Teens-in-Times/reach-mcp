@@ -5,6 +5,7 @@ mod logs;
 mod serve;
 mod service;
 mod status;
+mod telemetry;
 mod token;
 mod tray;
 mod upgrade;
@@ -117,6 +118,14 @@ pub async fn run() -> Result<()> {
                 resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
             serve::cmd_stop(&home)
         }
+        Command::Telemetry { command } => {
+            let (home, _) =
+                resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
+            let config = load_and_validate_config(args.home.as_deref(), args.config.as_deref())
+                .ok()
+                .map(|(_, _, c)| c);
+            telemetry::cmd_telemetry(&home, config.as_ref(), command)
+        }
         command => {
             let (home, config_path, config) =
                 load_and_validate_config(args.home.as_deref(), args.config.as_deref())?;
@@ -150,7 +159,8 @@ pub async fn run() -> Result<()> {
                 | Command::Upgrade { .. }
                 | Command::Rollback { .. }
                 | Command::Down { .. }
-                | Command::Stop => unreachable!(),
+                | Command::Stop
+                | Command::Telemetry { .. } => unreachable!(),
             }
         }
     }

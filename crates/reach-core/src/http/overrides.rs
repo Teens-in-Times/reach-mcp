@@ -19,6 +19,9 @@ pub(super) struct RequestCallLimitMs(
 );
 
 #[derive(Clone, Copy, Debug)]
+pub(super) struct RequestContextTokens(pub(super) Option<u64>);
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct RequestDialect(pub(super) Option<crate::operation::DialectSetting>);
 
 #[derive(Clone, Copy, Debug)]
@@ -280,6 +283,32 @@ fn parse_request_call_limit_ms(
         limit_ms: val,
         reserve_ms: super::deadline::HOST_DEADLINE_RESERVE_MS,
     })))
+}
+
+pub(super) fn extract_request_context_tokens(
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<Option<u64>, &'static str> {
+    const HEADER_ERR: &str =
+        "Invalid X-Reach-Context-Tokens header; expected an integer 0..=10000000";
+    const MAX_CTX_TOKENS: u64 = 10_000_000;
+
+    let mut header_values = headers.get_all("x-reach-context-tokens").iter();
+    let Some(first) = header_values.next() else {
+        return Ok(None);
+    };
+    if header_values.next().is_some() {
+        return Err("Duplicate X-Reach-Context-Tokens header; provide at most one value");
+    }
+    let raw = first.to_str().map_err(|_| HEADER_ERR)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HEADER_ERR);
+    }
+    let val = trimmed.parse::<u64>().map_err(|_| HEADER_ERR)?;
+    if val > MAX_CTX_TOKENS {
+        return Err(HEADER_ERR);
+    }
+    Ok(Some(val))
 }
 
 pub(super) fn extract_request_call_limit_ms(

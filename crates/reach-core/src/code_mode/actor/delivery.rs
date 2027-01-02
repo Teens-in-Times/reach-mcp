@@ -166,6 +166,8 @@ impl CellActor {
                 self.returned_bytes_total = self.returned_bytes_total.saturating_add(bytes);
                 self.commit_pending_spill(pending_spill);
                 self.cell_id_delivered = true;
+                self.telemetry
+                    .add_v2_delivery_meta(&self.cell_id, saved_bytes, 0);
                 let tel = self.hand.audit().telemetry();
                 tel.record_cell_delivery_for_agent(
                     self.initial_principal.client_kind,
@@ -313,6 +315,8 @@ impl CellActor {
             Ok(()) => {
                 self.record_delivered_bytes(bytes, pending_spill.is_some());
                 self.commit_pending_spill(pending_spill);
+                self.telemetry
+                    .add_v2_delivery_meta(&self.cell_id, saved_bytes, 0);
                 self.hand
                     .audit()
                     .telemetry()
@@ -483,6 +487,8 @@ impl CellActor {
                     if truncated && !fc.truncated_recorded {
                         audit.telemetry().record_output_truncated_cell();
                     }
+                    self.telemetry
+                        .add_v2_delivery_meta(&fc.cell_id, saved_bytes, 0);
                     audit.telemetry().record_cell_delivery_for_agent(
                         fc.client_kind,
                         bytes as u64,

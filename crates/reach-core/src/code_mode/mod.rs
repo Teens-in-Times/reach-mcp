@@ -58,8 +58,8 @@ pub use schema::{
 pub(crate) use stage::CellStageTracker;
 pub(crate) use types::BYTES_PER_TOKEN;
 pub use types::{
-    CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry,
-    InputsArg, WaitArgs,
+    CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs,
+    InnerCallV2Outcome, InputEntry, InputsArg, WaitArgs,
 };
 pub use worker::{WORKER_ARG, run_worker};
 
@@ -141,6 +141,18 @@ impl CodeMode {
 
     pub fn telemetry_snapshot(&self, limit: usize) -> telemetry::CellTelemetrySnapshot {
         self.telemetry.snapshot(limit)
+    }
+
+    pub(crate) fn take_v2_delta(&self, cell_id: &str) -> telemetry::CellV2TelemetryDelta {
+        self.telemetry.take_v2_delta(cell_id)
+    }
+
+    pub fn v2_delta_overflows(&self) -> u64 {
+        self.telemetry.v2_delta_overflows()
+    }
+
+    pub fn reset_v2_overflows(&self) {
+        self.telemetry.reset_v2_overflows();
     }
 
     pub fn evict_idle(&self) {

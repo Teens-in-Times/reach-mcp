@@ -1,9 +1,10 @@
 use super::client_profiles::{ClientProfile, ClientProfileStore, SessionDialectMap};
 use super::deadline::HostDeadlinePolicy;
+use super::outer_op::OuterV2Capture;
 use super::overrides::{
-    CodingAgentKind, RequestCallLimitMs, RequestDefaultCwd, RequestDialect, RequestMaxOutputTokens,
-    RequestMcpSessionId, RequestPromptMode, RequestPromptStyle, RequestToolSurface,
-    detect_agent_profile,
+    CodingAgentKind, RequestCallLimitMs, RequestContextTokens, RequestDefaultCwd, RequestDialect,
+    RequestMaxOutputTokens, RequestMcpSessionId, RequestPromptMode, RequestPromptStyle,
+    RequestToolSurface, detect_agent_profile,
 };
 use super::progress::{ProgressStageSlot, spawn_progress_keepalive};
 use crate::{auth::Principal, catalog, engine::Hand};
@@ -427,6 +428,7 @@ impl ServerHandler for McpServer {
             HostDeadlinePolicy::from_generic_env()
         };
         let started = Instant::now();
+        let at_ms = crate::util::now_ms();
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let surface = self
@@ -439,6 +441,50 @@ impl ServerHandler for McpServer {
                 None,
             ));
         }
+        let v2_enabled = self.hand.audit.telemetry_mode().is_enabled();
+        let explicit_ctx_tokens = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|pt| pt.extensions.get::<RequestContextTokens>())
+            .and_then(|r| r.0);
+        let mcp_session_id = ctx
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|pt| pt.headers.get("mcp-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let (outer_keys_json, outer_input_bytes, max_tok_req, code_idioms_base, code_hint) =
+            if v2_enabled {
+                let keys = crate::audit::telemetry_v2::sanitize_outer_keys_json(&arguments);
+                let in_bytes = serde_json::to_string(&arguments).map_or(2, |s| s.len() as u64);
+                let tok_req = arguments.get("max_output_tokens").and_then(Value::as_u64);
+                let has_inputs = arguments.get("inputs").is_some_and(|v| match v {
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(m) => !m.is_empty(),
+                    _ => false,
+                });
+                let (idioms, hint) = match arguments.get("code").and_then(Value::as_str) {
+                    Some(code_str) => {
+                        let mask = crate::audit::telemetry_v2::analyze_code_idioms(
+                            code_str, has_inputs, 0,
+                        );
+                        let h: Option<&'static str> =
+                            if code_str.contains("write(") || code_str.contains("tools.write") {
+                                Some("tools.write")
+                            } else if code_str.contains("shell(") || code_str.contains("sh(") {
+                                Some("tools.shell")
+                            } else {
+                                None
+                            };
+                        (mask, h)
+                    }
+                    None => (0, None),
+                };
+                (keys, in_bytes, tok_req, idioms, hint)
+            } else {
+                ("[]".to_owned(), 0, None, 0, None)
+            };
+
         let request_ct = ctx.ct.clone();
         let keepalive_safe = ctx.meta.get_progress_token().is_some()
             || ctx
@@ -450,81 +496,214 @@ impl ServerHandler for McpServer {
                 })
                 .is_some_and(|ci| ci.0.ip().to_canonical().is_loopback());
         let mut outer_err_code: Option<&'static str> = None;
-        let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
-            if p.request_default_cwd.is_some() {
-                let base_policy = self.hand.base_policy.clone();
-                let cfg = self.hand.config.clone();
-                let p_check = p.clone();
-                tokio::task::spawn_blocking(move || {
-                    base_policy.resolve_default_cwd(&cfg, &p_check)
-                })
-                .await
-                .map_err(|_| {
-                    crate::error::Failure::new(
-                        crate::error::Code::Internal,
-                        "Failed to validate requested default working directory",
-                        "Retry the request or omit X-Reach-Cwd.",
-                    )
-                })??;
-            }
-            let outer_op = self.hand.decode_outer_op(&p, surface, &name, arguments)?;
-            let (progress_slot, progress_stop, progress_task): (
-                Option<Arc<ProgressStageSlot>>,
-                _,
-                _,
-            ) = spawn_progress_keepalive(
-                &ctx,
-                name.clone(),
-                self.hand.audit.telemetry_arc(),
-                &p.id,
-                &self.hand.terminals,
-            );
-            let _progress_guard = progress_stop.as_ref().map(|s| s.clone().drop_guard());
-            let exec_outcome = self
-                .hand
-                .dispatch_outer_op(
-                    &p,
-                    outer_op,
-                    keepalive_safe,
-                    &request_ct,
-                    host_deadline,
-                    started,
-                    progress_slot.as_ref(),
-                )
-                .await;
-            if let Some(stop) = progress_stop {
-                stop.cancel();
-            }
-            if let Some(mut handle) = progress_task
-                && tokio::time::timeout(std::time::Duration::from_millis(50), &mut handle)
+        let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>, OuterV2Capture)> =
+            async {
+                if p.request_default_cwd.is_some() {
+                    let base_policy = self.hand.base_policy.clone();
+                    let cfg = self.hand.config.clone();
+                    let p_check = p.clone();
+                    tokio::task::spawn_blocking(move || {
+                        base_policy.resolve_default_cwd(&cfg, &p_check)
+                    })
                     .await
-                    .is_err()
-            {
-                handle.abort();
+                    .map_err(|_| {
+                        crate::error::Failure::new(
+                            crate::error::Code::Internal,
+                            "Failed to validate requested default working directory",
+                            "Retry the request or omit X-Reach-Cwd.",
+                        )
+                    })??;
+                }
+                let outer_op = self.hand.decode_outer_op(&p, surface, &name, arguments)?;
+                let (progress_slot, progress_stop, progress_task): (
+                    Option<Arc<ProgressStageSlot>>,
+                    _,
+                    _,
+                ) = spawn_progress_keepalive(
+                    &ctx,
+                    name.clone(),
+                    self.hand.audit.telemetry_arc(),
+                    &p.id,
+                    &self.hand.terminals,
+                );
+                let _progress_guard = progress_stop.as_ref().map(|s| s.clone().drop_guard());
+                let exec_outcome = self
+                    .hand
+                    .dispatch_outer_op(
+                        &p,
+                        outer_op,
+                        keepalive_safe,
+                        &request_ct,
+                        host_deadline,
+                        started,
+                        progress_slot.as_ref(),
+                    )
+                    .await;
+                if let Some(stop) = progress_stop {
+                    stop.cancel();
+                }
+                if let Some(mut handle) = progress_task
+                    && tokio::time::timeout(std::time::Duration::from_millis(50), &mut handle)
+                        .await
+                        .is_err()
+                {
+                    handle.abort();
+                }
+                exec_outcome
             }
-            exec_outcome
-        }
-        .await;
-        let (text, error, images) = match outcome {
-            Ok((text, is_err, images)) => {
+            .await;
+        let mut structured_outer_err: Option<(
+            crate::audit::telemetry_v2::ErrorCategory,
+            crate::audit::telemetry_v2::ErrorSubkind,
+            Option<crate::audit::telemetry_v2::TipEmitted>,
+        )> = None;
+        let (text, error, images, v2_cap) = match outcome {
+            Ok((text, is_err, images, cap)) => {
                 if is_err {
                     outer_err_code = Some(crate::error::Code::ExecutionFailed.as_str());
                 }
-                (text, is_err, images)
+                (text, is_err, images, cap)
             }
-            Err(error) => {
-                outer_err_code = Some(error.code.as_str());
-                (crate::format::failure(&error), true, Vec::new())
+            Err(failure) => {
+                outer_err_code = Some(failure.code.as_str());
+                if v2_enabled {
+                    structured_outer_err =
+                        Some(crate::audit::telemetry_v2::classify_structured_failure(
+                            None,
+                            failure.code,
+                            &failure.message,
+                            &failure.recovery,
+                            false,
+                        ));
+                }
+                (
+                    crate::format::failure(&failure),
+                    true,
+                    Vec::new(),
+                    OuterV2Capture::default(),
+                )
             }
         };
+        let dur_ms = started.elapsed().as_millis() as u64;
         self.hand.audit.try_record(&p, &name, started, !error);
-        self.hand.audit.telemetry().record_outer_tool(
-            &p.id,
-            &name,
-            !error,
-            started.elapsed().as_millis() as u64,
-            outer_err_code,
-        );
+        if self.hand.audit.check_and_apply_external_reset() {
+            self.hand.code_mode.reset_v2_overflows();
+        }
+        self.hand
+            .audit
+            .telemetry()
+            .record_outer_tool(&p.id, &name, !error, dur_ms, outer_err_code);
+
+        if v2_enabled {
+            use crate::audit::telemetry_db::TelemetryEventInsert;
+            use crate::audit::telemetry_v2::{
+                IDIOM_LOAD_SPILL, TurnAdvanceInput, build_seq_motif, classify_js_error,
+                format_profile_tag, reach_git_sha_or_unknown, sanitize_outer_tool_name,
+            };
+
+            let outer_tool = sanitize_outer_tool_name(&name);
+            let out_bytes = text.len() as u64;
+            let raw_bytes = out_bytes
+                .saturating_add(v2_cap.cell_delta.cell_saved_bytes)
+                .saturating_add(v2_cap.cell_delta.shell_saved_bytes);
+            let seq_motif = build_seq_motif(&v2_cap.cell_delta.op_pascal_names);
+            let idioms_mask = code_idioms_base
+                | if v2_cap.cell_delta.spill_reads > 0 {
+                    IDIOM_LOAD_SPILL
+                } else {
+                    0
+                };
+
+            let last_failed_inner = v2_cap.cell_delta.op_calls.iter().rev().find(|op| !op.ok);
+            let failed_inner_pascal = last_failed_inner
+                .and_then(|op| crate::audit::telemetry_v2::lookup_op_kind(op.op_name))
+                .map(crate::operation::OperationKind::as_str);
+
+            let (err_cat, err_sub, tip_emitted) = if !error {
+                (None, None, None)
+            } else if let Some((cat, sub, tip)) = structured_outer_err {
+                (Some(cat), Some(sub), tip)
+            } else if let (Some(cat), Some(sub)) = (
+                last_failed_inner.and_then(|o| o.err_cat),
+                last_failed_inner.and_then(|o| o.err_sub),
+            ) {
+                let js_tip = v2_cap
+                    .cell_error
+                    .as_deref()
+                    .and_then(|e| classify_js_error(e, code_hint).2);
+                (
+                    Some(cat),
+                    Some(sub),
+                    v2_cap.cell_delta.last_tip_emitted.or(js_tip),
+                )
+            } else if let Some(ref err_txt) = v2_cap.cell_error {
+                let (cat, sub, tip) = classify_js_error(err_txt, code_hint);
+                (
+                    Some(cat),
+                    Some(sub),
+                    tip.or(v2_cap.cell_delta.last_tip_emitted),
+                )
+            } else {
+                (
+                    Some(crate::audit::telemetry_v2::ErrorCategory::ExecAndCapacity),
+                    Some(crate::audit::telemetry_v2::ErrorSubkind::ExecutionError),
+                    v2_cap.cell_delta.last_tip_emitted,
+                )
+            };
+
+            let turn = self
+                .hand
+                .audit
+                .session_ledger()
+                .advance_turn(TurnAdvanceInput {
+                    mcp_session_id: mcp_session_id.as_deref(),
+                    credential_id: &p.credential_id,
+                    agent_kind: p.client_kind,
+                    surface,
+                    outer_tool,
+                    inner_ops: &v2_cap.cell_delta.op_pascal_names,
+                    failed_inner_op: failed_inner_pascal,
+                    explicit_context_tokens: explicit_ctx_tokens,
+                    outer_input_bytes,
+                    raw_bytes,
+                    out_bytes,
+                    ok: !error,
+                    at_ms,
+                });
+
+            self.hand
+                .audit
+                .telemetry_db()
+                .try_record(TelemetryEventInsert {
+                    ts_ms: at_ms,
+                    reach_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    git_sha: reach_git_sha_or_unknown().to_owned(),
+                    profile_tag: format_profile_tag(surface, p.prompt_style, p.dialect),
+                    sess_hash: turn.sess_hash,
+                    turn_idx: turn.turn_idx,
+                    agent_kind: p.client_kind,
+                    outer_tool,
+                    outer_keys_json,
+                    max_tok_req,
+                    max_tok_eff: v2_cap.max_tok_eff,
+                    inner_ops_count: v2_cap.cell_delta.op_calls.len() as u64,
+                    seq_motif,
+                    idioms_mask,
+                    dur_ms,
+                    raw_bytes,
+                    out_bytes,
+                    shell_saved_bytes: v2_cap.cell_delta.shell_saved_bytes,
+                    turns_saved: turn.turns_saved,
+                    ctx_floor_tokens: turn.ctx_floor_tokens,
+                    prior_saved_tok: Some(turn.prior_direct_saved_tokens),
+                    ok: !error,
+                    err_cat,
+                    err_sub,
+                    tip_emitted,
+                    recovered_prev: turn.recovered_prev,
+                    op_calls: v2_cap.cell_delta.op_calls,
+                });
+        }
         let text = if self.hand.config.advanced.redact_secrets {
             crate::util::redact::redact_secrets(&text).into_owned()
         } else {

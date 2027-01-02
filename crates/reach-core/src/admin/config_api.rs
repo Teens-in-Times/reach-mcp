@@ -27,6 +27,7 @@ const RESTART_REQUIRED_FIELDS: &[&str] = &[
     "advanced.protect_sensitive_paths",
     "advanced.protect_sensitive_reads",
     "advanced.redact_secrets",
+    "advanced.telemetry",
     "advanced.dialect",
     "advanced.prompt_style",
 ];

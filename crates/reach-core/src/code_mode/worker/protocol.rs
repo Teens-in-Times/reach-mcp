@@ -130,6 +130,8 @@ pub(super) enum WorkerMsg {
         id: String,
         op_name: String,
         input: Box<RawValue>,
+        #[serde(default)]
+        positional: bool,
     },
     ToolAck {
         cell_seq: u64,
